@@ -1,5 +1,14 @@
 # Unreleased
 
+- Subgroup-tiled cooperative F16 GEMM is now a kernel-tuning candidate
+  (`Session::tune_with` / `MEGANEURA_TUNE=1`) for batched block-quantized
+  prefill products (`Q4`, `Q8`, `Q40`, `Q4K`, `Q5K`, `Q6K`, `Q3K`) under
+  explicit `CoopPolicy::AllowF16` (`MEGANEURA_COOP_F16=1`), staging
+  activations as F16 (values with `|x| > 65504` overflow; untuned sessions and
+  default `Auto` stay on exact-F32 scalar paths). `Session::swap_tuning_with`
+  requires matching quantized cooperative policy when quantized prefill
+  candidates are enabled.
+
 - A GGUF model whose `token_embd.weight` is Q8_0 keeps the table packed
   instead of widening it to f16. `Graph::embedding_q8` gathers from it, and
   a tied output head multiplies by it as a Q8 weight. Qwen3-0.6B Q8_0
