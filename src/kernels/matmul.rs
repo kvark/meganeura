@@ -271,9 +271,15 @@ impl Product {
                     _ => [tiles[0], tiles[1], k_partitions],
                 }
             }
+            // Block-quantized tiles guard their last column tile; dense ones
+            // need whole column tiles.
             Variant::CooperativeWorkgroup(shape) => [
                 self.m.div_ceil(shape.rows),
-                self.n / shape.columns,
+                if self.weights.is_quantized() {
+                    self.n.div_ceil(shape.columns)
+                } else {
+                    self.n / shape.columns
+                },
                 k_partitions,
             ],
         };
@@ -395,6 +401,9 @@ pub(crate) enum CodeImpl {
         /// cooperative loads read storage. Such a pipeline serves one product
         /// size; every other workgroup kernel keeps uniform dimensions.
         dimensions: Option<[u32; 3]>,
+        /// Guard the final, incomplete column tile. Only the block-quantized
+        /// kernel reads it; dense tiles keep `false`.
+        column_bounds: bool,
     },
 }
 
@@ -493,14 +502,23 @@ impl Code {
             Kernel::CooperativeWorkgroup { shape, types, .. } => {
                 let types = types.unwrap_or(MatrixTypes::F32_AS_F16);
                 let row_bounds = dims.is_some_and(|[m, _, _]| shape.ragged_rows(m));
+                let quantized = dispatch.weight_format.is_quantized();
+                let column_bounds =
+                    quantized && dims.is_some_and(|[_, n, _]| !n.is_multiple_of(shape.columns));
                 (
                     CodeImpl::CooperativeWorkgroup {
                         shape,
                         types,
                         row_bounds,
-                        dimensions: dims.filter(|_| shape.loads_storage(types, row_bounds)),
+                        dimensions: dims
+                            .filter(|_| !quantized && shape.loads_storage(types, row_bounds)),
+                        column_bounds,
                     },
-                    WeightFormat::F32,
+                    if quantized {
+                        dispatch.weight_format
+                    } else {
+                        WeightFormat::F32
+                    },
                     epilogue,
                     Vec::new(),
                 )
@@ -596,8 +614,19 @@ impl Code {
                 types,
                 row_bounds,
                 dimensions,
+                column_bounds,
             } => {
-                let suffix = if row_bounds { "-row-bounds" } else { "" };
+                let weight = if self.weights.is_quantized() {
+                    format!("-{:?}", self.weights)
+                } else {
+                    String::new()
+                };
+                let suffix = match (row_bounds, column_bounds) {
+                    (true, true) => "-row-col-bounds",
+                    (true, false) => "-row-bounds",
+                    (false, true) => "-col-bounds",
+                    (false, false) => "",
+                };
                 let epi = if self.epilogue.is_some() {
                     "-epilogue"
                 } else {
@@ -606,7 +635,7 @@ impl Code {
                 let constant = dimensions
                     .map(|[m, n, k]| format!("-{m}x{n}x{k}"))
                     .unwrap_or_default();
-                format!("{e:?}:workgroup-{shape:?}-{types:?}{suffix}{epi}{constant}")
+                format!("{e:?}:workgroup{weight}-{shape:?}-{types:?}{suffix}{epi}{constant}")
             }
             CodeImpl::CooperativeTyped { types, staging } => {
                 let multiply = MatrixTypes::name(types.multiply);
@@ -691,10 +720,19 @@ pub(crate) fn validate_dispatch(
     caps: &blade_graphics::Capabilities,
 ) -> Result<(), String> {
     match code.implementation {
+        CodeImpl::CooperativeWorkgroup { shape, .. }
+            if code.weights.is_quantized()
+                && !dispatch.product().is_some_and(|p| {
+                    shape.supports_quantized(caps, p.m, p.n, p.k, code.epilogue.is_some())
+                }) =>
+        {
+            return Err("unsupported quantized workgroup cooperative product".to_owned());
+        }
         CodeImpl::CooperativeWorkgroup { shape, types, .. }
-            if !dispatch.product().is_some_and(|p| {
-                shape.supports_layout(caps, types, Some(code.layout.group()), p.m, p.n, p.k)
-            }) =>
+            if !code.weights.is_quantized()
+                && !dispatch.product().is_some_and(|p| {
+                    shape.supports_layout(caps, types, Some(code.layout.group()), p.m, p.n, p.k)
+                }) =>
         {
             return Err("unsupported workgroup cooperative product".to_owned());
         }
@@ -863,12 +901,32 @@ pub(crate) fn module(
             types,
             row_bounds,
             dimensions,
+            column_bounds,
         } => {
             if !epi
                 .as_ref()
                 .is_none_or(|e| shape.subgroup_rows != 0 && e.inputs.is_empty())
             {
                 return Err("unsupported epilogue on workgroup cooperative product".to_owned());
+            }
+            if code.weights.is_quantized() {
+                let (native, subgroup) =
+                    crate::codegen::native_subgroup_shape(target.capabilities, types.multiply)
+                        .ok_or_else(|| checked_matrix_unsupported(types.multiply))?;
+                return Ok((
+                    crate::codegen::generate_subgroup_quantized_matmul(
+                        group,
+                        code.weights,
+                        shape,
+                        native,
+                        subgroup,
+                        row_bounds,
+                        column_bounds,
+                        epi.as_ref(),
+                    ),
+                    layout,
+                    entry_point,
+                ));
             }
             let (native, subgroup) =
                 workgroup_shape_and_subgroup(shape, types, target.capabilities)

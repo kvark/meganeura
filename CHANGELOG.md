@@ -1,5 +1,14 @@
 # Unreleased
 
+- Subgroup-tiled cooperative F16 GEMM is now a kernel-tuning candidate
+  (`Session::tune_with` / `MEGANEURA_TUNE=1`) for batched block-quantized
+  prefill products (`Q4`, `Q8`, `Q40`, `Q4K`, `Q5K`, `Q6K`, `Q3K`) under
+  explicit `CoopPolicy::AllowF16` (`MEGANEURA_COOP_F16=1`), staging
+  activations as F16 (values with `|x| > 65504` overflow; untuned sessions and
+  default `Auto` stay on exact-F32 scalar paths). `Session::swap_tuning_with`
+  requires matching quantized cooperative policy when quantized prefill
+  candidates are enabled.
+
 - `KernelCosts::measure` collects those constants on a device, as a step of
   its own: it races every candidate kernel on a fixed set of dense products
   and convolutions (as a session lowers them, without cooperative matrices,
