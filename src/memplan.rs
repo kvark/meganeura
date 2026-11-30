@@ -607,8 +607,9 @@ fn compute_pinned(
             uses[b.0 as usize].write(g);
         }
         match d.shader {
-            // KV caches persist across steps.
+            // KV caches persist across steps (standalone or fused into GEMV).
             ShaderEntry::CacheWrite => pinned[d.output_buffer.0 as usize] = true,
+            _ if d.writes_cache_row() => pinned[d.output_buffer.0 as usize] = true,
             // Kept from the step that last ran it, where a session can skip
             // it: without gradients, no step changes the parameters.
             _ if d.parameter_invariant && plan.param_grad_pairs.is_empty() => {

@@ -17,7 +17,7 @@ use crate::codegen::{
     ScalarMatmulShape, ShaderGroup, ShaderModule, TypedMatmulLayout, WorkgroupMatmulShape,
 };
 use crate::compile::{
-    BufferRef, Dispatch, EpilogueLoadKind, Kernel, MatMulEpilogue, MatMulPrologue,
+    BufferRef, Dispatch, EpilogueLoadKind, Kernel, MatMulEpilogue, MatMulPrologue, OutputScatter,
     PrologueLoadKind, ShaderEntry, WeightFormat,
 };
 use crate::schedule::PointwiseDAG;
@@ -288,11 +288,58 @@ impl Product {
     }
 }
 
+/// Output scatter description without buffer handles: everything that affects WGSL.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum OutputScatterCode {
+    Transpose2D,
+    Permute {
+        in_dims: Vec<u32>,
+        dst_strides: Vec<u32>,
+    },
+    CacheWriteRow {
+        cache_rows: u32,
+    },
+}
+
+impl OutputScatterCode {
+    pub(crate) fn from_compile(scatter: &OutputScatter) -> Self {
+        match *scatter {
+            OutputScatter::Transpose2D => Self::Transpose2D,
+            OutputScatter::Permute {
+                ref in_dims,
+                ref dst_strides,
+            } => Self::Permute {
+                in_dims: in_dims.clone(),
+                dst_strides: dst_strides.clone(),
+            },
+            OutputScatter::CacheWriteRow { cache_rows, .. } => Self::CacheWriteRow { cache_rows },
+        }
+    }
+
+    pub(crate) fn to_compile(&self) -> OutputScatter {
+        match *self {
+            Self::Transpose2D => OutputScatter::Transpose2D,
+            Self::Permute {
+                ref in_dims,
+                ref dst_strides,
+            } => OutputScatter::Permute {
+                in_dims: in_dims.clone(),
+                dst_strides: dst_strides.clone(),
+            },
+            Self::CacheWriteRow { cache_rows } => OutputScatter::CacheWriteRow {
+                pos_buf: BufferRef(0),
+                cache_rows,
+            },
+        }
+    }
+}
+
 /// Epilogue description without buffer handles: everything that affects WGSL.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct EpilogueCode {
     pub dag: PointwiseDAG,
     pub input_kinds: Vec<EpilogueLoadKind>,
+    pub scatter: Option<OutputScatterCode>,
 }
 
 impl EpilogueCode {
@@ -300,6 +347,7 @@ impl EpilogueCode {
         Self {
             dag: epi.dag.clone(),
             input_kinds: epi.inputs.iter().map(|entry| entry.1.clone()).collect(),
+            scatter: epi.scatter.as_ref().map(OutputScatterCode::from_compile),
         }
     }
 
@@ -311,6 +359,7 @@ impl EpilogueCode {
                 .iter()
                 .map(|kind| (BufferRef(0), kind.clone()))
                 .collect(),
+            scatter: self.scatter.as_ref().map(OutputScatterCode::to_compile),
         }
     }
 }

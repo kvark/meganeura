@@ -1778,3 +1778,253 @@ fn register_conv_and_matmul_epilogues_match_unfused() {
         );
     }
 }
+
+#[test]
+fn gemm_pointwise_relayout_matches_unfused() {
+    use meganeura::CoopPolicy;
+
+    // 1. MatMul(128x128x128) → BiasAdd → GeluErf → Transpose → Add(post_bias)
+    //    Exercises coalesced Transpose2D + pre-scatter PerCol + post-scatter PerScatteredElement
+    //    across both scalar and cooperative paths.
+    {
+        let (m, k, n) = (128usize, 128usize, 128usize);
+        let mut g = Graph::new();
+        let x = g.input("x", &[m, k]);
+        let w = g.parameter("w", &[k, n]);
+        let b = g.parameter("b", &[n]);
+        let post = g.input("post", &[n, m]);
+        let h = g.matmul(x, w);
+        let h = g.bias_add(h, b);
+        let h = g.gelu_erf(h);
+        let h = g.transpose(h);
+        let out = g.add(h, post);
+        g.set_outputs(vec![out]);
+
+        let x_data: Vec<f32> = (0..m * k)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.2)
+            .collect();
+        let w_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i as f32) * 0.017).cos() * 0.1)
+            .collect();
+        let b_data: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.09).sin() * 0.25).collect();
+        let post_data: Vec<f32> = (0..n * m)
+            .map(|i| ((i as f32) * 0.029).cos() * 0.3)
+            .collect();
+
+        let run = |fuse_dispatches: bool, coop: CoopPolicy| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.options.fuse_dispatches = fuse_dispatches;
+            cfg.runtime.coop = coop;
+            let mut session = meganeura::build(&g, cfg).0;
+            session.set_input("x", &x_data);
+            session.set_input("post", &post_data);
+            session.set_parameter("w", &w_data);
+            session.set_parameter("b", &b_data);
+            session.step();
+            session.wait();
+            (session.read_output(n * m), session.plan().dispatches.len())
+        };
+
+        let (reference, _) = run(false, CoopPolicy::Disabled);
+        for (coop, tol) in [(CoopPolicy::Disabled, 1e-4), (CoopPolicy::AllowF16, 2e-2)] {
+            let (actual, dispatches) = run(true, coop);
+            assert_eq!(
+                dispatches, 1,
+                "expected 1 fused gemm+pw+transpose+add ({coop:?})"
+            );
+            let max_err = reference
+                .iter()
+                .zip(&actual)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err <= tol,
+                "gemm+pw+transpose+add ({coop:?}) max_err={max_err} > {tol}"
+            );
+        }
+    }
+
+    // 2. Head-split Permute: MatMul(32x128x256) → BiasAdd → Reshape([32, 4, 64]) → Permute([1, 0, 2])
+    {
+        let (s, k, h, d) = (32usize, 128usize, 4usize, 64usize);
+        let n = h * d;
+        let mut g = Graph::new();
+        let x = g.input("x", &[s, k]);
+        let w = g.parameter("w", &[k, n]);
+        let b = g.parameter("b", &[n]);
+        let y = g.matmul(x, w);
+        let y = g.bias_add(y, b);
+        let y = g.reshape(y, &[s, h, d]);
+        let out = g.permute(y, &[1, 0, 2]);
+        g.set_outputs(vec![out]);
+
+        let x_data: Vec<f32> = (0..s * k)
+            .map(|i| ((i as f32) * 0.011).sin() * 0.2)
+            .collect();
+        let w_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i as f32) * 0.019).cos() * 0.1)
+            .collect();
+        let b_data: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.07).sin() * 0.2).collect();
+
+        let run = |fuse_dispatches: bool, coop: CoopPolicy| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.options.fuse_dispatches = fuse_dispatches;
+            cfg.runtime.coop = coop;
+            let mut session = meganeura::build(&g, cfg).0;
+            session.set_input("x", &x_data);
+            session.set_parameter("w", &w_data);
+            session.set_parameter("b", &b_data);
+            session.step();
+            session.wait();
+            (session.read_output(s * n), session.plan().dispatches.len())
+        };
+
+        let (reference, _) = run(false, CoopPolicy::Disabled);
+        for (coop, tol) in [(CoopPolicy::Disabled, 1e-4), (CoopPolicy::AllowF16, 2e-2)] {
+            let (actual, dispatches) = run(true, coop);
+            assert_eq!(
+                dispatches, 1,
+                "expected 1 fused gemm+bias+permute ({coop:?})"
+            );
+            let max_err = reference
+                .iter()
+                .zip(&actual)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err <= tol,
+                "gemm+bias+permute ({coop:?}) max_err={max_err} > {tol}"
+            );
+        }
+    }
+
+    // 3. Whisper stem / SD U-Net proj_in pattern:
+    //    Conv2d(1x1) → AddPerChannel → GeluErf → Reshape([C, HW]) → Transpose → Add(pos_embed)
+    {
+        let (c, h, w) = (64u32, 16u32, 16u32);
+        let hw = (h * w) as usize;
+        let total = c as usize * hw;
+        let mut g = Graph::new();
+        let x = g.input("x", &[total]);
+        let weight = g.parameter("w", &[(c * c) as usize]);
+        let bias = g.parameter("b", &[c as usize]);
+        let pos = g.parameter("pos", &[hw, c as usize]);
+        let y = g.conv2d(x, weight, 1, c, h, w, c, 1, 1, 1, 0);
+        let y = g.add_per_channel(y, bias, c, h * w);
+        let y = g.gelu_erf(y);
+        let y = g.reshape(y, &[c as usize, hw]);
+        let y = g.transpose(y);
+        let out = g.add(y, pos);
+        g.set_outputs(vec![out]);
+
+        let x_data: Vec<f32> = (0..total)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.25)
+            .collect();
+        let w_data: Vec<f32> = (0..(c * c) as usize)
+            .map(|i| ((i as f32) * 0.017).cos() * 0.1)
+            .collect();
+        let b_data: Vec<f32> = (0..c as usize)
+            .map(|i| ((i as f32) * 0.11).sin() * 0.2)
+            .collect();
+        let pos_data: Vec<f32> = (0..total)
+            .map(|i| ((i as f32) * 0.023).cos() * 0.3)
+            .collect();
+
+        let run = |fuse_dispatches: bool, coop: CoopPolicy| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.options.fuse_dispatches = fuse_dispatches;
+            cfg.runtime.coop = coop;
+            let mut session = meganeura::build(&g, cfg).0;
+            session.set_input("x", &x_data);
+            session.set_parameter("w", &w_data);
+            session.set_parameter("b", &b_data);
+            session.set_parameter("pos", &pos_data);
+            session.step();
+            session.wait();
+            (session.read_output(total), session.plan().dispatches.len())
+        };
+
+        let (reference, _) = run(false, CoopPolicy::Disabled);
+        for (coop, tol) in [(CoopPolicy::Disabled, 1e-4), (CoopPolicy::AllowF16, 2e-2)] {
+            let (actual, dispatches) = run(true, coop);
+            assert_eq!(
+                dispatches, 1,
+                "expected 1 fused conv+bias+gelu+transpose+add ({coop:?})"
+            );
+            let max_err = reference
+                .iter()
+                .zip(&actual)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err <= tol,
+                "conv+bias+gelu+transpose+add ({coop:?}) max_err={max_err} > {tol}"
+            );
+        }
+    }
+}
+
+#[test]
+fn gemv_cache_write_scatter_matches_unfused() {
+    let (k, n, max_seq) = (64usize, 64usize, 8usize);
+    let mut g = Graph::new();
+    let x = g.input("x", &[1, k]);
+    let norm_w = g.parameter("norm_w", &[k]);
+    let w = g.parameter("w", &[k, n]);
+    let cache = g.parameter("v_cache", &[max_seq, n]);
+    let kv_pos = g.input_u32("kv_pos", &[1]);
+    let h = g.rms_norm(x, norm_w, 1e-5);
+    let v = g.matmul(h, w);
+    let updated = g.cache_write(v, cache, kv_pos);
+    let out = g.materialize(updated);
+    g.set_outputs(vec![out]);
+
+    let norm_data: Vec<f32> = (0..k)
+        .map(|i| 0.8 + ((i as f32) * 0.1).sin() * 0.2)
+        .collect();
+    let w_data: Vec<f32> = (0..k * n)
+        .map(|i| ((i as f32) * 0.017).cos() * 0.15)
+        .collect();
+    let zeros = vec![0.0f32; max_seq * n];
+
+    let run = |fuse_dispatches: bool| {
+        let mut cfg = crate::support::gpu::inference_config();
+        cfg.options.fuse_dispatches = fuse_dispatches;
+        let mut session = meganeura::build(&g, cfg).0;
+        session.set_parameter("norm_w", &norm_data);
+        session.set_parameter("w", &w_data);
+        session.set_parameter("v_cache", &zeros);
+        let mut steps = Vec::new();
+        for pos in 0..3u32 {
+            let x_data: Vec<f32> = (0..k)
+                .map(|i| ((i as f32 + pos as f32 * 7.0) * 0.05).sin())
+                .collect();
+            session.set_input("x", &x_data);
+            session.set_input_u32("kv_pos", &[pos]);
+            session.step();
+            session.wait();
+            steps.push(session.read_output(max_seq * n));
+        }
+        let has_cache_row = session.plan().dispatches.iter().any(|d| {
+            d.matmul_epilogue
+                .as_ref()
+                .is_some_and(|e| e.scatter.is_some())
+        });
+        (steps, has_cache_row)
+    };
+
+    let (reference, _) = run(false);
+    let (actual, has_cache_row) = run(true);
+    assert!(has_cache_row, "expected GEMV + CacheWriteRow fusion");
+    for (step, (ref_buf, act_buf)) in reference.iter().zip(&actual).enumerate() {
+        let max_err = ref_buf
+            .iter()
+            .zip(act_buf)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= 1e-5,
+            "GEMV CacheWriteRow step {step} max_err={max_err}"
+        );
+    }
+}

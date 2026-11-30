@@ -1,5 +1,19 @@
 # Unreleased
 
+- Contraction epilogues now support fused output relayout scatters
+  (`OutputScatter::Transpose2D`, general bijective `OutputScatter::Permute`,
+  and `OutputScatter::CacheWriteRow`), plus post-scatter pointwise inputs
+  (`EpilogueLoadKind::PerScatteredElement`, `BroadcastScattered`).
+  `subgroup_kernel` reads staged `scratch` tiles column-major for `Transpose2D`
+  so cooperative transposed stores stay coalesced, and forward `GEMV` shaders
+  (including folded `RmsNorm` and int-dot variants) can store directly into a
+  KV cache row. Pre-runtime plans now eliminate all 10 `Transpose` dispatches
+  in Stable Diffusion U-Net inference (216 → 206), fold Whisper-tiny's entire
+  `Conv1d → Bias → GELU → Transpose → Add(pos_embed)` stem into one dispatch
+  (41 → 39, leaving zero standalone pointwise or transpose dispatches), and
+  fuse all 30 V-projection `GEMV → CacheWrite` dispatches in SmolLM2-135M
+  decode (423 → 393).
+
 - Multi-input and broadcast contraction epilogues (`EpilogueLoadKind::PerCol`,
   `PerRow`, `PerBatchRow`, `PerElement`, `Broadcast`) now fuse into scalar and
   cooperative `MatMul*`/`FusedMatMul*Add`, implicit-GEMM `Conv2dGemm*`/

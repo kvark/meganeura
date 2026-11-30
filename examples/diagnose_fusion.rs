@@ -248,9 +248,18 @@ fn analyze(label: &str, plan: &ExecutionPlan) {
                 .is_some_and(|e| !e.inputs.is_empty())
         })
         .count();
+    let scattered_epilogues = plan
+        .dispatches
+        .iter()
+        .filter(|d| {
+            d.matmul_epilogue
+                .as_ref()
+                .is_some_and(|e| e.scatter.is_some())
+        })
+        .count();
     println!(
-        "\n  fused epilogues: {} ({} with extra inputs/broadcasts)",
-        epilogue_dispatches, multi_input_epilogues
+        "\n  fused epilogues: {} ({} with extra inputs/broadcasts, {} with output scatter)",
+        epilogue_dispatches, multi_input_epilogues, scattered_epilogues
     );
     println!("\n  dispatch histogram:");
     for (name, count) in dispatch_histogram(plan).iter().take(12) {

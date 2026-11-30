@@ -949,7 +949,7 @@ pub const MAX_EPILOGUE_INPUTS: usize = 4;
 /// How an epilogue buffer is indexed in the contraction store loop.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EpilogueLoadKind {
-    /// Load at flat element index (`c_base + row * ldc + col`).
+    /// Load at flat pre-scatter element index (`c_base + row * ldc + col`).
     PerElement,
     /// Load at `col` (per-column broadcast, e.g. 2D matmul `BiasAdd`).
     PerCol,
@@ -957,21 +957,44 @@ pub enum EpilogueLoadKind {
     PerRow,
     /// Load at `batch_row` (`image * m + row` for batched conv2d, `row` for 2D matmul).
     PerBatchRow,
-    /// General flat-index broadcast `(idx / divisor) % modulus`.
+    /// General flat pre-scatter broadcast `(idx / divisor) % modulus`.
     Broadcast { divisor: u32, modulus: u32 },
+    /// Load at flat post-scatter element index (`out_idx`), for pointwise ops
+    /// fused after a relayout scatter (e.g. `Conv → Transpose → Add(pos_embed)`).
+    PerScatteredElement,
+    /// General flat post-scatter broadcast `(out_idx / divisor) % modulus`.
+    BroadcastScattered { divisor: u32, modulus: u32 },
 }
 
-/// A fused epilogue applied in the matmul store loop, expressed as a
-/// [`PointwiseDAG`], so arbitrary per-element transforms can be fused
-/// without new enum variants.
+/// Output-index transform applied when storing a contraction's result.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OutputScatter {
+    /// Transpose each 2D output plane `[m, n] → [n, m]` (`c_base + col * m + row`).
+    Transpose2D,
+    /// Bijective rank-`<= 4` axis permutation over the flat output index `idx`.
+    /// Decomposes `idx` along `in_dims` (outermost to innermost) and sums
+    /// `coord_k * dst_strides[k]`.
+    Permute {
+        in_dims: Vec<u32>,
+        dst_strides: Vec<u32>,
+    },
+    /// Write a single-row GEMV output `[1, n]` into row `pos_buf[0]` of a
+    /// persistent `[cache_rows, n]` KV cache buffer, guarding `pos < cache_rows`.
+    CacheWriteRow { pos_buf: BufferRef, cache_rows: u32 },
+}
+
+/// A fused epilogue applied in the contraction store loop, expressed as a
+/// [`PointwiseDAG`] plus an optional [`OutputScatter`] relayout.
 ///
-/// `LoadInput(0)` in the DAG = `val` (the matmul accumulator result).
+/// `LoadInput(0)` in the DAG = `val` (the contraction accumulator result).
 /// `LoadInput(1+)` indexes into `inputs`, each with its own buffer +
-/// load-indexing kind (per-element or per-col broadcast).
+/// load-indexing kind.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MatMulEpilogue {
     pub dag: PointwiseDAG,
     pub inputs: Vec<(BufferRef, EpilogueLoadKind)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scatter: Option<OutputScatter>,
 }
 
 /// How a prologue buffer is indexed during matmul A-tile staging.
@@ -1427,7 +1450,7 @@ impl Dispatch {
     }
 
     /// Every buffer this dispatch reads, including auxiliary prologue,
-    /// epilogue, and folded-RmsNorm bindings.
+    /// epilogue, scatter-index, and folded-RmsNorm bindings.
     pub(crate) fn read_buffers(&self) -> impl Iterator<Item = BufferRef> + '_ {
         self.input_buffers
             .iter()
@@ -1437,6 +1460,14 @@ impl Dispatch {
                     .iter()
                     .flat_map(|epi| epi.inputs.iter().map(|&(b, _)| b)),
             )
+            .chain(
+                self.matmul_epilogue
+                    .iter()
+                    .filter_map(|epi| match epi.scatter {
+                        Some(OutputScatter::CacheWriteRow { pos_buf, .. }) => Some(pos_buf),
+                        _ => None,
+                    }),
+            )
             .chain(self.matmul_prologue.iter().flat_map(|pro| {
                 pro.factors
                     .iter()
@@ -1444,6 +1475,14 @@ impl Dispatch {
                     .filter(|b| !self.input_buffers.contains(b))
             }))
             .chain(self.gemv_rmsnorm.iter().map(|rn| rn.weight))
+    }
+
+    /// True when this dispatch writes a single row into a persistent KV cache
+    /// via a fused `OutputScatter::CacheWriteRow` epilogue.
+    pub(crate) fn writes_cache_row(&self) -> bool {
+        self.matmul_epilogue
+            .as_ref()
+            .is_some_and(|epi| matches!(epi.scatter, Some(OutputScatter::CacheWriteRow { .. })))
     }
 
     /// Every buffer this dispatch writes.
@@ -1669,7 +1708,19 @@ impl ExecutionPlan {
                     d.workgroups,
                     d.input_buffers.len(),
                     d.extra_outputs.len(),
-                    d.matmul_epilogue.as_ref().map(|e| (&e.dag, kinds(e))),
+                    d.matmul_epilogue.as_ref().map(|e| {
+                        let scatter = e.scatter.as_ref().map(|s| match *s {
+                            OutputScatter::Transpose2D => "Transpose2D".to_string(),
+                            OutputScatter::Permute {
+                                ref in_dims,
+                                ref dst_strides,
+                            } => format!("Permute({in_dims:?},{dst_strides:?})"),
+                            OutputScatter::CacheWriteRow { cache_rows, .. } => {
+                                format!("CacheWriteRow({cache_rows})")
+                            }
+                        });
+                        (&e.dag, kinds(e), scatter)
+                    }),
                     d.matmul_prologue
                         .as_ref()
                         .map(|p| p.factors.iter().map(|f| f.1.clone()).collect::<Vec<_>>()),
@@ -1744,7 +1795,18 @@ impl ExecutionPlan {
                     .iter()
                     .map(|entry| (value(&entry.0), entry.1.clone()))
                     .collect();
-                (structural_key(&e.dag), inputs)
+                let scatter = e.scatter.as_ref().map(|s| match *s {
+                    OutputScatter::Transpose2D => (0u8, Vec::new(), Vec::new(), 0u64),
+                    OutputScatter::Permute {
+                        ref in_dims,
+                        ref dst_strides,
+                    } => (1u8, in_dims.clone(), dst_strides.clone(), 0u64),
+                    OutputScatter::CacheWriteRow {
+                        pos_buf,
+                        cache_rows,
+                    } => (2u8, vec![cache_rows], Vec::new(), value(&pos_buf)),
+                });
+                (structural_key(&e.dag), inputs, scatter)
             });
             let prologue = d.matmul_prologue.as_ref().map(|p| {
                 p.factors
@@ -3363,6 +3425,113 @@ fn epilogue_producer_shape(d: &Dispatch) -> Option<(u32, u32, u32, usize)> {
     }
 }
 
+/// Invert a `ShaderEntry::Permute` dispatch's `params = [total, d1, d2, d3, s0, s1, s2, s3]`
+/// into an [`OutputScatter`] if (and only if) it is a pure bijection (not a
+/// `BroadcastTo` with zero-stride repeated axes).
+fn invert_bijective_permute(
+    params: &[u32],
+    (prod_batch, prod_m, prod_n): (u32, u32, u32),
+) -> Option<OutputScatter> {
+    if params.len() < 8 {
+        return None;
+    }
+    let total = params[0];
+    let prod_elems = prod_batch.checked_mul(prod_m)?.checked_mul(prod_n)?;
+    if total != prod_elems || total <= 1 {
+        return None;
+    }
+    let (d1, d2, d3) = (params[1], params[2], params[3]);
+    let inner = d1.checked_mul(d2)?.checked_mul(d3)?;
+    if inner == 0 || !total.is_multiple_of(inner) {
+        return None;
+    }
+    let d0 = total / inner;
+    let dims = [d0, d1, d2, d3];
+    let in_strides = [params[4], params[5], params[6], params[7]];
+    let out_strides = [
+        d1.checked_mul(d2)?.checked_mul(d3)?,
+        d2.checked_mul(d3)?,
+        d3,
+        1,
+    ];
+
+    // Collect non-trivial axes and verify they form an exact contiguous
+    // row-major input stride factorization (a bijection, not a broadcast).
+    let mut axes: Vec<(u32, u32, u32)> = Vec::with_capacity(4);
+    for a in 0..4 {
+        if dims[a] > 1 {
+            if in_strides[a] == 0 {
+                return None;
+            }
+            axes.push((in_strides[a], dims[a], out_strides[a]));
+        }
+    }
+    if axes.is_empty() {
+        return None;
+    }
+    axes.sort_unstable_by_key(|x| x.0);
+    let mut expected_stride = 1u32;
+    for &(in_s, dim, _) in &axes {
+        if in_s != expected_stride {
+            return None;
+        }
+        expected_stride = expected_stride.checked_mul(dim)?;
+    }
+    if expected_stride != total {
+        return None;
+    }
+    // Outermost-to-innermost input axes.
+    let in_dims: Vec<u32> = axes.iter().rev().map(|x| x.1).collect();
+    let dst_strides: Vec<u32> = axes.iter().rev().map(|x| x.2).collect();
+
+    // Simplify exact 2D (or per-image batched 2D) transposes to Transpose2D so
+    // cooperative kernels can read shared-memory scratch column-major.
+    if (prod_batch == 1 && in_dims == [prod_m, prod_n] && dst_strides == [1, prod_m])
+        || (prod_batch > 1
+            && in_dims == [prod_batch, prod_m, prod_n]
+            && dst_strides == [prod_m.checked_mul(prod_n)?, 1, prod_m])
+    {
+        return Some(OutputScatter::Transpose2D);
+    }
+    Some(OutputScatter::Permute {
+        in_dims,
+        dst_strides,
+    })
+}
+
+/// Convert a `ShaderEntry::Transpose` consumer into an [`OutputScatter`].
+fn transpose_scatter(
+    consumer: &Dispatch,
+    (prod_batch, prod_m, prod_n): (u32, u32, u32),
+) -> Option<OutputScatter> {
+    if consumer.params.len() < 2 {
+        return None;
+    }
+    let t_m = consumer.params[0];
+    let t_n = consumer.params[1];
+    let t_batch = consumer.workgroups[2];
+    if t_m == 0 || t_n == 0 || t_batch == 0 {
+        return None;
+    }
+    let t_elems = t_batch.checked_mul(t_m)?.checked_mul(t_n)?;
+    let prod_elems = prod_batch.checked_mul(prod_m)?.checked_mul(prod_n)?;
+    if t_elems != prod_elems {
+        return None;
+    }
+    if (t_batch, t_m, t_n) == (prod_batch, prod_m, prod_n) {
+        return Some(OutputScatter::Transpose2D);
+    }
+    let (in_dims, dst_strides) = if t_batch == 1 {
+        (vec![t_m, t_n], vec![1, t_m])
+    } else {
+        (vec![t_batch, t_m, t_n], vec![t_m.checked_mul(t_n)?, 1, t_m])
+    };
+    Some(OutputScatter::Permute {
+        in_dims,
+        dst_strides,
+    })
+}
+
 /// Build the merged [`MatMulEpilogue`] obtained by absorbing `consumer`
 /// (a `Kernel::Pointwise` dispatch reading `primary_buf`) into `prod`.
 fn build_fused_epilogue(
@@ -3372,6 +3541,17 @@ fn build_fused_epilogue(
     primary_buf: BufferRef,
     (batch, m, n, base_storage): (u32, u32, u32, usize),
 ) -> Option<MatMulEpilogue> {
+    let existing_scatter = prod
+        .matmul_epilogue
+        .as_ref()
+        .and_then(|e| e.scatter.clone());
+    // CacheWriteRow updates one row of a larger persistent cache buffer, so
+    // elementwise consumers over the cache cannot fold into the GEMV store.
+    if matches!(existing_scatter, Some(OutputScatter::CacheWriteRow { .. })) {
+        return None;
+    }
+    let post_scatter = existing_scatter.is_some();
+
     let mut epi_inputs: Vec<(BufferRef, EpilogueLoadKind)> = prod
         .matmul_epilogue
         .as_ref()
@@ -3396,7 +3576,12 @@ fn build_fused_epilogue(
                 if buf == primary_buf {
                     Pw::LoadInput(0)
                 } else {
-                    let idx = intern_input(buf, EpilogueLoadKind::PerElement)?;
+                    let kind = if post_scatter {
+                        EpilogueLoadKind::PerScatteredElement
+                    } else {
+                        EpilogueLoadKind::PerElement
+                    };
+                    let idx = intern_input(buf, kind)?;
                     Pw::LoadInput(idx)
                 }
             }
@@ -3411,7 +3596,9 @@ fn build_fused_epilogue(
                 if buf == primary_buf || divisor == 0 || modulus == 0 {
                     return None;
                 }
-                let kind = if divisor == 1 && modulus == n {
+                let kind = if post_scatter {
+                    EpilogueLoadKind::BroadcastScattered { divisor, modulus }
+                } else if divisor == 1 && modulus == n {
                     EpilogueLoadKind::PerCol
                 } else if divisor == n && modulus == m {
                     EpilogueLoadKind::PerRow
@@ -3441,12 +3628,14 @@ fn build_fused_epilogue(
     Some(MatMulEpilogue {
         dag,
         inputs: epi_inputs,
+        scatter: existing_scatter,
     })
 }
 
-/// Absorb single-consumer pointwise dispatches (unary, binary, and broadcast
-/// chains) into a preceding matmul, implicit-GEMM conv2d, or Winograd output
-/// transform. Runtime selection may subsequently use either the scalar or
+/// Absorb single-consumer pointwise chains (unary, binary, and broadcast) and
+/// output relayouts (`Transpose`, bijective `Permute`, and GEMV `CacheWrite`)
+/// into a preceding matmul, implicit-GEMM conv2d, Winograd output transform,
+/// or GEMV. Runtime selection may subsequently use either the scalar or
 /// cooperative epilogue implementation.
 fn fuse_epilogues(plan: &mut ExecutionPlan) {
     use std::collections::{HashMap, HashSet};
@@ -3475,10 +3664,121 @@ fn fuse_epilogues(plan: &mut ExecutionPlan) {
 
         'consumer: for ci in 0..dispatches.len() {
             let consumer = &dispatches[ci];
-            if consumer.fusion_barrier
-                || consumer.pointwise_storage != crate::schedule::PointwiseStorage::default()
-                || !consumer.extra_outputs.is_empty()
+            if consumer.fusion_barrier || !consumer.extra_outputs.is_empty() {
+                continue;
+            }
+
+            // Case 1: GEMV → CacheWrite (single-row KV cache write scatter).
+            if consumer.shader == ShaderEntry::CacheWrite && consumer.input_buffers.len() == 3 {
+                let primary_buf = consumer.input_buffers[0];
+                let cache_buf = consumer.output_buffer;
+                let pos_buf = consumer.input_buffers[2];
+                if !protected.contains(&primary_buf)
+                    && read_count.get(&primary_buf).copied().unwrap_or(0) == 1
+                    && let Some(&pi) = producer.get(&primary_buf)
+                    && pi < ci
+                {
+                    let prod = &dispatches[pi];
+                    if prod.shader == ShaderEntry::MatMulGemv
+                        && !prod.use_coop()
+                        && !prod.fusion_barrier
+                        && prod.matmul_prologue.is_none()
+                        && prod.matmul_epilogue.is_none()
+                        && prod.horizontal_batch < 2
+                        && prod.extra_outputs.is_empty()
+                        && let Some((m, n, _k)) = prod.mnk()
+                        && m == 1
+                        && n.is_multiple_of(4)
+                        && consumer.params.first().copied() == Some(n)
+                        && let Some(&cache_rows) = consumer.params.get(1)
+                        && cache_rows > 0
+                    {
+                        let can_stay_at_prod = producer.get(&pos_buf).is_none_or(|&p| p < pi)
+                            && !written_between(dispatches, pos_buf, pi, ci)
+                            && !prod.read_buffers().any(|b| b == cache_buf)
+                            && !dispatches[pi + 1..ci].iter().any(|d| {
+                                d.read_buffers().any(|b| b == cache_buf)
+                                    || d.write_buffers().any(|b| b == cache_buf)
+                            });
+                        let can_move_to_consumer = !can_stay_at_prod
+                            && prod
+                                .read_buffers()
+                                .all(|b| !written_between(dispatches, b, pi, ci));
+                        if can_stay_at_prod || can_move_to_consumer {
+                            let epilogue = MatMulEpilogue {
+                                dag: pointwise(1, []),
+                                inputs: vec![],
+                                scatter: Some(OutputScatter::CacheWriteRow {
+                                    pos_buf,
+                                    cache_rows,
+                                }),
+                            };
+                            found = Some((pi, ci, !can_stay_at_prod, epilogue));
+                            break 'consumer;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Case 2: Contraction → Transpose or bijective Permute (output relayout scatter).
+            if matches!(
+                consumer.shader,
+                ShaderEntry::Transpose | ShaderEntry::Permute
+            ) && consumer.input_buffers.len() == 1
             {
+                let primary_buf = consumer.input_buffers[0];
+                if !protected.contains(&primary_buf)
+                    && read_count.get(&primary_buf).copied().unwrap_or(0) == 1
+                    && let Some(&pi) = producer.get(&primary_buf)
+                    && pi < ci
+                {
+                    let prod = &dispatches[pi];
+                    let has_scatter = prod
+                        .matmul_epilogue
+                        .as_ref()
+                        .is_some_and(|e| e.scatter.is_some());
+                    if !has_scatter
+                        && let Some((batch, m, n, _)) = epilogue_producer_shape(prod)
+                        && let Some(scatter) = match consumer.shader {
+                            ShaderEntry::Transpose => transpose_scatter(consumer, (batch, m, n)),
+                            ShaderEntry::Permute => {
+                                invert_bijective_permute(&consumer.params, (batch, m, n))
+                            }
+                            _ => None,
+                        }
+                    {
+                        let can_stay_at_prod = !dispatches[pi + 1..ci].iter().any(|d| {
+                            d.read_buffers().any(|b| b == consumer.output_buffer)
+                                || d.write_buffers().any(|b| b == consumer.output_buffer)
+                        });
+                        let can_move_to_consumer = !can_stay_at_prod
+                            && prod
+                                .read_buffers()
+                                .all(|b| !written_between(dispatches, b, pi, ci));
+                        if can_stay_at_prod || can_move_to_consumer {
+                            let epilogue = match prod.matmul_epilogue {
+                                Some(ref prev) => MatMulEpilogue {
+                                    dag: prev.dag.clone(),
+                                    inputs: prev.inputs.clone(),
+                                    scatter: Some(scatter),
+                                },
+                                None => MatMulEpilogue {
+                                    dag: pointwise(1, []),
+                                    inputs: vec![],
+                                    scatter: Some(scatter),
+                                },
+                            };
+                            found = Some((pi, ci, !can_stay_at_prod, epilogue));
+                            break 'consumer;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Case 3: Contraction → PointwiseDAG (pre-scatter or post-scatter).
+            if consumer.pointwise_storage != crate::schedule::PointwiseStorage::default() {
                 continue;
             }
             let Kernel::Pointwise(ref consumer_dag) = consumer.kernel else {
@@ -5244,6 +5544,78 @@ mod tests {
         let plan = compile(&g);
         assert_eq!(plan.dispatches.len(), 2);
         assert!(plan.dispatches[0].matmul_epilogue.is_none());
+    }
+
+    #[test]
+    fn output_scatter_fuses_transpose_permute_and_cache_write() {
+        // 1. gemm + pointwise + Transpose + post-transpose Add fuses into 1 dispatch.
+        let mut g = Graph::new();
+        let x = g.input("x", &[16, 32]);
+        let w = g.parameter("w", &[32, 24]);
+        let b = g.parameter("b", &[24]);
+        let pos = g.parameter("pos", &[24, 16]);
+        let h = g.matmul(x, w);
+        let h = g.bias_add(h, b);
+        let h = g.gelu_erf(h);
+        let h = g.transpose(h);
+        let out = g.add(h, pos);
+        g.set_outputs(vec![out]);
+        let plan = compile(&g);
+        assert_eq!(plan.dispatches.len(), 1);
+        let epi = plan.dispatches[0]
+            .matmul_epilogue
+            .as_ref()
+            .expect("gemm + pointwise + transpose + add should fuse");
+        assert_eq!(epi.scatter, Some(OutputScatter::Transpose2D));
+        assert!(epi.inputs.iter().any(|e| e.1 == EpilogueLoadKind::PerCol));
+        assert!(
+            epi.inputs
+                .iter()
+                .any(|e| e.1 == EpilogueLoadKind::PerScatteredElement)
+        );
+
+        // 2. gemm + Reshape + bijective Permute (head split [16, 4, 64] -> [4, 16, 64]).
+        let mut g = Graph::new();
+        let x = g.input("x", &[16, 64]);
+        let w = g.parameter("w", &[64, 256]);
+        let h = g.matmul(x, w);
+        let h = g.reshape(h, &[16, 4, 64]);
+        let out = g.permute(h, &[1, 0, 2]);
+        g.set_outputs(vec![out]);
+        let plan = compile(&g);
+        assert_eq!(plan.dispatches.len(), 1);
+        assert_eq!(
+            plan.dispatches[0].matmul_epilogue.as_ref().unwrap().scatter,
+            Some(OutputScatter::Permute {
+                in_dims: vec![16, 4, 64],
+                dst_strides: vec![64, 1024, 1],
+            })
+        );
+
+        // 3. BroadcastTo (non-bijective Permute with stride 0) must NOT fuse.
+        let mut g = Graph::new();
+        let x = g.input("x", &[1, 16]);
+        let w = g.parameter("w", &[16, 16]);
+        let h = g.matmul(x, w);
+        let out = g.broadcast_to(h, &[4, 16]);
+        g.set_outputs(vec![out]);
+        let plan = compile(&g);
+        assert_eq!(plan.dispatches.len(), 2);
+        assert!(plan.dispatches[0].matmul_epilogue.is_none());
+
+        // 4. GEMV + CacheWrite fuses into CacheWriteRow and pins cache buffer.
+        let mut g = Graph::new();
+        let x = g.input("x", &[1, 32]);
+        let w = g.parameter("w", &[32, 64]);
+        let cache = g.parameter("v_cache", &[128, 64]);
+        let kv_pos = g.input_u32("kv_pos", &[1]);
+        let v = g.matmul(x, w);
+        let updated = g.cache_write(v, cache, kv_pos);
+        g.set_outputs(vec![updated]);
+        let plan = compile(&g);
+        assert_eq!(plan.dispatches.len(), 1);
+        assert_eq!(plan.dispatches[0].shader, ShaderEntry::MatMulGemv);
+        assert!(plan.dispatches[0].writes_cache_row());
     }
 
     #[test]

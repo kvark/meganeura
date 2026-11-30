@@ -398,8 +398,15 @@ fn select_conv_paths(
         dispatch.workgroups = geometry.grid;
         let output = dispatch.output_buffer;
         let extra = dispatch.input_buffers.get(2).copied();
-        // Direct cooperative stores cover complete sub-tiles.
-        pad_buffer(plan, output, geometry.output_bytes);
+        let has_scatter = dispatch
+            .matmul_epilogue
+            .as_ref()
+            .is_some_and(|e| e.scatter.is_some());
+        // Direct cooperative stores cover complete sub-tiles; scattered
+        // outputs always stage through bounds-checked shared memory.
+        if !has_scatter {
+            pad_buffer(plan, output, geometry.output_bytes);
+        }
         if let Some(extra) = extra {
             pad_buffer(plan, extra, geometry.output_bytes);
         }
@@ -430,7 +437,13 @@ fn select_matmul_paths(plan: &mut ExecutionPlan, target: &matmul::Target) {
                 dispatch.workgroups = geometry.grid;
                 let output = dispatch.output_buffer;
                 let addend = geometry.pad_addend.then(|| dispatch.input_buffers[2]);
-                pad_buffer(plan, output, geometry.output_bytes);
+                let has_scatter = dispatch
+                    .matmul_epilogue
+                    .as_ref()
+                    .is_some_and(|e| e.scatter.is_some());
+                if !has_scatter {
+                    pad_buffer(plan, output, geometry.output_bytes);
+                }
                 if let Some(addend) = addend {
                     pad_buffer(plan, addend, geometry.output_bytes);
                 }

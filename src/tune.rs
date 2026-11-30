@@ -899,10 +899,9 @@ impl TuneClass {
         ) || (dispatch.use_coop() && dispatch.weight_format.uses_reduced_storage())
             || dispatch.horizontal_batch >= 2
             || dispatch.matmul_prologue.is_some()
-            || dispatch
-                .matmul_epilogue
-                .as_ref()
-                .is_some_and(|epi| !epi.inputs.is_empty() || !dispatch.shader.is_matmul())
+            || dispatch.matmul_epilogue.as_ref().is_some_and(|epi| {
+                !epi.inputs.is_empty() || epi.scatter.is_some() || !dispatch.shader.is_matmul()
+            })
             || !dispatch.extra_outputs.is_empty()
             || dispatch.pointwise().is_some()
             || dispatch.reduction().is_some()
@@ -3074,6 +3073,7 @@ mod tests {
         d.matmul_epilogue = Some(MatMulEpilogue {
             dag: relu.clone(),
             inputs: vec![],
+            scatter: None,
         });
         let mut class = TuneClass::from_dispatch(&d, None).expect("unary epilogue should tune");
         class.binding_bytes = class.buffer_sizes().unwrap();
@@ -3116,6 +3116,7 @@ mod tests {
                 crate::compile::BufferRef(9),
                 crate::compile::EpilogueLoadKind::PerElement,
             )],
+            scatter: None,
         });
         assert!(TuneClass::from_dispatch(&d, None).is_none());
     }

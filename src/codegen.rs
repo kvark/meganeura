@@ -294,9 +294,17 @@ pub(crate) fn generate_winograd_output_with_epilogue(
     let add_expr = if add { " + residual[index]" } else { "" };
     let (epi_decl, store_00, store_01, store_10, store_11) = if let Some(epi) = epilogue {
         let (decls, body) = matmul_epilogue_to_wgsl(epi);
+        let out_idx_expr = output_scatter_expr(
+            epi.scatter.as_ref(),
+            "idx",
+            "n * params.out_channels * params.out_h * params.out_w",
+            "row",
+            "col",
+            "params.out_channels",
+        );
         let helper = format!(
             "{decls}\n\
-             fn apply_epilogue(val_in: f32, idx: u32, row: u32, col: u32, batch_row: u32) -> f32 {{\n\
+             fn apply_epilogue(val_in: f32, idx: u32, row: u32, col: u32, batch_row: u32, out_idx: u32) -> f32 {{\n\
                  var val = val_in;\n\
                  {body}\n\
                  return val;\n\
@@ -304,7 +312,11 @@ pub(crate) fn generate_winograd_output_with_epilogue(
         );
         let mk = |y: &str, oh: &str, ow: &str| {
             format!(
-                "dst[index] = apply_epilogue({y}{add_expr}, index, co, ({oh}) * params.out_w + ({ow}), n * params.out_channels + co);"
+                "let col = ({oh}) * params.out_w + ({ow});\n\
+                 let idx = index;\n\
+                 let row = co;\n\
+                 let out_idx = {out_idx_expr};\n\
+                 dst[out_idx] = apply_epilogue({y}{add_expr}, idx, row, col, n * params.out_channels + co, out_idx);"
             )
         };
         (
@@ -351,9 +363,110 @@ fn parse_source(source: &str) -> Result<naga::Module, naga::front::wgsl::ParseEr
 /// Generate WGSL for a [`crate::compile::MatMulEpilogue`].
 /// Returns (declarations, body).
 ///
+/// WGSL expression giving the flat destination element offset for an optional
+/// [`crate::compile::OutputScatter`].
+pub(crate) fn output_scatter_expr(
+    scatter: Option<&crate::compile::OutputScatter>,
+    idx: &str,
+    c_base: &str,
+    row: &str,
+    col: &str,
+    m: &str,
+) -> String {
+    use crate::compile::OutputScatter;
+    match scatter {
+        None => idx.to_string(),
+        Some(&OutputScatter::Transpose2D) => {
+            if c_base == "0u" {
+                format!("{col} * {m} + {row}")
+            } else {
+                format!("{c_base} + {col} * {m} + {row}")
+            }
+        }
+        Some(&OutputScatter::Permute { .. }) => format!("scatter_index({idx})"),
+        Some(&OutputScatter::CacheWriteRow { .. }) => {
+            unreachable!("CacheWriteRow is handled by apply_gemv_cache_write")
+        }
+    }
+}
+
+/// Emit the WGSL `fn scatter_index(idx_in: u32) -> u32` helper for a general
+/// bijective [`crate::compile::OutputScatter::Permute`].
+fn scatter_helper_decl(scatter: Option<&crate::compile::OutputScatter>) -> Option<String> {
+    use crate::compile::OutputScatter;
+    use std::fmt::Write;
+    let OutputScatter::Permute {
+        ref in_dims,
+        ref dst_strides,
+    } = *scatter?
+    else {
+        return None;
+    };
+    assert_eq!(in_dims.len(), dst_strides.len());
+    assert!(!in_dims.is_empty());
+    let mut s = String::from(
+        "fn scatter_index(idx_in: u32) -> u32 {\n    var rem = idx_in;\n    var out_idx = 0u;\n",
+    );
+    for k in (1..in_dims.len()).rev() {
+        let d = in_dims[k];
+        let st = dst_strides[k];
+        let _ = writeln!(s, "    let c_{k} = rem % {d}u;");
+        let _ = writeln!(s, "    rem = rem / {d}u;");
+        if st == 1 {
+            let _ = writeln!(s, "    out_idx += c_{k};");
+        } else {
+            let _ = writeln!(s, "    out_idx += c_{k} * {st}u;");
+        }
+    }
+    let st0 = dst_strides[0];
+    if st0 == 1 {
+        let _ = writeln!(s, "    out_idx += rem;");
+    } else {
+        let _ = writeln!(s, "    out_idx += rem * {st0}u;");
+    }
+    s.push_str("    return out_idx;\n}");
+    Some(s)
+}
+
+/// Rewrite a forward vec4 GEMV shader so it stores its single-row `[1, n]`
+/// output directly into row `scatter_pos_buf[0]` of a `[cache_rows, n]`
+/// persistent KV cache buffer, guarding `scatter_row < cache_rows`.
+pub(crate) fn apply_gemv_cache_write(module: ShaderModule, cache_rows: u32) -> ShaderModule {
+    assert!(
+        module.source.contains("matrix_c[col4] = "),
+        "CacheWriteRow requires a forward vec4 GEMV shader"
+    );
+    let source = module
+        .source
+        .replacen(
+            "var<uniform> params: Params;",
+            "var<storage> scatter_pos_buf: array<u32>;\nvar<uniform> params: Params;",
+            1,
+        )
+        .replacen(
+            "matrix_c[col4] = ",
+            &format!(
+                "let scatter_row = scatter_pos_buf[0]; if scatter_row < {cache_rows}u {{ matrix_c[scatter_row * (params.n / 4u) + col4] = "
+            ),
+            1,
+        );
+    let needle = "matrix_c[scatter_row * (params.n / 4u) + col4] = ";
+    let start = source.find(needle).expect("inserted cache write");
+    let semi = source[start..].find(';').expect("store semicolon") + start;
+    let mut out = String::with_capacity(source.len() + 2);
+    out.push_str(&source[..=semi]);
+    out.push_str(" }");
+    out.push_str(&source[semi + 1..]);
+    let mut updated = ShaderModule::new(&out);
+    updated.hint = module.hint;
+    updated.subgroup = module.subgroup;
+    updated
+}
+
 /// The DAG's `LoadInput(0)` maps to `val` (the contraction accumulator).
 /// `LoadInput(1+)` maps to `epi_buf_{n}` indexed by `idx`, `col`, `row`,
-/// `batch_row`, or `(idx / divisor) % modulus` based on `EpilogueLoadKind`.
+/// `batch_row`, `out_idx`, or `(idx / divisor) % modulus` based on
+/// `EpilogueLoadKind`.
 pub fn matmul_epilogue_to_wgsl(epi: &crate::compile::MatMulEpilogue) -> (String, String) {
     use crate::compile::EpilogueLoadKind;
 
@@ -363,6 +476,9 @@ pub fn matmul_epilogue_to_wgsl(epi: &crate::compile::MatMulEpilogue) -> (String,
     }
     if epi.dag.uses_erf() {
         decls.push(crate::schedule::ERF_WGSL.trim_end().to_string());
+    }
+    if let Some(helper) = scatter_helper_decl(epi.scatter.as_ref()) {
+        decls.push(helper);
     }
 
     let body = epi.dag.emit_body(|idx| {
@@ -382,6 +498,16 @@ pub fn matmul_epilogue_to_wgsl(epi: &crate::compile::MatMulEpilogue) -> (String,
                         format!("(idx % {modulus}u)")
                     } else {
                         format!("((idx / {divisor}u) % {modulus}u)")
+                    }
+                }
+                EpilogueLoadKind::PerScatteredElement => "out_idx".to_string(),
+                EpilogueLoadKind::BroadcastScattered { divisor, modulus } => {
+                    if modulus == 1 {
+                        "0u".to_string()
+                    } else if divisor == 1 {
+                        format!("(out_idx % {modulus}u)")
+                    } else {
+                        format!("((out_idx / {divisor}u) % {modulus}u)")
                     }
                 }
             };
@@ -663,6 +789,14 @@ fn generate_partitioned_matmul(
         fused_expr
     };
     let (a_row, a_col, b_row, b_col) = matmul_stage_maps(group);
+    let store_idx = output_scatter_expr(
+        epilogue.and_then(|e| e.scatter.as_ref()),
+        "idx",
+        "0u",
+        "row",
+        "col",
+        "params.m",
+    );
     matmul_vars_tiled(
         MatMulIndexing {
             a_idx,
@@ -678,6 +812,7 @@ fn generate_partitioned_matmul(
         fused_expr,
         &epi_decl,
         &epi_body,
+        &store_idx,
         options,
         splits,
         copies,
@@ -2177,14 +2312,23 @@ fn conv_forward_tiled(
     };
     let (epi_decl, store_body) = if let Some(epi) = epilogue {
         let (decls, body) = matmul_epilogue_to_wgsl(epi);
+        let out_idx_expr = output_scatter_expr(
+            epi.scatter.as_ref(),
+            "idx",
+            "n * output_stride",
+            "row",
+            "col",
+            "m_total",
+        );
         let store = format!(
             "let idx = n * output_stride + co * n_total + hw;\n\
              let row = co;\n\
              let col = hw;\n\
              let batch_row = n * m_total + co;\n\
+             let out_idx = {out_idx_expr};\n\
              var val = s[i][j];\n\
              {body}\n\
-             dst[idx] = val;"
+             dst[out_idx] = val;"
         );
         (decls, store)
     } else {
@@ -2316,12 +2460,14 @@ struct MatMulIndexing<'a> {
     c_idx: &'a str,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn matmul_vars_tiled(
     indexing: MatMulIndexing<'_>,
     fused_decl: &str,
     fused_expr: &str,
     epilogue_decl: &str,
     epilogue_body: &str,
+    store_idx: &str,
     options: MatMulOptions,
     splits: u32,
     copies: u32,
@@ -2347,11 +2493,11 @@ fn matmul_vars_tiled(
     } else {
         format!("{}\n{}", fused_decl, epilogue_decl)
     };
-    let store_body = if epilogue_body.is_empty() {
+    let store_body = if epilogue_body.is_empty() && store_idx == "idx" {
         format!("$C_BUFFER[idx] = s[i * $TN_U + j]{};", fused_expr)
     } else {
         format!(
-            "let batch_row = row;\n                var val = s[i * $TN_U + j]{};\n                {}\n                $C_BUFFER[idx] = val;",
+            "let batch_row = row;\n                let out_idx = {store_idx};\n                var val = s[i * $TN_U + j]{};\n                {}\n                $C_BUFFER[out_idx] = val;",
             fused_expr, epilogue_body
         )
     };
@@ -2838,6 +2984,7 @@ pub(crate) fn gen_block_matmul(group: ShaderGroup, options: MatMulOptions) -> Sh
         "",
         "",
         "",
+        "idx",
         options,
         1,
         1,
@@ -3573,18 +3720,40 @@ fn gen_matmul_coop_f32_8x8(
             ));
         }
     }
-    if epilogue.is_some() {
+    if let Some(epi) = epilogue {
+        let out_idx_expr =
+            output_scatter_expr(epi.scatter.as_ref(), "idx", "0u", "row", "col", "m");
+        let transpose_scratch = matches!(
+            epi.scatter,
+            Some(crate::compile::OutputScatter::Transpose2D)
+        );
+        let (coords, read_shared) = if transpose_scratch {
+            (
+                "let lc = local_idx / 32u;\n\
+                 let lr = local_idx % 32u;",
+                "shared_c[lr * 32u + lc]",
+            )
+        } else {
+            (
+                "let lr = local_idx / 32u;\n\
+                 let lc = local_idx % 32u;",
+                "shared_c[local_idx]",
+            )
+        };
         result_store.push_str(&format!(
             "workgroupBarrier();\n\
              for (var local_idx = lid.x; local_idx < 1024u; local_idx += 128u) {{\n\
-                 let row = tile_row + local_idx / 32u;\n\
-                 let col = tile_col + local_idx % 32u;\n\
-                 let owner = (local_idx / 512u) * 2u + (local_idx % 32u) / 16u;\n\
+                 {coords}\n\
+                 let row = tile_row + lr;\n\
+                 let col = tile_col + lc;\n\
+                 let owner = (lr / 16u) * 2u + (lc / 16u);\n\
                  if row < m && col < n && owner >= group_base && owner < group_base + 128u / sg_size {{\n\
                      let idx = row * n + col;\n\
-                     var val = shared_c[local_idx];\n\
+                     let batch_row = row;\n\
+                     let out_idx = {out_idx_expr};\n\
+                     var val = {read_shared};\n\
                      {epilogue_body}\n\
-                     $C_BUFFER[idx] = val;\n\
+                     $C_BUFFER[out_idx] = val;\n\
                  }}\n\
              }}"
         ));
@@ -4404,6 +4573,7 @@ mod tests {
                 output: 1,
             },
             inputs: Vec::new(),
+            scatter: None,
         };
         for group in [
             ShaderGroup::MatMul,
@@ -4456,6 +4626,7 @@ mod tests {
                 output: 2,
             },
             inputs: Vec::new(),
+            scatter: None,
         };
         let config = CoopConfig {
             tile_size: 16,
@@ -4508,6 +4679,7 @@ mod tests {
                 output: 1,
             },
             inputs: Vec::new(),
+            scatter: None,
         };
         let prologue = MatMulPrologue {
             factors: vec![
@@ -5235,6 +5407,7 @@ mod tests {
                 (BufferRef(12), EpilogueLoadKind::PerBatchRow),
                 (BufferRef(13), EpilogueLoadKind::PerElement),
             ],
+            scatter: None,
         };
 
         let scalar_mm = generate_matmul_with_epilogue(
@@ -5291,6 +5464,152 @@ mod tests {
                 .validate(&winograd.module)
                 .expect("winograd output multi-input epilogue should validate");
         }
+    }
+
+    #[test]
+    fn output_scatter_epilogues_validate_across_contractions() {
+        use crate::compile::{BufferRef, EpilogueLoadKind, MatMulEpilogue, OutputScatter};
+        use crate::schedule::{PointwiseDAG, Pw};
+        use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+        let flags = ValidationFlags::all() ^ ValidationFlags::BINDINGS;
+        let coop_caps = Capabilities::COOPERATIVE_MATRIX
+            | Capabilities::SHADER_FLOAT16
+            | Capabilities::SUBGROUP;
+        let coop_cfg = CoopConfig {
+            tile_size: 16,
+            use_f16_input: true,
+        };
+
+        for scatter in [
+            OutputScatter::Transpose2D,
+            OutputScatter::Permute {
+                in_dims: vec![16, 4, 64],
+                dst_strides: vec![64, 1024, 1],
+            },
+        ] {
+            // val + pre_bias[col] → relu + post_pos[out_idx] → scatter store
+            let epi = MatMulEpilogue {
+                dag: PointwiseDAG {
+                    n_inputs: 3,
+                    ops: vec![
+                        Pw::LoadInput(0),
+                        Pw::LoadInput(1),
+                        Pw::Add(0, 1),
+                        Pw::Relu(2),
+                        Pw::LoadInput(2),
+                        Pw::Add(3, 4),
+                    ],
+                    output: 5,
+                },
+                inputs: vec![
+                    (BufferRef(10), EpilogueLoadKind::PerCol),
+                    (BufferRef(11), EpilogueLoadKind::PerScatteredElement),
+                ],
+                scatter: Some(scatter.clone()),
+            };
+
+            let scalar_mm = generate_matmul_with_epilogue(
+                ShaderGroup::MatMul,
+                Some(&epi),
+                MatMulOptions::default(),
+            );
+            Validator::new(flags, Capabilities::empty())
+                .validate(&scalar_mm.module)
+                .expect("scalar matmul scatter epilogue should validate");
+
+            for cfg in [
+                coop_cfg,
+                CoopConfig {
+                    tile_size: 8,
+                    use_f16_input: false,
+                },
+            ] {
+                let coop_mm = generate_coop_matmul_with_dag_epilogue(
+                    ShaderGroup::MatMul,
+                    &cfg,
+                    &epi,
+                    WeightFormat::F32,
+                    workgroup::SUBGROUP_WIDTH,
+                );
+                if matches!(scatter, OutputScatter::Transpose2D) {
+                    assert!(
+                        coop_mm.source.contains("let lc = e /")
+                            || coop_mm.source.contains("let lc = local_idx / 32u;"),
+                        "Transpose2D should read scratch column-major for coalesced stores"
+                    );
+                    assert!(
+                        coop_mm.source.contains("[out_idx] = val;"),
+                        "Transpose2D must store at out_idx"
+                    );
+                }
+                Validator::new(flags, coop_caps)
+                    .validate(&coop_mm.module)
+                    .expect("coop matmul scatter epilogue should validate");
+            }
+
+            let scalar_conv = generate_conv_module_with_epilogue(
+                ShaderGroup::Conv2dGemm,
+                16,
+                false,
+                None,
+                Some(&epi),
+            );
+            Validator::new(flags, Capabilities::empty())
+                .validate(&scalar_conv.module)
+                .expect("scalar conv2d scatter epilogue should validate");
+
+            let coop_conv = generate_conv2d_coop_module(
+                1,
+                1,
+                1,
+                Conv2dCoopDirection::Forward,
+                &coop_cfg,
+                workgroup::SUBGROUP_WIDTH,
+                Some(&epi),
+            );
+            Validator::new(flags, coop_caps)
+                .validate(&coop_conv.module)
+                .expect("coop conv2d scatter epilogue should validate");
+
+            let winograd = generate_winograd_output_with_epilogue(false, Some(&epi));
+            Validator::new(flags, Capabilities::empty())
+                .validate(&winograd.module)
+                .expect("winograd output scatter epilogue should validate");
+        }
+
+        // GEMV + CacheWriteRow across plain, RmsNorm, quantized, and int-dot variants.
+        let shape = GemvShape::initial(ShaderGroup::MatMulGemv);
+        let gemv_caps = Capabilities::SHADER_FLOAT16
+            | Capabilities::SHADER_FLOAT16_IN_FLOAT32
+            | Capabilities::SUBGROUP;
+        for (format, norm) in [
+            (WeightFormat::F32, false),
+            (WeightFormat::F32, true),
+            (WeightFormat::F16, false),
+            (WeightFormat::Q40, true),
+        ] {
+            let base = if norm {
+                generate_module_gemv_rmsnorm(ShaderGroup::MatMulGemv, shape, format)
+            } else {
+                generate_module_gemv(ShaderGroup::MatMulGemv, format, shape)
+            };
+            let sm = apply_gemv_cache_write(base, 256);
+            Validator::new(flags, gemv_caps)
+                .validate(&sm.module)
+                .expect("GEMV CacheWriteRow should validate");
+        }
+        let int_dot = generate_module_gemv_int_dot(
+            ShaderGroup::MatMulGemv,
+            WeightFormat::Q40,
+            shape,
+            false,
+            true,
+        );
+        let int_dot_cw = apply_gemv_cache_write(int_dot, 256);
+        Validator::new(flags, gemv_caps)
+            .validate(&int_dot_cw.module)
+            .expect("int-dot GEMV RmsNorm CacheWriteRow should validate");
     }
 
     /// The BT groups are deliberately absent: Q4 blocks run along the
@@ -5697,6 +6016,7 @@ mod tests {
                 output: 1,
             },
             inputs: vec![],
+            scatter: None,
         };
         let sm = generate_matmul_with_epilogue(
             ShaderGroup::MatMul,
@@ -5956,6 +6276,7 @@ mod tests {
                     output: 1,
                 },
                 inputs: Vec::new(),
+                scatter: None,
             };
             let small = generate_matmul_with_epilogue(
                 group,

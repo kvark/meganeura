@@ -68,6 +68,28 @@ impl Session {
         // as an extra binding and carries eps in the params' spare slot.
         if let Some(ref rn) = dispatch.gemv_rmsnorm {
             let (m, n, k) = mnk();
+            let params = MatMulRmsNormParams {
+                m,
+                n,
+                k,
+                eps_bits: rn.eps_bits,
+            };
+            if let Some(ref epi) = dispatch.matmul_epilogue
+                && let Some(crate::compile::OutputScatter::CacheWriteRow { pos_buf, .. }) =
+                    epi.scatter
+            {
+                let mut buffers = Vec::with_capacity(5 + epi.inputs.len());
+                buffers.push(buf(dispatch.input_buffers[0]));
+                buffers.push(buf(rn.weight));
+                buffers.push(buf(dispatch.input_buffers[1]));
+                buffers.push(buf(dispatch.output_buffer));
+                for &(b, _) in &epi.inputs {
+                    buffers.push(buf(b));
+                }
+                buffers.push(buf(pos_buf));
+                pc.bind(0, &BufferListData { buffers, params });
+                return;
+            }
             pc.bind(
                 0,
                 &MatMulRmsNormData {
@@ -75,12 +97,7 @@ impl Session {
                     norm_w: buf(rn.weight),
                     matrix_b: buf(dispatch.input_buffers[1]),
                     matrix_c: buf(dispatch.output_buffer),
-                    params: MatMulRmsNormParams {
-                        m,
-                        n,
-                        k,
-                        eps_bits: rn.eps_bits,
-                    },
+                    params,
                 },
             );
             return;
@@ -205,19 +222,36 @@ impl Session {
             }
         }
 
-        // Multi-input epilogue contraction: bind base buffers + `epi_buf_*` +
-        // params dynamically via `BufferListData`, matching `layout_with_epilogue`.
+        // Multi-input epilogue or CacheWriteRow scatter contraction: bind base
+        // buffers + `epi_buf_*` + optional `scatter_pos_buf` + params dynamically
+        // via `BufferListData`, matching `layout_with_epilogue_and_scatter`.
         if let Some(ref epi) = dispatch.matmul_epilogue
-            && !epi.inputs.is_empty()
+            && (!epi.inputs.is_empty()
+                || matches!(
+                    epi.scatter,
+                    Some(crate::compile::OutputScatter::CacheWriteRow { .. })
+                ))
         {
+            let scatter_pos = match epi.scatter {
+                Some(crate::compile::OutputScatter::CacheWriteRow { pos_buf, .. }) => Some(pos_buf),
+                _ => None,
+            };
             match dispatch.shader {
-                ShaderEntry::MatMul | ShaderEntry::MatMulAT | ShaderEntry::MatMulBT => {
-                    let mut buffers = Vec::with_capacity(3 + epi.inputs.len());
+                ShaderEntry::MatMul
+                | ShaderEntry::MatMulAT
+                | ShaderEntry::MatMulBT
+                | ShaderEntry::MatMulGemv => {
+                    let mut buffers = Vec::with_capacity(
+                        3 + epi.inputs.len() + usize::from(scatter_pos.is_some()),
+                    );
                     buffers.push(buf(dispatch.input_buffers[0]));
                     buffers.push(buf(dispatch.input_buffers[1]));
                     buffers.push(buf(dispatch.output_buffer));
                     for &(b, _) in &epi.inputs {
                         buffers.push(buf(b));
+                    }
+                    if let Some(pos_buf) = scatter_pos {
+                        buffers.push(buf(pos_buf));
                     }
                     pc.bind(
                         0,

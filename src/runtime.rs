@@ -2189,64 +2189,107 @@ impl Pipelines {
             Variant::Product(_) => unreachable!(),
             Variant::Epilogue(ref base, ref epi_code) => {
                 let epi = epi_code.to_compile();
-                if !epi_code.input_kinds.is_empty() {
-                    layout = layout_with_epilogue(layout, epi_code.input_kinds.len());
-                }
-                match **base {
-                    Variant::Scalar(ShaderEntry::WinogradOutputTransform { fused }) => {
-                        crate::codegen::generate_winograd_output_with_epilogue(fused, Some(&epi))
+                let cache_write_rows = match epi_code.scatter {
+                    Some(crate::kernels::matmul::OutputScatterCode::CacheWriteRow {
+                        cache_rows,
+                    }) => Some(cache_rows),
+                    _ => None,
+                };
+                if let Some(cache_rows) = cache_write_rows {
+                    if dispatch.gemv_rmsnorm.is_some() {
+                        layout = <MatMulRmsNormData as blade_graphics::ShaderData>::layout();
                     }
-                    Variant::Scalar(
-                        ref entry @ (ShaderEntry::Conv2dGemm
-                        | ShaderEntry::Conv2dGemmSmall
-                        | ShaderEntry::Conv2dGemm16),
-                    ) => crate::codegen::generate_conv_module_with_epilogue(
-                        entry.shader_group(),
-                        16,
-                        false,
-                        None,
-                        Some(&epi),
-                    ),
-                    Variant::SpecializedConv(ref entry, _, k_tile, interleave) => {
-                        let params = Conv2dParams::from(dispatch);
-                        crate::codegen::generate_conv_module_with_epilogue(
+                    layout =
+                        layout_with_epilogue_and_scatter(layout, epi_code.input_kinds.len(), true);
+                    let base_module = match **base {
+                        Variant::Gemv(_, _, shape)
+                        | Variant::GemvIntDot(_, _, shape)
+                        | Variant::GemvRmsNorm(_, _, shape)
+                        | Variant::GemvRmsNormIntDot(_, _, shape) => tuning::tile_module(
+                            dispatch,
+                            crate::tune::MatmulTile::Gemv(shape),
+                            matmul_knobs,
+                            &capabilities,
+                        ),
+                        Variant::Weight(_, format) => {
+                            crate::codegen::generate_module_weighted(group, format, matmul_knobs)
+                        }
+                        Variant::Scalar(_) => crate::codegen::generate_module(group, matmul_knobs),
+                        _ => {
+                            return Err(format!(
+                                "CacheWriteRow scatter is not supported on pipeline variant {base:?}"
+                            ));
+                        }
+                    };
+                    crate::codegen::apply_gemv_cache_write(base_module, cache_rows)
+                } else {
+                    if !epi_code.input_kinds.is_empty() {
+                        layout = layout_with_epilogue(layout, epi_code.input_kinds.len());
+                    }
+                    match **base {
+                        Variant::Scalar(ShaderEntry::WinogradOutputTransform { fused }) => {
+                            crate::codegen::generate_winograd_output_with_epilogue(
+                                fused,
+                                Some(&epi),
+                            )
+                        }
+                        Variant::Scalar(
+                            ref entry @ (ShaderEntry::Conv2dGemm
+                            | ShaderEntry::Conv2dGemmSmall
+                            | ShaderEntry::Conv2dGemm16),
+                        ) => crate::codegen::generate_conv_module_with_epilogue(
                             entry.shader_group(),
-                            k_tile,
-                            interleave,
-                            Some(bytemuck::cast_slice(std::slice::from_ref(&params))),
+                            16,
+                            false,
+                            None,
                             Some(&epi),
-                        )
-                    }
-                    Variant::RegisterConv(_, ref params, block) => {
-                        crate::codegen::generate_register_conv(params, block, Some(&epi))
-                    }
-                    Variant::RegisterMatmul(ref entry, mnk, tile) => {
-                        let bindings = if entry.shader_group()
-                            == crate::codegen::ShaderGroup::MatMul
-                            || entry.shader_group() == crate::codegen::ShaderGroup::BatchMatMul
-                        {
-                            crate::codegen::ProductBindings::Matmul
-                        } else {
-                            crate::codegen::ProductBindings::Conv
-                        };
-                        crate::codegen::generate_register_matmul(mnk, tile, bindings, Some(&epi))
-                    }
-                    Variant::Coop(ShaderEntry::Conv2dGemmCoopGen(kh, kw, stride), _) => {
-                        let config = cooperative();
-                        crate::codegen::generate_conv2d_coop_module(
-                            kh,
-                            kw,
-                            stride,
-                            crate::codegen::Conv2dCoopDirection::Forward,
-                            &config,
-                            gpu.capabilities().subgroup_size,
-                            Some(&epi),
-                        )
-                    }
-                    _ => {
-                        return Err(format!(
-                            "epilogue is not supported on pipeline variant {base:?}"
-                        ));
+                        ),
+                        Variant::SpecializedConv(ref entry, _, k_tile, interleave) => {
+                            let params = Conv2dParams::from(dispatch);
+                            crate::codegen::generate_conv_module_with_epilogue(
+                                entry.shader_group(),
+                                k_tile,
+                                interleave,
+                                Some(bytemuck::cast_slice(std::slice::from_ref(&params))),
+                                Some(&epi),
+                            )
+                        }
+                        Variant::RegisterConv(_, ref params, block) => {
+                            crate::codegen::generate_register_conv(params, block, Some(&epi))
+                        }
+                        Variant::RegisterMatmul(ref entry, mnk, tile) => {
+                            let bindings = if entry.shader_group()
+                                == crate::codegen::ShaderGroup::MatMul
+                                || entry.shader_group() == crate::codegen::ShaderGroup::BatchMatMul
+                            {
+                                crate::codegen::ProductBindings::Matmul
+                            } else {
+                                crate::codegen::ProductBindings::Conv
+                            };
+                            crate::codegen::generate_register_matmul(
+                                mnk,
+                                tile,
+                                bindings,
+                                Some(&epi),
+                            )
+                        }
+                        Variant::Coop(ShaderEntry::Conv2dGemmCoopGen(kh, kw, stride), _) => {
+                            let config = cooperative();
+                            crate::codegen::generate_conv2d_coop_module(
+                                kh,
+                                kw,
+                                stride,
+                                crate::codegen::Conv2dCoopDirection::Forward,
+                                &config,
+                                gpu.capabilities().subgroup_size,
+                                Some(&epi),
+                            )
+                        }
+                        _ => {
+                            return Err(format!(
+                                "epilogue is not supported on pipeline variant {base:?}"
+                            ));
+                        }
                     }
                 }
             }
@@ -3082,12 +3125,24 @@ pub(crate) fn layout_with_epilogue(
     base: blade_graphics::ShaderDataLayout,
     n_epilogue: usize,
 ) -> blade_graphics::ShaderDataLayout {
+    layout_with_epilogue_and_scatter(base, n_epilogue, false)
+}
+
+/// Extend a contraction's base `ShaderDataLayout` with `n_epilogue` extra
+/// storage buffers (`epi_buf_0..`) and an optional `scatter_pos_buf` u32
+/// index buffer (for fused GEMV `CacheWriteRow`).
+pub(crate) fn layout_with_epilogue_and_scatter(
+    base: blade_graphics::ShaderDataLayout,
+    n_epilogue: usize,
+    has_scatter_pos: bool,
+) -> blade_graphics::ShaderDataLayout {
     assert!(
         n_epilogue <= EPILOGUE_BUFFER_NAMES.len(),
         "epilogue arity {n_epilogue} exceeds MAX_EPILOGUE_INPUTS ({})",
         EPILOGUE_BUFFER_NAMES.len()
     );
-    let mut buffers = Vec::with_capacity(base.bindings.len() + n_epilogue);
+    let mut buffers =
+        Vec::with_capacity(base.bindings.len() + n_epilogue + usize::from(has_scatter_pos));
     let mut plains = Vec::new();
     for binding in base.bindings {
         match binding.1 {
@@ -3097,6 +3152,9 @@ pub(crate) fn layout_with_epilogue(
     }
     for &name in &EPILOGUE_BUFFER_NAMES[..n_epilogue] {
         buffers.push((name, blade_graphics::ShaderBinding::Buffer));
+    }
+    if has_scatter_pos {
+        buffers.push(("scatter_pos_buf", blade_graphics::ShaderBinding::Buffer));
     }
     buffers.extend(plains);
     blade_graphics::ShaderDataLayout { bindings: buffers }
@@ -5584,6 +5642,7 @@ mod variant_tests {
                 output: 1,
             },
             inputs: Vec::new(),
+            scatter: None,
         }
     }
 

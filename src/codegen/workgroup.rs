@@ -2387,10 +2387,31 @@ let wcol = (sg % {wc}u) * {}u;",
         }
         let mut staged = String::new();
         if scratch {
+            let epi_scatter = layout.epilogue.and_then(|e| e.scatter.as_ref());
+            let transpose_scratch = layout.scatter.is_none()
+                && matches!(
+                    epi_scatter,
+                    Some(crate::compile::OutputScatter::Transpose2D)
+                );
             for i in 0..tr {
                 for j in 0..tc {
                     let (r, cc) = tile_origin(i, j);
-                    let stored = format!("scratch[sg * {tile_elems}u + e]");
+                    let (coord_init, stored) = if transpose_scratch {
+                        // Read the staged nm×nn tile column-major so adjacent lanes
+                        // walk consecutive destination columns `r` of row `c`,
+                        // keeping transposed global stores coalesced.
+                        (
+                            format!(
+                                "let lc = e / {nm}u;\nlet lr = e % {nm}u;\nlet r = {r} + lr;\nlet c = {cc} + lc;"
+                            ),
+                            format!("scratch[sg * {tile_elems}u + lr * {nn}u + lc]"),
+                        )
+                    } else {
+                        (
+                            format!("let r = {r} + e / {nn}u;\nlet c = {cc} + e % {nn}u;"),
+                            format!("scratch[sg * {tile_elems}u + e]"),
+                        )
+                    };
                     let base_val = match layout.addend {
                         Some(src) if split_k => {
                             format!("{stored} + select(0.0, {src}[r * ldc + c], group.z == 0u)")
@@ -2398,7 +2419,6 @@ let wcol = (sg % {wc}u) * {}u;",
                         Some(src) => format!("{stored} + {src}[r * ldc + c]"),
                         None => stored,
                     };
-                    let index = layout.scatter.as_deref().unwrap_or("c_base + r * ldc + c");
                     let apply = if layout.epilogue.is_some() {
                         let final_val = match types.output {
                             DType::F32 => "val".to_owned(),
@@ -2410,10 +2430,23 @@ let wcol = (sg % {wc}u) * {}u;",
                         } else {
                             "r"
                         };
+                        let out_idx_expr = if let Some(s) = layout.scatter.as_deref() {
+                            s.to_owned()
+                        } else {
+                            super::output_scatter_expr(
+                                epi_scatter,
+                                "idx",
+                                "c_base",
+                                "row",
+                                "col",
+                                "m",
+                            )
+                        };
                         format!(
-                            "if r < m && c < n {{ let idx = c_base + r * ldc + c; let row = r; let col = c; let batch_row = {batch_row_expr}; var val = {base_val};\n{epi_body}\n{c_buf}[{index}] = {final_val}; }}"
+                            "if r < m && c < n {{ let idx = c_base + r * ldc + c; let row = r; let col = c; let batch_row = {batch_row_expr}; let out_idx = {out_idx_expr}; var val = {base_val};\n{epi_body}\n{c_buf}[out_idx] = {final_val}; }}"
                         )
                     } else {
+                        let index = layout.scatter.as_deref().unwrap_or("c_base + r * ldc + c");
                         let value = match types.output {
                             DType::F32 => base_val,
                             DType::BF16 => format!("round_bf16({base_val})"),
@@ -2426,8 +2459,7 @@ let wcol = (sg % {wc}u) * {}u;",
                         "coopStoreT(acc{i}_{j}, &scratch[sg * {tile_elems}u], {nn}u);
 workgroupBarrier();
 for (var e = lane; e < {tile_elems}u; e += {subgroup}u) {{
-let r = {r} + e / {nn}u;
-let c = {cc} + e % {nn}u;
+{coord_init}
 {apply}
 }}
 workgroupBarrier();"
@@ -2667,6 +2699,7 @@ mod tests {
                 output: 1,
             },
             inputs: Vec::new(),
+            scatter: None,
         };
         for (native, subgroup) in [
             ([16, 16, 16], 32),
