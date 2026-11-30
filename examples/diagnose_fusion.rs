@@ -261,6 +261,29 @@ fn analyze(label: &str, plan: &ExecutionPlan) {
         "\n  fused epilogues: {} ({} with extra inputs/broadcasts, {} with output scatter)",
         epilogue_dispatches, multi_input_epilogues, scattered_epilogues
     );
+    let prologue_dispatches = plan
+        .dispatches
+        .iter()
+        .filter(|d| d.matmul_prologue.is_some())
+        .count();
+    let gather_prologues = plan
+        .dispatches
+        .iter()
+        .filter(|d| {
+            d.matmul_prologue
+                .as_ref()
+                .is_some_and(|p| p.gather.is_some())
+        })
+        .count();
+    let dag_prologues = plan
+        .dispatches
+        .iter()
+        .filter(|d| d.matmul_prologue.as_ref().is_some_and(|p| p.dag.is_some()))
+        .count();
+    println!(
+        "  fused prologues: {} ({} with input gather, {} with DAG)",
+        prologue_dispatches, gather_prologues, dag_prologues
+    );
     println!("\n  dispatch histogram:");
     for (name, count) in dispatch_histogram(plan).iter().take(12) {
         println!("    {:>6}  {}", count, name);

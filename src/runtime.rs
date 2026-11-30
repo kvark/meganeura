@@ -289,18 +289,6 @@ struct MatMulData {
     params: MatMulParams,
 }
 
-// MatMul coop with 2-factor prologue — bindings match `matmul_prologue_to_wgsl`
-// generated names (`prologue_buf_0`, `prologue_buf_1`).
-#[derive(blade_macros::ShaderData)]
-struct MatMulPrologue2Data {
-    matrix_a: blade_graphics::BufferPiece,
-    matrix_b: blade_graphics::BufferPiece,
-    matrix_c: blade_graphics::BufferPiece,
-    prologue_buf_0: blade_graphics::BufferPiece,
-    prologue_buf_1: blade_graphics::BufferPiece,
-    params: MatMulParams,
-}
-
 // fused_matmul_add: var matrix_a, matrix_b, matrix_c, src (addend), params
 #[derive(blade_macros::ShaderData)]
 struct FusedMatMulAddData {
@@ -3129,42 +3117,60 @@ fn pointwise_data_layout(n_inputs: u8) -> blade_graphics::ShaderDataLayout {
     blade_graphics::ShaderDataLayout { bindings }
 }
 
+/// Binding names for extra prologue storage buffers, matching
+/// [`crate::codegen::matmul_prologue_to_wgsl`].
+const PROLOGUE_BUFFER_NAMES: [&str; crate::compile::MAX_PROLOGUE_INPUTS] = [
+    "prologue_buf_0",
+    "prologue_buf_1",
+    "prologue_buf_2",
+    "prologue_buf_3",
+];
+
 /// Binding names for extra epilogue storage buffers, matching
 /// [`crate::codegen::matmul_epilogue_to_wgsl`].
 const EPILOGUE_BUFFER_NAMES: [&str; crate::compile::MAX_EPILOGUE_INPUTS] =
     ["epi_buf_0", "epi_buf_1", "epi_buf_2", "epi_buf_3"];
 
-/// Extend a contraction's base `ShaderDataLayout` with `n_epilogue` extra
-/// storage buffers (`epi_buf_0..`), placing all buffer bindings first and
-/// `params` last so [`BufferListData`] binds every contraction uniformly.
-pub(crate) fn layout_with_epilogue(
+/// Extend a contraction's base `ShaderDataLayout` with optional prologue,
+/// gather-index, epilogue, and scatter-position storage buffers, placing all
+/// storage buffers first and `params` last so [`BufferListData`] binds every
+/// modified contraction uniformly.
+pub(crate) fn layout_with_modifiers(
     base: blade_graphics::ShaderDataLayout,
-    n_epilogue: usize,
-) -> blade_graphics::ShaderDataLayout {
-    layout_with_epilogue_and_scatter(base, n_epilogue, false)
-}
-
-/// Extend a contraction's base `ShaderDataLayout` with `n_epilogue` extra
-/// storage buffers (`epi_buf_0..`) and an optional `scatter_pos_buf` u32
-/// index buffer (for fused GEMV `CacheWriteRow`).
-pub(crate) fn layout_with_epilogue_and_scatter(
-    base: blade_graphics::ShaderDataLayout,
+    n_prologue: usize,
+    has_gather_idx: bool,
     n_epilogue: usize,
     has_scatter_pos: bool,
 ) -> blade_graphics::ShaderDataLayout {
+    assert!(
+        n_prologue <= PROLOGUE_BUFFER_NAMES.len(),
+        "prologue arity {n_prologue} exceeds MAX_PROLOGUE_INPUTS ({})",
+        PROLOGUE_BUFFER_NAMES.len()
+    );
     assert!(
         n_epilogue <= EPILOGUE_BUFFER_NAMES.len(),
         "epilogue arity {n_epilogue} exceeds MAX_EPILOGUE_INPUTS ({})",
         EPILOGUE_BUFFER_NAMES.len()
     );
-    let mut buffers =
-        Vec::with_capacity(base.bindings.len() + n_epilogue + usize::from(has_scatter_pos));
+    let mut buffers = Vec::with_capacity(
+        base.bindings.len()
+            + n_prologue
+            + usize::from(has_gather_idx)
+            + n_epilogue
+            + usize::from(has_scatter_pos),
+    );
     let mut plains = Vec::new();
     for binding in base.bindings {
         match binding.1 {
             blade_graphics::ShaderBinding::Plain { .. } => plains.push(binding),
             _ => buffers.push(binding),
         }
+    }
+    for &name in &PROLOGUE_BUFFER_NAMES[..n_prologue] {
+        buffers.push((name, blade_graphics::ShaderBinding::Buffer));
+    }
+    if has_gather_idx {
+        buffers.push(("gather_idx_buf", blade_graphics::ShaderBinding::Buffer));
     }
     for &name in &EPILOGUE_BUFFER_NAMES[..n_epilogue] {
         buffers.push((name, blade_graphics::ShaderBinding::Buffer));
@@ -3176,13 +3182,31 @@ pub(crate) fn layout_with_epilogue_and_scatter(
     blade_graphics::ShaderDataLayout { bindings: buffers }
 }
 
-/// Get the ShaderDataLayout for a coop matmul with an N-factor prologue.
+/// Extend a contraction's base `ShaderDataLayout` with `n_epilogue` extra
+/// storage buffers (`epi_buf_0..`), placing all buffer bindings first and
+/// `params` last so [`BufferListData`] binds every contraction uniformly.
+pub(crate) fn layout_with_epilogue(
+    base: blade_graphics::ShaderDataLayout,
+    n_epilogue: usize,
+) -> blade_graphics::ShaderDataLayout {
+    layout_with_modifiers(base, 0, false, n_epilogue, false)
+}
+
+/// Extend a contraction's base `ShaderDataLayout` with `n_epilogue` extra
+/// storage buffers (`epi_buf_0..`) and an optional `scatter_pos_buf` u32
+/// index buffer (for fused GEMV `CacheWriteRow`).
+pub(crate) fn layout_with_epilogue_and_scatter(
+    base: blade_graphics::ShaderDataLayout,
+    n_epilogue: usize,
+    has_scatter_pos: bool,
+) -> blade_graphics::ShaderDataLayout {
+    layout_with_modifiers(base, 0, false, n_epilogue, has_scatter_pos)
+}
+
+/// Get the ShaderDataLayout for a matmul with an N-factor prologue.
 pub fn matmul_with_prologue_layout(n_factors: usize) -> blade_graphics::ShaderDataLayout {
     use blade_graphics::ShaderData;
-    match n_factors {
-        2 => MatMulPrologue2Data::layout(),
-        n => panic!("matmul prologue arity {} has no runtime data layout", n),
-    }
+    layout_with_modifiers(MatMulData::layout(), n_factors, false, 0, false)
 }
 
 /// Get the ShaderDataLayout for a given shader entry.
@@ -5727,6 +5751,8 @@ mod variant_tests {
                         (BufferRef(3), PrologueLoadKind::PerRow),
                         (BufferRef(4), PrologueLoadKind::PerKCol),
                     ],
+                    dag: None,
+                    gather: None,
                 });
             })
         };
@@ -5734,12 +5760,14 @@ mod variant_tests {
         assert!(matches!(
             f32,
             Variant::Product(ref code)
-                if code.implementation == CodeImpl::Cooperative && code.prologue.len() == 2
+                if code.implementation == CodeImpl::Cooperative
+                    && code.prologue.as_ref().is_some_and(|p| p.factor_kinds.len() == 2)
         ));
         assert!(matches!(
             f16,
             Variant::Product(ref code)
-                if code.implementation == CodeImpl::Cooperative && code.prologue.len() == 2
+                if code.implementation == CodeImpl::Cooperative
+                    && code.prologue.as_ref().is_some_and(|p| p.factor_kinds.len() == 2)
         ));
         assert_ne!(f32, f16, "mixed-storage prologues must not reuse a shader");
         assert_ne!(f32.label(), f16.label());

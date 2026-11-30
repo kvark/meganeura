@@ -8,15 +8,14 @@ use super::{
     Conv2dGradWeightData, Conv2dParams, CrossEntropyData, DynPointwiseData, DynReductionData,
     EmbeddingData, FourBufData, FusedMatMulAddData, GlobalAvgPoolData, GlobalAvgPoolParams,
     GroupNormApplyData, GroupNormData, GroupNormGradData, GroupNormParams, GroupNormStatsData,
-    HorizMatMulData, LayerNormData, MatMulData, MatMulParams, MatMulPrologue2Data,
-    MatMulRmsNormData, MatMulRmsNormParams, MaxPool2dData, MaxPool2dGradData, MaxPool2dParams,
-    MulPerChannelData, MulPerChannelParams, MultiHeadAttnData, MultiHeadAttnGradData,
-    MultiHeadAttnGradKVData, PrefixLastData, ReductionParams, ReductionPass1Data,
-    ReductionPass2RowData, RmsNormAddData, RmsNormData, RoPEData, RoPEDynamicData,
-    RoPEDynamicFactorsData, RoPEParams, ScatterAddAtomicData, ScatterAddData, ScatterAddParams,
-    Session, SoftmaxParams, TernaryData, TransposeData, TransposeParams, UnaryData, UnaryParams,
-    WinogradInputData, WinogradOutputAddData, WinogradOutputData, WinogradWeightData,
-    reduction_is_dynamic,
+    HorizMatMulData, LayerNormData, MatMulData, MatMulParams, MatMulRmsNormData,
+    MatMulRmsNormParams, MaxPool2dData, MaxPool2dGradData, MaxPool2dParams, MulPerChannelData,
+    MulPerChannelParams, MultiHeadAttnData, MultiHeadAttnGradData, MultiHeadAttnGradKVData,
+    PrefixLastData, ReductionParams, ReductionPass1Data, ReductionPass2RowData, RmsNormAddData,
+    RmsNormData, RoPEData, RoPEDynamicData, RoPEDynamicFactorsData, RoPEParams,
+    ScatterAddAtomicData, ScatterAddData, ScatterAddParams, Session, SoftmaxParams, TernaryData,
+    TransposeData, TransposeParams, UnaryData, UnaryParams, WinogradInputData,
+    WinogradOutputAddData, WinogradOutputData, WinogradWeightData, reduction_is_dynamic,
 };
 use crate::compile::{
     BufferRef, CachedBlockAttentionParams, Dispatch, DispatchParams, ShaderEntry,
@@ -200,59 +199,53 @@ impl Session {
             );
             return;
         }
-        // Prologue-fused coop matmul: 2-factor prologue (RmsNorm rsqrt + w_norm).
-        // Only applies when use_coop is set AND a prologue is attached.
-        if let Some(ref prologue) = dispatch.matmul_prologue {
-            if dispatch.use_coop() && prologue.factors.len() == 2 {
-                let (m, n, k) = dispatch
-                    .mnk()
-                    .expect("a fused prologue is attached to a contraction");
-                pc.bind(
-                    0,
-                    &MatMulPrologue2Data {
-                        matrix_a: buf(dispatch.input_buffers[0]),
-                        matrix_b: buf(dispatch.input_buffers[1]),
-                        matrix_c: buf(dispatch.output_buffer),
-                        prologue_buf_0: buf(prologue.factors[0].0),
-                        prologue_buf_1: buf(prologue.factors[1].0),
-                        params: MatMulParams { m, n, k, _pad: 0 },
-                    },
-                );
-                return;
-            }
-        }
-
-        // Multi-input epilogue or CacheWriteRow scatter contraction: bind base
-        // buffers + `epi_buf_*` + optional `scatter_pos_buf` + params dynamically
-        // via `BufferListData`, matching `layout_with_epilogue_and_scatter`.
-        if let Some(ref epi) = dispatch.matmul_epilogue
-            && (!epi.inputs.is_empty()
+        // Modified contraction (prologue factors, embedding gather index,
+        // multi-input epilogue, or CacheWriteRow scatter): bind base buffers,
+        // then `prologue_buf_*`, optional `gather_idx_buf`, `epi_buf_*`,
+        // optional `scatter_pos_buf`, and `params` via `BufferListData`,
+        // matching `layout_with_modifiers`.
+        let extra_prologue = dispatch
+            .matmul_prologue
+            .as_ref()
+            .is_some_and(|p| !p.factors.is_empty() || p.gather_indices_buf().is_some());
+        let extra_epilogue = dispatch.matmul_epilogue.as_ref().is_some_and(|e| {
+            !e.inputs.is_empty()
                 || matches!(
-                    epi.scatter,
+                    e.scatter,
                     Some(crate::compile::OutputScatter::CacheWriteRow { .. })
-                ))
-        {
-            let scatter_pos = match epi.scatter {
-                Some(crate::compile::OutputScatter::CacheWriteRow { pos_buf, .. }) => Some(pos_buf),
-                _ => None,
+                )
+        });
+        if extra_prologue || extra_epilogue {
+            let append_modifiers = |buffers: &mut Vec<blade_graphics::BufferPiece>| {
+                if let Some(ref pro) = dispatch.matmul_prologue {
+                    for &(b, _) in &pro.factors {
+                        buffers.push(buf(b));
+                    }
+                    if let Some(idx_buf) = pro.gather_indices_buf() {
+                        buffers.push(buf(idx_buf));
+                    }
+                }
+                if let Some(ref epi) = dispatch.matmul_epilogue {
+                    for &(b, _) in &epi.inputs {
+                        buffers.push(buf(b));
+                    }
+                    if let Some(crate::compile::OutputScatter::CacheWriteRow { pos_buf, .. }) =
+                        epi.scatter
+                    {
+                        buffers.push(buf(pos_buf));
+                    }
+                }
             };
             match dispatch.shader {
                 ShaderEntry::MatMul
                 | ShaderEntry::MatMulAT
                 | ShaderEntry::MatMulBT
                 | ShaderEntry::MatMulGemv => {
-                    let mut buffers = Vec::with_capacity(
-                        3 + epi.inputs.len() + usize::from(scatter_pos.is_some()),
-                    );
+                    let mut buffers = Vec::with_capacity(8);
                     buffers.push(buf(dispatch.input_buffers[0]));
                     buffers.push(buf(dispatch.input_buffers[1]));
                     buffers.push(buf(dispatch.output_buffer));
-                    for &(b, _) in &epi.inputs {
-                        buffers.push(buf(b));
-                    }
-                    if let Some(pos_buf) = scatter_pos {
-                        buffers.push(buf(pos_buf));
-                    }
+                    append_modifiers(&mut buffers);
                     pc.bind(
                         0,
                         &BufferListData {
@@ -265,14 +258,12 @@ impl Session {
                 ShaderEntry::FusedMatMulAdd
                 | ShaderEntry::FusedMatMulATAdd
                 | ShaderEntry::FusedMatMulBTAdd => {
-                    let mut buffers = Vec::with_capacity(4 + epi.inputs.len());
+                    let mut buffers = Vec::with_capacity(8);
                     buffers.push(buf(dispatch.input_buffers[0]));
                     buffers.push(buf(dispatch.input_buffers[1]));
                     buffers.push(buf(dispatch.output_buffer));
                     buffers.push(buf(dispatch.input_buffers[2]));
-                    for &(b, _) in &epi.inputs {
-                        buffers.push(buf(b));
-                    }
+                    append_modifiers(&mut buffers);
                     pc.bind(
                         0,
                         &BufferListData {
@@ -286,13 +277,11 @@ impl Session {
                 | ShaderEntry::Conv2dGemmSmall
                 | ShaderEntry::Conv2dGemm16
                 | ShaderEntry::Conv2dGemmCoopGen(..) => {
-                    let mut buffers = Vec::with_capacity(3 + epi.inputs.len());
+                    let mut buffers = Vec::with_capacity(8);
                     buffers.push(buf(dispatch.input_buffers[0]));
                     buffers.push(buf(dispatch.input_buffers[1]));
                     buffers.push(buf(dispatch.output_buffer));
-                    for &(b, _) in &epi.inputs {
-                        buffers.push(buf(b));
-                    }
+                    append_modifiers(&mut buffers);
                     pc.bind(
                         0,
                         &BufferListData {
@@ -305,24 +294,18 @@ impl Session {
                 ShaderEntry::WinogradOutputTransform { fused } => {
                     let params = WinogradOutputParams::from_words(&dispatch.params)
                         .expect("Winograd output transform parameters");
-                    let mut buffers =
-                        Vec::with_capacity((if fused { 3 } else { 2 }) + epi.inputs.len());
+                    let mut buffers = Vec::with_capacity(8);
                     buffers.push(buf(dispatch.input_buffers[0]));
                     buffers.push(buf(dispatch.output_buffer));
                     if fused {
                         buffers.push(buf(dispatch.input_buffers[1]));
                     }
-                    for &(b, _) in &epi.inputs {
-                        buffers.push(buf(b));
-                    }
+                    append_modifiers(&mut buffers);
                     pc.bind(0, &BufferListData { buffers, params });
                     return;
                 }
                 _ => {
-                    panic!(
-                        "multi-input epilogue binding not supported for {:?}",
-                        dispatch.shader
-                    );
+                    panic!("modifier binding not supported for {:?}", dispatch.shader);
                 }
             }
         }

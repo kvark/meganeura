@@ -17,8 +17,8 @@ use crate::codegen::{
     ScalarMatmulShape, ShaderGroup, ShaderModule, TypedMatmulLayout, WorkgroupMatmulShape,
 };
 use crate::compile::{
-    BufferRef, Dispatch, EpilogueLoadKind, Kernel, MatMulEpilogue, MatMulPrologue, OutputScatter,
-    PrologueLoadKind, ShaderEntry, WeightFormat,
+    BufferRef, Dispatch, EpilogueLoadKind, InputGather, Kernel, MatMulEpilogue, MatMulPrologue,
+    OutputScatter, PrologueLoadKind, ShaderEntry, WeightFormat,
 };
 use crate::schedule::PointwiseDAG;
 use serde::{Deserialize, Serialize};
@@ -364,6 +364,67 @@ impl EpilogueCode {
     }
 }
 
+/// Input-gather description without buffer handles: everything that affects WGSL.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum InputGatherCode {
+    Permute {
+        dims: [u32; 4],
+        in_strides: [u32; 4],
+    },
+    Embedding {
+        table_rows: u32,
+    },
+}
+
+impl InputGatherCode {
+    pub(crate) fn from_compile(gather: &InputGather) -> Self {
+        match *gather {
+            InputGather::Permute { dims, in_strides } => Self::Permute { dims, in_strides },
+            InputGather::Embedding { table_rows, .. } => Self::Embedding { table_rows },
+        }
+    }
+
+    pub(crate) fn to_compile(&self) -> InputGather {
+        match *self {
+            Self::Permute { dims, in_strides } => InputGather::Permute { dims, in_strides },
+            Self::Embedding { table_rows } => InputGather::Embedding {
+                indices_buf: BufferRef(0),
+                table_rows,
+            },
+        }
+    }
+}
+
+/// Prologue description without buffer handles: everything that affects WGSL.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PrologueCode {
+    pub factor_kinds: Vec<PrologueLoadKind>,
+    pub dag: Option<PointwiseDAG>,
+    pub gather: Option<InputGatherCode>,
+}
+
+impl PrologueCode {
+    pub(crate) fn from_compile(pro: &MatMulPrologue) -> Self {
+        Self {
+            factor_kinds: pro.factors.iter().map(|entry| entry.1.clone()).collect(),
+            dag: pro.dag.clone(),
+            gather: pro.gather.as_ref().map(InputGatherCode::from_compile),
+        }
+    }
+
+    pub(crate) fn to_compile(&self) -> MatMulPrologue {
+        MatMulPrologue {
+            factors: self
+                .factor_kinds
+                .iter()
+                .map(|kind| (BufferRef(0), kind.clone()))
+                .collect(),
+            dag: self.dag.clone(),
+            gather: self.gather.as_ref().map(InputGatherCode::to_compile),
+        }
+    }
+}
+
 /// Implementation-specific fields that determine a dense product's WGSL.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CodeImpl {
@@ -401,7 +462,7 @@ pub(crate) struct Code {
     pub weights: WeightFormat,
     pub implementation: CodeImpl,
     pub epilogue: Option<EpilogueCode>,
-    pub prologue: Vec<PrologueLoadKind>,
+    pub prologue: Option<PrologueCode>,
 }
 
 /// Device and session context needed to lower a [`Code`] into WGSL.
@@ -445,13 +506,15 @@ pub(crate) fn workgroup_shape_and_subgroup(
 }
 
 pub(crate) fn tiled_coop_shared_bytes_for(
-    prologue: &[PrologueLoadKind],
+    prologue: Option<&PrologueCode>,
     shape: CooperativeMatmulShape,
 ) -> u64 {
-    let row_factors = prologue
-        .iter()
-        .filter(|kind| **kind == PrologueLoadKind::PerRow)
-        .count();
+    let row_factors = prologue.map_or(0, |p| {
+        p.factor_kinds
+            .iter()
+            .filter(|kind| **kind == PrologueLoadKind::PerRow)
+            .count()
+    });
     u64::from(shape.shared_bytes()) + row_factors as u64 * 64 * 4
 }
 
@@ -472,13 +535,10 @@ impl Code {
             .matmul_epilogue
             .as_ref()
             .map(EpilogueCode::from_compile);
-        let prologue = || -> Vec<PrologueLoadKind> {
-            dispatch
-                .matmul_prologue
-                .as_ref()
-                .map(|p| p.factors.iter().map(|entry| entry.1.clone()).collect())
-                .unwrap_or_default()
-        };
+        let prologue = dispatch
+            .matmul_prologue
+            .as_ref()
+            .map(PrologueCode::from_compile);
         let (implementation, weights, epilogue, prologue) = match dispatch.kernel {
             // Its own pipeline, shared with batch-major products.
             Kernel::RegisterMatmul(_) => return None,
@@ -493,7 +553,7 @@ impl Code {
                     },
                     WeightFormat::F32,
                     epilogue,
-                    Vec::new(),
+                    prologue,
                 )
             }
             Kernel::CooperativeTyped {
@@ -525,7 +585,7 @@ impl Code {
                     CodeImpl::CooperativeTyped { types, staging },
                     WeightFormat::F32,
                     None,
-                    Vec::new(),
+                    None,
                 )
             }
             Kernel::CooperativeTiled { shape, splits } => {
@@ -537,7 +597,7 @@ impl Code {
                     CodeImpl::CooperativeTiled { shape, splits },
                     WeightFormat::F32,
                     None,
-                    prologue(),
+                    prologue,
                 )
             }
             Kernel::SplitMatmul { shape, splits } => {
@@ -549,32 +609,32 @@ impl Code {
                     CodeImpl::SplitScalar { shape, splits },
                     dispatch.weight_format,
                     None,
-                    Vec::new(),
+                    None,
                 )
             }
             Kernel::Cooperative if !dispatch.weight_format.is_quantized() => (
                 CodeImpl::Cooperative,
                 dispatch.weight_format,
                 epilogue,
-                prologue(),
+                prologue,
             ),
             Kernel::ScalarMatmul(shape) => (
                 CodeImpl::Scalar(shape),
                 dispatch.weight_format,
                 epilogue,
-                Vec::new(),
+                prologue,
             ),
             Kernel::SmallTile => (
                 CodeImpl::SmallScalar,
                 dispatch.weight_format,
                 epilogue,
-                Vec::new(),
+                prologue,
             ),
             _ => (
                 CodeImpl::DefaultScalar,
                 dispatch.weight_format,
                 epilogue,
-                Vec::new(),
+                prologue,
             ),
         };
         Some(Self {
@@ -590,6 +650,12 @@ impl Code {
     pub(crate) fn label(&self) -> String {
         use std::hash::{Hash, Hasher};
         let e = self.layout.entry_ref();
+        let has_mod = self.epilogue.is_some() || self.prologue.is_some();
+        let hash_suffix = || {
+            let mut hasher = std::hash::DefaultHasher::new();
+            self.hash(&mut hasher);
+            format!("{:016x}", hasher.finish())
+        };
         match self.implementation {
             CodeImpl::CooperativeWorkgroup {
                 shape,
@@ -597,12 +663,17 @@ impl Code {
                 row_bounds,
             } => {
                 let suffix = if row_bounds { "-row-bounds" } else { "" };
+                let pro = if self.prologue.is_some() {
+                    "-prologue"
+                } else {
+                    ""
+                };
                 let epi = if self.epilogue.is_some() {
                     "-epilogue"
                 } else {
                     ""
                 };
-                format!("{e:?}:workgroup-{shape:?}-{types:?}{suffix}{epi}")
+                format!("{e:?}:workgroup-{shape:?}-{types:?}{suffix}{pro}{epi}")
             }
             CodeImpl::CooperativeTyped { types, staging } => {
                 let multiply = MatrixTypes::name(types.multiply);
@@ -626,17 +697,19 @@ impl Code {
             }
             CodeImpl::Cooperative => {
                 if self.epilogue.is_some() {
-                    let mut hasher = std::hash::DefaultHasher::new();
-                    self.hash(&mut hasher);
-                    format!("{e:?}:cooperative-epilogue:{:016x}", hasher.finish())
-                } else if !self.prologue.is_empty() {
-                    if self.weights == WeightFormat::F32 {
-                        format!("{e:?}:cooperative-prologue:{:?}", self.prologue)
+                    format!("{e:?}:cooperative-epilogue:{}", hash_suffix())
+                } else if let Some(ref pro) = self.prologue {
+                    if pro.dag.is_none() && pro.gather.is_none() {
+                        if self.weights == WeightFormat::F32 {
+                            format!("{e:?}:cooperative-prologue:{:?}", pro.factor_kinds)
+                        } else {
+                            format!(
+                                "{e:?}:cooperative-prologue-{:?}-weights:{:?}",
+                                self.weights, pro.factor_kinds
+                            )
+                        }
                     } else {
-                        format!(
-                            "{e:?}:cooperative-prologue-{:?}-weights:{:?}",
-                            self.weights, self.prologue
-                        )
+                        format!("{e:?}:cooperative-prologue:{}", hash_suffix())
                     }
                 } else if self.weights == WeightFormat::F32 {
                     format!("{e:?}:cooperative")
@@ -645,19 +718,15 @@ impl Code {
                 }
             }
             CodeImpl::Scalar(shape) => {
-                if self.epilogue.is_some() {
-                    let mut hasher = std::hash::DefaultHasher::new();
-                    self.hash(&mut hasher);
-                    format!("{e:?}:scalar-epilogue:{:016x}", hasher.finish())
+                if has_mod {
+                    format!("{e:?}:scalar-fused:{}", hash_suffix())
                 } else {
                     format!("{e:?}:scalar-{:?}-{shape:?}", self.weights)
                 }
             }
             CodeImpl::SmallScalar => {
-                if self.epilogue.is_some() {
-                    let mut hasher = std::hash::DefaultHasher::new();
-                    self.hash(&mut hasher);
-                    format!("{e:?}:scalar-epilogue:{:016x}", hasher.finish())
+                if has_mod {
+                    format!("{e:?}:scalar-fused:{}", hash_suffix())
                 } else if self.weights.uses_reduced_storage() {
                     format!("{e:?}:weight-{:?}-small-tile", self.weights)
                 } else {
@@ -665,10 +734,8 @@ impl Code {
                 }
             }
             CodeImpl::DefaultScalar => {
-                if self.epilogue.is_some() {
-                    let mut hasher = std::hash::DefaultHasher::new();
-                    self.hash(&mut hasher);
-                    format!("{e:?}:scalar-epilogue:{:016x}", hasher.finish())
+                if has_mod {
+                    format!("{e:?}:scalar-fused:{}", hash_suffix())
                 } else if self.weights.uses_reduced_storage() {
                     format!("{e:?}:weight-{:?}", self.weights)
                 } else {
@@ -718,33 +785,39 @@ pub(crate) fn module(
     let group = code.layout.group();
     let entry = code.layout.entry_ref();
     let entry_point = entry.entry_point();
-    let layout = if !code.prologue.is_empty() {
-        crate::runtime::matmul_with_prologue_layout(code.prologue.len())
+    let base = crate::runtime::shader_data_layout(entry);
+    let n_prologue = code.prologue.as_ref().map_or(0, |p| p.factor_kinds.len());
+    let has_gather_idx = code
+        .prologue
+        .as_ref()
+        .is_some_and(|p| matches!(p.gather, Some(InputGatherCode::Embedding { .. })));
+    let n_epilogue = code.epilogue.as_ref().map_or(0, |e| e.input_kinds.len());
+    let has_scatter_pos = code
+        .epilogue
+        .as_ref()
+        .is_some_and(|e| matches!(e.scatter, Some(OutputScatterCode::CacheWriteRow { .. })));
+    let layout = if n_prologue > 0 || has_gather_idx || n_epilogue > 0 || has_scatter_pos {
+        crate::runtime::layout_with_modifiers(
+            base,
+            n_prologue,
+            has_gather_idx,
+            n_epilogue,
+            has_scatter_pos,
+        )
     } else {
-        let base = crate::runtime::shader_data_layout(entry);
-        match code.epilogue {
-            Some(ref epi) if !epi.input_kinds.is_empty() => {
-                crate::runtime::layout_with_epilogue(base, epi.input_kinds.len())
-            }
-            _ => base,
-        }
+        base
     };
     let epi = code.epilogue.as_ref().map(EpilogueCode::to_compile);
-    let pro = (!code.prologue.is_empty()).then(|| MatMulPrologue {
-        factors: code
-            .prologue
-            .iter()
-            .map(|kind| (BufferRef(0), kind.clone()))
-            .collect(),
-    });
+    let pro = code.prologue.as_ref().map(PrologueCode::to_compile);
     let cooperative = || {
         target
             .cooperative
             .expect("cooperative dispatch needs a qualified device configuration")
     };
     let shader_module = match code.implementation {
-        CodeImpl::DefaultScalar => crate::codegen::generate_matmul_with_epilogue(
+        CodeImpl::DefaultScalar => crate::codegen::generate_matmul_with_modifiers(
             group,
+            pro.as_ref(),
             epi.as_ref(),
             MatMulOptions {
                 format: code.weights,
@@ -753,13 +826,14 @@ pub(crate) fn module(
             },
         ),
         CodeImpl::SmallScalar => {
-            let tile = if epi.is_none() && code.layout.transposed_with_addend() {
+            let tile = if epi.is_none() && pro.is_none() && code.layout.transposed_with_addend() {
                 MatMulTile::Large
             } else {
                 MatMulTile::Small
             };
-            crate::codegen::generate_matmul_with_epilogue(
+            crate::codegen::generate_matmul_with_modifiers(
                 group,
+                pro.as_ref(),
                 epi.as_ref(),
                 MatMulOptions {
                     format: code.weights,
@@ -783,8 +857,9 @@ pub(crate) fn module(
                 vector_fragments: shape.vector_fragments,
                 ..target.knobs
             };
-            crate::codegen::generate_matmul_with_epilogue(
+            crate::codegen::generate_matmul_with_modifiers(
                 group,
+                pro.as_ref(),
                 epi.as_ref(),
                 MatMulOptions {
                     format: code.weights,
@@ -799,22 +874,15 @@ pub(crate) fn module(
         CodeImpl::Cooperative => {
             let config = cooperative();
             let subgroup = target.capabilities.subgroup_size;
-            if let Some(ref epi) = epi {
-                crate::codegen::generate_coop_matmul_with_dag_epilogue(
-                    group,
-                    &config,
-                    epi,
-                    code.weights,
-                    subgroup,
-                )
-            } else if let Some(ref pro) = pro {
+            if pro.is_some() || epi.is_some() {
                 let (add, variant) =
                     crate::codegen::coop_shape(group).expect("cooperative matrix group");
-                crate::codegen::gen_matmul_coop_with_prologue(
+                crate::codegen::gen_matmul_coop_with_modifiers(
                     add,
                     variant,
                     &config,
-                    pro,
+                    pro.as_ref(),
+                    epi.as_ref(),
                     code.weights,
                     subgroup,
                 )
@@ -834,7 +902,8 @@ pub(crate) fn module(
             }
             let shared_limit = target.capabilities.max_compute_shared_memory_size;
             if shared_limit != 0
-                && tiled_coop_shared_bytes_for(&code.prologue, shape) > u64::from(shared_limit)
+                && tiled_coop_shared_bytes_for(code.prologue.as_ref(), shape)
+                    > u64::from(shared_limit)
             {
                 return Err("tiled cooperative matmul exceeds device shared memory".to_owned());
             }
@@ -865,8 +934,10 @@ pub(crate) fn module(
             types,
             row_bounds,
         } => {
-            if epi.is_some() && shape.subgroup_rows == 0 {
-                return Err("unsupported epilogue on workgroup cooperative product".to_owned());
+            if (epi.is_some() || pro.is_some()) && shape.subgroup_rows == 0 {
+                return Err(
+                    "unsupported prologue/epilogue on workgroup cooperative product".to_owned(),
+                );
             }
             let (native, subgroup) =
                 workgroup_shape_and_subgroup(shape, types, target.capabilities)
@@ -878,6 +949,7 @@ pub(crate) fn module(
                 native,
                 subgroup,
                 row_bounds,
+                pro.as_ref(),
                 epi.as_ref(),
             )
         }
@@ -900,6 +972,10 @@ pub(crate) struct Problem {
     pub requires_full_precision: bool,
     /// A measured schedule or explicit storage policy fixed the kernel.
     pub pinned: bool,
+    /// Any fused prologue or input gather, which only the tiled kernels apply.
+    pub prologue: bool,
+    /// Input gather on A (`InputGather`), which requires non-transposed A.
+    pub prologue_gather: bool,
     /// The compiler fixed the schedule (`Dispatch::schedule_locked`).
     pub locked: bool,
     /// Workgroups of the compiled 64-wide tiling.
@@ -918,6 +994,8 @@ impl Problem {
             f16_weights: false,
             requires_full_precision: false,
             pinned: false,
+            prologue: false,
+            prologue_gather: false,
             locked: false,
             compiled_workgroups: m.div_ceil(64) * n.div_ceil(64),
         }
@@ -942,6 +1020,11 @@ impl Problem {
                         | Kernel::CooperativeTyped { .. }
                         | Kernel::CooperativeWorkgroup { .. }
                 ),
+            prologue: dispatch.matmul_prologue.is_some(),
+            prologue_gather: dispatch
+                .matmul_prologue
+                .as_ref()
+                .is_some_and(|p| p.gather.is_some()),
             locked: dispatch.schedule_locked,
             compiled_workgroups: dispatch.workgroups.iter().product(),
         })
@@ -1030,6 +1113,10 @@ impl Family for Path {
                 };
                 if problem.pinned {
                     Err("the kernel is fixed by a schedule or storage policy")
+                } else if problem.prologue_gather
+                    && matches!(problem.layout, Layout::TransposedA | Layout::TransposedAAdd)
+                {
+                    Err("cooperative input gather requires non-transposed A")
                 } else if problem.layout.transposed_with_addend() && config.use_f16_input {
                     Err("f16 transposed addends are not qualified for automatic promotion")
                 } else if config.use_f16_input
@@ -1144,6 +1231,8 @@ fn register_admits(problem: &Problem, target: &Target) -> Result<(), Rejection> 
         Err("the kernel is fixed by a schedule or storage policy")
     } else if problem.reduced_storage {
         Err("packed weights keep their compiled kernel")
+    } else if problem.prologue {
+        Err("the register kernel has no prologue")
     } else {
         register_admits_product([problem.m, problem.n, problem.k], 1, target).map(|_| ())
     }

@@ -46,21 +46,7 @@ pub(super) fn fill(plan: &mut ExecutionPlan) -> usize {
                 .and_modify(|writer| *writer = None)
                 .or_insert(Some(index));
         }
-        for &buffer in &d.input_buffers {
-            *reads.entry(buffer).or_default() += 1;
-        }
-        // Fused auxiliary bindings can observe an F32 producer too.
-        for buffer in d
-            .matmul_epilogue
-            .iter()
-            .flat_map(|e| e.inputs.iter().map(|x| x.0))
-            .chain(
-                d.matmul_prologue
-                    .iter()
-                    .flat_map(|p| p.factors.iter().map(|x| x.0)),
-            )
-            .chain(d.gemv_rmsnorm.iter().map(|n| n.weight))
-        {
+        for buffer in d.read_buffers() {
             *reads.entry(buffer).or_default() += 1;
         }
         let Some(types) = reader_types(d) else {

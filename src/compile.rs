@@ -1005,25 +1005,84 @@ impl MatMulEpilogue {
     }
 }
 
+/// Maximum extra storage buffers a prologue may bind alongside the
+/// contraction's own inputs and output.
+pub const MAX_PROLOGUE_INPUTS: usize = 4;
+
 /// How a prologue buffer is indexed during matmul A-tile staging.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PrologueLoadKind {
     /// Load at `gr` (global row of the A matrix).
     PerRow,
-    /// Load at `tc` (K-column within the current K-tile).
+    /// Load at `tc` (global K column of the A matrix).
     PerKCol,
+    /// Load at flat logical A element index `gr * k + tc`.
+    PerElement,
 }
 
-/// Multiplicative prologue applied during matmul A-tile staging.
+/// Input-index gather transform applied when loading A elements during matmul
+/// staging.
 ///
-/// Each factor is multiplied into `a_val` before it enters shared memory:
-/// `a_staged = a_val * buf_0[idx] * buf_1[idx] * ...`
-///
-/// Generalizes the `$A_TRANSFORM` template in `matmul_coop.wgsl` so
-/// that fusions like RmsNorm+MatMul don't need a dedicated shader file.
+/// The contraction's `input_buffers[0]` holds the underlying source buffer
+/// (the permuted source tensor or F32 embedding weight table), and the gather
+/// computes each logical `A[gr, tc]` element directly from it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum InputGather {
+    /// Rank-`<= 4` axis permutation (or broadcast with zero stride) mapping
+    /// flat logical index `gr * k + tc` over `dims` (outermost to innermost)
+    /// to `sum_a coord_a * in_strides[a]`.
+    Permute {
+        dims: [u32; 4],
+        in_strides: [u32; 4],
+    },
+    /// Token-ID row gather from an F32 embedding table:
+    /// `A[gr, tc] = table[min(indices_buf[gr], table_rows - 1) * k + tc]`.
+    Embedding {
+        indices_buf: BufferRef,
+        table_rows: u32,
+    },
+}
+
+/// Prologue applied during matmul A-tile staging: an optional [`InputGather`]
+/// re-indexing `matrix_a`, followed by either multiplicative `factors` (when
+/// `dag` is `None`) or a general [`PointwiseDAG`] (where `LoadInput(0)` is the
+/// loaded/gathered A element and `LoadInput(1+)` indexes into `factors`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MatMulPrologue {
     pub factors: Vec<(BufferRef, PrologueLoadKind)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dag: Option<PointwiseDAG>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gather: Option<InputGather>,
+}
+
+impl MatMulPrologue {
+    /// Extra storage buffers bound by this prologue (`factors` plus optional
+    /// `gather` index buffer).
+    pub fn storage_buffer_count(&self) -> usize {
+        self.factors.len() + usize::from(matches!(self.gather, Some(InputGather::Embedding { .. })))
+    }
+
+    /// True when this prologue only multiplies by `PerRow`/`PerKCol` factors
+    /// (the legacy RmsNorm form supported by `CooperativeTiled`).
+    pub fn is_simple_multiplicative(&self) -> bool {
+        self.dag.is_none()
+            && self.gather.is_none()
+            && self.factors.iter().all(|entry| {
+                matches!(
+                    entry.1,
+                    PrologueLoadKind::PerRow | PrologueLoadKind::PerKCol
+                )
+            })
+    }
+
+    /// Optional embedding index buffer read by this prologue.
+    pub fn gather_indices_buf(&self) -> Option<BufferRef> {
+        match self.gather {
+            Some(InputGather::Embedding { indices_buf, .. }) => Some(indices_buf),
+            _ => None,
+        }
+    }
 }
 /// Slices to split each GroupNorm group into, so the normalisation's
 /// parallelism follows the image instead of the batch.
@@ -1488,6 +1547,11 @@ impl Dispatch {
                     .map(|&(b, _)| b)
                     .filter(|b| !self.input_buffers.contains(b))
             }))
+            .chain(
+                self.matmul_prologue
+                    .iter()
+                    .filter_map(MatMulPrologue::gather_indices_buf),
+            )
             .chain(self.gemv_rmsnorm.iter().map(|rn| rn.weight))
     }
 
@@ -1735,9 +1799,18 @@ impl ExecutionPlan {
                         });
                         (&e.dag, kinds(e), scatter)
                     }),
-                    d.matmul_prologue
-                        .as_ref()
-                        .map(|p| p.factors.iter().map(|f| f.1.clone()).collect::<Vec<_>>()),
+                    d.matmul_prologue.as_ref().map(|p| {
+                        let kinds: Vec<_> = p.factors.iter().map(|f| f.1.clone()).collect();
+                        let gather = p.gather.as_ref().map(|g| match *g {
+                            InputGather::Permute { dims, in_strides } => {
+                                format!("Permute({dims:?},{in_strides:?})")
+                            }
+                            InputGather::Embedding { table_rows, .. } => {
+                                format!("Embedding({table_rows})")
+                            }
+                        });
+                        (&p.dag, kinds, gather)
+                    }),
                     d.gemv_rmsnorm.as_ref().map(|n| n.eps_bits),
                     d.weight_format,
                     d.horizontal_batch,
@@ -1823,10 +1896,22 @@ impl ExecutionPlan {
                 (structural_key(&e.dag), inputs, scatter)
             });
             let prologue = d.matmul_prologue.as_ref().map(|p| {
-                p.factors
+                let factors: Vec<_> = p
+                    .factors
                     .iter()
                     .map(|entry| (value(&entry.0), entry.1.clone()))
-                    .collect::<Vec<_>>()
+                    .collect();
+                let dag = p.dag.as_ref().map(structural_key);
+                let gather = p.gather.as_ref().map(|g| match *g {
+                    InputGather::Permute { dims, in_strides } => {
+                        (0u8, dims, in_strides, 0u32, 0u64)
+                    }
+                    InputGather::Embedding {
+                        indices_buf,
+                        table_rows,
+                    } => (1u8, [0; 4], [0; 4], table_rows, value(&indices_buf)),
+                });
+                (factors, dag, gather)
             });
             let norm = d
                 .gemv_rmsnorm
@@ -1970,6 +2055,7 @@ impl ExecutionPlan {
             fuse_pointwise_chains(&mut self);
             fuse_winograd_add(&mut self);
             fuse_epilogues(&mut self);
+            fuse_prologues(&mut self);
             fuse_reduction_chains(&mut self);
             fuse_row_scaled_scatters(&mut self);
             bf16::fuse_boundaries(&mut self);
@@ -3225,18 +3311,33 @@ pub fn fuse_rmsnorm_prologues(plan: &mut ExecutionPlan) {
         // Find MatMul dispatches whose input_buffers[0] comes from a
         // single-consumer RmsNorm. Only the F32/F16 cooperative kernels
         // support prologues; explicit BF16 staging preserves its conversions.
-        // Combined prologue + epilogue codegen is not wired yet.
         if !matches!(
             d.kernel,
             Kernel::Cooperative | Kernel::CooperativeTiled { .. }
-        ) || !matches!(
-            d.shader,
-            ShaderEntry::MatMul
-                | ShaderEntry::MatMulAT
-                | ShaderEntry::FusedMatMulAdd
-                | ShaderEntry::FusedMatMulATAdd
-        ) || d.matmul_epilogue.is_some()
+        ) || !d.shader.is_matmul()
+            || d.matmul_prologue.is_some()
+            || (matches!(d.kernel, Kernel::CooperativeTiled { .. }) && d.matmul_epilogue.is_some())
         {
+            continue;
+        }
+        let base_storage = if matches!(
+            d.shader,
+            ShaderEntry::FusedMatMulAdd
+                | ShaderEntry::FusedMatMulATAdd
+                | ShaderEntry::FusedMatMulBTAdd
+        ) {
+            4
+        } else {
+            3
+        };
+        let epilogue_storage = d.matmul_epilogue.as_ref().map_or(0, |e| {
+            e.inputs.len()
+                + usize::from(matches!(
+                    e.scatter,
+                    Some(OutputScatter::CacheWriteRow { .. })
+                ))
+        });
+        if base_storage + epilogue_storage + 2 > 8 {
             continue;
         }
         // Skip GEMV variants (M=1) — those use a different kernel path.
@@ -3317,7 +3418,11 @@ pub fn fuse_rmsnorm_prologues(plan: &mut ExecutionPlan) {
         plan.dispatches[matmul_idx]
             .input_buffers
             .extend(factors.iter().map(|&(buffer, _)| buffer));
-        plan.dispatches[matmul_idx].matmul_prologue = Some(MatMulPrologue { factors });
+        plan.dispatches[matmul_idx].matmul_prologue = Some(MatMulPrologue {
+            factors,
+            dag: None,
+            gather: None,
+        });
     }
 
     if !to_fuse.is_empty() {
@@ -3388,7 +3493,6 @@ fn fuse_winograd_add(plan: &mut ExecutionPlan) {
 fn epilogue_producer_shape(d: &Dispatch) -> Option<(u32, u32, u32, usize)> {
     if d.use_coop()
         || d.fusion_barrier
-        || d.matmul_prologue.is_some()
         || d.horizontal_batch >= 2
         || !d.extra_outputs.is_empty()
         || !matches!(
@@ -3401,6 +3505,10 @@ fn epilogue_producer_shape(d: &Dispatch) -> Option<(u32, u32, u32, usize)> {
     {
         return None;
     }
+    let pro_storage = d
+        .matmul_prologue
+        .as_ref()
+        .map_or(0, MatMulPrologue::storage_buffer_count);
     match d.shader {
         ShaderEntry::MatMul | ShaderEntry::MatMulAT | ShaderEntry::MatMulBT => {
             let (m, n, k) = d.mnk()?;
@@ -3409,7 +3517,7 @@ fn epilogue_producer_shape(d: &Dispatch) -> Option<(u32, u32, u32, usize)> {
             if k >= crate::kernels::matmul::LONG_SCALAR_K {
                 return None;
             }
-            Some((1, m, n, 3))
+            Some((1, m, n, 3 + pro_storage))
         }
         ShaderEntry::FusedMatMulAdd
         | ShaderEntry::FusedMatMulATAdd
@@ -3418,7 +3526,7 @@ fn epilogue_producer_shape(d: &Dispatch) -> Option<(u32, u32, u32, usize)> {
             if k >= crate::kernels::matmul::LONG_SCALAR_K {
                 return None;
             }
-            Some((1, m, n, 4))
+            Some((1, m, n, 4 + pro_storage))
         }
         ShaderEntry::Conv2dGemm | ShaderEntry::Conv2dGemmSmall | ShaderEntry::Conv2dGemm16 => {
             let p = &d.params;
@@ -3904,6 +4012,322 @@ fn fuse_epilogues(plan: &mut ExecutionPlan) {
         } else {
             plan.dispatches[pi] = fused;
             plan.dispatches.remove(ci);
+        }
+    }
+}
+
+/// Absorb single-consumer input relayouts and gathers into a following dense
+/// matrix product:
+/// 1. Exact 2D `Transpose` on A or F32 B folds into `MatMulAT` / `MatMulBT`
+///    (and reverses back to plain `MatMul` if already transposed).
+/// 2. `Embedding(indices, F32 table) → MatMul` folds into `InputGather::Embedding`.
+/// 3. `Permute(x) → MatMul` (including `BroadcastTo` and reshaped/batched
+///    `Transpose`) folds into `InputGather::Permute`.
+fn fuse_prologues(plan: &mut ExecutionPlan) {
+    use crate::kernels::matmul::Layout;
+    use std::collections::{HashMap, HashSet};
+
+    let protected: HashSet<BufferRef> = plan.externally_visible_buffers();
+
+    enum Action {
+        FlipLayout {
+            pi: usize,
+            ci: usize,
+            operand_slot: usize,
+            src: BufferRef,
+            new_layout: Layout,
+            m: u32,
+            n: u32,
+            k: u32,
+        },
+        AttachGather {
+            pi: usize,
+            ci: usize,
+            src: BufferRef,
+            gather: InputGather,
+        },
+    }
+
+    loop {
+        let dispatches = &plan.dispatches;
+        let mut producer: HashMap<BufferRef, usize> = HashMap::new();
+        let mut read_count: HashMap<BufferRef, usize> = HashMap::new();
+        for (i, d) in dispatches.iter().enumerate() {
+            producer.insert(d.output_buffer, i);
+            for buf in d.read_buffers() {
+                *read_count.entry(buf).or_default() += 1;
+            }
+        }
+
+        let mut action: Option<Action> = None;
+
+        for (ci, c) in dispatches.iter().enumerate() {
+            if !c.shader.is_matmul()
+                || c.use_coop()
+                || c.fusion_barrier
+                || c.horizontal_batch >= 2
+                || !c.extra_outputs.is_empty()
+                || !matches!(
+                    c.kernel,
+                    Kernel::Default | Kernel::SmallTile | Kernel::ScalarMatmul(_)
+                )
+            {
+                continue;
+            }
+            let Some(product) = c.product() else {
+                continue;
+            };
+            let (m, n, k) = (product.m, product.n, product.k);
+
+            // Pattern 1a: exact 2D Transpose on A -> flip Plain <-> TransposedA.
+            if c.matmul_prologue.is_none()
+                && let Some(&a_buf) = c.input_buffers.first()
+                && !protected.contains(&a_buf)
+                && read_count.get(&a_buf).copied().unwrap_or(0) == 1
+                && let Some(&pi) = producer.get(&a_buf)
+                && pi < ci
+            {
+                let p = &dispatches[pi];
+                if p.shader == ShaderEntry::Transpose
+                    && !p.fusion_barrier
+                    && p.workgroups[2] == 1
+                    && p.input_buffers.len() == 1
+                    && p.params.len() >= 2
+                {
+                    let src = p.input_buffers[0];
+                    let new_layout = match (product.layout, p.params[0], p.params[1]) {
+                        (Layout::Plain, tm, tn) if tm == k && tn == m => Some(Layout::TransposedA),
+                        (Layout::PlainAdd, tm, tn) if tm == k && tn == m => {
+                            Some(Layout::TransposedAAdd)
+                        }
+                        (Layout::TransposedA, tm, tn) if tm == m && tn == k => Some(Layout::Plain),
+                        (Layout::TransposedAAdd, tm, tn) if tm == m && tn == k => {
+                            Some(Layout::PlainAdd)
+                        }
+                        _ => None,
+                    };
+                    if let Some(new_layout) = new_layout
+                        && !written_between(dispatches, src, pi, ci)
+                    {
+                        action = Some(Action::FlipLayout {
+                            pi,
+                            ci,
+                            operand_slot: 0,
+                            src,
+                            new_layout,
+                            m,
+                            n,
+                            k,
+                        });
+                        break;
+                    }
+                }
+            }
+
+            // Pattern 1b: exact 2D Transpose on F32 B -> flip Plain <-> TransposedB.
+            if c.weight_format == WeightFormat::F32
+                && let Some(&b_buf) = c.input_buffers.get(1)
+                && !protected.contains(&b_buf)
+                && read_count.get(&b_buf).copied().unwrap_or(0) == 1
+                && let Some(&pi) = producer.get(&b_buf)
+                && pi < ci
+            {
+                let p = &dispatches[pi];
+                if p.shader == ShaderEntry::Transpose
+                    && !p.fusion_barrier
+                    && p.workgroups[2] == 1
+                    && p.input_buffers.len() == 1
+                    && p.params.len() >= 2
+                {
+                    let src = p.input_buffers[0];
+                    let new_layout = match (product.layout, p.params[0], p.params[1]) {
+                        (Layout::Plain, tm, tn) if tm == n && tn == k => Some(Layout::TransposedB),
+                        (Layout::PlainAdd, tm, tn) if tm == n && tn == k => {
+                            Some(Layout::TransposedBAdd)
+                        }
+                        (Layout::TransposedB, tm, tn) if tm == k && tn == n => Some(Layout::Plain),
+                        (Layout::TransposedBAdd, tm, tn) if tm == k && tn == n => {
+                            Some(Layout::PlainAdd)
+                        }
+                        _ => None,
+                    };
+                    if let Some(new_layout) = new_layout
+                        && !written_between(dispatches, src, pi, ci)
+                    {
+                        action = Some(Action::FlipLayout {
+                            pi,
+                            ci,
+                            operand_slot: 1,
+                            src,
+                            new_layout,
+                            m,
+                            n,
+                            k,
+                        });
+                        break;
+                    }
+                }
+            }
+
+            // Patterns 2 & 3 require a non-transposed A operand and no existing prologue.
+            if c.matmul_prologue.is_some()
+                || matches!(product.layout, Layout::TransposedA | Layout::TransposedAAdd)
+            {
+                continue;
+            }
+            let Some(&a_buf) = c.input_buffers.first() else {
+                continue;
+            };
+            if protected.contains(&a_buf) || read_count.get(&a_buf).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+            let Some(&pi) = producer.get(&a_buf) else {
+                continue;
+            };
+            if pi >= ci {
+                continue;
+            }
+            let p = &dispatches[pi];
+            if p.fusion_barrier {
+                continue;
+            }
+
+            let base_storage = if product.layout.has_addend() { 4 } else { 3 };
+            let epilogue_storage = c.matmul_epilogue.as_ref().map_or(0, |e| {
+                e.inputs.len()
+                    + usize::from(matches!(
+                        e.scatter,
+                        Some(OutputScatter::CacheWriteRow { .. })
+                    ))
+            });
+
+            // Pattern 2: Embedding(indices, F32 table) -> InputGather::Embedding.
+            if p.shader == ShaderEntry::Embedding
+                && p.weight_format == WeightFormat::F32
+                && p.input_buffers.len() == 2
+                && p.params.len() >= 3
+                && p.params[0] == m
+                && p.params[1] == k
+                && p.params[2] > 0
+                && base_storage + epilogue_storage < 8
+            {
+                let indices_buf = p.input_buffers[0];
+                let table_buf = p.input_buffers[1];
+                if !written_between(dispatches, indices_buf, pi, ci)
+                    && !written_between(dispatches, table_buf, pi, ci)
+                {
+                    action = Some(Action::AttachGather {
+                        pi,
+                        ci,
+                        src: table_buf,
+                        gather: InputGather::Embedding {
+                            indices_buf,
+                            table_rows: p.params[2],
+                        },
+                    });
+                    break;
+                }
+            }
+
+            // Pattern 3: Permute (including BroadcastTo) or reshaped Transpose -> InputGather::Permute.
+            if p.input_buffers.len() == 1
+                && !written_between(dispatches, p.input_buffers[0], pi, ci)
+                && let Some(mk) = m.checked_mul(k)
+            {
+                let gather = if p.shader == ShaderEntry::Permute && p.params.len() >= 8 {
+                    let total = p.params[0];
+                    let (d1, d2, d3) = (p.params[1], p.params[2], p.params[3]);
+                    let inner = d1.checked_mul(d2).and_then(|v| v.checked_mul(d3));
+                    match inner {
+                        Some(inner) if total == mk && inner > 0 && total.is_multiple_of(inner) => {
+                            Some(InputGather::Permute {
+                                dims: [total / inner, d1, d2, d3],
+                                in_strides: [p.params[4], p.params[5], p.params[6], p.params[7]],
+                            })
+                        }
+                        _ => None,
+                    }
+                } else if p.shader == ShaderEntry::Transpose && p.params.len() >= 2 {
+                    let (t_m, t_n, t_batch) = (p.params[0], p.params[1], p.workgroups[2]);
+                    let elems = t_batch.checked_mul(t_m).and_then(|v| v.checked_mul(t_n));
+                    match (elems, t_m.checked_mul(t_n)) {
+                        (Some(e), Some(plane)) if e == mk && t_m > 0 && t_n > 0 && t_batch > 0 => {
+                            Some(InputGather::Permute {
+                                dims: [1, t_batch, t_n, t_m],
+                                in_strides: [0, plane, 1, t_n],
+                            })
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(gather) = gather {
+                    action = Some(Action::AttachGather {
+                        pi,
+                        ci,
+                        src: p.input_buffers[0],
+                        gather,
+                    });
+                    break;
+                }
+            }
+        }
+
+        let Some(action) = action else {
+            break;
+        };
+
+        match action {
+            Action::FlipLayout {
+                pi,
+                ci,
+                operand_slot,
+                src,
+                new_layout,
+                m,
+                n,
+                k,
+            } => {
+                let prod_origin = plan.dispatches[pi].origin.clone();
+                let prod_fp = plan.dispatches[pi].requires_full_precision;
+                let prod_deriv = plan.dispatches[pi].is_derivative;
+                let c = &mut plan.dispatches[ci];
+                c.shader = new_layout.entry_ref().clone();
+                c.params = new_layout.params_words(m, n, k);
+                c.input_buffers[operand_slot] = src;
+                if c.kernel == Kernel::SmallTile
+                    && matches!(new_layout, Layout::TransposedAAdd | Layout::TransposedBAdd)
+                {
+                    c.kernel = Kernel::Default;
+                    c.workgroups = matmul_workgroups(m, n, 64);
+                }
+                c.origin.extend(prod_origin);
+                c.requires_full_precision |= prod_fp;
+                c.is_derivative |= prod_deriv;
+                plan.dispatches.remove(pi);
+            }
+            Action::AttachGather {
+                pi,
+                ci,
+                src,
+                gather,
+            } => {
+                let prod_origin = plan.dispatches[pi].origin.clone();
+                let prod_fp = plan.dispatches[pi].requires_full_precision;
+                let prod_deriv = plan.dispatches[pi].is_derivative;
+                let c = &mut plan.dispatches[ci];
+                c.input_buffers[0] = src;
+                c.matmul_prologue = Some(MatMulPrologue {
+                    factors: Vec::new(),
+                    dag: None,
+                    gather: Some(gather),
+                });
+                c.origin.extend(prod_origin);
+                c.requires_full_precision |= prod_fp;
+                c.is_derivative |= prod_deriv;
+                plan.dispatches.remove(pi);
+            }
         }
     }
 }
@@ -6622,5 +7046,107 @@ mod tests {
             p_const.dataflow_digest(),
             "Fill and bit-identical uniform Constant must produce the same dataflow digest"
         );
+    }
+
+    #[test]
+    fn fuse_prologues_folds_transpose_embedding_and_permute() {
+        // 1. Transpose(A) -> MatMul folds into 1 MatMulAT dispatch.
+        {
+            let mut g = Graph::new();
+            let a = g.input("a", &[32, 16]);
+            let b = g.parameter("b", &[32, 24]);
+            let at = g.transpose(a);
+            let out = g.matmul(at, b);
+            g.set_outputs(vec![out]);
+            let plan = compile(&g);
+            assert_eq!(plan.dispatches.len(), 1);
+            assert_eq!(plan.dispatches[0].shader, ShaderEntry::MatMulAT);
+            assert_eq!(plan.dispatches[0].mnk(), Some((16, 24, 32)));
+        }
+
+        // 2. Transpose(B) -> MatMul folds into 1 MatMulBT dispatch.
+        {
+            let mut g = Graph::new();
+            let a = g.input("a", &[16, 32]);
+            let b = g.parameter("b", &[24, 32]);
+            let bt = g.transpose(b);
+            let out = g.matmul(a, bt);
+            g.set_outputs(vec![out]);
+            let plan = compile(&g);
+            assert_eq!(plan.dispatches.len(), 1);
+            assert_eq!(plan.dispatches[0].shader, ShaderEntry::MatMulBT);
+            assert_eq!(plan.dispatches[0].mnk(), Some((16, 24, 32)));
+        }
+
+        // 3. Embedding -> MatMul -> BiasAdd -> ReLU -> Transpose fuses into 1 single dispatch!
+        {
+            let mut g = Graph::new();
+            let ids = g.input_u32("ids", &[16]);
+            let table = g.parameter("table", &[64, 32]);
+            let w = g.parameter("w", &[32, 24]);
+            let bias = g.parameter("bias", &[24]);
+            let emb = g.embedding(ids, table);
+            let mm = g.matmul(emb, w);
+            let biased = g.bias_add(mm, bias);
+            let act = g.relu(biased);
+            let out = g.transpose(act);
+            g.set_outputs(vec![out]);
+            let plan = compile(&g);
+            assert_eq!(plan.dispatches.len(), 1);
+            let d = &plan.dispatches[0];
+            assert_eq!(d.shader, ShaderEntry::MatMul);
+            assert!(matches!(
+                d.matmul_prologue.as_ref().and_then(|p| p.gather.as_ref()),
+                Some(InputGather::Embedding { table_rows: 64, .. })
+            ));
+            let epi = d.matmul_epilogue.as_ref().expect("fused epilogue");
+            assert_eq!(epi.inputs.len(), 1);
+            assert_eq!(epi.scatter, Some(OutputScatter::Transpose2D));
+        }
+
+        // 4. Permute -> MatMul fuses into 1 MatMul dispatch with InputGather::Permute.
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[2, 8, 4]);
+            let p = g.permute(x, &[0, 2, 1]);
+            let p2d = g.reshape(p, &[8, 8]);
+            let w = g.parameter("w", &[8, 16]);
+            let out = g.matmul(p2d, w);
+            g.set_outputs(vec![out]);
+            let plan = compile(&g);
+            assert_eq!(plan.dispatches.len(), 1);
+            assert!(matches!(
+                plan.dispatches[0]
+                    .matmul_prologue
+                    .as_ref()
+                    .and_then(|pr| pr.gather.as_ref()),
+                Some(InputGather::Permute { .. })
+            ));
+        }
+
+        // 5. RmsNorm -> MatMul -> BiasAdd -> ReLU composes prologue + epilogue on coop.
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[32, 64]);
+            let w_norm = g.parameter("w_norm", &[64]);
+            let w = g.parameter("w", &[64, 64]);
+            let bias = g.parameter("bias", &[64]);
+            let normed = g.rms_norm(x, w_norm, 1e-5);
+            let mm = g.matmul(normed, w);
+            let biased = g.bias_add(mm, bias);
+            let out = g.relu(biased);
+            g.set_outputs(vec![out]);
+            let mut plan = compile(&g);
+            let mm_idx = plan
+                .dispatches
+                .iter()
+                .position(|d| d.shader == ShaderEntry::MatMul)
+                .expect("matmul");
+            plan.dispatches[mm_idx].kernel = Kernel::Cooperative;
+            fuse_rmsnorm_prologues(&mut plan);
+            let mm = &plan.dispatches[mm_idx];
+            assert!(mm.matmul_prologue.is_some(), "expected RmsNorm prologue");
+            assert!(mm.matmul_epilogue.is_some(), "expected Bias+ReLU epilogue");
+        }
     }
 }

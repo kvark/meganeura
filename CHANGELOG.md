@@ -1,5 +1,17 @@
 # Unreleased
 
+- Contraction prologues now support fused A-operand input gathers
+  (`InputGather::Embedding`, `InputGather::Permute`), general `PointwiseDAG`
+  prologues with `PerRow`/`PerKCol`/`PerElement` factors, and full composition
+  with multi-input epilogues and output scatters across all three matmul
+  generators (scalar `matmul.wgsl`, subgroup-tiled cooperative `subgroup_kernel`,
+  and Apple Silicon 8×8 F32 cooperative matmul). Unified dynamic bindings
+  (`layout_with_modifiers` + `BufferListData`) retire the arity-2
+  `MatMulPrologue2Data` restriction. Compiler `fuse_prologues` folds exact 2D
+  `Transpose` into `MatMulAT`/`MatMulBT`, fuses `Embedding → MatMul` and
+  `Permute → MatMul` into `InputGather`, and `fuse_rmsnorm_prologues` now
+  composes with fused epilogues and `MatMulBT`/`FusedMatMulBTAdd`.
+
 - Contraction epilogues now support fused output relayout scatters
   (`OutputScatter::Transpose2D`, general bijective `OutputScatter::Permute`,
   and `OutputScatter::CacheWriteRow`), plus post-scatter pointwise inputs

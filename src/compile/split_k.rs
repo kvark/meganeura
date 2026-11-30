@@ -102,7 +102,10 @@ impl ExecutionPlan {
         let mut budget = 32 * 1024 * 1024;
         for index in (0..self.dispatches.len()).rev() {
             let dispatch = &self.dispatches[index];
-            if dispatch.use_coop() || dispatch.matmul_epilogue.is_some() {
+            if dispatch.use_coop()
+                || dispatch.matmul_epilogue.is_some()
+                || dispatch.matmul_prologue.is_some()
+            {
                 continue;
             }
             let Some(class) = TuneClass::from_dispatch(dispatch, None)
@@ -223,14 +226,13 @@ impl ExecutionPlan {
                 "tiled native f32 requires an unfused cooperative product",
             ));
         }
-        // The prologue binding layout does not carry an additional addend.
-        if dispatch
-            .matmul_prologue
-            .as_ref()
-            .is_some_and(|p| dispatch.input_buffers.len() > 2 + p.factors.len())
-        {
+        // Tiled native f32 only supports legacy multiplicative PerRow/PerKCol
+        // prologues without an addend.
+        if dispatch.matmul_prologue.as_ref().is_some_and(|p| {
+            !p.is_simple_multiplicative() || dispatch.input_buffers.len() > 2 + p.factors.len()
+        }) {
             return Err(TuneError(
-                "tiled native f32 prologue with addend is unsupported",
+                "tiled native f32 requires a simple multiplicative prologue without addend",
             ));
         }
         let product = dispatch.product().ok_or(TuneError("not a dense product"))?;
@@ -718,7 +720,11 @@ mod tests {
                     base.dispatches[0].input_buffers.push(buffer);
                     factors.push((buffer, kind));
                 }
-                base.dispatches[0].matmul_prologue = Some(MatMulPrologue { factors });
+                base.dispatches[0].matmul_prologue = Some(MatMulPrologue {
+                    factors,
+                    dag: None,
+                    gather: None,
+                });
             }
             let a: Vec<_> = (0..m * k)
                 .map(|i| ((i * 17 % 101) as f32 - 50.0) * 1e-12)

@@ -415,11 +415,13 @@ pub fn generate_workgroup_matmul(
         SUBGROUP_WIDTH,
         row_bounds,
         None,
+        None,
     )
 }
 
 /// [`generate_workgroup_matmul`] specialized to a device's `(native, subgroup)`
-/// and optional unary [`crate::compile::MatMulEpilogue`].
+/// and optional [`crate::compile::MatMulPrologue`] / [`crate::compile::MatMulEpilogue`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn generate_workgroup_matmul_for_device(
     group: ShaderGroup,
     shape: WorkgroupMatmulShape,
@@ -427,6 +429,7 @@ pub(crate) fn generate_workgroup_matmul_for_device(
     native: [u32; 3],
     subgroup: u32,
     row_bounds: bool,
+    prologue: Option<&crate::compile::MatMulPrologue>,
     epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     types.validate();
@@ -436,13 +439,13 @@ pub(crate) fn generate_workgroup_matmul_for_device(
             DType::F32 | DType::F16 | DType::BF16
         ));
         return generate_subgroup_matmul(
-            group, shape, types, native, subgroup, row_bounds, epilogue,
+            group, shape, types, native, subgroup, row_bounds, prologue, epilogue,
         );
     }
     assert!(matches!(types.multiply, DType::F16 | DType::BF16));
     assert!(
-        epilogue.is_none(),
-        "workgroup-scope matmul does not stage fused epilogues"
+        prologue.is_none() && epilogue.is_none(),
+        "workgroup-scope matmul does not stage fused prologues or epilogues"
     );
     let (addend, variant) = coop_shape(group).expect("workgroup matmul group");
     let WorkgroupMatmulShape {
@@ -648,6 +651,7 @@ fn conv_split_images(split: bool, batch: u32) -> Images {
 /// and K may end inside a stage. Partitions own whole K stages and write
 /// compact M*N slices; ragged rows, fused epilogues and reduced outputs leave
 /// through a per-subgroup shared tile.
+#[allow(clippy::too_many_arguments)]
 fn generate_subgroup_matmul(
     group: ShaderGroup,
     shape: WorkgroupMatmulShape,
@@ -655,24 +659,39 @@ fn generate_subgroup_matmul(
     native: [u32; 3],
     subgroup: u32,
     row_bounds: bool,
+    prologue: Option<&crate::compile::MatMulPrologue>,
     epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     let (addend, variant) = coop_shape(group).expect("workgroup matmul group");
+    let a_gather = prologue.and_then(|p| p.gather.as_ref());
+    if a_gather.is_some() {
+        assert!(
+            variant != MatMulCoopVariant::AT && types.a == DType::F32,
+            "subgroup input gather requires non-transposed F32 A"
+        );
+    }
     let mut header = String::from(
         "struct Params { m: u32, n: u32, k: u32, splits: u32 }\nvar<uniform> params: Params;\n",
     );
-    for (name, storage) in [("a", types.a), ("b", types.b)] {
-        header += &format!(
-            "var<storage> matrix_{name}: array<vec4<{}>>;\n",
-            MatrixTypes::name(storage)
-        );
-    }
+    let a_array = if a_gather.is_some() {
+        format!("array<{}>", MatrixTypes::name(types.a))
+    } else {
+        format!("array<vec4<{}>>", MatrixTypes::name(types.a))
+    };
+    header += &format!("var<storage> matrix_a: {a_array};\n");
+    header += &format!(
+        "var<storage> matrix_b: array<vec4<{}>>;\n",
+        MatrixTypes::name(types.b)
+    );
     header += &format!(
         "var<storage, read_write> matrix_c: array<{}>;\n",
         MatrixTypes::name(types.output)
     );
     if addend {
         header += "var<storage> src: array<f32>;\n";
+    }
+    if let Some(gather) = a_gather {
+        header += &super::input_gather_subgroup_decl(gather);
     }
     subgroup_kernel(
         shape,
@@ -687,7 +706,7 @@ fn generate_subgroup_matmul(
             b: "matrix_b",
             c: "matrix_c",
             addend: addend.then_some("src"),
-            prologue: None,
+            prologue,
             epilogue,
             images: None,
             fixed_splits: None,
@@ -695,7 +714,13 @@ fn generate_subgroup_matmul(
             copies: 1,
             row_bounds,
             column_bounds: false,
-            gather: [None, None],
+            gather: [
+                a_gather.map(|_| Gather {
+                    name: "gather_a",
+                    vector: true,
+                }),
+                None,
+            ],
             scatter: None,
         },
     )
@@ -1843,39 +1868,38 @@ pub(super) fn subgroup_kernel(
     let bf16 = types.multiply == DType::BF16;
     let multiply = MatrixTypes::name(types.multiply);
     types.validate();
-    let mut prologue_decls = String::new();
-    let mut prologue_cache_decls = String::new();
-    let mut prologue_cache_init = String::new();
-    let mut prologue_transform = String::new();
-    if let Some(prologue) = layout.prologue {
-        use crate::compile::PrologueLoadKind;
-        let mut has_per_row = false;
-        for (i, factor) in prologue.factors.iter().enumerate() {
-            let buf_name = format!("prologue_buf_{i}");
-            let _ = writeln!(prologue_decls, "var<storage> {buf_name}: array<f32>;");
-            match factor.1 {
-                PrologueLoadKind::PerRow => {
-                    has_per_row = true;
-                    let cache_name = format!("prologue_cache_{i}");
-                    let _ = writeln!(
-                        prologue_cache_decls,
-                        "var<workgroup> {cache_name}: array<f32, {bm}>;"
-                    );
-                    let _ = writeln!(
-                        prologue_cache_init,
-                        "for (var pi = lid; pi < {bm}u; pi += {threads}u) {{ let gr = row + pi; {cache_name}[pi] = select(0.0, {buf_name}[gr], gr < m); }}"
-                    );
-                    let _ = write!(prologue_transform, " * {cache_name}[gr - row]");
-                }
-                PrologueLoadKind::PerKCol => {
-                    let _ = write!(prologue_transform, " * {buf_name}[tc]");
-                }
+    let epi_uses_erf = layout.epilogue.is_some_and(|e| e.dag.uses_erf());
+    let (prologue_decls, prologue_cache_decls, prologue_cache_init, prologue_transform) =
+        if let Some(prologue) = layout.prologue {
+            assert_eq!(
+                types.a,
+                DType::F32,
+                "fused A prologue requires F32 A storage"
+            );
+            let (mut d, mut cd, mut ci, body) = super::matmul_prologue_body_wgsl(
+                prologue,
+                bm,
+                threads,
+                "lid",
+                "row",
+                "m",
+                "k",
+                false,
+                !epi_uses_erf,
+            );
+            if !d.is_empty() {
+                d.push('\n');
             }
-        }
-        if has_per_row {
-            prologue_cache_init += "workgroupBarrier();\n";
-        }
-    }
+            if !cd.is_empty() {
+                cd.push('\n');
+            }
+            if !ci.is_empty() {
+                ci.push('\n');
+            }
+            (d, cd, ci, body)
+        } else {
+            (String::new(), String::new(), String::new(), String::new())
+        };
     let (epi_decl, epi_body) = match layout.epilogue {
         Some(epi) => super::matmul_epilogue_to_wgsl(epi),
         None => (String::new(), String::new()),
@@ -2158,7 +2182,7 @@ let wcol = (sg % {wc}u) * {}u;",
                         };
                         let _ = write!(
                             stmt,
-                            " {{ let gr = {gr}; let tc = {tc}; if gr < m && tc < end {{ {value}.{comp} = {value}.{comp}{prologue_transform}; }} }}"
+                            " {{ let gr = {gr}; let tc = {tc}; if gr < m && tc < end {{ var a_val = {value}.{comp}; {prologue_transform} {value}.{comp} = a_val; }} }}"
                         );
                     }
                     stmt
@@ -2744,6 +2768,7 @@ mod tests {
                         native,
                         subgroup,
                         idx % 2 == 1,
+                        None,
                         epi,
                     );
                     super::super::validate_shader_for_test(
@@ -2910,6 +2935,8 @@ mod tests {
                 (BufferRef(3), PrologueLoadKind::PerRow),
                 (BufferRef(4), PrologueLoadKind::PerKCol),
             ],
+            dag: None,
+            gather: None,
         };
         for subgroup in [8u32, 16, 32, 64] {
             for (idx, group) in [

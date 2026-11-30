@@ -2095,3 +2095,334 @@ fn ragged_nonsquare_coop_scatter_matches_unfused() {
         );
     }
 }
+
+#[test]
+fn embedding_matmul_bias_relu_transpose_fused_matches_unfused() {
+    use meganeura::CoopPolicy;
+    let (vocab, seq, k, n) = (64usize, 128usize, 64usize, 64usize);
+    let mut g = Graph::new();
+    let ids = g.input_u32("ids", &[seq]);
+    let table = g.parameter("table", &[vocab, k]);
+    let w = g.parameter("w", &[k, n]);
+    let bias = g.parameter("bias", &[n]);
+    let emb = g.embedding(ids, table);
+    let mm = g.matmul(emb, w);
+    let biased = g.bias_add(mm, bias);
+    let act = g.relu(biased);
+    let out = g.transpose(act);
+    g.set_outputs(vec![out]);
+
+    let id_data: Vec<u32> = (0..seq).map(|i| ((i * 13 + 5) % vocab) as u32).collect();
+    let table_data: Vec<f32> = (0..vocab * k)
+        .map(|i| ((i as f32) * 0.031).sin() * 0.5)
+        .collect();
+    let w_data: Vec<f32> = (0..k * n)
+        .map(|i| ((i as f32) * 0.019).cos() * 0.15)
+        .collect();
+    let b_data: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.13).sin() * 0.25).collect();
+
+    let run = |fuse_dispatches: bool, coop: CoopPolicy| {
+        let mut cfg = crate::support::gpu::inference_config();
+        cfg.options.fuse_dispatches = fuse_dispatches;
+        cfg.runtime.coop = coop;
+        let mut session = meganeura::build(&g, cfg).0;
+        session.set_input_u32("ids", &id_data);
+        session.set_parameter("table", &table_data);
+        session.set_parameter("w", &w_data);
+        session.set_parameter("bias", &b_data);
+        session.step();
+        session.wait();
+        (
+            session.read_output(seq * n),
+            session.plan().dispatches.len(),
+        )
+    };
+
+    let (reference, _) = run(false, CoopPolicy::Disabled);
+    for (coop, tol) in [(CoopPolicy::Disabled, 1e-4), (CoopPolicy::AllowF16, 2e-2)] {
+        let (actual, dispatches) = run(true, coop);
+        assert_eq!(
+            dispatches, 1,
+            "expected 1 fused embedding+matmul+bias+relu+transpose ({coop:?})"
+        );
+        let max_err = reference
+            .iter()
+            .zip(&actual)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= tol,
+            "embedding+matmul+bias+relu+transpose ({coop:?}) max_err={max_err} > {tol}"
+        );
+    }
+}
+
+#[test]
+fn permute_and_transpose_prologues_match_unfused() {
+    use meganeura::CoopPolicy;
+    // 1. Permute -> MatMul (InputGather::Permute) on both scalar & coop.
+    {
+        let (b, d1, d2, n) = (4usize, 16usize, 32usize, 64usize);
+        let (m, k) = (b * d2, d1);
+        let mut g = Graph::new();
+        let x = g.input("x", &[b, d1, d2]);
+        let p = g.permute(x, &[0, 2, 1]);
+        let a = g.reshape(p, &[m, k]);
+        let w = g.parameter("w", &[k, n]);
+        let out = g.matmul(a, w);
+        g.set_outputs(vec![out]);
+
+        let x_data: Vec<f32> = (0..b * d1 * d2)
+            .map(|i| ((i as f32) * 0.029).sin() * 0.6)
+            .collect();
+        let w_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i as f32) * 0.017).cos() * 0.2)
+            .collect();
+
+        let run = |fuse_dispatches: bool, coop: CoopPolicy| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.options.fuse_dispatches = fuse_dispatches;
+            cfg.runtime.coop = coop;
+            let mut session = meganeura::build(&g, cfg).0;
+            session.set_input("x", &x_data);
+            session.set_parameter("w", &w_data);
+            session.step();
+            session.wait();
+            (session.read_output(m * n), session.plan().dispatches.len())
+        };
+
+        let (reference, _) = run(false, CoopPolicy::Disabled);
+        for (coop, tol) in [(CoopPolicy::Disabled, 1e-4), (CoopPolicy::AllowF16, 2e-2)] {
+            let (actual, dispatches) = run(true, coop);
+            assert_eq!(dispatches, 1, "expected 1 fused permute+matmul ({coop:?})");
+            let max_err = reference
+                .iter()
+                .zip(&actual)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err <= tol,
+                "permute+matmul ({coop:?}) max_err={max_err} > {tol}"
+            );
+        }
+    }
+
+    // 2. Transpose(A) -> MatMul -> MatMulAT and Transpose(B) -> MatMul -> MatMulBT.
+    for transpose_b in [false, true] {
+        let (m, k, n) = (128usize, 64usize, 64usize);
+        let mut g = Graph::new();
+        let (a_in, b_in, out) = if transpose_b {
+            let a = g.input("a", &[m, k]);
+            let b = g.parameter("b", &[n, k]);
+            let bt = g.transpose(b);
+            (a, b, g.matmul(a, bt))
+        } else {
+            let a = g.input("a", &[k, m]);
+            let b = g.parameter("b", &[k, n]);
+            let at = g.transpose(a);
+            (a, b, g.matmul(at, b))
+        };
+        let _ = (a_in, b_in);
+        g.set_outputs(vec![out]);
+
+        let a_data: Vec<f32> = (0..m * k)
+            .map(|i| ((i as f32) * 0.021).sin() * 0.4)
+            .collect();
+        let b_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i as f32) * 0.013).cos() * 0.2)
+            .collect();
+
+        let run = |fuse_dispatches: bool, coop: CoopPolicy| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.options.fuse_dispatches = fuse_dispatches;
+            cfg.runtime.coop = coop;
+            let mut session = meganeura::build(&g, cfg).0;
+            session.set_input("a", &a_data);
+            session.set_parameter("b", &b_data);
+            session.step();
+            session.wait();
+            (session.read_output(m * n), session.plan().dispatches.len())
+        };
+
+        let (reference, _) = run(false, CoopPolicy::Disabled);
+        for (coop, tol) in [(CoopPolicy::Disabled, 1e-4), (CoopPolicy::AllowF16, 2e-2)] {
+            let (actual, dispatches) = run(true, coop);
+            assert_eq!(
+                dispatches, 1,
+                "expected 1 folded transpose+matmul (transpose_b={transpose_b}, {coop:?})"
+            );
+            let max_err = reference
+                .iter()
+                .zip(&actual)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err <= tol,
+                "transpose+matmul (transpose_b={transpose_b}, {coop:?}) max_err={max_err} > {tol}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rmsnorm_prologue_and_epilogue_compose_on_coop() {
+    use meganeura::CoopPolicy;
+    let (m, k, n) = (128usize, 64usize, 64usize);
+    let mut g = Graph::new();
+    let x = g.input("x", &[m, k]);
+    let norm_w = g.parameter("norm_w", &[k]);
+    let w = g.parameter("w", &[k, n]);
+    let bias = g.parameter("bias", &[n]);
+    let normed = g.rms_norm(x, norm_w, 1e-5);
+    let mm = g.matmul(normed, w);
+    let biased = g.bias_add(mm, bias);
+    let out = g.silu(biased);
+    g.set_outputs(vec![out]);
+
+    let x_data: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.037).sin()).collect();
+    let nw_data: Vec<f32> = (0..k)
+        .map(|i| 0.9 + ((i as f32) * 0.1).cos() * 0.2)
+        .collect();
+    let w_data: Vec<f32> = (0..k * n)
+        .map(|i| ((i as f32) * 0.019).cos() * 0.15)
+        .collect();
+    let b_data: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.17).sin() * 0.2).collect();
+
+    let run = |fuse_dispatches: bool, coop: CoopPolicy| {
+        let mut cfg = crate::support::gpu::inference_config();
+        cfg.options.fuse_dispatches = fuse_dispatches;
+        cfg.runtime.coop = coop;
+        let mut session = meganeura::build(&g, cfg).0;
+        session.set_input("x", &x_data);
+        session.set_parameter("norm_w", &nw_data);
+        session.set_parameter("w", &w_data);
+        session.set_parameter("bias", &b_data);
+        session.step();
+        session.wait();
+        let has_both = session
+            .plan()
+            .dispatches
+            .iter()
+            .any(|d| d.matmul_prologue.is_some() && d.matmul_epilogue.is_some());
+        let has_coop = session.plan().dispatches.iter().any(|d| d.use_coop());
+        (session.read_output(m * n), has_both, has_coop)
+    };
+
+    let (reference, _, _) = run(false, CoopPolicy::Disabled);
+    let (actual, has_both, has_coop) = run(true, CoopPolicy::AllowF16);
+    if has_coop {
+        assert!(
+            has_both,
+            "expected combined RmsNorm prologue + Bias+SiLU epilogue on coop matmul"
+        );
+    }
+    let max_err = reference
+        .iter()
+        .zip(&actual)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_err <= 2e-2,
+        "rmsnorm+matmul+bias+silu coop max_err={max_err}"
+    );
+}
+
+#[test]
+fn dag_prologue_matmul_matches_reference() {
+    use meganeura::CoopPolicy;
+    use meganeura::compile::{BufferRef, MatMulPrologue, PrologueLoadKind};
+    use meganeura::schedule::{PointwiseDAG, Pw};
+
+    let (m, k, n) = (128usize, 64usize, 64usize);
+    let mut g = Graph::new();
+    let a = g.input("a", &[m, k]);
+    let b = g.parameter("b", &[k, n]);
+    let out = g.matmul(a, b);
+    g.set_outputs(vec![out]);
+
+    let a_data: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.031).sin()).collect();
+    let row_shift: Vec<f32> = (0..m).map(|i| ((i as f32) * 0.11).cos() * 0.25).collect();
+    let col_scale: Vec<f32> = (0..k)
+        .map(|i| 0.75 + ((i as f32) * 0.13).sin() * 0.3)
+        .collect();
+    let elem_bias: Vec<f32> = (0..m * k)
+        .map(|i| ((i as f32) * 0.017).cos() * 0.2)
+        .collect();
+    let b_data: Vec<f32> = (0..k * n)
+        .map(|i| ((i as f32) * 0.019).sin() * 0.15)
+        .collect();
+
+    // CPU reference: ((a[r,c] - row_shift[r]) * col_scale[c] + elem_bias[r,c]) @ b
+    let mut reference = vec![0.0f32; m * n];
+    for r in 0..m {
+        for c in 0..n {
+            let mut sum = 0.0f64;
+            for kk in 0..k {
+                let transformed =
+                    (a_data[r * k + kk] - row_shift[r]) * col_scale[kk] + elem_bias[r * k + kk];
+                sum += f64::from(transformed) * f64::from(b_data[kk * n + c]);
+            }
+            reference[r * n + c] = sum as f32;
+        }
+    }
+
+    for (coop, tol) in [(CoopPolicy::Disabled, 1e-4), (CoopPolicy::AllowF16, 2e-2)] {
+        let mut plan = meganeura::compile::compile(&g);
+        let row_buf = BufferRef(plan.buffers.len() as u32);
+        plan.buffers.push(m * 4);
+        plan.input_buffers.push(("row_shift".to_string(), row_buf));
+        let col_buf = BufferRef(plan.buffers.len() as u32);
+        plan.buffers.push(k * 4);
+        plan.input_buffers.push(("col_scale".to_string(), col_buf));
+        let elem_buf = BufferRef(plan.buffers.len() as u32);
+        plan.buffers.push(m * k * 4);
+        plan.input_buffers.push(("elem_bias".to_string(), elem_buf));
+
+        plan.dispatches[0].matmul_prologue = Some(MatMulPrologue {
+            factors: vec![
+                (row_buf, PrologueLoadKind::PerRow),
+                (col_buf, PrologueLoadKind::PerKCol),
+                (elem_buf, PrologueLoadKind::PerElement),
+            ],
+            dag: Some(PointwiseDAG {
+                n_inputs: 4,
+                ops: vec![
+                    Pw::LoadInput(0),
+                    Pw::LoadInput(1),
+                    Pw::LoadInput(2),
+                    Pw::LoadInput(3),
+                    Pw::Sub(0, 1),
+                    Pw::Mul(4, 2),
+                    Pw::Add(5, 3),
+                ],
+                output: 6,
+            }),
+            gather: None,
+        });
+
+        let opts = meganeura::SessionOptions {
+            coop,
+            ..Default::default()
+        };
+        let mut session =
+            meganeura::Session::with_context_opts(plan, crate::support::gpu::gpu(), opts);
+        session.set_input("a", &a_data);
+        session.set_input("row_shift", &row_shift);
+        session.set_input("col_scale", &col_scale);
+        session.set_input("elem_bias", &elem_bias);
+        session.set_parameter("b", &b_data);
+        session.step();
+        session.wait();
+        let actual = session.read_output(m * n);
+        let max_err = reference
+            .iter()
+            .zip(&actual)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= tol,
+            "DAG prologue matmul ({coop:?}) max_err={max_err} > {tol}"
+>>>>>>> 8a2d819f (Fuse input gathers and general DAG prologues into matmuls)
+        );
+    }
+}

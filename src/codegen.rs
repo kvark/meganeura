@@ -554,6 +554,9 @@ pub fn matmul_prologue_to_wgsl(
             PrologueLoadKind::PerKCol => {
                 expr.push_str(&format!(" * {buf_name}[tc]"));
             }
+            PrologueLoadKind::PerElement => {
+                expr.push_str(&format!(" * {buf_name}[gr * k + tc]"));
+            }
         }
     }
     let cache_init = if has_per_row {
@@ -562,6 +565,200 @@ pub fn matmul_prologue_to_wgsl(
         String::new()
     };
     (decls.join("\n"), cache_decls.join("\n"), cache_init, expr)
+}
+
+/// WGSL declarations and scalar element gather function `gather_a_elem(gr, tc)`
+/// for scalar `matmul.wgsl` and Apple 8×8 F32 cooperative matmul.
+pub(crate) fn input_gather_elem_decl(gather: &crate::compile::InputGather) -> String {
+    use crate::compile::InputGather;
+    match *gather {
+        InputGather::Embedding { table_rows, .. } => {
+            let max_row = table_rows.saturating_sub(1);
+            format!(
+                "var<storage> gather_idx_buf: array<u32>;\n\
+                 fn gather_a_elem(gr: u32, tc: u32) -> f32 {{\n\
+                     let tok = min(gather_idx_buf[gr], {max_row}u);\n\
+                     return matrix_a[tok * params.k + tc];\n\
+                 }}"
+            )
+        }
+        InputGather::Permute { dims, in_strides } => {
+            let [_, d1, d2, d3] = dims;
+            let [s0, s1, s2, s3] = in_strides;
+            format!(
+                "fn gather_a_elem(gr: u32, tc: u32) -> f32 {{\n\
+                     let flat = gr * params.k + tc;\n\
+                     let o3 = flat % {d3}u;\n\
+                     let r2 = flat / {d3}u;\n\
+                     let o2 = r2 % {d2}u;\n\
+                     let r1 = r2 / {d2}u;\n\
+                     let o1 = r1 % {d1}u;\n\
+                     let o0 = r1 / {d1}u;\n\
+                     return matrix_a[o0 * {s0}u + o1 * {s1}u + o2 * {s2}u + o3 * {s3}u];\n\
+                 }}"
+            )
+        }
+    }
+}
+
+/// WGSL declarations and subgroup gather functions `gather_a` / `gather_a4`
+/// matching `workgroup::SubgroupLayout::gather`.
+pub(crate) fn input_gather_subgroup_decl(gather: &crate::compile::InputGather) -> String {
+    use crate::compile::InputGather;
+    match *gather {
+        InputGather::Embedding { table_rows, .. } => {
+            let max_row = table_rows.saturating_sub(1);
+            format!(
+                "var<storage> gather_idx_buf: array<u32>;\n\
+                 fn gather_a(_img: u32, gr: u32, tc: u32) -> f32 {{\n\
+                     if gr >= params.m || tc >= params.k {{ return 0.0; }}\n\
+                     let tok = min(gather_idx_buf[gr], {max_row}u);\n\
+                     return matrix_a[tok * params.k + tc];\n\
+                 }}\n\
+                 fn gather_a4(_img: u32, gr: u32, tc0: u32, end: u32) -> vec4<f32> {{\n\
+                     var out = vec4<f32>(0.0);\n\
+                     if gr >= params.m {{ return out; }}\n\
+                     let tok = min(gather_idx_buf[gr], {max_row}u);\n\
+                     let base = tok * params.k + tc0;\n\
+                     let lim = min(end, params.k);\n\
+                     for (var e = 0u; e < 4u; e++) {{\n\
+                         if tc0 + e < lim {{ out[e] = matrix_a[base + e]; }}\n\
+                     }}\n\
+                     return out;\n\
+                 }}\n"
+            )
+        }
+        InputGather::Permute { dims, in_strides } => {
+            let [_, d1, d2, d3] = dims;
+            let [s0, s1, s2, s3] = in_strides;
+            format!(
+                "fn gather_a(_img: u32, gr: u32, tc: u32) -> f32 {{\n\
+                     if gr >= params.m || tc >= params.k {{ return 0.0; }}\n\
+                     let flat = gr * params.k + tc;\n\
+                     let o3 = flat % {d3}u;\n\
+                     let r2 = flat / {d3}u;\n\
+                     let o2 = r2 % {d2}u;\n\
+                     let r1 = r2 / {d2}u;\n\
+                     let o1 = r1 % {d1}u;\n\
+                     let o0 = r1 / {d1}u;\n\
+                     return matrix_a[o0 * {s0}u + o1 * {s1}u + o2 * {s2}u + o3 * {s3}u];\n\
+                 }}\n\
+                 fn gather_a4(_img: u32, gr: u32, tc0: u32, end: u32) -> vec4<f32> {{\n\
+                     var out = vec4<f32>(0.0);\n\
+                     if gr >= params.m {{ return out; }}\n\
+                     let lim = min(end, params.k);\n\
+                     for (var e = 0u; e < 4u; e++) {{\n\
+                         let tc = tc0 + e;\n\
+                         if tc < lim {{\n\
+                             let flat = gr * params.k + tc;\n\
+                             let o3 = flat % {d3}u;\n\
+                             let r2 = flat / {d3}u;\n\
+                             let o2 = r2 % {d2}u;\n\
+                             let r1 = r2 / {d2}u;\n\
+                             let o1 = r1 % {d1}u;\n\
+                             let o0 = r1 / {d1}u;\n\
+                             out[e] = matrix_a[o0 * {s0}u + o1 * {s1}u + o2 * {s2}u + o3 * {s3}u];\n\
+                         }}\n\
+                     }}\n\
+                     return out;\n\
+                 }}\n"
+            )
+        }
+    }
+}
+
+/// Generate WGSL declarations, optional `PerRow` shared-memory cache, and an
+/// in-place transform body operating on `var a_val: f32` (with `gr: u32` and
+/// `tc: u32` in scope) for a general [`crate::compile::MatMulPrologue`].
+///
+/// `include_gather_elem` emits `input_gather_elem_decl` into `decls` when
+/// `prologue.gather` is present (used by scalar `matmul.wgsl` and Apple 8×8;
+/// `subgroup_kernel` emits `input_gather_subgroup_decl` in its header).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn matmul_prologue_body_wgsl(
+    prologue: &crate::compile::MatMulPrologue,
+    output_tile: u32,
+    threads: u32,
+    lid_expr: &str,
+    row_base: &str,
+    m_expr: &str,
+    k_expr: &str,
+    include_gather_elem: bool,
+    include_erf: bool,
+) -> (String, String, String, String) {
+    use crate::compile::PrologueLoadKind;
+
+    let mut decls = Vec::new();
+    let mut cache_decls = Vec::new();
+    let mut cache_inits = Vec::new();
+    let mut factor_exprs = Vec::with_capacity(prologue.factors.len());
+    let mut has_per_row = false;
+
+    for (i, entry) in prologue.factors.iter().enumerate() {
+        let buf_name = format!("prologue_buf_{i}");
+        decls.push(format!("var<storage> {buf_name}: array<f32>;"));
+        let access = match entry.1 {
+            PrologueLoadKind::PerRow => {
+                has_per_row = true;
+                let cache_name = format!("prologue_cache_{i}");
+                cache_decls.push(format!(
+                    "var<workgroup> {cache_name}: array<f32, {output_tile}>;"
+                ));
+                cache_inits.push(format!(
+                    "for (var pi = {lid_expr}; pi < {output_tile}u; pi += {threads}u) {{\n\
+                         let gr = {row_base} + pi;\n\
+                         var factor = 0.0;\n\
+                         if gr < {m_expr} {{ factor = {buf_name}[gr]; }}\n\
+                         {cache_name}[pi] = factor;\n\
+                     }}"
+                ));
+                format!("{cache_name}[gr - {row_base}]")
+            }
+            PrologueLoadKind::PerKCol => format!("{buf_name}[tc]"),
+            PrologueLoadKind::PerElement => format!("{buf_name}[gr * {k_expr} + tc]"),
+        };
+        factor_exprs.push(access);
+    }
+
+    if include_gather_elem && let Some(ref gather) = prologue.gather {
+        decls.push(input_gather_elem_decl(gather));
+    }
+    if include_erf
+        && prologue
+            .dag
+            .as_ref()
+            .is_some_and(crate::schedule::PointwiseDAG::uses_erf)
+    {
+        decls.push(crate::schedule::ERF_WGSL.trim_end().to_string());
+    }
+
+    let cache_init = if has_per_row {
+        format!("{}\nworkgroupBarrier();", cache_inits.join("\n"))
+    } else {
+        String::new()
+    };
+
+    let apply_body = if let Some(ref dag) = prologue.dag {
+        let body = dag.emit_body(|idx| {
+            if idx == 0 {
+                "a_val".to_string()
+            } else {
+                factor_exprs[(idx - 1) as usize].clone()
+            }
+        });
+        format!("{}\na_val = v{};", body.trim_end(), dag.output)
+    } else if !factor_exprs.is_empty() {
+        format!("a_val = a_val * {};", factor_exprs.join(" * "))
+    } else {
+        String::new()
+    };
+
+    (
+        decls.join("\n"),
+        cache_decls.join("\n"),
+        cache_init,
+        apply_body,
+    )
 }
 
 /// Tuning knobs for the register-tiled scalar matmul codegen.
@@ -691,7 +888,19 @@ pub fn generate_matmul_with_epilogue(
     epilogue: Option<&crate::compile::MatMulEpilogue>,
     options: MatMulOptions,
 ) -> ShaderModule {
-    generate_partitioned_matmul(group, epilogue, options, 1, 1)
+    generate_matmul_with_modifiers(group, None, epilogue, options)
+}
+
+/// Generate a register-tiled scalar matmul with optional fused prologue
+/// (gather + pointwise/multiplicative transform on A) and epilogue (pointwise
+/// DAG + output scatter on C).
+pub fn generate_matmul_with_modifiers(
+    group: ShaderGroup,
+    prologue: Option<&crate::compile::MatMulPrologue>,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
+    options: MatMulOptions,
+) -> ShaderModule {
+    generate_partitioned_matmul(group, prologue, epilogue, options, 1, 1)
 }
 
 pub(crate) fn generate_split_matmul(
@@ -706,6 +915,7 @@ pub(crate) fn generate_split_matmul(
     assert!(matches!(format, WeightFormat::F32 | WeightFormat::F16));
     generate_partitioned_matmul(
         group,
+        None,
         None,
         MatMulOptions {
             format,
@@ -725,6 +935,7 @@ pub(crate) fn generate_split_matmul(
 
 fn generate_partitioned_matmul(
     group: ShaderGroup,
+    prologue: Option<&crate::compile::MatMulPrologue>,
     epilogue: Option<&crate::compile::MatMulEpilogue>,
     options: MatMulOptions,
     splits: u32,
@@ -738,7 +949,30 @@ fn generate_partitioned_matmul(
              run along the parameter's first dimension, which is N here, not K"
         );
     }
+    if prologue.is_some_and(|p| p.gather.is_some()) {
+        assert!(
+            !matches!(group, ShaderGroup::MatMulAT | ShaderGroup::MatMulATAdd),
+            "input gather requires non-transposed A"
+        );
+    }
     let (epi_decl, epi_body) = epilogue.map(matmul_epilogue_to_wgsl).unwrap_or_default();
+    let epi_uses_erf = epilogue.is_some_and(|e| e.dag.uses_erf());
+    let (pro_decl, pro_cache_decl, pro_cache_init, pro_body) = prologue
+        .map(|p| {
+            matmul_prologue_body_wgsl(
+                p,
+                options.tile.bm(),
+                256,
+                "tid",
+                "tile_row",
+                "params.m",
+                "params.k",
+                true,
+                !epi_uses_erf,
+            )
+        })
+        .unwrap_or_default();
+    let has_gather = prologue.is_some_and(|p| p.gather.is_some());
     let (a_idx, b_idx, fused_decl, fused_expr) = match group {
         ShaderGroup::MatMul => (MATMUL_A_FWD, MATMUL_B_FWD, "", ""),
         ShaderGroup::MatMulAdd => (
@@ -790,6 +1024,11 @@ fn generate_partitioned_matmul(
         },
         fused_decl,
         fused_expr,
+        &pro_decl,
+        &pro_cache_decl,
+        &pro_cache_init,
+        &pro_body,
+        has_gather,
         &epi_decl,
         &epi_body,
         &store_idx,
@@ -1572,7 +1811,7 @@ pub fn generate_horizontal_matmul(
                 subgroup,
             )
         }
-        None => generate_partitioned_matmul(group, None, MatMulOptions::default(), 1, count),
+        None => generate_partitioned_matmul(group, None, None, MatMulOptions::default(), 1, count),
     }
 }
 
@@ -2483,6 +2722,11 @@ fn matmul_vars_tiled(
     indexing: MatMulIndexing<'_>,
     fused_decl: &str,
     fused_expr: &str,
+    prologue_decl: &str,
+    prologue_cache_decl: &str,
+    prologue_cache_init: &str,
+    prologue_body: &str,
+    has_gather: bool,
     epilogue_decl: &str,
     epilogue_body: &str,
     store_idx: &str,
@@ -2590,7 +2834,35 @@ fn matmul_vars_tiled(
         WeightFormat::Q3K if tile == MatMulTile::Large => Some("dequant_q3k_pack8"),
         _ => None,
     };
-    let a_stage_body = r"for (var e = 0u; e < $A_STAGE_EPT_U; e++) {
+    let a_stage_body = if has_gather || !prologue_body.is_empty() {
+        let a_load = if has_gather {
+            "gather_a_elem(a_row, a_col)"
+        } else {
+            "matrix_a[$A_INDEX]"
+        };
+        let transform = if prologue_body.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n                let gr = a_row;\n                let tc = a_col;\n                {prologue_body}"
+            )
+        };
+        format!(
+            "for (var e = 0u; e < $A_STAGE_EPT_U; e++) {{\n\
+                let flat = tid + e * 256u;\n\
+                let row_local = $A_ROW;\n\
+                let col_local = $A_COL;\n\
+                let a_row = tile_row + row_local;\n\
+                let a_col = t + col_local;\n\
+                var a_val = 0.0;\n\
+                if (a_row < params.m) && (a_col < params.k) {{\n\
+                    a_val = {a_load};{transform}\n\
+                }}\n\
+                shared_a[row_local * $A_STRIDE_U + col_local] = a_val;\n\
+            }}"
+        )
+    } else {
+        r"for (var e = 0u; e < $A_STAGE_EPT_U; e++) {
             let flat = tid + e * 256u;
             let row_local = $A_ROW;
             let col_local = $A_COL;
@@ -2599,7 +2871,9 @@ fn matmul_vars_tiled(
             let in_bounds = (a_row < params.m) && (a_col < params.k);
             // `select` evaluates both arms: an index past the end reads element 0.
             shared_a[row_local * $A_STRIDE_U + col_local] = select(0.0, matrix_a[select(0u, $A_INDEX, in_bounds)], in_bounds);
-        }";
+        }"
+        .to_string()
+    };
     let b_stage_body = if let Some(pack8) = pack8 {
         format!(
             "\
@@ -2667,7 +2941,9 @@ fn matmul_vars_tiled(
     // vec4 fragments: A stored transposed ([K][BM + 4]) and B as [K][BN + 4],
     // so a thread's TM values of A and TN values of B for one k are aligned
     // vec4s. One invocation stages all four components of each shared vector.
-    let fragments = knobs.vector_fragments
+    let fragments = !has_gather
+        && prologue_body.is_empty()
+        && knobs.vector_fragments
         && pack8.is_none()
         && !interleave_columns
         && tm.is_multiple_of(4)
@@ -2748,7 +3024,13 @@ fn matmul_vars_tiled(
         } else {
             body
         };
-        (shared_a, shared_b, a_stage, b_stage.to_owned(), math)
+        (
+            shared_a,
+            shared_b,
+            a_stage.to_owned(),
+            b_stage.to_owned(),
+            math,
+        )
     } else {
         (
             format!(
@@ -2777,7 +3059,7 @@ fn matmul_vars_tiled(
                 "$K_UNROLL_U",
                 &format!("{}u", if knobs.unroll_k { k_tile } else { 1 }),
             ),
-            ("$A_STAGE_BODY", a_stage_body),
+            ("$A_STAGE_BODY", &a_stage_body),
             ("$B_STAGE_BODY", &b_stage_body),
             ("$ENABLE_F16", enable_f16),
             ("$B_LOAD_EXPR", &b_load_expr),
@@ -2792,6 +3074,9 @@ fn matmul_vars_tiled(
             ("$B_ROW", b_row),
             ("$B_COL", b_col),
             ("$FUSED_ADD_DECL", &full_decl),
+            ("$PROLOGUE_DECL", prologue_decl),
+            ("$PROLOGUE_CACHE_DECL", prologue_cache_decl),
+            ("$PROLOGUE_CACHE_INIT", prologue_cache_init),
             ("$STORE_BODY", &store_body),
             ("$OUTPUT_COLUMN", &output_column),
             ("$BM_U", &format!("{bm}u")),
@@ -3000,6 +3285,11 @@ pub(crate) fn gen_block_matmul(group: ShaderGroup, options: MatMulOptions) -> Sh
         },
         "",
         "",
+        "",
+        "",
+        "",
+        "",
+        false,
         "",
         "",
         "idx",
@@ -3463,6 +3753,23 @@ pub(crate) fn generate_module_gemv_int_dot_with_scatter(
     }
 }
 
+/// Generate coop matmul with optional [`crate::compile::MatMulPrologue`] and
+/// [`crate::compile::MatMulEpilogue`], specialized to `subgroup`-wide
+/// subgroups (8, 16, 32, or 64; `0` defaults to 32).
+pub fn gen_matmul_coop_with_modifiers(
+    fused_add: bool,
+    variant: MatMulCoopVariant,
+    config: &CoopConfig,
+    prologue: Option<&crate::compile::MatMulPrologue>,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
+    format: WeightFormat,
+    subgroup: u32,
+) -> ShaderModule {
+    gen_matmul_coop_stored(
+        fused_add, variant, config, prologue, epilogue, 1, format, None, subgroup,
+    )
+}
+
 /// Generate coop matmul with an optional [`crate::compile::MatMulPrologue`],
 /// specialized to `subgroup`-wide subgroups (8, 16, 32, or 64; `0` defaults to 32).
 pub fn gen_matmul_coop_with_prologue(
@@ -3473,15 +3780,13 @@ pub fn gen_matmul_coop_with_prologue(
     format: WeightFormat,
     subgroup: u32,
 ) -> ShaderModule {
-    gen_matmul_coop_stored(
+    gen_matmul_coop_with_modifiers(
         fused_add,
         variant,
         config,
         Some(prologue),
         None,
-        1,
         format,
-        None,
         subgroup,
     )
 }
@@ -3607,9 +3912,21 @@ fn gen_matmul_coop_stored(
     let a_type = MatrixTypes::name(types.a);
     let b_type = MatrixTypes::name(types.b);
     let out_type = MatrixTypes::name(types.output);
+    let a_gather = prologue.and_then(|p| p.gather.as_ref());
+    if a_gather.is_some() {
+        assert!(
+            variant != MatMulCoopVariant::AT && types.a == DType::F32,
+            "cooperative input gather requires non-transposed F32 A"
+        );
+    }
+    let a_array = if a_gather.is_some() {
+        format!("array<{a_type}>")
+    } else {
+        format!("array<vec4<{a_type}>>")
+    };
     let mut header = format!(
         "struct Params {{ m: u32, n: u32, k: u32, {partition_field}: u32 }}
-         var<storage> matrix_a: array<vec4<{a_type}>>;
+         var<storage> matrix_a: {a_array};
 "
     );
     if copies == 1 {
@@ -3633,6 +3950,9 @@ fn gen_matmul_coop_stored(
     }
     header += "var<uniform> params: Params;
 ";
+    if let Some(gather) = a_gather {
+        header += &input_gather_subgroup_decl(gather);
+    }
     workgroup::subgroup_kernel(
         shape,
         types,
@@ -3657,7 +3977,13 @@ let k = params.k;"
             copies,
             row_bounds: true,
             column_bounds: true,
-            gather: [None, None],
+            gather: [
+                a_gather.map(|_| workgroup::Gather {
+                    name: "gather_a",
+                    vector: true,
+                }),
+                None,
+            ],
             scatter: None,
         },
     )
@@ -3672,8 +3998,28 @@ fn gen_matmul_coop_f32_8x8(
     epilogue: Option<&crate::compile::MatMulEpilogue>,
     copies: u32,
 ) -> ShaderModule {
+    let a_gather = prologue.and_then(|p| p.gather.as_ref());
+    if a_gather.is_some() {
+        assert!(
+            variant != MatMulCoopVariant::AT,
+            "cooperative input gather requires non-transposed A"
+        );
+    }
+    let epi_uses_erf = epilogue.is_some_and(|e| e.dag.uses_erf());
     let (prologue_decl, cache_decl, cache_init, a_transform) = prologue
-        .map(|p| matmul_prologue_to_wgsl(p, 32))
+        .map(|p| {
+            matmul_prologue_body_wgsl(
+                p,
+                32,
+                128,
+                "lid.x",
+                "tile_row",
+                "m",
+                "k",
+                true,
+                !epi_uses_erf,
+            )
+        })
         .unwrap_or_default();
     let (epilogue_decl, epilogue_body) = epilogue.map(matmul_epilogue_to_wgsl).unwrap_or_default();
     // Always load along the contiguous global axis. Transposed variants
@@ -3681,6 +4027,35 @@ fn gen_matmul_coop_f32_8x8(
     // Keep scalar storage elements: a trailing partial vec4 must not extend
     // beyond the logical buffer binding, even when an allocation is padded.
     let stage = |is_a: bool, transposed: bool| {
+        if is_a && a_gather.is_some() {
+            let mut body = String::new();
+            for lane in 0u32..4 {
+                let shared_index = format!("local_row * 32u + local_col + {lane}u");
+                let apply = if a_transform.is_empty() {
+                    String::new()
+                } else {
+                    format!(" let gr = gr_global; let tc = gc + {lane}u; {a_transform}")
+                };
+                body.push_str(&format!(
+                    "{{\n\
+                        var a_val = 0.0;\n\
+                        if gr_global < m && gc + {lane}u < k {{\n\
+                            a_val = gather_a_elem(gr_global, gc + {lane}u);{apply}\n\
+                        }}\n\
+                        shared_a[{shared_index}] = a_val;\n\
+                    }}\n"
+                ));
+            }
+            return format!(
+                "for (var flat = lid.x; flat < 256u; flat += 128u) {{\n\
+                    let local_row = flat / 8u;\n\
+                    let local_col = (flat % 8u) * 4u;\n\
+                    let gr_global = tile_row + local_row;\n\
+                    let gc = t + local_col;\n\
+                    {body}\
+                }}"
+            );
+        }
         let (buffer, shared, row_base, col_base, rows, stride) = match (is_a, transposed) {
             (true, false) => ("matrix_a", "shared_a", "tile_row", "t", "m", "k"),
             (true, true) => ("matrix_a", "shared_a", "t", "tile_row", "k", "m"),
@@ -3695,7 +4070,8 @@ fn gen_matmul_coop_f32_8x8(
             } else {
                 format!("local_row * 32u + local_col + {lane}u")
             };
-            let coordinates = if is_a && !a_transform.is_empty() {
+            let apply_prologue = is_a && !a_transform.is_empty();
+            let coordinates = if apply_prologue {
                 if transposed {
                     format!("let gr = gc + {lane}u; let tc = gr_global;\n")
                 } else {
@@ -3704,21 +4080,37 @@ fn gen_matmul_coop_f32_8x8(
             } else {
                 String::new()
             };
-            let transform = if is_a { a_transform.as_str() } else { "" };
-            fast.push_str(&format!(
-                "{{ {coordinates} {shared}[{shared_index}] = v.{component}{transform}; }}\n"
-            ));
-            edge.push_str(&format!(
-                "{{\n\
-                    var value = 0.0;\n\
-                    if gr_global < {rows} && gc + {lane}u < {stride} {{\n\
-                        let address = gr_global * {stride} + gc + {lane}u;\n\
-                        {coordinates}\
-                        value = {buffer}[address]{transform};\n\
-                    }}\n\
-                    {shared}[{shared_index}] = value;\n\
-                }}\n"
-            ));
+            if apply_prologue {
+                fast.push_str(&format!(
+                    "{{ {coordinates} var a_val = v.{component}; {a_transform} {shared}[{shared_index}] = a_val; }}\n"
+                ));
+                edge.push_str(&format!(
+                    "{{\n\
+                        var a_val = 0.0;\n\
+                        if gr_global < {rows} && gc + {lane}u < {stride} {{\n\
+                            let address = gr_global * {stride} + gc + {lane}u;\n\
+                            {coordinates}\
+                            a_val = {buffer}[address];\n\
+                            {a_transform}\n\
+                        }}\n\
+                        {shared}[{shared_index}] = a_val;\n\
+                    }}\n"
+                ));
+            } else {
+                fast.push_str(&format!(
+                    "{{ {shared}[{shared_index}] = v.{component}; }}\n"
+                ));
+                edge.push_str(&format!(
+                    "{{\n\
+                        var value = 0.0;\n\
+                        if gr_global < {rows} && gc + {lane}u < {stride} {{\n\
+                            let address = gr_global * {stride} + gc + {lane}u;\n\
+                            value = {buffer}[address];\n\
+                        }}\n\
+                        {shared}[{shared_index}] = value;\n\
+                    }}\n"
+                ));
+            }
         }
         format!(
             "for (var flat = lid.x; flat < 256u; flat += 128u) {{\n\
@@ -4613,6 +5005,8 @@ mod tests {
                 (BufferRef(3), PrologueLoadKind::PerRow),
                 (BufferRef(4), PrologueLoadKind::PerKCol),
             ],
+            dag: None,
+            gather: None,
         };
         let epilogue = MatMulEpilogue {
             dag: PointwiseDAG {
@@ -4734,6 +5128,8 @@ mod tests {
                 (BufferRef(3), PrologueLoadKind::PerRow),
                 (BufferRef(4), PrologueLoadKind::PerKCol),
             ],
+            dag: None,
+            gather: None,
         };
         let capabilities = Capabilities::COOPERATIVE_MATRIX
             | Capabilities::SHADER_FLOAT16
@@ -6428,6 +6824,165 @@ mod tests {
         let mut m = generate_register_conv(&params, block, Some(&epi));
         validate_shader_for_test(&mut m.module, naga::valid::Capabilities::empty(), (1, 5))
             .expect("register conv epilogue");
+    }
+
+    #[test]
+    fn input_gather_and_dag_prologues_validate_across_matmul_generators() {
+        use crate::compile::{
+            BufferRef, EpilogueLoadKind, InputGather, MatMulEpilogue, MatMulPrologue,
+            OutputScatter, PrologueLoadKind,
+        };
+        use crate::schedule::{PointwiseDAG, Pw};
+        use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+        let flags = ValidationFlags::all() ^ ValidationFlags::BINDINGS;
+        let coop_caps = Capabilities::COOPERATIVE_MATRIX
+            | Capabilities::SHADER_FLOAT16
+            | Capabilities::SUBGROUP;
+
+        // LayerNorm/GELU-style DAG prologue using PerRow + PerKCol + PerElement + Erf.
+        let dag_pro_with_embed = MatMulPrologue {
+            factors: vec![
+                (BufferRef(10), PrologueLoadKind::PerRow),
+                (BufferRef(11), PrologueLoadKind::PerKCol),
+                (BufferRef(12), PrologueLoadKind::PerElement),
+            ],
+            dag: Some(PointwiseDAG {
+                n_inputs: 4,
+                ops: vec![
+                    Pw::LoadInput(0),
+                    Pw::LoadInput(1),
+                    Pw::LoadInput(2),
+                    Pw::LoadInput(3),
+                    Pw::Mul(0, 1),
+                    Pw::Add(4, 2),
+                    Pw::Erf(5),
+                    Pw::Add(6, 3),
+                ],
+                output: 7,
+            }),
+            gather: Some(InputGather::Embedding {
+                indices_buf: BufferRef(13),
+                table_rows: 128,
+            }),
+        };
+
+        let permute_pro = MatMulPrologue {
+            factors: Vec::new(),
+            dag: None,
+            gather: Some(InputGather::Permute {
+                dims: [1, 4, 8, 16],
+                in_strides: [0, 128, 1, 8],
+            }),
+        };
+
+        // Epilogue also uses Erf + PerCol + Transpose2D so we verify ERF_WGSL
+        // is emitted once when both prologue and epilogue use Erf.
+        let erf_epi = MatMulEpilogue {
+            dag: PointwiseDAG {
+                n_inputs: 2,
+                ops: vec![
+                    Pw::LoadInput(0),
+                    Pw::LoadInput(1),
+                    Pw::Add(0, 1),
+                    Pw::Erf(2),
+                ],
+                output: 3,
+            },
+            inputs: vec![(BufferRef(20), EpilogueLoadKind::PerCol)],
+            scatter: Some(OutputScatter::Transpose2D),
+        };
+
+        let coop_16 = CoopConfig {
+            tile_size: 16,
+            use_f16_input: true,
+        };
+        let coop_8_f32 = CoopConfig {
+            tile_size: 8,
+            use_f16_input: false,
+        };
+
+        for (label, pro) in [
+            ("embed+dag", &dag_pro_with_embed),
+            ("permute", &permute_pro),
+        ] {
+            for group in [
+                ShaderGroup::MatMul,
+                ShaderGroup::MatMulAdd,
+                ShaderGroup::MatMulBT,
+                ShaderGroup::MatMulBTAdd,
+            ] {
+                let scalar = generate_matmul_with_modifiers(
+                    group,
+                    Some(pro),
+                    Some(&erf_epi),
+                    MatMulOptions::default(),
+                );
+                Validator::new(flags, Capabilities::empty())
+                    .validate(&scalar.module)
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "scalar {group:?} ({label}) failed: {e:?}\n{}",
+                            scalar.source
+                        )
+                    });
+
+                let (add, variant) = coop_shape(group).unwrap();
+                for (cfg_name, cfg) in [("coop16-f16", &coop_16), ("coop8-f32", &coop_8_f32)] {
+                    let coop = gen_matmul_coop_with_modifiers(
+                        add,
+                        variant,
+                        cfg,
+                        Some(pro),
+                        Some(&erf_epi),
+                        WeightFormat::F32,
+                        workgroup::SUBGROUP_WIDTH,
+                    );
+                    Validator::new(flags, coop_caps)
+                        .validate(&coop.module)
+                        .unwrap_or_else(|e| {
+                            panic!(
+                                "{cfg_name} {group:?} ({label}) failed: {e:?}\n{}",
+                                coop.source
+                            )
+                        });
+                }
+            }
+        }
+
+        // Non-gather prologue + epilogue also validates on MatMulAT across all 3 generators.
+        let rms_pro = MatMulPrologue {
+            factors: vec![
+                (BufferRef(10), PrologueLoadKind::PerRow),
+                (BufferRef(11), PrologueLoadKind::PerKCol),
+            ],
+            dag: None,
+            gather: None,
+        };
+        let scalar_at = generate_matmul_with_modifiers(
+            ShaderGroup::MatMulAT,
+            Some(&rms_pro),
+            Some(&erf_epi),
+            MatMulOptions::default(),
+        );
+        Validator::new(flags, Capabilities::empty())
+            .validate(&scalar_at.module)
+            .expect("scalar MatMulAT prologue+epilogue should validate");
+        for cfg in [&coop_16, &coop_8_f32] {
+            let coop_at = gen_matmul_coop_with_modifiers(
+                false,
+                MatMulCoopVariant::AT,
+                cfg,
+                Some(&rms_pro),
+                Some(&erf_epi),
+                WeightFormat::F32,
+                workgroup::SUBGROUP_WIDTH,
+            );
+            Validator::new(flags, coop_caps)
+                .validate(&coop_at.module)
+                .expect("coop MatMulAT prologue+epilogue should validate");
+        }
+>>>>>>> 8a2d819f (Fuse input gathers and general DAG prologues into matmuls)
     }
 }
 
