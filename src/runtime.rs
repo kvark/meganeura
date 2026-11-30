@@ -987,6 +987,8 @@ enum Variant {
     /// Same-A matmul pack (D1). The kind is part of the key so scalar and
     /// cooperative packs of the same arity cannot share a pipeline.
     Horizontal(ShaderEntry, u32, HorizMatMulKind),
+    /// Non-product contraction (conv2d / Winograd output) with a fused epilogue.
+    Epilogue(Box<Variant>, crate::kernels::matmul::EpilogueCode),
     SmallTile(ShaderEntry),
     /// The unmodified pipeline.
     Scalar(ShaderEntry),
@@ -1013,6 +1015,7 @@ impl Variant {
         match *self {
             Variant::Reduction { .. } | Variant::Pointwise { .. } => None,
             Variant::Product(ref code) => Some(code.layout.entry_ref()),
+            Variant::Epilogue(ref base, _) => base.entry(),
             Variant::StoredGate(ref e, _)
             | Variant::WinogradTransform(ref e, _)
             | Variant::WinogradMatmul(ref e, _, _)
@@ -1096,6 +1099,12 @@ impl Variant {
             Variant::Coop(ref e, crate::compile::WeightFormat::F32) => format!("{e:?}:cooperative"),
             Variant::Coop(ref e, format) => format!("{e:?}:cooperative-{format:?}-weights"),
             Variant::Horizontal(ref e, n, kind) => format!("{e:?}:horizontal-{n}-{kind:?}"),
+            Variant::Epilogue(ref base, ref epi) => {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                epi.hash(&mut hasher);
+                format!("{}:epilogue:{:016x}", base.label(), hasher.finish())
+            }
             Variant::SmallTile(ref e) => format!("{e:?}:small-tile"),
             Variant::Scalar(ref e) => format!("{e:?}:scalar"),
         }
@@ -2178,6 +2187,53 @@ impl Pipelines {
             || *coop_config.expect("cooperative dispatch needs a qualified device configuration");
         let module = match *key {
             Variant::Product(_) => unreachable!(),
+            Variant::Epilogue(ref base, ref epi_code) => {
+                let epi = epi_code.to_compile();
+                if !epi_code.input_kinds.is_empty() {
+                    layout = layout_with_epilogue(layout, epi_code.input_kinds.len());
+                }
+                match **base {
+                    Variant::Scalar(ShaderEntry::WinogradOutputTransform { fused }) => {
+                        crate::codegen::generate_winograd_output_with_epilogue(fused, Some(&epi))
+                    }
+                    Variant::Scalar(ref entry) => {
+                        crate::codegen::generate_conv_module_with_epilogue(
+                            entry.shader_group(),
+                            16,
+                            false,
+                            None,
+                            Some(&epi),
+                        )
+                    }
+                    Variant::SpecializedConv(ref entry, _, k_tile, interleave) => {
+                        let params = Conv2dParams::from(dispatch);
+                        crate::codegen::generate_conv_module_with_epilogue(
+                            entry.shader_group(),
+                            k_tile,
+                            interleave,
+                            Some(bytemuck::cast_slice(std::slice::from_ref(&params))),
+                            Some(&epi),
+                        )
+                    }
+                    Variant::Coop(ShaderEntry::Conv2dGemmCoopGen(kh, kw, stride), _) => {
+                        let config = cooperative();
+                        crate::codegen::generate_conv2d_coop_module(
+                            kh,
+                            kw,
+                            stride,
+                            crate::codegen::Conv2dCoopDirection::Forward,
+                            &config,
+                            gpu.capabilities().subgroup_size,
+                            Some(&epi),
+                        )
+                    }
+                    _ => {
+                        return Err(format!(
+                            "epilogue is not supported on pipeline variant {base:?}"
+                        ));
+                    }
+                }
+            }
             Variant::StoredGate(_, output) => crate::codegen::generate_gated_module(output),
             Variant::WinogradTransform(_, storage) => {
                 crate::codegen::winograd::transform(group, storage)
@@ -2310,6 +2366,7 @@ impl Pipelines {
                             Conv2dCoopDirection::Forward,
                             &config,
                             gpu.capabilities().subgroup_size,
+                            None,
                         )
                     }
                     ShaderEntry::Conv2dGradInputGemmCoopGen(kh, kw, stride) => {
@@ -2320,6 +2377,7 @@ impl Pipelines {
                             Conv2dCoopDirection::GradInput,
                             &config,
                             gpu.capabilities().subgroup_size,
+                            None,
                         )
                     }
                     _ => unreachable!("dense products route through Variant::Product"),
@@ -2545,6 +2603,19 @@ impl Pipelines {
     /// Resolve one implementation. Geometry and arithmetic must not depend on
     /// which unrelated pipelines happen to have been compiled.
     fn key(dispatch: &Dispatch, caps: &blade_graphics::Capabilities) -> Variant {
+        let base = Self::key_base(dispatch, caps);
+        if !matches!(base, Variant::Product(_))
+            && let Some(ref epi) = dispatch.matmul_epilogue
+        {
+            return Variant::Epilogue(
+                Box::new(base),
+                crate::kernels::matmul::EpilogueCode::from_compile(epi),
+            );
+        }
+        base
+    }
+
+    fn key_base(dispatch: &Dispatch, caps: &blade_graphics::Capabilities) -> Variant {
         let entry = dispatch.shader.clone();
         if matches!(entry, ShaderEntry::SwiGLUConcat | ShaderEntry::GeGLUConcat) {
             let storage = dispatch.pointwise_storage;
@@ -2981,6 +3052,38 @@ fn pointwise_data_layout(n_inputs: u8) -> blade_graphics::ShaderDataLayout {
         },
     ));
     blade_graphics::ShaderDataLayout { bindings }
+}
+
+/// Binding names for extra epilogue storage buffers, matching
+/// [`crate::codegen::matmul_epilogue_to_wgsl`].
+const EPILOGUE_BUFFER_NAMES: [&str; crate::compile::MAX_EPILOGUE_INPUTS] =
+    ["epi_buf_0", "epi_buf_1", "epi_buf_2", "epi_buf_3"];
+
+/// Extend a contraction's base `ShaderDataLayout` with `n_epilogue` extra
+/// storage buffers (`epi_buf_0..`), placing all buffer bindings first and
+/// `params` last so [`BufferListData`] binds every contraction uniformly.
+pub(crate) fn layout_with_epilogue(
+    base: blade_graphics::ShaderDataLayout,
+    n_epilogue: usize,
+) -> blade_graphics::ShaderDataLayout {
+    assert!(
+        n_epilogue <= EPILOGUE_BUFFER_NAMES.len(),
+        "epilogue arity {n_epilogue} exceeds MAX_EPILOGUE_INPUTS ({})",
+        EPILOGUE_BUFFER_NAMES.len()
+    );
+    let mut buffers = Vec::with_capacity(base.bindings.len() + n_epilogue);
+    let mut plains = Vec::new();
+    for binding in base.bindings {
+        match binding.1 {
+            blade_graphics::ShaderBinding::Plain { .. } => plains.push(binding),
+            _ => buffers.push(binding),
+        }
+    }
+    for &name in &EPILOGUE_BUFFER_NAMES[..n_epilogue] {
+        buffers.push((name, blade_graphics::ShaderBinding::Buffer));
+    }
+    buffers.extend(plains);
+    blade_graphics::ShaderDataLayout { bindings: buffers }
 }
 
 /// Get the ShaderDataLayout for a coop matmul with an N-factor prologue.
@@ -4906,7 +5009,7 @@ impl Session {
         self.plan
             .dispatches
             .iter()
-            .any(|d| d.parameter_invariant && d.input_buffers.contains(&buffer))
+            .any(|d| d.parameter_invariant && d.read_buffers().any(|b| b == buffer))
     }
 
     /// Note a host write of `bytes` at `destination`: a write that touches
@@ -4922,8 +5025,8 @@ impl Session {
             .dispatches
             .iter()
             .filter(|d| d.parameter_invariant)
-            .flat_map(|d| &d.input_buffers)
-            .any(|&input| {
+            .flat_map(|d| d.read_buffers())
+            .any(|input| {
                 let piece = self.buffers[input.0 as usize];
                 let size = self.plan.buffers[input.0 as usize] as u64;
                 piece.buffer == destination.buffer

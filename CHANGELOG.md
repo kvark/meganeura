@@ -1,5 +1,15 @@
 # Unreleased
 
+- Multi-input and broadcast contraction epilogues (`EpilogueLoadKind::PerCol`,
+  `PerRow`, `PerBatchRow`, `PerElement`, `Broadcast`) now fuse into scalar and
+  cooperative `MatMul*`/`FusedMatMul*Add`, implicit-GEMM `Conv2dGemm*`/
+  `Conv2dGemmCoopGen`, and `WinogradOutputTransform` dispatches using dynamic
+  `BufferListData` storage bindings. `Dispatch::read_buffers()` tracks auxiliary
+  prologue/epilogue reads uniformly across barrier scheduling, memory planning,
+  and fusion passes. On pre-runtime plans this fuses 49 epilogues in ResNet-50
+  inference (down to 96 dispatches), 22 in Whisper-tiny inference (down to 41),
+  and 15 in Stable Diffusion U-Net inference (down to 216).
+
 - Cooperative dense matrix products (`coop_tiled.rs`, `gen_matmul_coop_stored`,
   horizontal batched cooperative matmuls) and cooperative 2D convolutions
   (`conv_coop.rs`) now all lower through the single subgroup-tiled product

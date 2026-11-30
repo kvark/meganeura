@@ -17,6 +17,7 @@ var<storage> src: array<f32>;              // M [16, Co, P]
 var<storage, read_write> dst: array<f32>;  // output [N, Co, oH, oW]
 var<uniform> params: Params;
 $ADD_DECL
+$EPILOGUE_DECL
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -70,18 +71,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     if oh_base < params.out_h && ow_base < params.out_w {
         let index = out_base + oh_base * params.out_w + ow_base;
-        dst[index] = y00$ADD;
+        $STORE_00
     }
     if oh_base < params.out_h && (ow_base + 1u) < params.out_w {
         let index = out_base + oh_base * params.out_w + ow_base + 1u;
-        dst[index] = y01$ADD;
+        $STORE_01
     }
     if (oh_base + 1u) < params.out_h && ow_base < params.out_w {
         let index = out_base + (oh_base + 1u) * params.out_w + ow_base;
-        dst[index] = y10$ADD;
+        $STORE_10
     }
     if (oh_base + 1u) < params.out_h && (ow_base + 1u) < params.out_w {
         let index = out_base + (oh_base + 1u) * params.out_w + ow_base + 1u;
-        dst[index] = y11$ADD;
+        $STORE_11
     }
 }

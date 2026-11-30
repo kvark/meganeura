@@ -296,14 +296,14 @@ pub(crate) struct EpilogueCode {
 }
 
 impl EpilogueCode {
-    fn from_compile(epi: &MatMulEpilogue) -> Self {
+    pub(crate) fn from_compile(epi: &MatMulEpilogue) -> Self {
         Self {
             dag: epi.dag.clone(),
             input_kinds: epi.inputs.iter().map(|entry| entry.1.clone()).collect(),
         }
     }
 
-    fn to_compile(&self) -> MatMulEpilogue {
+    pub(crate) fn to_compile(&self) -> MatMulEpilogue {
         MatMulEpilogue {
             dag: self.dag.clone(),
             inputs: self
@@ -656,7 +656,13 @@ pub(crate) fn module(
     let layout = if !code.prologue.is_empty() {
         crate::runtime::matmul_with_prologue_layout(code.prologue.len())
     } else {
-        crate::runtime::shader_data_layout(entry)
+        let base = crate::runtime::shader_data_layout(entry);
+        match code.epilogue {
+            Some(ref epi) if !epi.input_kinds.is_empty() => {
+                crate::runtime::layout_with_epilogue(base, epi.input_kinds.len())
+            }
+            _ => base,
+        }
     };
     let epi = code.epilogue.as_ref().map(EpilogueCode::to_compile);
     let pro = (!code.prologue.is_empty()).then(|| MatMulPrologue {
@@ -794,10 +800,7 @@ pub(crate) fn module(
             types,
             row_bounds,
         } => {
-            if !epi
-                .as_ref()
-                .is_none_or(|e| shape.subgroup_rows != 0 && e.inputs.is_empty())
-            {
+            if epi.is_some() && shape.subgroup_rows == 0 {
                 return Err("unsupported epilogue on workgroup cooperative product".to_owned());
             }
             let (native, subgroup) =
@@ -830,9 +833,6 @@ pub(crate) struct Problem {
     pub f16_weights: bool,
     /// Autodiff's mark on derivative work that must keep f32 operands.
     pub requires_full_precision: bool,
-    /// A fused epilogue that binds buffers of its own, which only the
-    /// scalar kernels stage.
-    pub epilogue_inputs: bool,
     /// A measured schedule or explicit storage policy fixed the kernel.
     pub pinned: bool,
     /// Any fused epilogue, which only the tiled kernels apply.
@@ -854,7 +854,6 @@ impl Problem {
             reduced_storage,
             f16_weights: false,
             requires_full_precision: false,
-            epilogue_inputs: false,
             pinned: false,
             epilogue: false,
             locked: false,
@@ -873,10 +872,6 @@ impl Problem {
             reduced_storage: product.weights.uses_reduced_storage(),
             f16_weights: product.weights == WeightFormat::F16,
             requires_full_precision: dispatch.full_precision(),
-            epilogue_inputs: dispatch
-                .matmul_epilogue
-                .as_ref()
-                .is_some_and(|epilogue| !epilogue.inputs.is_empty()),
             pinned: dispatch.scalar_matmul().is_some()
                 || matches!(
                     dispatch.kernel,
@@ -984,8 +979,6 @@ impl Family for Path {
                     // exponent range: values below its smallest subnormal
                     // vanish in both halves.
                     Err("f16 operands would lose required precision")
-                } else if problem.epilogue_inputs {
-                    Err("the epilogue binds buffers of its own")
                 } else {
                     let geometry = cooperative_geometry(problem, config)?;
                     let workgroups: u64 = geometry.grid.into_iter().map(u64::from).product();
@@ -1382,14 +1375,6 @@ mod tests {
                 },
                 F32,
                 "the kernel is fixed by a schedule or storage policy",
-            ),
-            (
-                Problem {
-                    epilogue_inputs: true,
-                    ..big
-                },
-                F32,
-                "the epilogue binds buffers of its own",
             ),
             (product(1024, 1000, 256), F32, "N is not a multiple of 16"),
             (product(1024, 1024, 3), F32, "K is below one vec4 load"),

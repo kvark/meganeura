@@ -32,6 +32,7 @@ pub fn generate_conv2d_coop_module(
     direction: Conv2dCoopDirection,
     config: &CoopConfig,
     subgroup: u32,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     let tile = config.tile_size;
     let output_tile = config.output_tile();
@@ -292,7 +293,7 @@ pub fn generate_conv2d_coop_module(
             c: "dst",
             addend: None,
             prologue: None,
-            epilogue: None,
+            epilogue,
             images: Some(Images {
                 a: "0u".into(),
                 b: "0u".into(),

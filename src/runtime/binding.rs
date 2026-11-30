@@ -1,21 +1,22 @@
 //! Bind dispatch operands and uniforms to their shader layout.
 
 use super::{
-    AttentionParams, BceData, BiasAddParams, BinaryData, CacheWriteData, CacheWritePrefixData,
-    CachedAttentionData, CachedAttentionParams, CachedBlockAttentionCombineData,
-    CachedBlockAttentionData, ChunkedRelativeAttentionData, ChunkedRelativeAttentionParams,
-    Conv2dData, Conv2dDwData, Conv2dDwParams, Conv2dGradInputData, Conv2dGradWeightData,
-    Conv2dParams, CrossEntropyData, DynPointwiseData, DynReductionData, EmbeddingData, FourBufData,
-    FusedMatMulAddData, GlobalAvgPoolData, GlobalAvgPoolParams, GroupNormApplyData, GroupNormData,
-    GroupNormGradData, GroupNormParams, GroupNormStatsData, HorizMatMulData, LayerNormData,
-    MatMulData, MatMulParams, MatMulPrologue2Data, MatMulRmsNormData, MatMulRmsNormParams,
-    MaxPool2dData, MaxPool2dGradData, MaxPool2dParams, MulPerChannelData, MulPerChannelParams,
-    MultiHeadAttnData, MultiHeadAttnGradData, MultiHeadAttnGradKVData, PrefixLastData,
-    ReductionParams, ReductionPass1Data, ReductionPass2RowData, RmsNormAddData, RmsNormData,
-    RoPEData, RoPEDynamicData, RoPEDynamicFactorsData, RoPEParams, ScatterAddAtomicData,
-    ScatterAddData, ScatterAddParams, Session, SoftmaxParams, TernaryData, TransposeData,
-    TransposeParams, UnaryData, UnaryParams, WinogradInputData, WinogradOutputAddData,
-    WinogradOutputData, WinogradWeightData, reduction_is_dynamic,
+    AttentionParams, BceData, BiasAddParams, BinaryData, BufferListData, CacheWriteData,
+    CacheWritePrefixData, CachedAttentionData, CachedAttentionParams,
+    CachedBlockAttentionCombineData, CachedBlockAttentionData, ChunkedRelativeAttentionData,
+    ChunkedRelativeAttentionParams, Conv2dData, Conv2dDwData, Conv2dDwParams, Conv2dGradInputData,
+    Conv2dGradWeightData, Conv2dParams, CrossEntropyData, DynPointwiseData, DynReductionData,
+    EmbeddingData, FourBufData, FusedMatMulAddData, GlobalAvgPoolData, GlobalAvgPoolParams,
+    GroupNormApplyData, GroupNormData, GroupNormGradData, GroupNormParams, GroupNormStatsData,
+    HorizMatMulData, LayerNormData, MatMulData, MatMulParams, MatMulPrologue2Data,
+    MatMulRmsNormData, MatMulRmsNormParams, MaxPool2dData, MaxPool2dGradData, MaxPool2dParams,
+    MulPerChannelData, MulPerChannelParams, MultiHeadAttnData, MultiHeadAttnGradData,
+    MultiHeadAttnGradKVData, PrefixLastData, ReductionParams, ReductionPass1Data,
+    ReductionPass2RowData, RmsNormAddData, RmsNormData, RoPEData, RoPEDynamicData,
+    RoPEDynamicFactorsData, RoPEParams, ScatterAddAtomicData, ScatterAddData, ScatterAddParams,
+    Session, SoftmaxParams, TernaryData, TransposeData, TransposeParams, UnaryData, UnaryParams,
+    WinogradInputData, WinogradOutputAddData, WinogradOutputData, WinogradWeightData,
+    reduction_is_dynamic,
 };
 use crate::compile::{
     BufferRef, CachedBlockAttentionParams, Dispatch, DispatchParams, ShaderEntry,
@@ -201,6 +202,94 @@ impl Session {
                     },
                 );
                 return;
+            }
+        }
+
+        // Multi-input epilogue contraction: bind base buffers + `epi_buf_*` +
+        // params dynamically via `BufferListData`, matching `layout_with_epilogue`.
+        if let Some(ref epi) = dispatch.matmul_epilogue
+            && !epi.inputs.is_empty()
+        {
+            match dispatch.shader {
+                ShaderEntry::MatMul | ShaderEntry::MatMulAT | ShaderEntry::MatMulBT => {
+                    let mut buffers = Vec::with_capacity(3 + epi.inputs.len());
+                    buffers.push(buf(dispatch.input_buffers[0]));
+                    buffers.push(buf(dispatch.input_buffers[1]));
+                    buffers.push(buf(dispatch.output_buffer));
+                    for &(b, _) in &epi.inputs {
+                        buffers.push(buf(b));
+                    }
+                    pc.bind(
+                        0,
+                        &BufferListData {
+                            buffers,
+                            params: dense_params(dispatch),
+                        },
+                    );
+                    return;
+                }
+                ShaderEntry::FusedMatMulAdd
+                | ShaderEntry::FusedMatMulATAdd
+                | ShaderEntry::FusedMatMulBTAdd => {
+                    let mut buffers = Vec::with_capacity(4 + epi.inputs.len());
+                    buffers.push(buf(dispatch.input_buffers[0]));
+                    buffers.push(buf(dispatch.input_buffers[1]));
+                    buffers.push(buf(dispatch.output_buffer));
+                    buffers.push(buf(dispatch.input_buffers[2]));
+                    for &(b, _) in &epi.inputs {
+                        buffers.push(buf(b));
+                    }
+                    pc.bind(
+                        0,
+                        &BufferListData {
+                            buffers,
+                            params: dense_params(dispatch),
+                        },
+                    );
+                    return;
+                }
+                ShaderEntry::Conv2dGemm
+                | ShaderEntry::Conv2dGemmSmall
+                | ShaderEntry::Conv2dGemm16
+                | ShaderEntry::Conv2dGemmCoopGen(..) => {
+                    let mut buffers = Vec::with_capacity(3 + epi.inputs.len());
+                    buffers.push(buf(dispatch.input_buffers[0]));
+                    buffers.push(buf(dispatch.input_buffers[1]));
+                    buffers.push(buf(dispatch.output_buffer));
+                    for &(b, _) in &epi.inputs {
+                        buffers.push(buf(b));
+                    }
+                    pc.bind(
+                        0,
+                        &BufferListData {
+                            buffers,
+                            params: Conv2dParams::from(dispatch),
+                        },
+                    );
+                    return;
+                }
+                ShaderEntry::WinogradOutputTransform { fused } => {
+                    let params = WinogradOutputParams::from_words(&dispatch.params)
+                        .expect("Winograd output transform parameters");
+                    let mut buffers =
+                        Vec::with_capacity((if fused { 3 } else { 2 }) + epi.inputs.len());
+                    buffers.push(buf(dispatch.input_buffers[0]));
+                    buffers.push(buf(dispatch.output_buffer));
+                    if fused {
+                        buffers.push(buf(dispatch.input_buffers[1]));
+                    }
+                    for &(b, _) in &epi.inputs {
+                        buffers.push(buf(b));
+                    }
+                    pc.bind(0, &BufferListData { buffers, params });
+                    return;
+                }
+                _ => {
+                    panic!(
+                        "multi-input epilogue binding not supported for {:?}",
+                        dispatch.shader
+                    );
+                }
             }
         }
 

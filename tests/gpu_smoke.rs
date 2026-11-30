@@ -1419,3 +1419,169 @@ fn upload_buffer_rejects_undersized_parameter_upload() {
     // "byte-size mismatch ... got 96, slot expects 192".
     session.set_parameter("bias", &undersized);
 }
+
+#[test]
+fn multi_input_matmul_epilogue_matches_unfused() {
+    use meganeura::CoopPolicy;
+
+    // Large enough (256x256x256) to exercise cooperative promotion and
+    // CooperativeWorkgroup when the device supports cooperative matrices.
+    let (m, k, n) = (256usize, 256usize, 256usize);
+    let mut g = Graph::new();
+    let x = g.input("x", &[m, k]);
+    let w1 = g.parameter("w1", &[k, n]);
+    let b1 = g.parameter("b1", &[n]);
+    let w2 = g.parameter("w2", &[n, n]);
+    let b2 = g.parameter("b2", &[n]);
+    let res = g.input("res", &[m, n]);
+    // Whisper / SD U-Net FFN pattern: MatMul → BiasAdd → GeluErf → MatMul → BiasAdd → Add(res)
+    let h = g.matmul(x, w1);
+    let h = g.bias_add(h, b1);
+    let h = g.gelu_erf(h);
+    let y = g.matmul(h, w2);
+    let y = g.bias_add(y, b2);
+    let out = g.add(y, res);
+    g.set_outputs(vec![out]);
+
+    let x_data: Vec<f32> = (0..m * k)
+        .map(|i| ((i as f32) * 0.013).sin() * 0.25)
+        .collect();
+    let w1_data: Vec<f32> = (0..k * n)
+        .map(|i| ((i as f32) * 0.017).cos() * 0.1)
+        .collect();
+    let b1_data: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.11).sin() * 0.2).collect();
+    let w2_data: Vec<f32> = (0..n * n)
+        .map(|i| ((i as f32) * 0.019).sin() * 0.1)
+        .collect();
+    let b2_data: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.07).cos() * 0.2).collect();
+    let res_data: Vec<f32> = (0..m * n)
+        .map(|i| ((i as f32) * 0.023).cos() * 0.3)
+        .collect();
+
+    let run = |fuse_dispatches: bool, coop: CoopPolicy| {
+        let mut cfg = crate::support::gpu::inference_config();
+        cfg.options.fuse_dispatches = fuse_dispatches;
+        cfg.runtime.coop = coop;
+        let mut session = meganeura::build(&g, cfg).0;
+        session.set_input("x", &x_data);
+        session.set_input("res", &res_data);
+        session.set_parameter("w1", &w1_data);
+        session.set_parameter("b1", &b1_data);
+        session.set_parameter("w2", &w2_data);
+        session.set_parameter("b2", &b2_data);
+        session.step();
+        session.wait();
+        let dispatches = session.plan().dispatches.len();
+        let epi_count = session
+            .plan()
+            .dispatches
+            .iter()
+            .filter(|d| {
+                d.matmul_epilogue
+                    .as_ref()
+                    .is_some_and(|e| !e.inputs.is_empty())
+            })
+            .count();
+        (session.read_output(m * n), dispatches, epi_count)
+    };
+
+    let (reference, _, _) = run(false, CoopPolicy::Disabled);
+    for (coop, tol) in [(CoopPolicy::Disabled, 1e-4), (CoopPolicy::AllowF16, 2e-2)] {
+        let (actual, dispatches, epi_count) = run(true, coop);
+        assert_eq!(dispatches, 2, "expected 2 fused matmuls ({coop:?})");
+        assert_eq!(epi_count, 2, "expected 2 multi-input epilogues ({coop:?})");
+        let max_err = reference
+            .iter()
+            .zip(&actual)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= tol,
+            "multi-input matmul epilogue ({coop:?}) max_err={max_err} > {tol}"
+        );
+    }
+}
+
+#[test]
+fn multi_input_conv2d_and_winograd_epilogue_matches_unfused() {
+    use meganeura::CoopPolicy;
+
+    // ResNet-50 bottleneck pattern with batch=2:
+    //   1x1 Conv → AddPerChannel → ReLU → 3x3 Conv (Winograd) → AddPerChannel → Add(shortcut) → ReLU
+    let (batch, c, h, w) = (2u32, 64u32, 16u32, 16u32);
+    let spatial = (h * w) as usize;
+    let total = (batch * c) as usize * spatial;
+    let mut g = Graph::new();
+    let x = g.input("x", &[total]);
+    let w1 = g.parameter("w1", &[(c * c) as usize]);
+    let b1 = g.parameter("b1", &[c as usize]);
+    let w2 = g.parameter("w2", &[(c * c * 9) as usize]);
+    let b2 = g.parameter("b2", &[c as usize]);
+    let h1 = g.conv2d(x, w1, batch, c, h, w, c, 1, 1, 1, 0);
+    let h1 = g.add_per_channel(h1, b1, c, h * w);
+    let h1 = g.relu(h1);
+    let h2 = g.conv2d(h1, w2, batch, c, h, w, c, 3, 3, 1, 1);
+    let h2 = g.add_per_channel(h2, b2, c, h * w);
+    let out = g.add(h2, x);
+    let out = g.relu(out);
+    g.set_outputs(vec![out]);
+
+    let x_data: Vec<f32> = (0..total)
+        .map(|i| ((i as f32) * 0.011).sin() * 0.3)
+        .collect();
+    let w1_data: Vec<f32> = (0..(c * c) as usize)
+        .map(|i| ((i as f32) * 0.017).cos() * 0.1)
+        .collect();
+    let b1_data: Vec<f32> = (0..c as usize)
+        .map(|i| ((i as f32) * 0.13).sin() * 0.2)
+        .collect();
+    let w2_data: Vec<f32> = (0..(c * c * 9) as usize)
+        .map(|i| ((i as f32) * 0.007).sin() * 0.05)
+        .collect();
+    let b2_data: Vec<f32> = (0..c as usize)
+        .map(|i| ((i as f32) * 0.09).cos() * 0.2)
+        .collect();
+
+    let run = |fuse_dispatches: bool, coop: CoopPolicy| {
+        let mut cfg = crate::support::gpu::inference_config();
+        cfg.options.fuse_dispatches = fuse_dispatches;
+        cfg.runtime.coop = coop;
+        let mut session = meganeura::build(&g, cfg).0;
+        session.set_input("x", &x_data);
+        session.set_parameter("w1", &w1_data);
+        session.set_parameter("b1", &b1_data);
+        session.set_parameter("w2", &w2_data);
+        session.set_parameter("b2", &b2_data);
+        session.step();
+        session.wait();
+        let epi_count = session
+            .plan()
+            .dispatches
+            .iter()
+            .filter(|d| {
+                d.matmul_epilogue
+                    .as_ref()
+                    .is_some_and(|e| !e.inputs.is_empty())
+            })
+            .count();
+        (session.read_output(total), epi_count)
+    };
+
+    let (reference, _) = run(false, CoopPolicy::Disabled);
+    for (coop, tol) in [(CoopPolicy::Disabled, 1e-3), (CoopPolicy::AllowF16, 2e-2)] {
+        let (actual, epi_count) = run(true, coop);
+        assert_eq!(
+            epi_count, 2,
+            "expected both 1x1 conv and 3x3 Winograd output to carry multi-input epilogues ({coop:?})"
+        );
+        let max_err = reference
+            .iter()
+            .zip(&actual)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= tol,
+            "multi-input conv2d/winograd epilogue ({coop:?}) max_err={max_err} > {tol}"
+        );
+    }
+}

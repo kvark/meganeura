@@ -1877,13 +1877,7 @@ pub(super) fn subgroup_kernel(
         }
     }
     let (epi_decl, epi_body) = match layout.epilogue {
-        Some(epi) => {
-            assert!(
-                epi.inputs.is_empty(),
-                "subgroup_kernel epilogue expects unary DAG without extra buffer bindings"
-            );
-            super::matmul_epilogue_to_wgsl(epi)
-        }
+        Some(epi) => super::matmul_epilogue_to_wgsl(epi),
         None => (String::new(), String::new()),
     };
     let a_t = variant == MatMulCoopVariant::AT;
@@ -2411,8 +2405,13 @@ let wcol = (sg % {wc}u) * {}u;",
                             DType::BF16 => "round_bf16(val)".to_owned(),
                             dtype => format!("{}(val)", MatrixTypes::name(dtype)),
                         };
+                        let batch_row_expr = if layout.images.is_some() {
+                            "image * m + r"
+                        } else {
+                            "r"
+                        };
                         format!(
-                            "if r < m && c < n {{ let idx = r * ldc + c; let col = c; var val = {base_val};\n{epi_body}\n{c_buf}[{index}] = {final_val}; }}"
+                            "if r < m && c < n {{ let idx = c_base + r * ldc + c; let row = r; let col = c; let batch_row = {batch_row_expr}; var val = {base_val};\n{epi_body}\n{c_buf}[{index}] = {final_val}; }}"
                         )
                     } else {
                         let value = match types.output {
@@ -2927,7 +2926,7 @@ mod tests {
                     (7, 7, 2, Conv2dCoopDirection::Forward),
                 ] {
                     let mut module =
-                        generate_conv2d_coop_module(kh, kw, stride, dir, &config, subgroup);
+                        generate_conv2d_coop_module(kh, kw, stride, dir, &config, subgroup, None);
                     super::super::validate_shader_for_test(
                         &mut module.module,
                         capabilities,

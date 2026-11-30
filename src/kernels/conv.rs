@@ -270,8 +270,6 @@ pub(crate) struct Problem {
     pub pinned: bool,
     pub reduced_storage: bool,
     pub requires_full_precision: bool,
-    /// A fused epilogue that binds buffers of its own.
-    pub epilogue_inputs: bool,
     /// Any fused epilogue, which the register kernel does not apply.
     pub epilogue: bool,
 }
@@ -313,10 +311,6 @@ impl Problem {
             pinned: dispatch.conv_k_tile().is_some_and(|k| k != EXACT_K_TILE),
             reduced_storage: dispatch.weight_format.uses_reduced_storage(),
             requires_full_precision: dispatch.full_precision(),
-            epilogue_inputs: dispatch
-                .matmul_epilogue
-                .as_ref()
-                .is_some_and(|epilogue| !epilogue.inputs.is_empty()),
             epilogue: dispatch.matmul_epilogue.is_some(),
         })
     }
@@ -393,8 +387,6 @@ impl Family for Path {
             Err("tuning pinned a scalar K stage")
         } else if config.use_f16_input && problem.requires_full_precision && !target.allow_raw_f16 {
             Err("f16 operands would lose required precision")
-        } else if problem.epilogue_inputs {
-            Err("the epilogue binds buffers of its own")
         } else if problem.reduced_storage {
             Err("packed weights keep their compiled kernel")
         } else if f32_8x8 && problem.kind == Kind::Forward {
@@ -585,7 +577,6 @@ mod tests {
             pinned: false,
             reduced_storage: false,
             requires_full_precision: false,
-            epilogue_inputs: false,
             epilogue: false,
         }
     }

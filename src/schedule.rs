@@ -504,42 +504,7 @@ impl PointwiseDAG {
                 }
                 _ => {}
             }
-            let remapped = match *op {
-                Pw::LoadInput(j) => Pw::LoadInput(remap_input(j)),
-                Pw::LoadBroadcast {
-                    input,
-                    divisor,
-                    modulus,
-                } => Pw::LoadBroadcast {
-                    input: remap_input(input),
-                    divisor,
-                    modulus,
-                },
-                Pw::Const(bits) => Pw::Const(bits),
-                Pw::Add(a, b) => Pw::Add(self_remap[a as usize], self_remap[b as usize]),
-                Pw::Mul(a, b) => Pw::Mul(self_remap[a as usize], self_remap[b as usize]),
-                Pw::Sub(a, b) => Pw::Sub(self_remap[a as usize], self_remap[b as usize]),
-                Pw::Div(a, b) => Pw::Div(self_remap[a as usize], self_remap[b as usize]),
-                Pw::Min(a, b) => Pw::Min(self_remap[a as usize], self_remap[b as usize]),
-                Pw::Max(a, b) => Pw::Max(self_remap[a as usize], self_remap[b as usize]),
-                Pw::Greater(a, b) => Pw::Greater(self_remap[a as usize], self_remap[b as usize]),
-                Pw::Neg(a) => Pw::Neg(self_remap[a as usize]),
-                Pw::Recip(a) => Pw::Recip(self_remap[a as usize]),
-                Pw::Exp(a) => Pw::Exp(self_remap[a as usize]),
-                Pw::Log(a) => Pw::Log(self_remap[a as usize]),
-                Pw::Abs(a) => Pw::Abs(self_remap[a as usize]),
-                Pw::Sqrt(a) => Pw::Sqrt(self_remap[a as usize]),
-                Pw::Rsqrt(a) => Pw::Rsqrt(self_remap[a as usize]),
-                Pw::Relu(a) => Pw::Relu(self_remap[a as usize]),
-                Pw::Sigmoid(a) => Pw::Sigmoid(self_remap[a as usize]),
-                Pw::Silu(a) => Pw::Silu(self_remap[a as usize]),
-                Pw::Tanh(a) => Pw::Tanh(self_remap[a as usize]),
-                Pw::Erf(a) => Pw::Erf(self_remap[a as usize]),
-                Pw::Sin(a) => Pw::Sin(self_remap[a as usize]),
-                Pw::Cos(a) => Pw::Cos(self_remap[a as usize]),
-                Pw::U32ToF32(a) => Pw::U32ToF32(self_remap[a as usize]),
-                Pw::F32ToU32(a) => Pw::F32ToU32(self_remap[a as usize]),
-            };
+            let remapped = remap_pw_operands(op, &self_remap, remap_input);
             self_remap.push(ops.len() as u16);
             ops.push(remapped);
         }
@@ -549,6 +514,67 @@ impl PointwiseDAG {
             output: self_remap[self.output as usize],
             ops,
         }
+    }
+
+    /// Replace every `LoadInput(0)` in `self` with `producer.output`, keeping
+    /// all `LoadInput(1+)` indices unchanged (for epilogue chains that already
+    /// share a deduplicated `epi_buf_*` binding table).
+    pub fn compose_shared_input0(&self, producer: &PointwiseDAG, n_inputs: u8) -> PointwiseDAG {
+        let mut ops = producer.ops.clone();
+        let mut self_remap: Vec<u16> = Vec::with_capacity(self.ops.len());
+        for op in &self.ops {
+            if matches!(*op, Pw::LoadInput(0)) {
+                self_remap.push(producer.output);
+                continue;
+            }
+            let remapped = remap_pw_operands(op, &self_remap, |j| j);
+            self_remap.push(ops.len() as u16);
+            ops.push(remapped);
+        }
+        PointwiseDAG {
+            n_inputs,
+            output: self_remap[self.output as usize],
+            ops,
+        }
+    }
+}
+
+fn remap_pw_operands(op: &Pw, remap: &[u16], remap_input: impl Fn(u8) -> u8) -> Pw {
+    match *op {
+        Pw::LoadInput(j) => Pw::LoadInput(remap_input(j)),
+        Pw::LoadBroadcast {
+            input,
+            divisor,
+            modulus,
+        } => Pw::LoadBroadcast {
+            input: remap_input(input),
+            divisor,
+            modulus,
+        },
+        Pw::Const(bits) => Pw::Const(bits),
+        Pw::Add(a, b) => Pw::Add(remap[a as usize], remap[b as usize]),
+        Pw::Mul(a, b) => Pw::Mul(remap[a as usize], remap[b as usize]),
+        Pw::Sub(a, b) => Pw::Sub(remap[a as usize], remap[b as usize]),
+        Pw::Div(a, b) => Pw::Div(remap[a as usize], remap[b as usize]),
+        Pw::Min(a, b) => Pw::Min(remap[a as usize], remap[b as usize]),
+        Pw::Max(a, b) => Pw::Max(remap[a as usize], remap[b as usize]),
+        Pw::Greater(a, b) => Pw::Greater(remap[a as usize], remap[b as usize]),
+        Pw::Neg(a) => Pw::Neg(remap[a as usize]),
+        Pw::Recip(a) => Pw::Recip(remap[a as usize]),
+        Pw::Exp(a) => Pw::Exp(remap[a as usize]),
+        Pw::Log(a) => Pw::Log(remap[a as usize]),
+        Pw::Abs(a) => Pw::Abs(remap[a as usize]),
+        Pw::Sqrt(a) => Pw::Sqrt(remap[a as usize]),
+        Pw::Rsqrt(a) => Pw::Rsqrt(remap[a as usize]),
+        Pw::Relu(a) => Pw::Relu(remap[a as usize]),
+        Pw::Sigmoid(a) => Pw::Sigmoid(remap[a as usize]),
+        Pw::Silu(a) => Pw::Silu(remap[a as usize]),
+        Pw::Tanh(a) => Pw::Tanh(remap[a as usize]),
+        Pw::Erf(a) => Pw::Erf(remap[a as usize]),
+        Pw::Sin(a) => Pw::Sin(remap[a as usize]),
+        Pw::Cos(a) => Pw::Cos(remap[a as usize]),
+        Pw::U32ToF32(a) => Pw::U32ToF32(remap[a as usize]),
+        Pw::F32ToU32(a) => Pw::F32ToU32(remap[a as usize]),
     }
 }
 

@@ -284,6 +284,45 @@ impl ShaderModule {
 }
 
 pub(crate) fn generate_winograd_output(add: bool) -> ShaderModule {
+    generate_winograd_output_with_epilogue(add, None)
+}
+
+pub(crate) fn generate_winograd_output_with_epilogue(
+    add: bool,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
+) -> ShaderModule {
+    let add_expr = if add { " + residual[index]" } else { "" };
+    let (epi_decl, store_00, store_01, store_10, store_11) = if let Some(epi) = epilogue {
+        let (decls, body) = matmul_epilogue_to_wgsl(epi);
+        let helper = format!(
+            "{decls}\n\
+             fn apply_epilogue(val_in: f32, idx: u32, row: u32, col: u32, batch_row: u32) -> f32 {{\n\
+                 var val = val_in;\n\
+                 {body}\n\
+                 return val;\n\
+             }}"
+        );
+        let mk = |y: &str, oh: &str, ow: &str| {
+            format!(
+                "dst[index] = apply_epilogue({y}{add_expr}, index, co, ({oh}) * params.out_w + ({ow}), n * params.out_channels + co);"
+            )
+        };
+        (
+            helper,
+            mk("y00", "oh_base", "ow_base"),
+            mk("y01", "oh_base", "ow_base + 1u"),
+            mk("y10", "oh_base + 1u", "ow_base"),
+            mk("y11", "oh_base + 1u", "ow_base + 1u"),
+        )
+    } else {
+        (
+            String::new(),
+            format!("dst[index] = y00{add_expr};"),
+            format!("dst[index] = y01{add_expr};"),
+            format!("dst[index] = y10{add_expr};"),
+            format!("dst[index] = y11{add_expr};"),
+        )
+    };
     ShaderModule::new(&preprocess(
         include_str!("shaders/winograd_output_transform.wgsl"),
         &[
@@ -295,7 +334,11 @@ pub(crate) fn generate_winograd_output(add: bool) -> ShaderModule {
                     ""
                 },
             ),
-            ("$ADD", if add { " + residual[index]" } else { "" }),
+            ("$EPILOGUE_DECL", &epi_decl),
+            ("$STORE_00", &store_00),
+            ("$STORE_01", &store_01),
+            ("$STORE_10", &store_10),
+            ("$STORE_11", &store_11),
         ],
     ))
 }
@@ -308,9 +351,9 @@ fn parse_source(source: &str) -> Result<naga::Module, naga::front::wgsl::ParseEr
 /// Generate WGSL for a [`crate::compile::MatMulEpilogue`].
 /// Returns (declarations, body).
 ///
-/// The DAG's `LoadInput(0)` maps to `val` (the matmul accumulator).
-/// `LoadInput(1+)` maps to `epi_buf_{n}` indexed by either `idx`
-/// (per-element) or `col` (per-column broadcast) based on `EpilogueLoadKind`.
+/// The DAG's `LoadInput(0)` maps to `val` (the contraction accumulator).
+/// `LoadInput(1+)` maps to `epi_buf_{n}` indexed by `idx`, `col`, `row`,
+/// `batch_row`, or `(idx / divisor) % modulus` based on `EpilogueLoadKind`.
 pub fn matmul_epilogue_to_wgsl(epi: &crate::compile::MatMulEpilogue) -> (String, String) {
     use crate::compile::EpilogueLoadKind;
 
@@ -327,11 +370,22 @@ pub fn matmul_epilogue_to_wgsl(epi: &crate::compile::MatMulEpilogue) -> (String,
             "val".to_string()
         } else {
             let (_, ref kind) = epi.inputs[(idx - 1) as usize];
-            let index_var = match *kind {
-                EpilogueLoadKind::PerElement => "idx",
-                EpilogueLoadKind::PerCol => "col",
+            let index_expr = match *kind {
+                EpilogueLoadKind::PerElement => "idx".to_string(),
+                EpilogueLoadKind::PerCol => "col".to_string(),
+                EpilogueLoadKind::PerRow => "row".to_string(),
+                EpilogueLoadKind::PerBatchRow => "batch_row".to_string(),
+                EpilogueLoadKind::Broadcast { divisor, modulus } => {
+                    if modulus == 1 {
+                        "0u".to_string()
+                    } else if divisor == 1 {
+                        format!("(idx % {modulus}u)")
+                    } else {
+                        format!("((idx / {divisor}u) % {modulus}u)")
+                    }
+                }
             };
-            format!("epi_buf_{}[{}]", idx - 1, index_var)
+            format!("epi_buf_{}[{}]", idx - 1, index_expr)
         }
     });
 
@@ -1851,15 +1905,45 @@ pub(crate) fn generate_conv_module(
     interleave_columns: bool,
     params: Option<&[u32]>,
 ) -> ShaderModule {
+    generate_conv_module_with_epilogue(group, k_tile, interleave_columns, params, None)
+}
+
+/// Generate a scalar convolution with an optional fused epilogue (supported
+/// on forward implicit-GEMM convolutions).
+pub(crate) fn generate_conv_module_with_epilogue(
+    group: ShaderGroup,
+    k_tile: u32,
+    interleave_columns: bool,
+    params: Option<&[u32]>,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
+) -> ShaderModule {
     let (source, tile) = match group {
         ShaderGroup::Conv2dGemm => {
-            return conv_forward_tiled(MatMulTile::Large, k_tile, interleave_columns, params);
+            return conv_forward_tiled(
+                MatMulTile::Large,
+                k_tile,
+                interleave_columns,
+                params,
+                epilogue,
+            );
         }
         ShaderGroup::Conv2dGemmSmall => {
-            return conv_forward_tiled(MatMulTile::Small, k_tile, interleave_columns, params);
+            return conv_forward_tiled(
+                MatMulTile::Small,
+                k_tile,
+                interleave_columns,
+                params,
+                epilogue,
+            );
         }
         ShaderGroup::Conv2dGemm16 => {
-            return conv_forward_tiled(MatMulTile::Occupancy, k_tile, interleave_columns, params);
+            return conv_forward_tiled(
+                MatMulTile::Occupancy,
+                k_tile,
+                interleave_columns,
+                params,
+                epilogue,
+            );
         }
         ShaderGroup::Conv2dGradInputGemm => (
             include_str!("shaders/conv2d_grad_input_gemm.wgsl"),
@@ -2005,6 +2089,7 @@ fn conv_forward_tiled(
     k_tile: u32,
     interleave_columns: bool,
     params: Option<&[u32]>,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     let split = |start: &str| {
         format!(
@@ -2016,9 +2101,32 @@ fn conv_forward_tiled(
     } else {
         (split(""), String::new())
     };
+    let (epi_decl, store_body) = if let Some(epi) = epilogue {
+        let (decls, body) = matmul_epilogue_to_wgsl(epi);
+        let store = format!(
+            "let idx = n * output_stride + co * n_total + hw;\n\
+             let row = co;\n\
+             let col = hw;\n\
+             let batch_row = n * m_total + co;\n\
+             var val = s[i][j];\n\
+             {body}\n\
+             dst[idx] = val;"
+        );
+        (decls, store)
+    } else {
+        (
+            String::new(),
+            "dst[n * output_stride + co * n_total + hw] = s[i][j];".to_string(),
+        )
+    };
     let source = preprocess(
         include_str!("shaders/conv2d_gemm.wgsl"),
-        &[("$B_DIGITS_ONCE", &once), ("$B_DIGITS_STAGE", &per_stage)],
+        &[
+            ("$B_DIGITS_ONCE", &once),
+            ("$B_DIGITS_STAGE", &per_stage),
+            ("$EPILOGUE_DECL", &epi_decl),
+            ("$STORE_BODY", &store_body),
+        ],
     );
     conv_gemm_tiled(&source, tile, k_tile, interleave_columns, params)
 }
@@ -2169,7 +2277,7 @@ fn matmul_vars_tiled(
         format!("$C_BUFFER[idx] = s[i * $TN_U + j]{};", fused_expr)
     } else {
         format!(
-            "var val = s[i * $TN_U + j]{};\n                {}\n                $C_BUFFER[idx] = val;",
+            "let batch_row = row;\n                var val = s[i * $TN_U + j]{};\n                {}\n                $C_BUFFER[idx] = val;",
             fused_expr, epilogue_body
         )
     };
@@ -3125,10 +3233,6 @@ pub fn generate_coop_matmul_with_dag_epilogue(
     format: WeightFormat,
     subgroup: u32,
 ) -> ShaderModule {
-    assert!(
-        epilogue.inputs.is_empty(),
-        "cooperative matmul epilogues with extra buffers are not supported"
-    );
     let (fused_add, variant) = coop_shape(group)
         .unwrap_or_else(|| panic!("cooperative epilogue not supported for {group:?}"));
     gen_matmul_coop_stored(
@@ -5001,6 +5105,7 @@ mod tests {
                     direction,
                     &config,
                     workgroup::SUBGROUP_WIDTH,
+                    None,
                 );
                 let mut validator = Validator::new(flags, coop_caps);
                 let result = validator.validate(&sm.module);
@@ -5020,6 +5125,99 @@ mod tests {
                 );
                 assert!(sm.source.contains("var<workgroup> scratch: array<f32,"));
             }
+        }
+    }
+
+    #[test]
+    fn multi_input_epilogues_validate_across_contractions() {
+        use crate::compile::{BufferRef, EpilogueLoadKind, MatMulEpilogue};
+        use crate::schedule::{PointwiseDAG, Pw};
+        use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+        let flags = ValidationFlags::all() ^ ValidationFlags::BINDINGS;
+        let coop_caps = Capabilities::COOPERATIVE_MATRIX
+            | Capabilities::SHADER_FLOAT16
+            | Capabilities::SUBGROUP;
+
+        // val + epi_buf_0[col] + epi_buf_1[row] + epi_buf_2[batch_row] + epi_buf_3[idx] → relu
+        let epi = MatMulEpilogue {
+            dag: PointwiseDAG {
+                n_inputs: 5,
+                ops: vec![
+                    Pw::LoadInput(0),
+                    Pw::LoadInput(1),
+                    Pw::LoadInput(2),
+                    Pw::LoadInput(3),
+                    Pw::LoadInput(4),
+                    Pw::Add(0, 1),
+                    Pw::Add(5, 2),
+                    Pw::Add(6, 3),
+                    Pw::Add(7, 4),
+                    Pw::Relu(8),
+                ],
+                output: 9,
+            },
+            inputs: vec![
+                (BufferRef(10), EpilogueLoadKind::PerCol),
+                (BufferRef(11), EpilogueLoadKind::PerRow),
+                (BufferRef(12), EpilogueLoadKind::PerBatchRow),
+                (BufferRef(13), EpilogueLoadKind::PerElement),
+            ],
+        };
+
+        let scalar_mm = generate_matmul_with_epilogue(
+            ShaderGroup::MatMul,
+            Some(&epi),
+            MatMulOptions::default(),
+        );
+        Validator::new(flags, Capabilities::empty())
+            .validate(&scalar_mm.module)
+            .expect("scalar matmul multi-input epilogue should validate");
+
+        let coop_cfg = CoopConfig {
+            tile_size: 16,
+            use_f16_input: true,
+        };
+        let coop_mm = generate_coop_matmul_with_dag_epilogue(
+            ShaderGroup::MatMul,
+            &coop_cfg,
+            &epi,
+            WeightFormat::F32,
+            workgroup::SUBGROUP_WIDTH,
+        );
+        Validator::new(flags, coop_caps)
+            .validate(&coop_mm.module)
+            .expect("coop matmul multi-input epilogue should validate");
+
+        let scalar_conv = generate_conv_module_with_epilogue(
+            ShaderGroup::Conv2dGemm,
+            16,
+            false,
+            None,
+            Some(&epi),
+        );
+        Validator::new(flags, Capabilities::empty())
+            .validate(&scalar_conv.module)
+            .expect("scalar conv2d multi-input epilogue should validate");
+
+        let coop_conv = generate_conv2d_coop_module(
+            1,
+            1,
+            1,
+            Conv2dCoopDirection::Forward,
+            &coop_cfg,
+            workgroup::SUBGROUP_WIDTH,
+            Some(&epi),
+        );
+        Validator::new(flags, coop_caps)
+            .validate(&coop_conv.module)
+            .expect("coop conv2d multi-input epilogue should validate");
+
+        for fused in [false, true] {
+            let winograd = generate_winograd_output_with_epilogue(fused, Some(&epi));
+            Validator::new(flags, Capabilities::empty())
+                .validate(&winograd.module)
+                .expect("winograd output multi-input epilogue should validate");
         }
     }
 

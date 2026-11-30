@@ -599,18 +599,8 @@ fn compute_pinned(
     let mut uses = vec![BufferUse::default(); n];
     for (i, d) in plan.dispatches.iter().enumerate() {
         let g = group_of[i];
-        for b in &d.input_buffers {
+        for b in d.read_buffers() {
             uses[b.0 as usize].read(g);
-        }
-        if let Some(epi) = d.matmul_epilogue.as_ref() {
-            for &(b, _) in &epi.inputs {
-                uses[b.0 as usize].read(g);
-            }
-        }
-        if let Some(pro) = d.matmul_prologue.as_ref() {
-            for &(b, _) in &pro.factors {
-                uses[b.0 as usize].read(g);
-            }
         }
         uses[d.output_buffer.0 as usize].write(g);
         for b in &d.extra_outputs {
