@@ -2593,8 +2593,10 @@ fn egraph_commuted_transpose_and_measured_prologue_match_reference() {
 
     // 2. Silu(x) -> MatMul with fuse_pointwise_prologue = true lowers into 1 single
     //    dispatch with MatMulPrologue.dag on both scalar and cooperative paths.
+    //    Shape 512×64×256 gives 128 workgroups (>= MIN_F16_COOP_WORKGROUPS) so
+    //    cooperative F16 devices exercise the coop DAG prologue path too.
     {
-        let (m, k, n) = (128usize, 64usize, 64usize);
+        let (m, k, n) = (512usize, 64usize, 256usize);
         let mut g = Graph::new();
         let x = g.input("x", &[m, k]);
         let w = g.parameter("w", &[k, n]);
@@ -2621,16 +2623,29 @@ fn egraph_commuted_transpose_and_measured_prologue_match_reference() {
             session.set_parameter("w", &w_data);
             session.step();
             session.wait();
-            (session.read_output(m * n), session.plan().dispatches.len())
+            let used_coop = session.plan().dispatches.iter().any(|d| d.use_coop());
+            (
+                session.read_output(m * n),
+                session.plan().dispatches.len(),
+                used_coop,
+            )
         };
 
-        let (reference, _) = run(&g, false, CoopPolicy::Disabled);
+        let caps = meganeura::runtime::auto_tune(&crate::support::gpu::gpu(), 0).coop_caps;
+        let expect_coop = caps.f16_tile > 0 || caps.f32_tile > 0;
+        let (reference, _, _) = run(&g, false, CoopPolicy::Disabled);
         for (coop, tol) in [(CoopPolicy::Disabled, 1e-4), (CoopPolicy::AllowF16, 2e-2)] {
-            let (actual, dispatches) = run(&g_fused, true, coop);
+            let (actual, dispatches, used_coop) = run(&g_fused, true, coop);
             assert_eq!(
                 dispatches, 1,
                 "expected 1 fused Silu+MatMul prologue dispatch ({coop:?})"
             );
+            if coop == CoopPolicy::AllowF16 && expect_coop {
+                assert!(
+                    used_coop,
+                    "expected cooperative DAG prologue dispatch on coop-capable GPU"
+                );
+            }
             let max_err = reference
                 .iter()
                 .zip(&actual)

@@ -414,7 +414,8 @@ fn segment_candidates(
             return Err("region contains an unsupported operator arity".into());
         }
     }
-    let (body, externals) = super::segment_program(graph, &segment);
+    let uses = super::GraphUseInfo::of(graph);
+    let (body, externals) = super::segment_program(graph, &segment, &uses, true);
     let mut program = String::new();
     for &id in &segment.ids {
         // Every repeated instance must admit the same extracted schedule.
@@ -533,9 +534,10 @@ fn segment_candidates(
                     // every scalar tile variant to be exhausted — only when
                     // this e-class actually has a fusion-policy alternative.
                     if axis == "matrix"
-                        && super::fusion_constructors().iter().any(|entry| {
-                            entry.1 == logical
-                                && super::lookup_value(&egraph, &entry.0, &edge.inputs).is_some()
+                        && super::fusion_specs().iter().any(|spec| {
+                            spec.pair.1 == logical
+                                && super::lookup_value(&egraph, &spec.pair.0, &edge.inputs)
+                                    .is_some()
                         })
                     {
                         let tiles: Vec<_> = super::matrix_constructors()
@@ -1438,6 +1440,47 @@ mod tests {
             assert!(
                 has_fused,
                 "expected fused OutputScatter::Transpose2D candidate in search space"
+            );
+        }
+
+        // 4. Binary per-element Mul exposes both 1-dispatch and 2-dispatch plans
+        //    in both prologue (`matmul(mul(x, s), w)`) and epilogue (`mul(matmul(x, w), s)`).
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[32, 32]);
+            let s = g.input("s", &[32, 32]);
+            let w = g.parameter("w", &[32, 32]);
+            let prod = g.mul(x, s);
+            let y = g.matmul(prod, w);
+            g.set_outputs(vec![y]);
+            let space = candidates(&g, Default::default(), 32, Default::default()).unwrap();
+            let counts: Vec<usize> = space
+                .candidates
+                .iter()
+                .map(|c| crate::compile::compile(&c.graph).dispatches.len())
+                .collect();
+            assert!(
+                counts.contains(&1) && counts.contains(&2),
+                "expected both 1-dispatch and 2-dispatch plans for matmul(mul(x, s), w), got {counts:?}"
+            );
+        }
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[32, 32]);
+            let w = g.parameter("w", &[32, 32]);
+            let s = g.input("s", &[32, 32]);
+            let mm = g.matmul(x, w);
+            let y = g.mul(mm, s);
+            g.set_outputs(vec![y]);
+            let space = candidates(&g, Default::default(), 32, Default::default()).unwrap();
+            let counts: Vec<usize> = space
+                .candidates
+                .iter()
+                .map(|c| crate::compile::compile(&c.graph).dispatches.len())
+                .collect();
+            assert!(
+                counts.contains(&1) && counts.contains(&2),
+                "expected both 1-dispatch and 2-dispatch plans for mul(matmul(x, w), s), got {counts:?}"
             );
         }
     }

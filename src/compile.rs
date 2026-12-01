@@ -2062,6 +2062,28 @@ impl ExecutionPlan {
             fuse_winograd_add(&mut self);
             fuse_epilogues(&mut self);
             fuse_prologues(&mut self);
+            // Clear compile-time fusion-policy flags that have already taken
+            // effect (or had no effect) so structurally identical plans
+            // deduplicate in measured search. Retain `unfuse_prologue` only
+            // where late `fuse_rmsnorm_prologues` can still act on it.
+            let rmsnorm_outputs: HashSet<BufferRef> = self
+                .dispatches
+                .iter()
+                .filter(|d| is_plain_rmsnorm(d))
+                .map(|d| d.output_buffer)
+                .collect();
+            for d in &mut self.dispatches {
+                d.contraction_fusion.fuse_pointwise_prologue = false;
+                d.contraction_fusion.unfuse_epilogue = false;
+                let keeps_late_rmsnorm_guard = d.contraction_fusion.unfuse_prologue
+                    && d.matmul_prologue.is_none()
+                    && d.input_buffers
+                        .first()
+                        .is_some_and(|b| rmsnorm_outputs.contains(b));
+                if !keeps_late_rmsnorm_guard {
+                    d.contraction_fusion.unfuse_prologue = false;
+                }
+            }
             fuse_reduction_chains(&mut self);
             fuse_row_scaled_scatters(&mut self);
             bf16::fuse_boundaries(&mut self);
@@ -4031,13 +4053,15 @@ fn fuse_epilogues(plan: &mut ExecutionPlan) {
     }
 }
 
-/// Absorb single-consumer input relayouts and gathers into a following dense
-/// matrix product:
+/// Absorb single-consumer input relayouts, gathers, and opted-in pointwise DAGs
+/// into a following dense matrix product:
 /// 1. Exact 2D `Transpose` on A or F32 B folds into `MatMulAT` / `MatMulBT`
 ///    (and reverses back to plain `MatMul` if already transposed).
 /// 2. `Embedding(indices, F32 table) → MatMul` folds into `InputGather::Embedding`.
 /// 3. `Permute(x) → MatMul` (including `BroadcastTo` and reshaped/batched
 ///    `Transpose`) folds into `InputGather::Permute`.
+/// 4. Pointwise DAG producer on A (`[M, K]`) folds into `MatMulPrologue.dag`
+///    when opted in via `ContractionFusion::fuse_pointwise_prologue`.
 fn fuse_prologues(plan: &mut ExecutionPlan) {
     use crate::kernels::matmul::Layout;
     use std::collections::{HashMap, HashSet};

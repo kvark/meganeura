@@ -359,8 +359,9 @@ fn optimize_egglog(mut g: Graph, config: OptimizeConfig) -> (Graph, OptimizeRepo
         ..OptimizeReport::empty()
     };
 
+    let uses = GraphUseInfo::of(&g);
     for seg in &segments {
-        process_segment(&mut g, seg, &mut index, &mut report, config);
+        process_segment(&mut g, seg, &uses, &mut index, &mut report, config);
     }
 
     let dce_start = Instant::now();
@@ -515,7 +516,8 @@ pub fn dump_egglog_program(graph: &Graph) -> String {
     };
     let mut program = String::new();
     egglog_prelude(&mut program, true);
-    program.push_str(&segment_program(graph, &seg).0);
+    let uses = GraphUseInfo::of(graph);
+    program.push_str(&segment_program(graph, &seg, &uses, true).0);
     program
 }
 
@@ -654,8 +656,16 @@ fn egglog_prelude(prog: &mut String, pack_swiglu: bool) {
 (relation CanFusePrologue (Op))
 (relation HasGatherPrologue (Op))
 (relation CanUnfuseEpi (Op))
+(relation SingleUse (Op))
+(relation IsF32 (Op))
 
-; --- Rank-2 F32 type propagation for transpose-contraction equalities ---
+; --- Rank-2 F32 and element-dtype propagation ---
+(rule ((= ?e (Transpose ?x)) (IsF32 ?x)) ((IsF32 ?e)))
+(rule ((= ?e (Relu ?x)) (IsF32 ?x)) ((IsF32 ?e)))
+(rule ((= ?e (Sigmoid ?x)) (IsF32 ?x)) ((IsF32 ?e)))
+(rule ((= ?e (Silu ?x)) (IsF32 ?x)) ((IsF32 ?e)))
+(rule ((= ?e (Gelu ?x)) (IsF32 ?x)) ((IsF32 ?e)))
+(rule ((= ?e (Neg ?x)) (IsF32 ?x)) ((IsF32 ?e)))
 (rule ((= ?e (Transpose ?x)) (Rank2 ?x)) ((Rank2 ?e)))
 (rule ((= ?e (Relu ?x)) (Rank2 ?x)) ((Rank2 ?e)))
 (rule ((= ?e (Sigmoid ?x)) (Rank2 ?x)) ((Rank2 ?e)))
@@ -671,20 +681,20 @@ fn egglog_prelude(prog: &mut String, pack_swiglu: bool) {
 (rule ((= ?e (FusedMatMulATAdd ?a ?b ?d)) (Rank2 ?a) (Rank2 ?b)) ((Rank2 ?e)))
 (rule ((= ?e (FusedMatMulBTAdd ?a ?b ?d)) (Rank2 ?a) (Rank2 ?b)) ((Rank2 ?e)))
 
-; --- Algebraic simplifications & view/pointwise commutation ---
+; --- Algebraic simplifications & view/pointwise commutation (F32 only) ---
 (rewrite (Neg (Neg ?x)) ?x)
 (rewrite (Transpose (Transpose ?x)) ?x)
 (rewrite (Relu (Relu ?x)) (Relu ?x))
-(rewrite (Transpose (Relu ?x)) (Relu (Transpose ?x)))
-(rewrite (Relu (Transpose ?x)) (Transpose (Relu ?x)))
-(rewrite (Transpose (Sigmoid ?x)) (Sigmoid (Transpose ?x)))
-(rewrite (Sigmoid (Transpose ?x)) (Transpose (Sigmoid ?x)))
-(rewrite (Transpose (Silu ?x)) (Silu (Transpose ?x)))
-(rewrite (Silu (Transpose ?x)) (Transpose (Silu ?x)))
-(rewrite (Transpose (Gelu ?x)) (Gelu (Transpose ?x)))
-(rewrite (Gelu (Transpose ?x)) (Transpose (Gelu ?x)))
-(rewrite (Transpose (Neg ?x)) (Neg (Transpose ?x)))
-(rewrite (Neg (Transpose ?x)) (Transpose (Neg ?x)))
+(rewrite (Transpose (Relu ?x)) (Relu (Transpose ?x)) :when ((IsF32 ?x)))
+(rewrite (Relu (Transpose ?x)) (Transpose (Relu ?x)) :when ((IsF32 ?x)))
+(rewrite (Transpose (Sigmoid ?x)) (Sigmoid (Transpose ?x)) :when ((IsF32 ?x)))
+(rewrite (Sigmoid (Transpose ?x)) (Transpose (Sigmoid ?x)) :when ((IsF32 ?x)))
+(rewrite (Transpose (Silu ?x)) (Silu (Transpose ?x)) :when ((IsF32 ?x)))
+(rewrite (Silu (Transpose ?x)) (Transpose (Silu ?x)) :when ((IsF32 ?x)))
+(rewrite (Transpose (Gelu ?x)) (Gelu (Transpose ?x)) :when ((IsF32 ?x)))
+(rewrite (Gelu (Transpose ?x)) (Transpose (Gelu ?x)) :when ((IsF32 ?x)))
+(rewrite (Transpose (Neg ?x)) (Neg (Transpose ?x)) :when ((IsF32 ?x)))
+(rewrite (Neg (Transpose ?x)) (Transpose (Neg ?x)) :when ((IsF32 ?x)))
 
 ; --- 2D F32 transpose-contraction equalities & matrix-transpose duality ---
 (rewrite (MatMul (Transpose ?a) ?b) (MatMulAT ?a ?b) :when ((Rank2 ?a) (Rank2 ?b)))
@@ -695,8 +705,8 @@ fn egglog_prelude(prog: &mut String, pack_swiglu: bool) {
 (rewrite (FusedMatMulATAdd ?a ?b ?d) (FusedMatMulAdd (Transpose ?a) ?b ?d) :when ((Rank2 ?a) (Rank2 ?b)))
 (rewrite (FusedMatMulAdd ?a (Transpose ?b) ?d) (FusedMatMulBTAdd ?a ?b ?d) :when ((Rank2 ?a) (Rank2 ?b)))
 (rewrite (FusedMatMulBTAdd ?a ?b ?d) (FusedMatMulAdd ?a (Transpose ?b) ?d) :when ((Rank2 ?a) (Rank2 ?b)))
-(rewrite (Transpose (MatMulAT ?a ?b)) (MatMulAT ?b ?a) :when ((Rank2 ?a) (Rank2 ?b)))
-(rewrite (Transpose (MatMulBT ?a ?b)) (MatMulBT ?b ?a) :when ((Rank2 ?a) (Rank2 ?b)))
+(rule ((= ?t (Transpose ?m)) (= ?m (MatMulAT ?a ?b)) (Rank2 ?a) (Rank2 ?b) (SingleUse ?m)) ((union ?t (MatMulAT ?b ?a))))
+(rule ((= ?t (Transpose ?m)) (= ?m (MatMulBT ?a ?b)) (Rank2 ?a) (Rank2 ?b) (SingleUse ?m)) ((union ?t (MatMulBT ?b ?a))))
 
 ; --- Kernel fusion: Add(MatMul*(a,b), d) -> FusedMatMul*Add(a,b,d) ---
 ; Both argument orders handled explicitly (no general Add commutativity
@@ -847,7 +857,52 @@ pub(crate) fn binding(id: impl std::fmt::Display) -> String {
 /// opaque `Leaf` terms, segment nodes are encoded in id order. Returns
 /// the program and the external node ids (needed to size their e-classes
 /// for traffic-aware extraction).
-fn segment_program(g: &Graph, seg: &Segment) -> (String, Vec<usize>) {
+/// Graph-wide consumer counts and output membership, computed once per
+/// optimization pass instead of once per segment.
+pub(super) struct GraphUseInfo {
+    consumer_counts: HashMap<usize, usize>,
+    single_consumer: HashMap<usize, usize>,
+    output_set: HashSet<usize>,
+}
+
+impl GraphUseInfo {
+    pub(super) fn of(g: &Graph) -> Self {
+        let mut consumer_counts: HashMap<usize, usize> = HashMap::new();
+        let mut single_consumer: HashMap<usize, usize> = HashMap::new();
+        for node in g.nodes() {
+            if matches!(node.op, Op::Nop) {
+                continue;
+            }
+            for &inp in &node.inputs {
+                let k = inp as usize;
+                let count = consumer_counts.entry(k).or_default();
+                *count += 1;
+                if *count == 1 {
+                    single_consumer.insert(k, node.id as usize);
+                } else {
+                    single_consumer.remove(&k);
+                }
+            }
+        }
+        let output_set: HashSet<usize> = g.outputs().iter().map(|&o| o as usize).collect();
+        Self {
+            consumer_counts,
+            single_consumer,
+            output_set,
+        }
+    }
+
+    fn is_single_private(&self, id: usize) -> bool {
+        !self.output_set.contains(&id) && self.consumer_counts.get(&id).copied().unwrap_or(0) == 1
+    }
+}
+
+fn segment_program(
+    g: &Graph,
+    seg: &Segment,
+    uses: &GraphUseInfo,
+    include_search_facts: bool,
+) -> (String, Vec<usize>) {
     let idset: HashSet<usize> = seg.ids.iter().copied().collect();
     let mut externals: Vec<usize> = Vec::new();
     let mut seen = HashSet::new();
@@ -865,36 +920,23 @@ fn segment_program(g: &Graph, seg: &Segment) -> (String, Vec<usize>) {
     }
     externals.sort_unstable();
 
-    let mut consumer_counts: HashMap<usize, usize> = HashMap::new();
-    let mut single_consumer: HashMap<usize, usize> = HashMap::new();
-    for node in g.nodes() {
-        if matches!(node.op, Op::Nop) {
-            continue;
-        }
-        for &inp in &node.inputs {
-            let k = inp as usize;
-            let count = consumer_counts.entry(k).or_default();
-            *count += 1;
-            if *count == 1 {
-                single_consumer.insert(k, node.id as usize);
-            } else {
-                single_consumer.remove(&k);
-            }
-        }
-    }
-    let output_set: HashSet<usize> = g.outputs().iter().map(|&o| o as usize).collect();
-
     let emit_facts = |prog: &mut String, id: usize| {
         let node = &g.nodes()[id];
         let b = binding(id);
-        let is_f32_rank2 = node.ty.shape.len() == 2 && node.ty.dtype == crate::graph::DType::F32;
+        let is_f32 = node.ty.dtype == crate::graph::DType::F32;
+        if is_f32 {
+            prog.push_str(&format!("(IsF32 {b})\n"));
+        }
+        let is_f32_rank2 = node.ty.shape.len() == 2 && is_f32;
         if is_f32_rank2 {
             prog.push_str(&format!("(Rank2 {b})\n"));
         }
-        let is_single_private =
-            !output_set.contains(&id) && consumer_counts.get(&id).copied().unwrap_or(0) == 1;
-        if is_single_private && is_f32_rank2 {
-            let is_unary_pointwise = matches!(
+        let is_single_private = uses.is_single_private(id);
+        if is_single_private {
+            prog.push_str(&format!("(SingleUse {b})\n"));
+        }
+        if include_search_facts && is_single_private && is_f32_rank2 {
+            let is_fusable_pointwise = matches!(
                 node.op,
                 Op::Relu
                     | Op::Sigmoid
@@ -908,8 +950,11 @@ fn segment_program(g: &Graph, seg: &Segment) -> (String, Vec<usize>) {
                     | Op::Recip
                     | Op::Abs
                     | Op::Scale { .. }
+                    | Op::Add
+                    | Op::Mul
+                    | Op::BiasAdd
             );
-            if is_unary_pointwise {
+            if is_fusable_pointwise {
                 prog.push_str(&format!("(CanFusePrologue {b})\n"));
             }
             let is_gather = matches!(node.op, Op::Permute { .. })
@@ -931,12 +976,15 @@ fn segment_program(g: &Graph, seg: &Segment) -> (String, Vec<usize>) {
                     | Op::FusedMatMulBTAdd
             );
             if is_matmul
-                && let Some(&cid) = single_consumer.get(&id)
+                && let Some(&cid) = uses.single_consumer.get(&id)
                 && matches!(
                     g.nodes()[cid].op,
                     Op::Transpose
                         | Op::Permute { .. }
                         | Op::BiasAdd
+                        | Op::AddPerChannel { .. }
+                        | Op::Add
+                        | Op::Mul
                         | Op::Relu
                         | Op::Sigmoid
                         | Op::Silu
@@ -1050,10 +1098,12 @@ fn eclass_sizes(
     }
     // Propagate byte sizes through newly created shape-preserving e-classes
     // (such as `Transpose(a)` materialized by `MatMulAT(a, b) -> MatMul(Transpose(a), b)`
-    // or commuted unary activations) so `TensorTraffic` prices them accurately.
-    for _ in 0..3 {
+    // or commuted unary activations) to a fixed point so `TensorTraffic` prices
+    // them accurately.
+    let mut added = true;
+    while added {
         let snapshot: Vec<(egglog::Value, u64)> = sizes.iter().map(|(&k, &v)| (k, v)).collect();
-        let mut added = false;
+        added = false;
         for (val, bytes) in snapshot {
             for op in ["Transpose", "Relu", "Sigmoid", "Silu", "Gelu", "Neg"] {
                 if let Some(out) = lookup_value(egraph, op, &[val])
@@ -1062,9 +1112,6 @@ fn eclass_sizes(
                     added = true;
                 }
             }
-        }
-        if !added {
-            break;
         }
     }
     sizes
@@ -1156,12 +1203,13 @@ fn instance_ext_map(
 fn process_segment(
     g: &mut Graph,
     seg: &Segment,
+    uses: &GraphUseInfo,
     index: &mut StructuralIndex,
     report: &mut OptimizeReport,
     config: OptimizeConfig,
 ) {
     let egglog_start = Instant::now();
-    let (program, externals) = segment_program(g, seg);
+    let (program, externals) = segment_program(g, seg, uses, false);
     if report.egglog_program.is_empty() {
         egglog_prelude(&mut report.egglog_program, config.pack_swiglu);
         report.egglog_program.push_str(&program);
@@ -1700,46 +1748,66 @@ const FUSION_EPILOGUE_FAMILIES: [&str; 6] = [
     "FusedMatMulBTAdd",
 ];
 
-fn fusion_constructors() -> &'static [(String, &'static str)] {
-    static NAMES: std::sync::LazyLock<Vec<(String, &'static str)>> =
-        std::sync::LazyLock::new(|| {
-            let mut out = Vec::new();
-            for &logical in &FUSION_PROLOGUE_FAMILIES {
-                out.push((format!("{logical}__fuse_pro"), logical));
-                out.push((format!("{logical}__unfuse_pro"), logical));
-            }
-            for &logical in &FUSION_EPILOGUE_FAMILIES {
-                out.push((format!("{logical}__unfuse_epi"), logical));
-            }
-            out
-        });
-    &NAMES
+#[derive(Clone, Copy)]
+enum FusionRuleKind {
+    FusePrologue,
+    UnfusePrologue,
+    UnfuseEpilogue,
+}
+
+pub(super) struct FusionSpec {
+    pub(super) pair: (String, &'static str),
+    fusion: crate::graph::ContractionFusion,
+    kind: FusionRuleKind,
+}
+
+pub(super) fn fusion_specs() -> &'static [FusionSpec] {
+    use crate::graph::ContractionFusion;
+    static SPECS: std::sync::LazyLock<Vec<FusionSpec>> = std::sync::LazyLock::new(|| {
+        let mut out = Vec::new();
+        for &logical in &FUSION_PROLOGUE_FAMILIES {
+            out.push(FusionSpec {
+                pair: (format!("{logical}__fuse_pro"), logical),
+                fusion: ContractionFusion {
+                    fuse_pointwise_prologue: true,
+                    ..ContractionFusion::default()
+                },
+                kind: FusionRuleKind::FusePrologue,
+            });
+            out.push(FusionSpec {
+                pair: (format!("{logical}__unfuse_pro"), logical),
+                fusion: ContractionFusion {
+                    unfuse_prologue: true,
+                    ..ContractionFusion::default()
+                },
+                kind: FusionRuleKind::UnfusePrologue,
+            });
+        }
+        for &logical in &FUSION_EPILOGUE_FAMILIES {
+            out.push(FusionSpec {
+                pair: (format!("{logical}__unfuse_epi"), logical),
+                fusion: ContractionFusion {
+                    unfuse_epilogue: true,
+                    ..ContractionFusion::default()
+                },
+                kind: FusionRuleKind::UnfuseEpilogue,
+            });
+        }
+        out
+    });
+    &SPECS
 }
 
 pub(super) fn is_fusion_constructor(name: &str) -> bool {
-    matches!(
-        name.split_once("__").map(|(_, s)| s),
-        Some("fuse_pro" | "unfuse_pro" | "unfuse_epi")
-    )
+    fusion_specs().iter().any(|s| s.pair.0 == name)
 }
 
 fn scheduled_contraction_fusion(name: &str) -> crate::graph::ContractionFusion {
-    use crate::graph::ContractionFusion;
-    match name.split_once("__").map(|(_, s)| s) {
-        Some("fuse_pro") => ContractionFusion {
-            fuse_pointwise_prologue: true,
-            ..ContractionFusion::default()
-        },
-        Some("unfuse_pro") => ContractionFusion {
-            unfuse_prologue: true,
-            ..ContractionFusion::default()
-        },
-        Some("unfuse_epi") => ContractionFusion {
-            unfuse_epilogue: true,
-            ..ContractionFusion::default()
-        },
-        _ => ContractionFusion::default(),
-    }
+    fusion_specs()
+        .iter()
+        .find(|s| s.pair.0 == name)
+        .map(|s| s.fusion)
+        .unwrap_or_default()
 }
 
 fn scheduled_matmul(name: &str) -> Option<crate::graph::MatmulImpl> {
@@ -1808,7 +1876,7 @@ fn native_attention_constructors() -> &'static [(String, &'static str)] {
 fn implementation_constructors() -> impl Iterator<Item = &'static (String, &'static str)> {
     matrix_constructors()
         .iter()
-        .chain(fusion_constructors())
+        .chain(fusion_specs().iter().map(|s| &s.pair))
         .chain(native_attention_constructors())
         .chain(attention_gradient_constructors())
 }
@@ -1827,33 +1895,33 @@ fn tile_equality_rules() -> String {
             "(constructor {name} ({sorts}) Op)\n(rewrite ({logical} {args}) ({name} {args}))"
         );
     }
-    for &(ref name, logical) in fusion_constructors() {
+    for spec in fusion_specs() {
+        let (ref name, logical) = spec.pair;
         let (sorts, args) = if logical.ends_with("Add") {
             ("Op Op Op", "?a ?b ?d")
         } else {
             ("Op Op", "?a ?b")
         };
         let _ = writeln!(program, "(constructor {name} ({sorts}) Op)");
-        match name.split_once("__").map(|(_, s)| s) {
-            Some("fuse_pro") => {
+        match spec.kind {
+            FusionRuleKind::FusePrologue => {
                 let _ = writeln!(
                     program,
                     "(rewrite ({logical} {args}) ({name} {args}) :when ((CanFusePrologue ?a)))"
                 );
             }
-            Some("unfuse_pro") => {
+            FusionRuleKind::UnfusePrologue => {
                 let _ = writeln!(
                     program,
                     "(rewrite ({logical} {args}) ({name} {args}) :when ((HasGatherPrologue ?a)))"
                 );
             }
-            Some("unfuse_epi") => {
+            FusionRuleKind::UnfuseEpilogue => {
                 let _ = writeln!(
                     program,
                     "(rule ((= ?e ({logical} {args})) (CanUnfuseEpi ?e)) ((union ?e ({name} {args}))))"
                 );
             }
-            _ => unreachable!(),
         }
     }
     for &(ref name, logical) in native_attention_constructors() {
@@ -1887,7 +1955,7 @@ fn static_constructor(name: &str) -> Result<&'static str, String> {
     if name.contains("__") {
         if let Some(entry) = matrix_constructors()
             .iter()
-            .chain(fusion_constructors())
+            .chain(fusion_specs().iter().map(|s| &s.pair))
             .find(|entry| entry.0 == name)
         {
             return Ok(entry.0.as_str());
@@ -2787,6 +2855,32 @@ mod tests {
             let out_node = opt.node(opt.outputs()[0]);
             assert!(matches!(out_node.op, Op::MatMulBT));
             assert_eq!(out_node.inputs, vec![b, a]);
+        }
+
+        // 4. Shared product: Transpose(MatMulBT(q, k)) alongside Relu(MatMulBT(q, k))
+        //    must NOT duplicate the MatMulBT to eliminate the Transpose.
+        {
+            let mut g = Graph::new();
+            let q = g.input("q", &[64, 512]);
+            let k = g.input("k", &[128, 512]);
+            let s = g.matmul_bt(q, k);
+            let t = g.transpose(s);
+            let r = g.relu(s);
+            g.set_outputs(vec![t, r]);
+            let opt = optimize(&g);
+            let ops = live_ops(&opt);
+            let matmuls = ops
+                .iter()
+                .filter(|op| matches!(op, Op::MatMulBT | Op::MatMul | Op::MatMulAT))
+                .count();
+            assert_eq!(
+                matmuls, 1,
+                "shared MatMulBT must not be duplicated by transpose duality: {ops:?}"
+            );
+            assert!(
+                ops.iter().any(|op| matches!(op, Op::Transpose)),
+                "expected Transpose to remain when MatMulBT is shared: {ops:?}"
+            );
         }
     }
 }
