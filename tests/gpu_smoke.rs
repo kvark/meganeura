@@ -3537,7 +3537,9 @@ fn reduction_split_norm_prologues_match_unfused() {
             let has_materialized_gn = dispatches.iter().any(|d| {
                 matches!(
                     d.shader,
-                    ShaderEntry::GroupNorm | ShaderEntry::GroupNormSilu | ShaderEntry::GroupNormApply
+                    ShaderEntry::GroupNorm
+                        | ShaderEntry::GroupNormSilu
+                        | ShaderEntry::GroupNormApply
                 )
             });
             (out, has_stats, has_fused_norm_prologue, has_materialized_gn)

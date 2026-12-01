@@ -3512,7 +3512,6 @@ fn matmul_accepts_norm_prologue(
             | ShaderEntry::FusedMatMulBTAdd
     ) || d.matmul_prologue.is_some()
         || d.contraction_fusion.unfuse_prologue
-        || d.weight_format != WeightFormat::F32
         || d.horizontal_batch > 1
         || d.input_buffers.first() != Some(&norm_out)
         || d.read_buffers().filter(|&b| b == norm_out).count() != 1
@@ -3524,11 +3523,14 @@ fn matmul_accepts_norm_prologue(
         Kernel::Cooperative => true,
         Kernel::CooperativeTiled { .. } => {
             simple_multiplicative
+                && d.weight_format == WeightFormat::F32
                 && d.matmul_epilogue.is_none()
                 && matches!(d.shader, ShaderEntry::MatMul | ShaderEntry::MatMulBT)
         }
         Kernel::CooperativeWorkgroup { shape, types, .. } => {
-            shape.subgroup_rows > 0 && types.is_none_or(|t| t.a == crate::DType::F32)
+            d.weight_format == WeightFormat::F32
+                && shape.subgroup_rows > 0
+                && types.is_none_or(|t| t.a == crate::DType::F32)
         }
         _ => false,
     };
