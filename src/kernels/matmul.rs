@@ -468,6 +468,10 @@ impl Code {
                     direct_inputs: raw_layout.direct_inputs && !stored,
                     ..raw_layout
                 };
+                debug_assert!(
+                    dispatch.matmul_epilogue.is_none(),
+                    "CooperativeTyped does not support fused epilogues"
+                );
                 (
                     CodeImpl::CooperativeTyped { types, staging },
                     WeightFormat::F32,
@@ -475,18 +479,30 @@ impl Code {
                     Vec::new(),
                 )
             }
-            Kernel::CooperativeTiled { shape, splits } => (
-                CodeImpl::CooperativeTiled { shape, splits },
-                WeightFormat::F32,
-                None,
-                prologue(),
-            ),
-            Kernel::SplitMatmul { shape, splits } => (
-                CodeImpl::SplitScalar { shape, splits },
-                dispatch.weight_format,
-                None,
-                Vec::new(),
-            ),
+            Kernel::CooperativeTiled { shape, splits } => {
+                debug_assert!(
+                    dispatch.matmul_epilogue.is_none(),
+                    "CooperativeTiled does not support fused epilogues"
+                );
+                (
+                    CodeImpl::CooperativeTiled { shape, splits },
+                    WeightFormat::F32,
+                    None,
+                    prologue(),
+                )
+            }
+            Kernel::SplitMatmul { shape, splits } => {
+                debug_assert!(
+                    dispatch.matmul_epilogue.is_none(),
+                    "SplitMatmul does not support fused epilogues"
+                );
+                (
+                    CodeImpl::SplitScalar { shape, splits },
+                    dispatch.weight_format,
+                    None,
+                    Vec::new(),
+                )
+            }
             Kernel::Cooperative if !dispatch.weight_format.is_quantized() => (
                 CodeImpl::Cooperative,
                 dispatch.weight_format,
@@ -835,8 +851,6 @@ pub(crate) struct Problem {
     pub requires_full_precision: bool,
     /// A measured schedule or explicit storage policy fixed the kernel.
     pub pinned: bool,
-    /// Any fused epilogue, which only the tiled kernels apply.
-    pub epilogue: bool,
     /// The compiler fixed the schedule (`Dispatch::schedule_locked`).
     pub locked: bool,
     /// Workgroups of the compiled 64-wide tiling.
@@ -855,7 +869,6 @@ impl Problem {
             f16_weights: false,
             requires_full_precision: false,
             pinned: false,
-            epilogue: false,
             locked: false,
             compiled_workgroups: m.div_ceil(64) * n.div_ceil(64),
         }
@@ -880,7 +893,6 @@ impl Problem {
                         | Kernel::CooperativeTyped { .. }
                         | Kernel::CooperativeWorkgroup { .. }
                 ),
-            epilogue: dispatch.matmul_epilogue.is_some(),
             locked: dispatch.schedule_locked,
             compiled_workgroups: dispatch.workgroups.iter().product(),
         })
@@ -1083,8 +1095,6 @@ fn register_admits(problem: &Problem, target: &Target) -> Result<(), Rejection> 
         Err("the kernel is fixed by a schedule or storage policy")
     } else if problem.reduced_storage {
         Err("packed weights keep their compiled kernel")
-    } else if problem.epilogue {
-        Err("the register kernel has no epilogue")
     } else {
         register_admits_product([problem.m, problem.n, problem.k], 1, target).map(|_| ())
     }
@@ -1243,14 +1253,6 @@ mod tests {
                 },
                 bare,
                 "the kernel is fixed by a schedule or storage policy",
-            ),
-            (
-                Problem {
-                    epilogue: true,
-                    ..plain
-                },
-                bare,
-                "the register kernel has no epilogue",
             ),
             (
                 // Two workgroups walking K = 1024: split K instead.

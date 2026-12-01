@@ -1437,11 +1437,12 @@ impl Dispatch {
                     .iter()
                     .flat_map(|epi| epi.inputs.iter().map(|&(b, _)| b)),
             )
-            .chain(
-                self.matmul_prologue
+            .chain(self.matmul_prologue.iter().flat_map(|pro| {
+                pro.factors
                     .iter()
-                    .flat_map(|pro| pro.factors.iter().map(|&(b, _)| b)),
-            )
+                    .map(|&(b, _)| b)
+                    .filter(|b| !self.input_buffers.contains(b))
+            }))
             .chain(self.gemv_rmsnorm.iter().map(|rn| rn.weight))
     }
 
@@ -3325,13 +3326,21 @@ fn epilogue_producer_shape(d: &Dispatch) -> Option<(u32, u32, u32, usize)> {
     }
     match d.shader {
         ShaderEntry::MatMul | ShaderEntry::MatMulAT | ShaderEntry::MatMulBT => {
-            let (m, n, _k) = d.mnk()?;
+            let (m, n, k) = d.mnk()?;
+            // Preserve the long-K scalar precision split (K >= LONG_SCALAR_K),
+            // which cannot run once an epilogue is attached.
+            if k >= crate::kernels::matmul::LONG_SCALAR_K {
+                return None;
+            }
             Some((1, m, n, 3))
         }
         ShaderEntry::FusedMatMulAdd
         | ShaderEntry::FusedMatMulATAdd
         | ShaderEntry::FusedMatMulBTAdd => {
-            let (m, n, _k) = d.mnk()?;
+            let (m, n, k) = d.mnk()?;
+            if k >= crate::kernels::matmul::LONG_SCALAR_K {
+                return None;
+            }
             Some((1, m, n, 4))
         }
         ShaderEntry::Conv2dGemm | ShaderEntry::Conv2dGemmSmall | ShaderEntry::Conv2dGemm16 => {
@@ -4985,7 +4994,7 @@ mod tests {
             let cache = plan.dispatches[write].output_buffer;
             let mut readers = (0..plan.dispatches.len())
                 .filter(|&index| index != write)
-                .filter(|&index| plan.dispatches[index].input_buffers.contains(&cache))
+                .filter(|&index| plan.dispatches[index].read_buffers().any(|b| b == cache))
                 .peekable();
             assert!(readers.peek().is_some());
             assert!(readers.all(|reader| group(reader) < group(write)));

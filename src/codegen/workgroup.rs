@@ -1775,7 +1775,7 @@ pub(super) struct SubgroupLayout<'a> {
     /// Optional fused A-operand prologue (e.g. RmsNorm scale factors) applied
     /// in registers before staging A into shared memory.
     pub(super) prologue: Option<&'a crate::compile::MatMulPrologue>,
-    /// Optional fused unary elementwise epilogue applied in the store loop.
+    /// Optional fused elementwise epilogue applied in the store loop.
     pub(super) epilogue: Option<&'a crate::compile::MatMulEpilogue>,
     /// Per-image products in place of K partitions over workgroup Z.
     pub(super) images: Option<Images>,

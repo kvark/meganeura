@@ -757,7 +757,6 @@ impl MatmulTile {
             && (!(class.shader == ShaderEntry::MatMul && class.conv2d.is_none()
                 || class.conv_product())
                 || class.weight_format != crate::compile::WeightFormat::F32
-                || class.epilogue.is_some()
                 || crate::kernels::matmul::register_tile(class.m, class.n, class.k).is_none()
                 || !matches!(tile.rows, 2 | 4 | 8)
                 || !matches!(tile.threads, 32 | 64 | 128))
@@ -768,7 +767,6 @@ impl MatmulTile {
             && (class.conv2d.is_none()
                 || !is_forward_conv(&class.shader)
                 || class.weight_format != crate::compile::WeightFormat::F32
-                || class.epilogue.is_some()
                 || !matches!(block.channels, 4 | 8 | 16)
                 || !matches!(block.pixels, 1 | 2 | 4)
                 || !matches!(block.threads, 32 | 64 | 128))

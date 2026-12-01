@@ -436,8 +436,8 @@ impl PointwiseDAG {
     }
 
     /// Whether any input is read through a broadcast index rather than at
-    /// the current element. Such DAGs cannot move into reduction prologues
-    /// or matmul epilogues, whose element positions are not flat indices.
+    /// the current element. Such DAGs cannot move into reduction prologues,
+    /// whose element positions are not flat indices.
     pub fn has_broadcast(&self) -> bool {
         self.ops
             .iter()

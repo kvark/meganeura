@@ -2196,15 +2196,17 @@ impl Pipelines {
                     Variant::Scalar(ShaderEntry::WinogradOutputTransform { fused }) => {
                         crate::codegen::generate_winograd_output_with_epilogue(fused, Some(&epi))
                     }
-                    Variant::Scalar(ref entry) => {
-                        crate::codegen::generate_conv_module_with_epilogue(
-                            entry.shader_group(),
-                            16,
-                            false,
-                            None,
-                            Some(&epi),
-                        )
-                    }
+                    Variant::Scalar(
+                        ref entry @ (ShaderEntry::Conv2dGemm
+                        | ShaderEntry::Conv2dGemmSmall
+                        | ShaderEntry::Conv2dGemm16),
+                    ) => crate::codegen::generate_conv_module_with_epilogue(
+                        entry.shader_group(),
+                        16,
+                        false,
+                        None,
+                        Some(&epi),
+                    ),
                     Variant::SpecializedConv(ref entry, _, k_tile, interleave) => {
                         let params = Conv2dParams::from(dispatch);
                         crate::codegen::generate_conv_module_with_epilogue(
@@ -2214,6 +2216,20 @@ impl Pipelines {
                             Some(bytemuck::cast_slice(std::slice::from_ref(&params))),
                             Some(&epi),
                         )
+                    }
+                    Variant::RegisterConv(_, ref params, block) => {
+                        crate::codegen::generate_register_conv(params, block, Some(&epi))
+                    }
+                    Variant::RegisterMatmul(ref entry, mnk, tile) => {
+                        let bindings = if entry.shader_group()
+                            == crate::codegen::ShaderGroup::MatMul
+                            || entry.shader_group() == crate::codegen::ShaderGroup::BatchMatMul
+                        {
+                            crate::codegen::ProductBindings::Matmul
+                        } else {
+                            crate::codegen::ProductBindings::Conv
+                        };
+                        crate::codegen::generate_register_matmul(mnk, tile, bindings, Some(&epi))
                     }
                     Variant::Coop(ShaderEntry::Conv2dGemmCoopGen(kh, kw, stride), _) => {
                         let config = cooperative();
@@ -2323,7 +2339,7 @@ impl Pipelines {
                 &capabilities,
             ),
             Variant::RegisterConv(_, ref params, block) => {
-                crate::codegen::generate_register_conv(params, block)
+                crate::codegen::generate_register_conv(params, block, None)
             }
             Variant::RegisterMatmul(ref entry, mnk, tile) => {
                 let bindings = if entry.shader_group() == crate::codegen::ShaderGroup::MatMul
@@ -2333,7 +2349,7 @@ impl Pipelines {
                 } else {
                     crate::codegen::ProductBindings::Conv
                 };
-                crate::codegen::generate_register_matmul(mnk, tile, bindings)
+                crate::codegen::generate_register_matmul(mnk, tile, bindings, None)
             }
             Variant::SpecializedConv(..) => {
                 let tile = crate::tune::MatmulTile::selected(dispatch, None)
@@ -5927,11 +5943,11 @@ mod variant_tests {
     fn epilogue_dispatch_compiles_no_unreachable_pipeline() {
         let gpu = std::sync::Arc::new(crate::init_gpu_context().unwrap());
 
-        // 64×64 f32 matmul: demoted to 32×32 by the occupancy pass.
+        // 64×63×64 f32 matmul (non-vec4 K keeps it off Path::Register): demoted to 32×32.
         let mut demoted = {
             let mut g = crate::graph::Graph::new();
-            let x = g.input("x", &[64, 64]);
-            let w = g.parameter("w", &[64, 64]);
+            let x = g.input("x", &[64, 63]);
+            let w = g.parameter("w", &[63, 64]);
             let mm = g.matmul(x, w);
             let out = g.relu(mm);
             g.set_outputs(vec![out]);
@@ -5994,8 +6010,8 @@ mod variant_tests {
     fn small_tile_demotion_survives_epilogue_fusion() {
         let mut plan = {
             let mut g = crate::graph::Graph::new();
-            let x = g.input("x", &[64, 64]);
-            let w = g.parameter("w", &[64, 64]);
+            let x = g.input("x", &[64, 63]);
+            let w = g.parameter("w", &[63, 64]);
             let mm = g.matmul(x, w);
             let out = g.relu(mm);
             g.set_outputs(vec![out]);

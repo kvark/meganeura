@@ -270,8 +270,6 @@ pub(crate) struct Problem {
     pub pinned: bool,
     pub reduced_storage: bool,
     pub requires_full_precision: bool,
-    /// Any fused epilogue, which the register kernel does not apply.
-    pub epilogue: bool,
 }
 
 impl Problem {
@@ -311,7 +309,6 @@ impl Problem {
             pinned: dispatch.conv_k_tile().is_some_and(|k| k != EXACT_K_TILE),
             reduced_storage: dispatch.weight_format.uses_reduced_storage(),
             requires_full_precision: dispatch.full_precision(),
-            epilogue: dispatch.matmul_epilogue.is_some(),
         })
     }
 
@@ -426,8 +423,6 @@ fn register_admits(problem: &Problem, target: &Target) -> Result<(), Rejection> 
         Err("a measurement fixed the kernel")
     } else if problem.reduced_storage {
         Err("packed weights keep their compiled kernel")
-    } else if problem.epilogue {
-        Err("the register kernel has no epilogue")
     } else if !crate::compile::workgroups_within_portable_limits(problem.register_workgroups()) {
         Err("grid exceeds the portable dispatch limit")
     } else {
@@ -577,7 +572,6 @@ mod tests {
             pinned: false,
             reduced_storage: false,
             requires_full_precision: false,
-            epilogue: false,
         }
     }
 
@@ -689,14 +683,6 @@ mod tests {
                 },
                 bare,
                 "packed weights keep their compiled kernel",
-            ),
-            (
-                Problem {
-                    epilogue: true,
-                    ..p
-                },
-                bare,
-                "the register kernel has no epilogue",
             ),
             (
                 // 2^24 pixels need 65,536 workgroups of 4 × 64.

@@ -1703,6 +1703,7 @@ pub(crate) fn generate_register_matmul(
     [m, n, k]: [u32; 3],
     tile: crate::kernels::matmul::RegisterTile,
     bindings: ProductBindings,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     use std::fmt::Write;
     let crate::kernels::matmul::RegisterTile { rows, threads } = tile;
@@ -1711,13 +1712,30 @@ pub(crate) fn generate_register_matmul(
         ProductBindings::Matmul => ("matrix_a", "matrix_b", "matrix_c", m * k4),
         ProductBindings::Conv => ("weight", "src", "dst", 0),
     };
+    let (epi_decl, epi_body) = epilogue.map(matmul_epilogue_to_wgsl).unwrap_or_default();
     let mut s = String::new();
     let _ = writeln!(
         s,
         "var<storage> {a}: array<vec4<f32>>;\n\
          var<storage> {b}: array<vec4<f32>>;\n\
-         var<storage, read_write> {c}: array<vec4<f32>>;\n\n\
-         @compute @workgroup_size({threads})\n\
+         var<storage, read_write> {c}: array<vec4<f32>>;"
+    );
+    if !epi_decl.is_empty() {
+        let _ = writeln!(s, "{epi_decl}");
+    }
+    if epilogue.is_some() {
+        let _ = writeln!(
+            s,
+            "fn apply_epilogue(val_in: f32, row: u32, col: u32, batch_row: u32, idx: u32) -> f32 {{\n    \
+                 var val = val_in;\n    \
+                 {epi_body}\n    \
+                 return val;\n\
+             }}"
+        );
+    }
+    let _ = writeln!(
+        s,
+        "\n@compute @workgroup_size({threads})\n\
          fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n    \
              let g = wid.x * {threads}u + lid.x;\n    \
              let col = g % {n4}u;\n    \
@@ -1755,11 +1773,32 @@ pub(crate) fn generate_register_matmul(
         );
     }
     s.push_str("    }\n");
-    for i in 0..rows {
-        let _ = writeln!(
-            s,
-            "    if r0 + {i}u < {m}u {{ {c}[cbase + (r0 + {i}u) * {n4}u] = acc{i}; }}"
-        );
+    if epilogue.is_some() {
+        for i in 0..rows {
+            let _ = writeln!(
+                s,
+                "    if r0 + {i}u < {m}u {{\n        \
+                     let erow = r0 + {i}u;\n        \
+                     let ebr = wid.z * {m}u + erow;\n        \
+                     let ecol0 = col * 4u;\n        \
+                     let eidx0 = wid.z * {}u + erow * {n}u + ecol0;\n        \
+                     {c}[cbase + erow * {n4}u] = vec4<f32>(\n            \
+                         apply_epilogue(acc{i}.x, erow, ecol0, ebr, eidx0),\n            \
+                         apply_epilogue(acc{i}.y, erow, ecol0 + 1u, ebr, eidx0 + 1u),\n            \
+                         apply_epilogue(acc{i}.z, erow, ecol0 + 2u, ebr, eidx0 + 2u),\n            \
+                         apply_epilogue(acc{i}.w, erow, ecol0 + 3u, ebr, eidx0 + 3u),\n        \
+                     );\n    \
+                 }}",
+                m * n,
+            );
+        }
+    } else {
+        for i in 0..rows {
+            let _ = writeln!(
+                s,
+                "    if r0 + {i}u < {m}u {{ {c}[cbase + (r0 + {i}u) * {n4}u] = acc{i}; }}"
+            );
+        }
     }
     s.push_str("}\n");
     ShaderModule::new(&s)
@@ -1788,6 +1827,7 @@ pub(crate) enum ProductBindings {
 pub(crate) fn generate_register_conv(
     params: &[u32],
     block: crate::kernels::conv::RegisterBlock,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     use std::fmt::Write;
     let &[_, ci, h, w, co, kh, kw, stride, pad_h, oh, ow, pad_w] = params else {
@@ -1801,13 +1841,30 @@ pub(crate) fn generate_register_conv(
     let spatial = oh * ow;
     let window = kh * kw;
     let reduction = ci * window;
+    let (epi_decl, epi_body) = epilogue.map(matmul_epilogue_to_wgsl).unwrap_or_default();
     let mut s = String::new();
     let _ = writeln!(
         s,
         "var<storage> src: array<f32>;\n\
          var<storage> weight: array<f32>;\n\
-         var<storage, read_write> dst: array<f32>;\n\n\
-         @compute @workgroup_size({threads})\n\
+         var<storage, read_write> dst: array<f32>;"
+    );
+    if !epi_decl.is_empty() {
+        let _ = writeln!(s, "{epi_decl}");
+    }
+    if epilogue.is_some() {
+        let _ = writeln!(
+            s,
+            "fn apply_epilogue(val_in: f32, row: u32, col: u32, batch_row: u32, idx: u32) -> f32 {{\n    \
+                 var val = val_in;\n    \
+                 {epi_body}\n    \
+                 return val;\n\
+             }}"
+        );
+    }
+    let _ = writeln!(
+        s,
+        "\n@compute @workgroup_size({threads})\n\
          fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n    \
              let first = (wid.x * {threads}u + lid.x) * {pixels}u;\n    \
              let co0 = wid.y * {channels}u;\n    \
@@ -1885,13 +1942,30 @@ pub(crate) fn generate_register_conv(
         }
     }
     s.push_str("    }\n    }\n    }\n");
-    for i in 0..channels {
-        for j in 0..pixels {
-            let _ = writeln!(
-                s,
-                "    if co0 + {i}u < {co}u && first + {j}u < {spatial}u {{ \
-                 dst[output + (co0 + {i}u) * {spatial}u + first + {j}u] = acc{i}_{j}; }}"
-            );
+    if epilogue.is_some() {
+        for i in 0..channels {
+            for j in 0..pixels {
+                let _ = writeln!(
+                    s,
+                    "    if co0 + {i}u < {co}u && first + {j}u < {spatial}u {{\n        \
+                         let erow = co0 + {i}u;\n        \
+                         let ecol = first + {j}u;\n        \
+                         let ebr = wid.z * {co}u + erow;\n        \
+                         let eidx = output + erow * {spatial}u + ecol;\n        \
+                         dst[eidx] = apply_epilogue(acc{i}_{j}, erow, ecol, ebr, eidx);\n    \
+                     }}"
+                );
+            }
+        }
+    } else {
+        for i in 0..channels {
+            for j in 0..pixels {
+                let _ = writeln!(
+                    s,
+                    "    if co0 + {i}u < {co}u && first + {j}u < {spatial}u {{ \
+                     dst[output + (co0 + {i}u) * {spatial}u + first + {j}u] = acc{i}_{j}; }}"
+                );
+            }
         }
     }
     s.push_str("}\n");
@@ -3223,9 +3297,7 @@ pub fn gen_matmul_coop_with_prologue(
 ///
 /// Cooperative matrix stores do not expose individual accumulator lanes.
 /// The workgroup staging step is therefore the portable bridge between the
-/// matrix operation and arbitrary per-element WGSL. Extra epilogue buffers
-/// are intentionally rejected until the runtime has a dynamic binding layout;
-/// unary chains (the current compiler fusion set) need no extra bindings.
+/// matrix operation and arbitrary per-element WGSL (unary or multi-input DAGs).
 pub fn generate_coop_matmul_with_dag_epilogue(
     group: ShaderGroup,
     config: &CoopConfig,
@@ -5913,6 +5985,49 @@ mod tests {
                 "{group:?}: small epilogue must not use 64-wide staging maps"
             );
         }
+    }
+
+    #[test]
+    fn register_matmul_and_conv_epilogues_validate() {
+        use crate::compile::{BufferRef, EpilogueLoadKind, MatMulEpilogue};
+        use crate::schedule::{PointwiseDAG, Pw};
+
+        let epi = MatMulEpilogue {
+            dag: PointwiseDAG {
+                n_inputs: 3,
+                ops: vec![
+                    Pw::LoadInput(0),
+                    Pw::LoadInput(1),
+                    Pw::Add(0, 1),
+                    Pw::LoadInput(2),
+                    Pw::Add(2, 3),
+                    Pw::Relu(4),
+                ],
+                output: 5,
+            },
+            inputs: vec![
+                (BufferRef(10), EpilogueLoadKind::PerRow),
+                (BufferRef(11), EpilogueLoadKind::PerElement),
+            ],
+        };
+        let tile = crate::kernels::matmul::RegisterTile {
+            rows: 4,
+            threads: 64,
+        };
+        for bindings in [ProductBindings::Matmul, ProductBindings::Conv] {
+            let mut m = generate_register_matmul([64, 64, 64], tile, bindings, Some(&epi));
+            validate_shader_for_test(&mut m.module, naga::valid::Capabilities::empty(), (1, 5))
+                .unwrap_or_else(|e| panic!("register matmul {bindings:?}: {e}"));
+        }
+        let params = [1, 32, 16, 16, 64, 3, 3, 1, 1, 16, 16, 1];
+        let block = crate::kernels::conv::RegisterBlock {
+            channels: 8,
+            pixels: 2,
+            threads: 64,
+        };
+        let mut m = generate_register_conv(&params, block, Some(&epi));
+        validate_shader_for_test(&mut m.module, naga::valid::Capabilities::empty(), (1, 5))
+            .expect("register conv epilogue");
     }
 }
 

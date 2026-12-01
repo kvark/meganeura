@@ -461,7 +461,12 @@ pub(super) fn tile_module(
             }
             _ => crate::codegen::ProductBindings::Conv,
         };
-        return crate::codegen::generate_register_matmul([m, n, k], tile, bindings);
+        return crate::codegen::generate_register_matmul(
+            [m, n, k],
+            tile,
+            bindings,
+            dispatch.matmul_epilogue.as_ref(),
+        );
     }
     if crate::kernels::matmul::Layout::from_entry(&dispatch.shader).is_some() {
         let mut selected = dispatch.clone();
@@ -481,7 +486,11 @@ pub(super) fn tile_module(
     }
     let entry = &dispatch.shader;
     if let MatmulTile::RegisterConv(block) = tile {
-        return crate::codegen::generate_register_conv(&dispatch.params, block);
+        return crate::codegen::generate_register_conv(
+            &dispatch.params,
+            block,
+            dispatch.matmul_epilogue.as_ref(),
+        );
     }
     if let MatmulTile::Scalar(shape) = tile {
         let options = crate::codegen::MatMulOptions {
