@@ -176,14 +176,54 @@ impl GemvShape {
 /// Determines which shader variant is generated for coop matmul.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CoopConfig {
-    /// Cooperative matrix tile dimension (8 for Apple Silicon, 16 for RDNA3/Volta+).
+    /// Cooperative matrix tile column/K dimension (`8` for Apple Silicon /
+    /// lavapipe `8×8×8`, `16` for NVIDIA / RDNA3 `16×16×16` and Intel Xe2
+    /// rectangular `8×16×16`).
     pub tile_size: u32,
+    /// Cooperative matrix tile row dimension (`8` for Intel Xe2 `8×16×16` and
+    /// `8×8×8`; `16` for `16×16×16`; `0` aliases `tile_size`).
+    pub tile_rows: u32,
     /// Use f16 input with f32 accumulators when true, or all-f32 when false.
     pub use_f16_input: bool,
 }
 
 impl CoopConfig {
-    /// Output tile per workgroup = 2 × tile_size (2×2 grid of coop tiles).
+    /// Construct a square `[tile_size, tile_size, tile_size]` configuration.
+    pub const fn square(tile_size: u32, use_f16_input: bool) -> Self {
+        Self {
+            tile_size,
+            tile_rows: tile_size,
+            use_f16_input,
+        }
+    }
+
+    /// Construct from a native hardware cooperative matrix shape `[m, n, k]`
+    /// (with `n == k`).
+    pub const fn from_shape(shape: [u32; 3], use_f16_input: bool) -> Self {
+        Self {
+            tile_size: shape[1],
+            tile_rows: shape[0],
+            use_f16_input,
+        }
+    }
+
+    /// Effective cooperative matrix tile row dimension.
+    pub const fn tile_rows(&self) -> u32 {
+        if self.tile_rows == 0 {
+            self.tile_size
+        } else {
+            self.tile_rows
+        }
+    }
+
+    /// Native hardware cooperative matrix shape `[m, n, k]`.
+    pub const fn native_shape(&self) -> [u32; 3] {
+        [self.tile_rows(), self.tile_size, self.tile_size]
+    }
+
+    /// Output tile per workgroup = 2 × tile_size (2×2 subgroup grid; for
+    /// rectangular `8×16×16`, each subgroup stacks 2×1 tiles for the same
+    /// 32×32 workgroup tile).
     pub fn output_tile(&self) -> u32 {
         2 * self.tile_size
     }
@@ -1803,10 +1843,7 @@ pub(crate) fn generate_module_coop_typed_with_subgroup(
         return gen_matmul_coop_stored(
             addend,
             variant,
-            &CoopConfig {
-                tile_size: 16,
-                use_f16_input: types.multiply != crate::DType::F32,
-            },
+            &CoopConfig::square(16, types.multiply != crate::DType::F32),
             None,
             None,
             1,
@@ -4549,7 +4586,6 @@ fn gen_matmul_coop_stored(
     if config.tile_size == 8 && !config.use_f16_input {
         return gen_matmul_coop_f32_8x8(fused_add, variant, prologue, epilogue, copies);
     }
-    let tile = config.tile_size;
     let output_tile = config.output_tile();
     let subgroup = workgroup::checked_subgroup_kernel_width(subgroup);
     let types = match typed {
@@ -4627,7 +4663,7 @@ fn gen_matmul_coop_stored(
     workgroup::subgroup_kernel(
         shape,
         types,
-        [tile, tile, tile],
+        config.native_shape(),
         subgroup,
         &workgroup::SubgroupLayout {
             variant,
@@ -5007,6 +5043,21 @@ impl CoopCaps {
     pub fn supports_16x16_f16(&self) -> bool {
         self.f16_tile == 16
     }
+
+    /// Best native F16×F16→F32 cooperative matrix shape `[M, N, K]`,
+    /// including rectangular `[8, 16, 16]` (Intel Xe2 / XMX) alongside
+    /// square `[16, 16, 16]` and `[8, 8, 8]`.
+    pub fn f16_shape(&self) -> Option<[u32; 3]> {
+        if self.f16_tile == 16 {
+            Some([16, 16, 16])
+        } else if self.f16_attention_rows > 0 {
+            Some([self.f16_attention_rows, 16, 16])
+        } else if self.f16_tile > 0 {
+            Some([self.f16_tile; 3])
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5022,6 +5073,33 @@ mod coop_caps_tests {
             }
             .is_supported()
         );
+        assert_eq!(
+            CoopCaps {
+                f16_attention_rows: 8,
+                ..Default::default()
+            }
+            .f16_shape(),
+            Some([8, 16, 16])
+        );
+        assert_eq!(
+            CoopCaps {
+                f16_tile: 16,
+                f32_tile: 0,
+                f16_attention_rows: 16,
+            }
+            .f16_shape(),
+            Some([16, 16, 16])
+        );
+        assert_eq!(
+            CoopCaps {
+                f16_tile: 8,
+                f32_tile: 0,
+                f16_attention_rows: 0,
+            }
+            .f16_shape(),
+            Some([8, 8, 8])
+        );
+        assert_eq!(CoopCaps::default().f16_shape(), None);
         assert!(
             CoopCaps {
                 f16_tile: 16,
@@ -5286,10 +5364,7 @@ mod tests {
         let coop_caps = naga::valid::Capabilities::COOPERATIVE_MATRIX
             | naga::valid::Capabilities::SHADER_FLOAT16
             | naga::valid::Capabilities::SUBGROUP;
-        let config = CoopConfig {
-            tile_size: 16,
-            use_f16_input: true,
-        };
+        let config = CoopConfig::square(16, true);
         for &(group, caps) in &groups {
             if coop_shape(group).is_none() {
                 continue;
@@ -5683,10 +5758,7 @@ mod tests {
     fn horizontal_matmul_modules_validate() {
         use naga::valid::{Capabilities, ValidationFlags, Validator};
         let flags = ValidationFlags::all() ^ ValidationFlags::BINDINGS;
-        let coop = CoopConfig {
-            tile_size: 16,
-            use_f16_input: true,
-        };
+        let coop = CoopConfig::square(16, true);
         for count in [2u32, 3] {
             for group in [
                 ShaderGroup::MatMul,
@@ -5724,10 +5796,7 @@ mod tests {
         use crate::compile::{BufferRef, MatMulEpilogue, MatMulPrologue, PrologueLoadKind};
         use crate::schedule::{PointwiseDAG, Pw};
         use naga::valid::{Capabilities, ValidationFlags, Validator};
-        let config = CoopConfig {
-            tile_size: 8,
-            use_f16_input: false,
-        };
+        let config = CoopConfig::square(8, false);
         assert_eq!(config.matmul_output_tile(), 32);
         assert_eq!(
             config.output_tile(),
@@ -5806,10 +5875,7 @@ mod tests {
             pairwise: None,
             scatter: None,
         };
-        let config = CoopConfig {
-            tile_size: 16,
-            use_f16_input: true,
-        };
+        let config = CoopConfig::square(16, true);
         let capabilities = Capabilities::COOPERATIVE_MATRIX
             | Capabilities::SHADER_FLOAT16
             | Capabilities::SUBGROUP;
@@ -5846,10 +5912,7 @@ mod tests {
         use crate::schedule::{PointwiseDAG, Pw};
         use naga::valid::{Capabilities, ValidationFlags, Validator};
 
-        let config = CoopConfig {
-            tile_size: 16,
-            use_f16_input: true,
-        };
+        let config = CoopConfig::square(16, true);
         let epilogue = MatMulEpilogue {
             dag: PointwiseDAG {
                 n_inputs: 1,
@@ -6503,18 +6566,9 @@ mod tests {
             | Capabilities::SUBGROUP;
         let flags = ValidationFlags::all() ^ ValidationFlags::BINDINGS;
         let configs = [
-            CoopConfig {
-                tile_size: 8,
-                use_f16_input: false,
-            },
-            CoopConfig {
-                tile_size: 16,
-                use_f16_input: false,
-            },
-            CoopConfig {
-                tile_size: 16,
-                use_f16_input: true,
-            },
+            CoopConfig::square(8, false),
+            CoopConfig::square(16, false),
+            CoopConfig::square(16, true),
         ];
 
         // Test several kernel configs x direction combinations
@@ -6611,10 +6665,7 @@ mod tests {
             .validate(&scalar_mm.module)
             .expect("scalar matmul multi-input epilogue should validate");
 
-        let coop_cfg = CoopConfig {
-            tile_size: 16,
-            use_f16_input: true,
-        };
+        let coop_cfg = CoopConfig::square(16, true);
         let coop_mm = generate_coop_matmul_with_dag_epilogue(
             ShaderGroup::MatMul,
             &coop_cfg,
@@ -6668,10 +6719,7 @@ mod tests {
         let coop_caps = Capabilities::COOPERATIVE_MATRIX
             | Capabilities::SHADER_FLOAT16
             | Capabilities::SUBGROUP;
-        let coop_cfg = CoopConfig {
-            tile_size: 16,
-            use_f16_input: true,
-        };
+        let coop_cfg = CoopConfig::square(16, true);
 
         for scatter in [
             OutputScatter::Transpose2D,
@@ -6711,13 +6759,7 @@ mod tests {
                 .validate(&scalar_mm.module)
                 .expect("scalar matmul scatter epilogue should validate");
 
-            for cfg in [
-                coop_cfg,
-                CoopConfig {
-                    tile_size: 8,
-                    use_f16_input: false,
-                },
-            ] {
+            for cfg in [coop_cfg, CoopConfig::square(8, false)] {
                 let coop_mm = generate_coop_matmul_with_dag_epilogue(
                     ShaderGroup::MatMul,
                     &cfg,
@@ -7037,16 +7079,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("scalar {group:?} epilogue failed: {e}"));
         }
         for stride in [1u32, 2u32] {
-            for cfg in [
-                CoopConfig {
-                    tile_size: 16,
-                    use_f16_input: true,
-                },
-                CoopConfig {
-                    tile_size: 8,
-                    use_f16_input: false,
-                },
-            ] {
+            for cfg in [CoopConfig::square(16, true), CoopConfig::square(8, false)] {
                 let sm = generate_conv2d_coop_module(
                     3,
                     3,
@@ -7128,16 +7161,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("scalar {group:?} PairedSlice failed: {e}"));
 
             let (add, variant) = coop_shape(group).unwrap();
-            for cfg in [
-                CoopConfig {
-                    tile_size: 16,
-                    use_f16_input: true,
-                },
-                CoopConfig {
-                    tile_size: 8,
-                    use_f16_input: false,
-                },
-            ] {
+            for cfg in [CoopConfig::square(16, true), CoopConfig::square(8, false)] {
                 let coop = gen_matmul_coop_with_modifiers(
                     add,
                     variant,
@@ -7329,10 +7353,7 @@ mod tests {
             let coop16 = gen_matmul_coop_with_modifiers(
                 false,
                 MatMulCoopVariant::BT,
-                &CoopConfig {
-                    tile_size: 16,
-                    use_f16_input: true,
-                },
+                &CoopConfig::square(16, true),
                 None,
                 Some(&epi32),
                 WeightFormat::F32,
@@ -7342,29 +7363,30 @@ mod tests {
                 .validate(&coop16.module)
                 .unwrap_or_else(|e| panic!("coop16 32x32 RoPE ({pos:?}) failed: {e}"));
 
-            let coop16_64 = gen_matmul_coop_with_modifiers(
-                false,
-                MatMulCoopVariant::Normal,
-                &CoopConfig {
-                    tile_size: 16,
-                    use_f16_input: true,
-                },
-                None,
-                Some(&epi64),
-                WeightFormat::F32,
-                workgroup::SUBGROUP_WIDTH,
-            );
-            Validator::new(flags, coop_caps)
-                .validate(&coop16_64.module)
-                .unwrap_or_else(|e| panic!("coop16 32x64 RoPE head_dim=64 ({pos:?}) failed: {e}"));
+            for cfg in [
+                CoopConfig::square(16, true),
+                CoopConfig::from_shape([8, 16, 16], true),
+            ] {
+                let coop16_64 = gen_matmul_coop_with_modifiers(
+                    false,
+                    MatMulCoopVariant::Normal,
+                    &cfg,
+                    None,
+                    Some(&epi64),
+                    WeightFormat::F32,
+                    workgroup::SUBGROUP_WIDTH,
+                );
+                Validator::new(flags, coop_caps)
+                    .validate(&coop16_64.module)
+                    .unwrap_or_else(|e| {
+                        panic!("coop 32x64 RoPE head_dim=64 ({cfg:?}, {pos:?}) failed: {e}")
+                    });
+            }
 
             let coop8 = gen_matmul_coop_with_modifiers(
                 false,
                 MatMulCoopVariant::Normal,
-                &CoopConfig {
-                    tile_size: 8,
-                    use_f16_input: false,
-                },
+                &CoopConfig::square(8, false),
                 None,
                 Some(&epi32),
                 WeightFormat::F32,
@@ -8237,14 +8259,8 @@ mod tests {
             scatter: Some(OutputScatter::Transpose2D),
         };
 
-        let coop_16 = CoopConfig {
-            tile_size: 16,
-            use_f16_input: true,
-        };
-        let coop_8_f32 = CoopConfig {
-            tile_size: 8,
-            use_f16_input: false,
-        };
+        let coop_16 = CoopConfig::square(16, true);
+        let coop_8_f32 = CoopConfig::square(8, false);
 
         for (label, pro) in [
             ("embed+dag", &dag_pro_with_embed),
@@ -8325,6 +8341,122 @@ mod tests {
             Validator::new(flags, coop_caps)
                 .validate(&coop_at.module)
                 .expect("coop MatMulAT prologue+epilogue should validate");
+        }
+    }
+
+    #[test]
+    fn rectangular_coop_and_split_k_prologues_validate() {
+        use crate::compile::{
+            BufferRef, EpilogueLoadKind, InputGather, MatMulEpilogue, MatMulPrologue,
+            PrologueLoadKind,
+        };
+        use crate::schedule::{PointwiseDAG, Pw};
+        use naga::valid::Capabilities;
+
+        let coop_caps = Capabilities::COOPERATIVE_MATRIX
+            | Capabilities::SHADER_FLOAT16
+            | Capabilities::SUBGROUP;
+        let rect = CoopConfig::from_shape([8, 16, 16], true);
+        assert_eq!(rect.native_shape(), [8, 16, 16]);
+        assert_eq!(rect.output_tile(), 32);
+        assert_eq!(rect.matmul_output_tile(), 32);
+
+        // 1. Plain, F16-weight, horizontal, and modified matmuls on rectangular 8×16×16.
+        let swiglu_pro = MatMulPrologue {
+            factors: vec![],
+            dag: Some(PointwiseDAG {
+                n_inputs: 2,
+                ops: vec![
+                    Pw::LoadInput(0),
+                    Pw::Silu(0),
+                    Pw::LoadInput(1),
+                    Pw::Mul(1, 2),
+                ],
+                output: 3,
+            }),
+            gather: Some(InputGather::PairedSlice {
+                stride: 256,
+                offset: 128,
+            }),
+        };
+        let bias_epi = MatMulEpilogue {
+            dag: PointwiseDAG {
+                n_inputs: 2,
+                ops: vec![Pw::LoadInput(0), Pw::LoadInput(1), Pw::Add(0, 1)],
+                output: 2,
+            },
+            inputs: vec![(BufferRef(9), EpilogueLoadKind::PerCol)],
+            pairwise: None,
+            scatter: None,
+        };
+        for group in [
+            ShaderGroup::MatMul,
+            ShaderGroup::MatMulBT,
+            ShaderGroup::MatMulAdd,
+        ] {
+            for format in [WeightFormat::F32, WeightFormat::F16] {
+                let mut m = generate_module_coop_weighted(group, &rect, format, 32);
+                validate_shader_for_test(&mut m.module, coop_caps, (1, 6))
+                    .unwrap_or_else(|e| panic!("rect {group:?} {format:?}: {e}"));
+            }
+        }
+        let mut horiz = generate_horizontal_matmul(ShaderGroup::MatMul, 2, Some(&rect), 32);
+        validate_shader_for_test(&mut horiz.module, coop_caps, (1, 6))
+            .expect("rect horizontal matmul");
+        let mut modded = gen_matmul_coop_with_modifiers(
+            false,
+            MatMulCoopVariant::Normal,
+            &rect,
+            Some(&swiglu_pro),
+            Some(&bias_epi),
+            WeightFormat::F32,
+            32,
+        );
+        validate_shader_for_test(&mut modded.module, coop_caps, (1, 6))
+            .expect("rect modified matmul");
+
+        // 2. Forward and GradInput Conv2d coop on rectangular 8×16×16 (including epilogue).
+        for direction in [Conv2dCoopDirection::Forward, Conv2dCoopDirection::GradInput] {
+            let mut m = generate_conv2d_coop_module(3, 3, 1, direction, &rect, 32, Some(&bias_epi));
+            validate_shader_for_test(&mut m.module, coop_caps, (1, 6))
+                .unwrap_or_else(|e| panic!("rect conv2d {direction:?}: {e}"));
+        }
+
+        // 3. Scalar split-K matmul with PairedSlice SwiGLU and RmsNorm prologues.
+        let rms_pro = MatMulPrologue {
+            factors: vec![
+                (BufferRef(10), PrologueLoadKind::PerRow),
+                (BufferRef(11), PrologueLoadKind::PerKCol),
+            ],
+            dag: None,
+            gather: None,
+        };
+        let shape = ScalarMatmulShape {
+            tile_size: 32,
+            tile_n: 0,
+            k_stage: 16,
+            interleave_columns: false,
+            unroll_k: false,
+            vector_fragments: false,
+        };
+        for (name, pro) in [("swiglu", &swiglu_pro), ("rmsnorm", &rms_pro)] {
+            for format in [WeightFormat::F32, WeightFormat::F16] {
+                let mut m = generate_split_matmul(
+                    ShaderGroup::MatMul,
+                    shape,
+                    4,
+                    format,
+                    Some(pro),
+                    MatmulKnobs::default(),
+                );
+                let caps = if format == WeightFormat::F16 {
+                    Capabilities::SHADER_FLOAT16 | Capabilities::SHADER_FLOAT16_IN_FLOAT32
+                } else {
+                    Capabilities::empty()
+                };
+                validate_shader_for_test(&mut m.module, caps, (1, 5))
+                    .unwrap_or_else(|e| panic!("split-K {name} {format:?}: {e}"));
+            }
         }
     }
 }

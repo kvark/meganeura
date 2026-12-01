@@ -1798,18 +1798,9 @@ mod precision_requirement_tests {
             );
             for config in [
                 None,
-                Some(CoopConfig {
-                    tile_size: 8,
-                    use_f16_input: false,
-                }),
-                Some(CoopConfig {
-                    tile_size: 16,
-                    use_f16_input: false,
-                }),
-                Some(CoopConfig {
-                    tile_size: 16,
-                    use_f16_input: true,
-                }),
+                Some(CoopConfig::square(8, false)),
+                Some(CoopConfig::square(16, false)),
+                Some(CoopConfig::square(16, true)),
             ] {
                 for allow_raw_f16 in [false, true] {
                     let mut selected = plan.clone();
@@ -3519,10 +3510,7 @@ mod tiled_cooperative_policy_tests {
 
     #[test]
     fn measured_aligned_products_select_bounded_tiles_and_keep_fallbacks() {
-        let config = CoopConfig {
-            tile_size: 16,
-            use_f16_input: false,
-        };
+        let config = CoopConfig::square(16, false);
         // M, N, K and the expected (columns, splits), measured on MI300X.
         for (m, n, k, expected) in [
             (128, 2048, 2048, Some((128, 16))),
@@ -3586,10 +3574,7 @@ mod coop_precision_tests {
 
     #[test]
     fn coop_f32_matmul_selects_gqa_and_vocabulary_projections() {
-        let config = CoopConfig {
-            tile_size: 8,
-            use_f16_input: false,
-        };
+        let config = CoopConfig::square(8, false);
         for n in [192, 49_152] {
             let mut graph = crate::Graph::new();
             let x = graph.input("x", &[128, 576]);
@@ -3607,10 +3592,7 @@ mod coop_precision_tests {
 
     #[test]
     fn coop_f32_promotion_and_tuning_agree_at_launch_boundaries() {
-        let config = CoopConfig {
-            tile_size: 8,
-            use_f16_input: false,
-        };
+        let config = CoopConfig::square(8, false);
         let candidate = crate::tune::MatmulTile::CooperativeF32 { tile_size: 8 };
         for groups in [65_535, 65_536] {
             for (m, n) in [(groups * 32, 16), (16, groups * 32)] {
@@ -3662,10 +3644,7 @@ mod coop_precision_tests {
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn coop_f32_padding_does_not_wrap_at_four_gib() {
-        let config = CoopConfig {
-            tile_size: 8,
-            use_f16_input: false,
-        };
+        let config = CoopConfig::square(8, false);
         let mut graph = crate::Graph::new();
         let a = graph.input("a", &[32_767, 4]);
         let b = graph.input("b", &[4, 32_768]);
@@ -3903,8 +3882,8 @@ pub(crate) fn lower(mut plan: ExecutionPlan, gpu: &Arc<Gpu>, opts: &SessionOptio
     };
     if let Some(ref config) = coop_config {
         log::info!(
-            "cooperative matrix enabled (tile={}×{}, {}, f32_tile={}, f16_tile={})",
-            config.tile_size,
+            "cooperative matrix enabled (tile={}×{}, {}, f32_tile={}, f16_shape={:?})",
+            config.tile_rows(),
             config.tile_size,
             if config.use_f16_input {
                 "f16→f32"
@@ -3912,16 +3891,16 @@ pub(crate) fn lower(mut plan: ExecutionPlan, gpu: &Arc<Gpu>, opts: &SessionOptio
                 "f32"
             },
             coop_caps.f32_tile,
-            coop_caps.f16_tile,
+            coop_caps.f16_shape(),
         );
     } else {
         let info = gpu.device_information();
         log::info!(
-            "no ordinary square cooperative path on {} ({}) (f32_tile={}, f16_tile={}); checked typed paths remain device-qualified",
+            "no ordinary cooperative path on {} ({}) (f32_tile={}, f16_shape={:?}); checked typed paths remain device-qualified",
             info.device_name,
             info.driver_name,
             coop_caps.f32_tile,
-            coop_caps.f16_tile,
+            coop_caps.f16_shape(),
         );
     }
 
@@ -4316,26 +4295,19 @@ impl Session {
         }
         let caps = policy.filter_caps(*caps);
         log::info!(
-            "coop caps: f16_tile={}, f32_tile={}",
-            caps.f16_tile,
+            "coop caps: f16_shape={:?}, f32_tile={}",
+            caps.f16_shape(),
             caps.f32_tile
         );
-        // Prefer f32 cooperative tiles. f16-only devices enable the f16 path for
-        // precision-insensitive work; `select_variants` keeps derivative
-        // work scalar unless the caller explicitly opts into raw f16 via
-        // `CoopPolicy::AllowF16`.
+        // Prefer f32 cooperative tiles. f16-only devices (including rectangular
+        // 8×16×16 XMX hardware) enable the f16 path for precision-insensitive
+        // work; `select_variants` keeps derivative work scalar unless the
+        // caller explicitly opts into raw f16 via `CoopPolicy::AllowF16`.
         if caps.f32_tile > 0 {
-            Some(CoopConfig {
-                tile_size: caps.f32_tile,
-                use_f16_input: false,
-            })
-        } else if caps.f16_tile > 0 {
-            Some(CoopConfig {
-                tile_size: caps.f16_tile,
-                use_f16_input: true,
-            })
+            Some(CoopConfig::square(caps.f32_tile, false))
         } else {
-            None
+            caps.f16_shape()
+                .map(|shape| CoopConfig::from_shape(shape, true))
         }
     }
 

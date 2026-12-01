@@ -2953,7 +2953,10 @@ mod memo_tests {
     fn superset_winner_preserves_subset_program_entry() {
         let mut memo = KernelMemo::default();
         let tile_a = MatmulTile::Tile32;
-        let tile_b = MatmulTile::CooperativeF16 { tile_size: 16 };
+        let tile_b = MatmulTile::CooperativeF16 {
+            tile_size: 16,
+            tile_rows: 0,
+        };
         let tile_c = MatmulTile::CooperativeF32 { tile_size: 16 };
         let key = MemoKey(0, false, TuneClass::default(), MatmulTile::Tile64, 1);
 
@@ -3016,10 +3019,7 @@ mod tests {
     fn rectangular_candidates_require_matching_precision_and_device_limits() {
         use crate::DType::{BF16, F16};
         use crate::codegen::{CoopConfig, MatrixTypes};
-        let reduced = CoopConfig {
-            tile_size: 16,
-            use_f16_input: true,
-        };
+        let reduced = CoopConfig::square(16, true);
         let native = CoopConfig {
             use_f16_input: false,
             ..reduced
@@ -3074,7 +3074,13 @@ mod tests {
                     None,
                 )
             } else if automatic {
-                (MatmulTile::CooperativeF16 { tile_size: 16 }, Some(&reduced))
+                (
+                    MatmulTile::CooperativeF16 {
+                        tile_size: 16,
+                        tile_rows: 0,
+                    },
+                    Some(&reduced),
+                )
             } else {
                 (MatmulTile::CooperativeF32 { tile_size: 16 }, Some(&native))
             };
@@ -3875,10 +3881,7 @@ mod tests {
         super::super::select_variants(&mut left, None, false, false);
         let alias = crate::memplan::AliasPlan::identity(&left.buffers);
         for tile_size in [8, 16] {
-            let config = crate::codegen::CoopConfig {
-                tile_size,
-                use_f16_input: false,
-            };
+            let config = crate::codegen::CoopConfig::square(tile_size, false);
             let reduced = crate::codegen::CoopConfig {
                 use_f16_input: true,
                 ..config
@@ -4082,10 +4085,7 @@ mod tests {
 
     #[test]
     fn split_products_retune_together_with_their_sums() {
-        let config = crate::codegen::CoopConfig {
-            tile_size: 16,
-            use_f16_input: false,
-        };
+        let config = crate::codegen::CoopConfig::square(16, false);
         let mut graph = crate::Graph::new();
         let x = graph.input("x", &[64, 2048]);
         let w = graph.parameter("w", &[2048, 256]);
