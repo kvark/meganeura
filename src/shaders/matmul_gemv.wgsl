@@ -16,6 +16,7 @@ $NORM_WEIGHT
 var<storage> matrix_b: $B_STORAGE;
 var<storage, read_write> matrix_c: array<vec4<f32>>;
 $ADDEND_DECL
+$GEMV_MODIFIER_DECL
 var<uniform> params: Params;
 const LANES: u32 = $LANESu;
 const COLUMNS: u32 = $COLUMN_GROUPSu;
@@ -41,7 +42,7 @@ $WEIGHT_LOAD
     }
 $REDUCTION
     if lane == 0u && col4 < n_v4 {
-        matrix_c[col4] = $TOTAL$ADDEND;
+        $GEMV_STORE_VEC4
     }
 }
 
@@ -57,6 +58,7 @@ $NORM_WEIGHT
 var<storage> matrix_b: $B_STORAGE;
 var<storage, read_write> matrix_c: array<f32>;
 $ADDEND_DECL
+$GEMV_MODIFIER_DECL
 var<uniform> params: Params;
 const LANES: u32 = $LANESu;
 $NORM_SCRATCH

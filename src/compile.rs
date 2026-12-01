@@ -997,6 +997,14 @@ pub struct MatMulEpilogue {
     pub scatter: Option<OutputScatter>,
 }
 
+impl MatMulEpilogue {
+    /// True when the epilogue DAG passes the accumulator straight through with
+    /// no pointwise transformations.
+    pub fn is_identity_dag(&self) -> bool {
+        self.dag.ops.as_slice() == [crate::schedule::Pw::LoadInput(0)] && self.dag.output == 0
+    }
+}
+
 /// How a prologue buffer is indexed during matmul A-tile staging.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PrologueLoadKind {
@@ -1468,6 +1476,12 @@ impl Dispatch {
                         _ => None,
                     }),
             )
+            // A partial row write into a persistent KV cache preserves all
+            // other rows, so it logically depends on the cache's prior state
+            // (matching standalone `CacheWrite` which lists the cache as an
+            // input). Reporting `output_buffer` here keeps consecutive cache
+            // writes ordered across barrier groups.
+            .chain(self.writes_cache_row().then_some(self.output_buffer))
             .chain(self.matmul_prologue.iter().flat_map(|pro| {
                 pro.factors
                     .iter()
@@ -1818,10 +1832,11 @@ impl ExecutionPlan {
                 .gemv_rmsnorm
                 .as_ref()
                 .map(|n| (value(&n.weight), n.eps_bits));
+            let prior_cache = d.writes_cache_row().then(|| value(&d.output_buffer));
             let produced = hash((
                 (structural_key(&d.shader), structural_key(&d.kernel)),
                 (&d.params, d.workgroups, reads),
-                (epilogue, prologue, norm),
+                (epilogue, prologue, norm, prior_cache),
                 structural_key(&d.weight_format),
                 (
                     d.horizontal_batch,
@@ -5594,14 +5609,18 @@ mod tests {
 
         // 3. BroadcastTo (non-bijective Permute with stride 0) must NOT fuse.
         let mut g = Graph::new();
-        let x = g.input("x", &[1, 16]);
+        let x = g.input("x", &[4, 16]);
         let w = g.parameter("w", &[16, 16]);
         let h = g.matmul(x, w);
-        let out = g.broadcast_to(h, &[4, 16]);
+        let h = g.reshape(h, &[4, 1, 16]);
+        let out = g.broadcast_to(h, &[4, 4, 16]);
         g.set_outputs(vec![out]);
         let plan = compile(&g);
         assert_eq!(plan.dispatches.len(), 2);
         assert!(plan.dispatches[0].matmul_epilogue.is_none());
+        // Directly verify the zero-stride bijectivity rejection in
+        // `invert_bijective_permute` when element counts match (d1=4, s1=0).
+        assert!(invert_bijective_permute(&[64, 4, 4, 4, 0, 0, 4, 1], (1, 4, 16)).is_none());
 
         // 4. GEMV + CacheWrite fuses into CacheWriteRow and pins cache buffer.
         let mut g = Graph::new();
@@ -5616,6 +5635,70 @@ mod tests {
         assert_eq!(plan.dispatches.len(), 1);
         assert_eq!(plan.dispatches[0].shader, ShaderEntry::MatMulGemv);
         assert!(plan.dispatches[0].writes_cache_row());
+    }
+
+    #[test]
+    fn fused_cache_write_reads_cache_and_distinguishes_cache_identities() {
+        // Two graphs identical except for which cache parameter receives the
+        // fused CacheWriteRow must produce distinct dataflow digests.
+        let build_plan = |write_left: bool| {
+            let mut g = Graph::new();
+            let x = g.input("x", &[1, 32]);
+            let w = g.parameter("w", &[32, 64]);
+            let cache_left = g.parameter("cache_left", &[128, 64]);
+            let cache_right = g.parameter("cache_right", &[128, 64]);
+            let kv_pos = g.input_u32("kv_pos", &[1]);
+            let v = g.matmul(x, w);
+            let target = if write_left { cache_left } else { cache_right };
+            let other = if write_left { cache_right } else { cache_left };
+            let updated = g.cache_write(v, target, kv_pos);
+            let out = g.add(updated, other);
+            g.set_outputs(vec![out]);
+            compile(&g)
+        };
+        let left = build_plan(true);
+        let right = build_plan(false);
+        assert!(left.dispatches.iter().any(|d| d.writes_cache_row()));
+        assert!(right.dispatches.iter().any(|d| d.writes_cache_row()));
+        assert_ne!(
+            left.dataflow_digest(),
+            right.dataflow_digest(),
+            "fused CacheWriteRow targeting different caches must have distinct dataflow digests"
+        );
+
+        // Chained fused CacheWriteRow dispatches writing the same cache must
+        // record the cache in `read_buffers()` and schedule in distinct barrier
+        // groups (so the second write is serialized after the first).
+        let mut g = Graph::new();
+        let x1 = g.input("x1", &[1, 32]);
+        let x2 = g.input("x2", &[1, 32]);
+        let w = g.parameter("w", &[32, 64]);
+        let cache = g.parameter("v_cache", &[128, 64]);
+        let p1 = g.input_u32("p1", &[1]);
+        let p2 = g.input_u32("p2", &[1]);
+        let v1 = g.matmul(x1, w);
+        let c1 = g.cache_write(v1, cache, p1);
+        let v2 = g.matmul(x2, w);
+        let c2 = g.cache_write(v2, c1, p2);
+        g.set_outputs(vec![c2]);
+        let plan = compile(&g);
+        let writers: Vec<_> = plan
+            .dispatches
+            .iter()
+            .filter(|d| d.writes_cache_row())
+            .collect();
+        assert_eq!(writers.len(), 2);
+        for d in &writers {
+            assert!(
+                d.read_buffers().any(|b| b == d.output_buffer),
+                "fused CacheWriteRow must report its cache output buffer in read_buffers()"
+            );
+        }
+        assert_eq!(
+            compute_groups(&plan.dispatches).len(),
+            2,
+            "chained fused CacheWriteRow dispatches on the same cache must not share a barrier group"
+        );
     }
 
     #[test]

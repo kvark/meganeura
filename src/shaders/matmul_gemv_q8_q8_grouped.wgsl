@@ -14,6 +14,7 @@ $NORM_DECL
 var<storage> matrix_b: array<u32>;
 var<storage, read_write> matrix_c: array<vec4<f32>>;
 $ADDEND_DECL
+$GEMV_MODIFIER_DECL
 var<uniform> params: Params;
 const LANES: u32 = $LANESu;
 const GROUPS: u32 = $COLUMN_GROUPSu;
@@ -81,6 +82,6 @@ $NORM_PROLOGUE
     }
 $REDUCTION
     if lane == 0u && col4 < n_v4 {
-        matrix_c[col4] = $TOTAL$ADDEND;
+        $GEMV_STORE_VEC4
     }
 }

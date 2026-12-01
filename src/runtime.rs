@@ -2196,12 +2196,15 @@ impl Pipelines {
                     _ => None,
                 };
                 if let Some(cache_rows) = cache_write_rows {
+                    assert!(
+                        epi_code.input_kinds.is_empty() && epi.is_identity_dag(),
+                        "CacheWriteRow GEMV currently requires an identity epilogue DAG"
+                    );
                     if dispatch.gemv_rmsnorm.is_some() {
                         layout = <MatMulRmsNormData as blade_graphics::ShaderData>::layout();
                     }
-                    layout =
-                        layout_with_epilogue_and_scatter(layout, epi_code.input_kinds.len(), true);
-                    let base_module = match **base {
+                    layout = layout_with_epilogue_and_scatter(layout, 0, true);
+                    match **base {
                         Variant::Gemv(_, _, shape)
                         | Variant::GemvIntDot(_, _, shape)
                         | Variant::GemvRmsNorm(_, _, shape)
@@ -2212,16 +2215,29 @@ impl Pipelines {
                             &capabilities,
                         ),
                         Variant::Weight(_, format) => {
-                            crate::codegen::generate_module_weighted(group, format, matmul_knobs)
+                            let shape = crate::codegen::GemvShape::initial(group);
+                            crate::codegen::generate_module_gemv_with_scatter(
+                                group,
+                                format,
+                                shape,
+                                Some(cache_rows),
+                            )
                         }
-                        Variant::Scalar(_) => crate::codegen::generate_module(group, matmul_knobs),
+                        Variant::Scalar(_) => {
+                            let shape = crate::codegen::GemvShape::initial(group);
+                            crate::codegen::generate_module_gemv_with_scatter(
+                                group,
+                                crate::compile::WeightFormat::F32,
+                                shape,
+                                Some(cache_rows),
+                            )
+                        }
                         _ => {
                             return Err(format!(
                                 "CacheWriteRow scatter is not supported on pipeline variant {base:?}"
                             ));
                         }
-                    };
-                    crate::codegen::apply_gemv_cache_write(base_module, cache_rows)
+                    }
                 } else {
                     if !epi_code.input_kinds.is_empty() {
                         layout = layout_with_epilogue(layout, epi_code.input_kinds.len());

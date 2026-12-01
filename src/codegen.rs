@@ -385,8 +385,23 @@ pub(crate) fn output_scatter_expr(
         }
         Some(&OutputScatter::Permute { .. }) => format!("scatter_index({idx})"),
         Some(&OutputScatter::CacheWriteRow { .. }) => {
-            unreachable!("CacheWriteRow is handled by apply_gemv_cache_write")
+            unreachable!("CacheWriteRow is handled by GEMV template slots")
         }
+    }
+}
+
+/// Template slot substitutions `($GEMV_MODIFIER_DECL, $GEMV_STORE_VEC4)` for
+/// forward vec4 GEMV templates with optional [`crate::compile::OutputScatter::CacheWriteRow`].
+fn gemv_scatter_slots(cache_write_rows: Option<u32>) -> (String, String) {
+    if let Some(cache_rows) = cache_write_rows {
+        (
+            "var<storage> scatter_pos_buf: array<u32>;".to_string(),
+            format!(
+                "let scatter_row = scatter_pos_buf[0]; if scatter_row < {cache_rows}u {{ matrix_c[scatter_row * (params.n / 4u) + col4] = $TOTAL$ADDEND; }}"
+            ),
+        )
+    } else {
+        (String::new(), "matrix_c[col4] = $TOTAL$ADDEND;".to_string())
     }
 }
 
@@ -426,41 +441,6 @@ fn scatter_helper_decl(scatter: Option<&crate::compile::OutputScatter>) -> Optio
     }
     s.push_str("    return out_idx;\n}");
     Some(s)
-}
-
-/// Rewrite a forward vec4 GEMV shader so it stores its single-row `[1, n]`
-/// output directly into row `scatter_pos_buf[0]` of a `[cache_rows, n]`
-/// persistent KV cache buffer, guarding `scatter_row < cache_rows`.
-pub(crate) fn apply_gemv_cache_write(module: ShaderModule, cache_rows: u32) -> ShaderModule {
-    assert!(
-        module.source.contains("matrix_c[col4] = "),
-        "CacheWriteRow requires a forward vec4 GEMV shader"
-    );
-    let source = module
-        .source
-        .replacen(
-            "var<uniform> params: Params;",
-            "var<storage> scatter_pos_buf: array<u32>;\nvar<uniform> params: Params;",
-            1,
-        )
-        .replacen(
-            "matrix_c[col4] = ",
-            &format!(
-                "let scatter_row = scatter_pos_buf[0]; if scatter_row < {cache_rows}u {{ matrix_c[scatter_row * (params.n / 4u) + col4] = "
-            ),
-            1,
-        );
-    let needle = "matrix_c[scatter_row * (params.n / 4u) + col4] = ";
-    let start = source.find(needle).expect("inserted cache write");
-    let semi = source[start..].find(';').expect("store semicolon") + start;
-    let mut out = String::with_capacity(source.len() + 2);
-    out.push_str(&source[..=semi]);
-    out.push_str(" }");
-    out.push_str(&source[semi + 1..]);
-    let mut updated = ShaderModule::new(&out);
-    updated.hint = module.hint;
-    updated.subgroup = module.subgroup;
-    updated
 }
 
 /// The DAG's `LoadInput(0)` maps to `val` (the contraction accumulator).
@@ -1847,13 +1827,19 @@ pub(crate) fn generate_register_matmul(
         ProductBindings::Matmul => ("matrix_a", "matrix_b", "matrix_c", m * k4),
         ProductBindings::Conv => ("weight", "src", "dst", 0),
     };
+    let scatter = epilogue.and_then(|e| e.scatter.as_ref());
     let (epi_decl, epi_body) = epilogue.map(matmul_epilogue_to_wgsl).unwrap_or_default();
+    let c_storage = if scatter.is_some() {
+        "array<f32>"
+    } else {
+        "array<vec4<f32>>"
+    };
     let mut s = String::new();
     let _ = writeln!(
         s,
         "var<storage> {a}: array<vec4<f32>>;\n\
          var<storage> {b}: array<vec4<f32>>;\n\
-         var<storage, read_write> {c}: array<vec4<f32>>;"
+         var<storage, read_write> {c}: {c_storage};"
     );
     if !epi_decl.is_empty() {
         let _ = writeln!(s, "{epi_decl}");
@@ -1861,7 +1847,7 @@ pub(crate) fn generate_register_matmul(
     if epilogue.is_some() {
         let _ = writeln!(
             s,
-            "fn apply_epilogue(val_in: f32, row: u32, col: u32, batch_row: u32, idx: u32) -> f32 {{\n    \
+            "fn apply_epilogue(val_in: f32, row: u32, col: u32, batch_row: u32, idx: u32, out_idx: u32) -> f32 {{\n    \
                  var val = val_in;\n    \
                  {epi_body}\n    \
                  return val;\n\
@@ -1908,7 +1894,35 @@ pub(crate) fn generate_register_matmul(
         );
     }
     s.push_str("    }\n");
-    if epilogue.is_some() {
+    if scatter.is_some() {
+        let c_base_expr = format!("wid.z * {}u", m * n);
+        let m_expr = format!("{m}u");
+        let scatter_expr =
+            output_scatter_expr(scatter, "eidx", &c_base_expr, "erow", "ecol", &m_expr);
+        for i in 0..rows {
+            let _ = writeln!(
+                s,
+                "    if r0 + {i}u < {m}u {{\n        \
+                     let erow = r0 + {i}u;\n        \
+                     let ebr = wid.z * {m}u + erow;\n        \
+                     let ecol0 = col * 4u;\n        \
+                     let eidx0 = wid.z * {}u + erow * {n}u + ecol0;",
+                m * n,
+            );
+            for (lane, comp) in ["x", "y", "z", "w"].iter().enumerate() {
+                let _ = writeln!(
+                    s,
+                    "        {{\n            \
+                         let ecol = ecol0 + {lane}u;\n            \
+                         let eidx = eidx0 + {lane}u;\n            \
+                         let out_idx = {scatter_expr};\n            \
+                         {c}[out_idx] = apply_epilogue(acc{i}.{comp}, erow, ecol, ebr, eidx, out_idx);\n        \
+                     }}"
+                );
+            }
+            s.push_str("    }\n");
+        }
+    } else if epilogue.is_some() {
         for i in 0..rows {
             let _ = writeln!(
                 s,
@@ -1918,10 +1932,10 @@ pub(crate) fn generate_register_matmul(
                      let ecol0 = col * 4u;\n        \
                      let eidx0 = wid.z * {}u + erow * {n}u + ecol0;\n        \
                      {c}[cbase + erow * {n4}u] = vec4<f32>(\n            \
-                         apply_epilogue(acc{i}.x, erow, ecol0, ebr, eidx0),\n            \
-                         apply_epilogue(acc{i}.y, erow, ecol0 + 1u, ebr, eidx0 + 1u),\n            \
-                         apply_epilogue(acc{i}.z, erow, ecol0 + 2u, ebr, eidx0 + 2u),\n            \
-                         apply_epilogue(acc{i}.w, erow, ecol0 + 3u, ebr, eidx0 + 3u),\n        \
+                         apply_epilogue(acc{i}.x, erow, ecol0, ebr, eidx0, eidx0),\n            \
+                         apply_epilogue(acc{i}.y, erow, ecol0 + 1u, ebr, eidx0 + 1u, eidx0 + 1u),\n            \
+                         apply_epilogue(acc{i}.z, erow, ecol0 + 2u, ebr, eidx0 + 2u, eidx0 + 2u),\n            \
+                         apply_epilogue(acc{i}.w, erow, ecol0 + 3u, ebr, eidx0 + 3u, eidx0 + 3u),\n        \
                      );\n    \
                  }}",
                 m * n,
@@ -1976,6 +1990,7 @@ pub(crate) fn generate_register_conv(
     let spatial = oh * ow;
     let window = kh * kw;
     let reduction = ci * window;
+    let scatter = epilogue.and_then(|e| e.scatter.as_ref());
     let (epi_decl, epi_body) = epilogue.map(matmul_epilogue_to_wgsl).unwrap_or_default();
     let mut s = String::new();
     let _ = writeln!(
@@ -1990,7 +2005,7 @@ pub(crate) fn generate_register_conv(
     if epilogue.is_some() {
         let _ = writeln!(
             s,
-            "fn apply_epilogue(val_in: f32, row: u32, col: u32, batch_row: u32, idx: u32) -> f32 {{\n    \
+            "fn apply_epilogue(val_in: f32, row: u32, col: u32, batch_row: u32, idx: u32, out_idx: u32) -> f32 {{\n    \
                  var val = val_in;\n    \
                  {epi_body}\n    \
                  return val;\n\
@@ -2078,6 +2093,8 @@ pub(crate) fn generate_register_conv(
     }
     s.push_str("    }\n    }\n    }\n");
     if epilogue.is_some() {
+        let co_expr = format!("{co}u");
+        let scatter_expr = output_scatter_expr(scatter, "eidx", "output", "erow", "ecol", &co_expr);
         for i in 0..channels {
             for j in 0..pixels {
                 let _ = writeln!(
@@ -2087,7 +2104,8 @@ pub(crate) fn generate_register_conv(
                          let ecol = first + {j}u;\n        \
                          let ebr = wid.z * {co}u + erow;\n        \
                          let eidx = output + erow * {spatial}u + ecol;\n        \
-                         dst[eidx] = apply_epilogue(acc{i}_{j}, erow, ecol, ebr, eidx);\n    \
+                         let out_idx = {scatter_expr};\n        \
+                         dst[out_idx] = apply_epilogue(acc{i}_{j}, erow, ecol, ebr, eidx, out_idx);\n    \
                      }}"
                 );
             }
@@ -3109,11 +3127,20 @@ pub fn generate_module_gemv_rmsnorm(
     shape: GemvShape,
     format: WeightFormat,
 ) -> ShaderModule {
+    generate_module_gemv_rmsnorm_with_scatter(group, shape, format, None)
+}
+
+pub(crate) fn generate_module_gemv_rmsnorm_with_scatter(
+    group: ShaderGroup,
+    shape: GemvShape,
+    format: WeightFormat,
+    cache_write_rows: Option<u32>,
+) -> ShaderModule {
     assert!(matches!(
         group,
         ShaderGroup::MatMulGemv | ShaderGroup::MatMulGemvBT
     ));
-    generate_gemv(group, format, shape, true)
+    generate_gemv(group, format, shape, true, cache_write_rows)
 }
 
 pub(crate) fn generate_module_gemv(
@@ -3121,7 +3148,16 @@ pub(crate) fn generate_module_gemv(
     format: WeightFormat,
     shape: GemvShape,
 ) -> ShaderModule {
-    generate_gemv(group, format, shape, false)
+    generate_gemv(group, format, shape, false, None)
+}
+
+pub(crate) fn generate_module_gemv_with_scatter(
+    group: ShaderGroup,
+    format: WeightFormat,
+    shape: GemvShape,
+    cache_write_rows: Option<u32>,
+) -> ShaderModule {
+    generate_gemv(group, format, shape, false, cache_write_rows)
 }
 
 fn generate_gemv(
@@ -3129,6 +3165,7 @@ fn generate_gemv(
     format: WeightFormat,
     shape: GemvShape,
     norm: bool,
+    cache_write_rows: Option<u32>,
 ) -> ShaderModule {
     let (transposed, add) = match group {
         ShaderGroup::MatMulGemv => (false, false),
@@ -3245,9 +3282,16 @@ fn generate_gemv(
     } else {
         format!("vec{rows}<f32>")
     };
+    assert!(
+        cache_write_rows.is_none() || !transposed,
+        "CacheWriteRow scatter requires a forward vec4 GEMV shader"
+    );
+    let (modifier_decl, store_vec4) = gemv_scatter_slots(cache_write_rows);
     let source = preprocess(
         fragment(if transposed { "transposed" } else { "forward" }),
         &[
+            ("$GEMV_MODIFIER_DECL", &modifier_decl),
+            ("$GEMV_STORE_VEC4", &store_vec4),
             ("$ACCUMULATE", &accumulate),
             ("$STORE", &store),
             ("$WEIGHT_LOAD", &weight_load),
@@ -3331,12 +3375,13 @@ fn generate_gemv(
 /// the device reports `shader_integer_dot_product`; other devices run the
 /// exact scalar expansion of the same integer arithmetic. `norm` folds an
 /// RmsNorm prologue in, matching the non-integer fused form.
-pub(crate) fn generate_module_gemv_int_dot(
+pub(crate) fn generate_module_gemv_int_dot_with_scatter(
     group: ShaderGroup,
     format: WeightFormat,
     shape: GemvShape,
     packed_dot: bool,
     norm: bool,
+    cache_write_rows: Option<u32>,
 ) -> ShaderModule {
     assert!(
         shape.column_groups == 1 || format == WeightFormat::Q8,
@@ -3393,9 +3438,12 @@ pub(crate) fn generate_module_gemv_int_dot(
     } else {
         ("", include_str!("shaders/matmul_gemv_int_dot_a.wgsl"), "")
     };
+    let (modifier_decl, store_vec4) = gemv_scatter_slots(cache_write_rows);
     let source = preprocess(
         base,
         &[
+            ("$GEMV_MODIFIER_DECL", &modifier_decl),
+            ("$GEMV_STORE_VEC4", &store_vec4),
             ("$PACKED_DOT_HELPER", dot_helpers),
             ("$A_FN_DECL", a_fn),
             ("$NORM_DECL", norm_decl),
@@ -5576,6 +5624,32 @@ mod tests {
             Validator::new(flags, Capabilities::empty())
                 .validate(&winograd.module)
                 .expect("winograd output scatter epilogue should validate");
+
+            let reg_mm = generate_register_matmul(
+                [64, 64, 64],
+                crate::kernels::matmul::RegisterTile {
+                    rows: 4,
+                    threads: 64,
+                },
+                ProductBindings::Conv,
+                Some(&epi),
+            );
+            Validator::new(flags, Capabilities::empty())
+                .validate(&reg_mm.module)
+                .expect("register matmul scatter epilogue should validate");
+
+            let reg_conv = generate_register_conv(
+                &[1, 32, 16, 16, 64, 3, 3, 1, 1, 16, 16, 1],
+                crate::kernels::conv::RegisterBlock {
+                    channels: 8,
+                    pixels: 2,
+                    threads: 64,
+                },
+                Some(&epi),
+            );
+            Validator::new(flags, Capabilities::empty())
+                .validate(&reg_conv.module)
+                .expect("register conv scatter epilogue should validate");
         }
 
         // GEMV + CacheWriteRow across plain, RmsNorm, quantized, and int-dot variants.
@@ -5589,24 +5663,28 @@ mod tests {
             (WeightFormat::F16, false),
             (WeightFormat::Q40, true),
         ] {
-            let base = if norm {
-                generate_module_gemv_rmsnorm(ShaderGroup::MatMulGemv, shape, format)
+            let sm = if norm {
+                generate_module_gemv_rmsnorm_with_scatter(
+                    ShaderGroup::MatMulGemv,
+                    shape,
+                    format,
+                    Some(256),
+                )
             } else {
-                generate_module_gemv(ShaderGroup::MatMulGemv, format, shape)
+                generate_module_gemv_with_scatter(ShaderGroup::MatMulGemv, format, shape, Some(256))
             };
-            let sm = apply_gemv_cache_write(base, 256);
             Validator::new(flags, gemv_caps)
                 .validate(&sm.module)
                 .expect("GEMV CacheWriteRow should validate");
         }
-        let int_dot = generate_module_gemv_int_dot(
+        let int_dot_cw = generate_module_gemv_int_dot_with_scatter(
             ShaderGroup::MatMulGemv,
             WeightFormat::Q40,
             shape,
             false,
             true,
+            Some(256),
         );
-        let int_dot_cw = apply_gemv_cache_write(int_dot, 256);
         Validator::new(flags, gemv_caps)
             .validate(&int_dot_cw.module)
             .expect("int-dot GEMV RmsNorm CacheWriteRow should validate");
@@ -5845,8 +5923,8 @@ mod tests {
                         }
                         for packed_dot in [true, false] {
                             for norm in [false, true] {
-                                let module = generate_module_gemv_int_dot(
-                                    group, format, shape, packed_dot, norm,
+                                let module = generate_module_gemv_int_dot_with_scatter(
+                                    group, format, shape, packed_dot, norm, None,
                                 );
                                 let caps = naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32
                                     | match reduction {
@@ -6330,6 +6408,7 @@ mod tests {
                 (BufferRef(10), EpilogueLoadKind::PerRow),
                 (BufferRef(11), EpilogueLoadKind::PerElement),
             ],
+            scatter: None,
         };
         let tile = crate::kernels::matmul::RegisterTile {
             rows: 4,

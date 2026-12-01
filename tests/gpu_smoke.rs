@@ -2028,3 +2028,70 @@ fn gemv_cache_write_scatter_matches_unfused() {
         );
     }
 }
+
+#[test]
+fn ragged_nonsquare_coop_scatter_matches_unfused() {
+    use meganeura::CoopPolicy;
+
+    // Ragged non-square shape large enough (>= 128 workgroups) to trigger
+    // cooperative tiles on F16-only devices, exercising column-major partial
+    // tile scratch reads and distinguishing col*m+row from col*n+row.
+    let (m, k, n) = (1000usize, 520usize, 256usize);
+    let mut g = Graph::new();
+    let x = g.input("x", &[m, k]);
+    let w = g.parameter("w", &[k, n]);
+    let b = g.parameter("b", &[n]);
+    let h = g.matmul(x, w);
+    let h = g.bias_add(h, b);
+    let out = g.transpose(h);
+    g.set_outputs(vec![out]);
+
+    let x_data: Vec<f32> = (0..m * k)
+        .map(|i| ((i as f32) * 0.007).sin() * 0.15)
+        .collect();
+    let w_data: Vec<f32> = (0..k * n)
+        .map(|i| ((i as f32) * 0.011).cos() * 0.08)
+        .collect();
+    let b_data: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.05).sin() * 0.2).collect();
+
+    let run = |fuse: bool, coop: CoopPolicy| {
+        let mut cfg = crate::support::gpu::inference_config();
+        cfg.options.fuse_dispatches = fuse;
+        cfg.runtime.coop = coop;
+        let mut session = meganeura::build(&g, cfg).0;
+        session.set_input("x", &x_data);
+        session.set_parameter("w", &w_data);
+        session.set_parameter("b", &b_data);
+        session.step();
+        session.wait();
+        let used_coop = session.plan().dispatches.iter().any(|d| d.use_coop());
+        (
+            session.read_output(m * n),
+            session.plan().dispatches.len(),
+            used_coop,
+        )
+    };
+
+    let caps = meganeura::runtime::auto_tune(&crate::support::gpu::gpu(), 0).coop_caps;
+    let expect_coop = caps.f16_tile > 0 || caps.f32_tile > 0;
+    let (reference, _, _) = run(false, CoopPolicy::Disabled);
+    for (coop, tol) in [(CoopPolicy::Disabled, 1e-3), (CoopPolicy::AllowF16, 3e-2)] {
+        let (actual, dispatches, used_coop) = run(true, coop);
+        assert_eq!(dispatches, 1, "expected 1 fused dispatch ({coop:?})");
+        if coop == CoopPolicy::AllowF16 && expect_coop {
+            assert!(
+                used_coop,
+                "expected cooperative scatter dispatch on coop-capable GPU"
+            );
+        }
+        let max_err = reference
+            .iter()
+            .zip(&actual)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= tol,
+            "ragged non-square Transpose2D ({coop:?}) max_err={max_err} > {tol}"
+        );
+    }
+}
