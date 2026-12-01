@@ -932,37 +932,45 @@ fn segment_program(
             prog.push_str(&format!("(Rank2 {b})\n"));
         }
         let is_single_private = uses.is_single_private(id);
+        let is_private = !uses.output_set.contains(&id);
         if is_single_private {
             prog.push_str(&format!("(SingleUse {b})\n"));
         }
         if include_search_facts && is_single_private && is_f32_rank2 {
-            let is_fusable_pointwise = matches!(
-                node.op,
-                Op::Relu
-                    | Op::Sigmoid
-                    | Op::Silu
-                    | Op::Gelu
-                    | Op::GeluErf
-                    | Op::Neg
-                    | Op::Tanh
-                    | Op::Exp
-                    | Op::Sqrt
-                    | Op::Recip
-                    | Op::Abs
-                    | Op::Scale { .. }
-                    | Op::Add
-                    | Op::Mul
-                    | Op::BiasAdd
-            );
-            if is_fusable_pointwise {
+            let is_pointwise_prologue = node.inputs.len() <= 4
+                && matches!(
+                    node.op,
+                    Op::Relu
+                        | Op::Sigmoid
+                        | Op::Silu
+                        | Op::Gelu
+                        | Op::GeluErf
+                        | Op::Neg
+                        | Op::Tanh
+                        | Op::Exp
+                        | Op::Sqrt
+                        | Op::Recip
+                        | Op::Abs
+                        | Op::Scale { .. }
+                        | Op::Add
+                        | Op::Mul
+                        | Op::BiasAdd
+                        | Op::BiasMul
+                        | Op::SwiGLU
+                        | Op::GeGLU
+                        | Op::SiluGrad
+                );
+            if is_pointwise_prologue {
                 prog.push_str(&format!("(CanFusePrologue {b})\n"));
             }
-            let is_gather = matches!(node.op, Op::Permute { .. })
-                || (matches!(node.op, Op::Embedding)
-                    && node
-                        .inputs
-                        .get(1)
-                        .is_some_and(|&tbl| g.node(tbl).ty.dtype == crate::graph::DType::F32));
+            let is_gather = matches!(
+                node.op,
+                Op::Permute { .. } | Op::SwiGLUConcat | Op::GeGLUConcat
+            ) || (matches!(node.op, Op::Embedding)
+                && node
+                    .inputs
+                    .get(1)
+                    .is_some_and(|&tbl| g.node(tbl).ty.dtype == crate::graph::DType::F32));
             if is_gather {
                 prog.push_str(&format!("(HasGatherPrologue {b})\n"));
             }
@@ -981,6 +989,8 @@ fn segment_program(
                     g.nodes()[cid].op,
                     Op::Transpose
                         | Op::Permute { .. }
+                        | Op::RoPE { .. }
+                        | Op::RoPEPositions { .. }
                         | Op::BiasAdd
                         | Op::AddPerChannel { .. }
                         | Op::Add
@@ -997,6 +1007,13 @@ fn segment_program(
             {
                 prog.push_str(&format!("(CanUnfuseEpi {b})\n"));
             }
+        }
+        if include_search_facts
+            && is_private
+            && is_f32_rank2
+            && matches!(node.op, Op::RmsNorm { .. } | Op::LayerNorm { .. })
+        {
+            prog.push_str(&format!("(HasGatherPrologue {b})\n"));
         }
     };
 

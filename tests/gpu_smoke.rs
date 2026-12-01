@@ -3319,3 +3319,248 @@ fn pairwise_rope_epilogues_match_unfused() {
         );
     }
 }
+
+#[test]
+fn reduction_split_norm_prologues_match_unfused() {
+    use meganeura::CoopPolicy;
+    use meganeura::compile::ShaderEntry;
+
+    // 1. Multi-consumer RmsNorm -> [Q+RoPE, K+RoPE, V] in AllowF16.
+    {
+        let (s, d, hd) = (64usize, 64usize, 64usize);
+        let mut g = Graph::new();
+        let x = g.input("x", &[s, d]);
+        let wn = g.parameter("wn", &[d]);
+        let norm = g.rms_norm(x, wn, 1e-5);
+        let wq = g.parameter("wq", &[d, d]);
+        let wk = g.parameter("wk", &[d, d]);
+        let wv = g.parameter("wv", &[d, d]);
+        let q_mm = g.matmul(norm, wq);
+        let q = g.rope(q_mm, 10000.0, hd as u32);
+        let k_mm = g.matmul(norm, wk);
+        let k = g.rope(k_mm, 10000.0, hd as u32);
+        let v = g.matmul(norm, wv);
+        g.set_outputs(vec![q, k, v]);
+
+        let x_data: Vec<f32> = (0..s * d)
+            .map(|i| ((i as f32) * 0.017).sin() * 0.6)
+            .collect();
+        let wn_data: Vec<f32> = (0..d)
+            .map(|i| 0.8 + ((i as f32) * 0.05).cos() * 0.2)
+            .collect();
+        let wq_data: Vec<f32> = (0..d * d)
+            .map(|i| ((i as f32) * 0.011).cos() * 0.15)
+            .collect();
+        let wk_data: Vec<f32> = (0..d * d)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.15)
+            .collect();
+        let wv_data: Vec<f32> = (0..d * d)
+            .map(|i| ((i as f32) * 0.019).cos() * 0.15)
+            .collect();
+
+        let run = |fuse: bool, coop: CoopPolicy| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.options.fuse_dispatches = fuse;
+            cfg.runtime.coop = coop;
+            let mut session = meganeura::build(&g, cfg).0;
+            session.set_input("x", &x_data);
+            session.set_parameter("wn", &wn_data);
+            session.set_parameter("wq", &wq_data);
+            session.set_parameter("wk", &wk_data);
+            session.set_parameter("wv", &wv_data);
+            session.step();
+            session.wait();
+            let mut outs = [
+                vec![0.0f32; s * d],
+                vec![0.0f32; s * d],
+                vec![0.0f32; s * d],
+            ];
+            for (idx, out) in outs.iter_mut().enumerate() {
+                session.read_output_by_index(idx, out);
+            }
+            let has_rsqrt = session
+                .plan()
+                .dispatches
+                .iter()
+                .any(|dp| dp.shader == ShaderEntry::RmsNormRsqrt);
+            (outs, has_rsqrt)
+        };
+
+        let (ref_outs, _) = run(false, CoopPolicy::Disabled);
+        let (act_outs, has_rsqrt) = run(true, CoopPolicy::AllowF16);
+        // On cooperative-matrix hardware, RmsNorm splits into RmsNormRsqrt.
+        let _ = has_rsqrt;
+        for (idx, (r, a)) in ref_outs.iter().zip(&act_outs).enumerate() {
+            let err = r
+                .iter()
+                .zip(a)
+                .map(|(u, v)| (u - v).abs())
+                .fold(0.0f32, f32::max);
+            assert!(err <= 2e-2, "multi-consumer RmsNorm QKV[{idx}] err={err}");
+        }
+    }
+
+    // 2. Multi-consumer LayerNorm -> [Q+Bias, K+Bias, V+Bias] in AllowF16.
+    {
+        let (s, d) = (64usize, 64usize);
+        let mut g = Graph::new();
+        let x = g.input("x", &[s, d]);
+        let wn = g.parameter("wn", &[d]);
+        let bn = g.parameter("bn", &[d]);
+        let norm = g.layer_norm(x, wn, bn, 1e-5);
+        let wq = g.parameter("wq", &[d, d]);
+        let bq = g.parameter("bq", &[d]);
+        let wk = g.parameter("wk", &[d, d]);
+        let bk = g.parameter("bk", &[d]);
+        let wv = g.parameter("wv", &[d, d]);
+        let bv = g.parameter("bv", &[d]);
+        let q_mm = g.matmul(norm, wq);
+        let q = g.bias_add(q_mm, bq);
+        let k_mm = g.matmul(norm, wk);
+        let k = g.bias_add(k_mm, bk);
+        let v_mm = g.matmul(norm, wv);
+        let v = g.bias_add(v_mm, bv);
+        g.set_outputs(vec![q, k, v]);
+
+        let x_data: Vec<f32> = (0..s * d)
+            .map(|i| ((i as f32) * 0.023).sin() * 0.7 + 0.2)
+            .collect();
+        let wn_data: Vec<f32> = (0..d)
+            .map(|i| 0.9 + ((i as f32) * 0.04).sin() * 0.2)
+            .collect();
+        let bn_data: Vec<f32> = (0..d).map(|i| ((i as f32) * 0.06).cos() * 0.15).collect();
+        let wq_data: Vec<f32> = (0..d * d)
+            .map(|i| ((i as f32) * 0.011).sin() * 0.12)
+            .collect();
+        let wk_data: Vec<f32> = (0..d * d)
+            .map(|i| ((i as f32) * 0.015).cos() * 0.12)
+            .collect();
+        let wv_data: Vec<f32> = (0..d * d)
+            .map(|i| ((i as f32) * 0.021).sin() * 0.12)
+            .collect();
+        let bq_data: Vec<f32> = (0..d).map(|i| ((i as f32) * 0.07).sin() * 0.1).collect();
+        let bk_data: Vec<f32> = (0..d).map(|i| ((i as f32) * 0.09).cos() * 0.1).collect();
+        let bv_data: Vec<f32> = (0..d).map(|i| ((i as f32) * 0.11).sin() * 0.1).collect();
+
+        let run = |fuse: bool, coop: CoopPolicy| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.options.fuse_dispatches = fuse;
+            cfg.runtime.coop = coop;
+            let mut session = meganeura::build(&g, cfg).0;
+            session.set_input("x", &x_data);
+            session.set_parameter("wn", &wn_data);
+            session.set_parameter("bn", &bn_data);
+            session.set_parameter("wq", &wq_data);
+            session.set_parameter("bq", &bq_data);
+            session.set_parameter("wk", &wk_data);
+            session.set_parameter("bk", &bk_data);
+            session.set_parameter("wv", &wv_data);
+            session.set_parameter("bv", &bv_data);
+            session.step();
+            session.wait();
+            let mut outs = [
+                vec![0.0f32; s * d],
+                vec![0.0f32; s * d],
+                vec![0.0f32; s * d],
+            ];
+            for (idx, out) in outs.iter_mut().enumerate() {
+                session.read_output_by_index(idx, out);
+            }
+            outs
+        };
+
+        let ref_outs = run(false, CoopPolicy::Disabled);
+        let act_outs = run(true, CoopPolicy::AllowF16);
+        for (idx, (r, a)) in ref_outs.iter().zip(&act_outs).enumerate() {
+            let err = r
+                .iter()
+                .zip(a)
+                .map(|(u, v)| (u - v).abs())
+                .fold(0.0f32, f32::max);
+            assert!(err <= 2e-2, "multi-consumer LayerNorm QKV[{idx}] err={err}");
+        }
+    }
+
+    // 3. GroupNormSilu (chunks == 1 and chunks > 1) -> Winograd 3x3 Conv2d.
+    for (hw, expected_shader) in [
+        (8usize, ShaderEntry::GroupNormMeanRstd),
+        (64usize, ShaderEntry::GroupNormCombineStats),
+    ] {
+        let c = 64usize;
+        let mut g = Graph::new();
+        let x = g.input("x", &[c * hw * hw]);
+        let w = g.parameter("w", &[c]);
+        let b = g.parameter("b", &[c]);
+        let gn = g.group_norm(x, w, b, 1, c as u32, (hw * hw) as u32, 16, 1e-5);
+        let act = g.silu(gn);
+        let filt = g.parameter("filt", &[c * c * 9]);
+        let conv = g.conv2d(
+            act, filt, 1, c as u32, hw as u32, hw as u32, c as u32, 3, 3, 1, 1,
+        );
+        g.set_outputs(vec![conv]);
+
+        let x_data: Vec<f32> = (0..c * hw * hw)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.6 + 0.1)
+            .collect();
+        let w_data: Vec<f32> = (0..c)
+            .map(|i| 0.8 + ((i as f32) * 0.1).cos() * 0.2)
+            .collect();
+        let b_data: Vec<f32> = (0..c).map(|i| ((i as f32) * 0.13).sin() * 0.1).collect();
+        let filt_data: Vec<f32> = (0..c * c * 9)
+            .map(|i| ((i as f32) * 0.019).cos() * 0.08)
+            .collect();
+
+        let run = |fuse: bool| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.options.fuse_dispatches = fuse;
+            // Debug mode disables late target-lowering `fuse_norm_prologues` so
+            // the reference genuinely runs materialized GroupNorm + SiLU.
+            cfg.runtime.debug = !fuse;
+            cfg.runtime.coop = CoopPolicy::Disabled;
+            let mut session = meganeura::build(&g, cfg).0;
+            session.set_input("x", &x_data);
+            session.set_parameter("w", &w_data);
+            session.set_parameter("b", &b_data);
+            session.set_parameter("filt", &filt_data);
+            session.step();
+            session.wait();
+            let out = session.read_output(c * hw * hw);
+            let dispatches = &session.plan().dispatches;
+            let has_stats = dispatches.iter().any(|d| d.shader == expected_shader);
+            let has_fused_norm_prologue = dispatches.iter().any(|d| {
+                matches!(
+                    d.shader,
+                    ShaderEntry::GroupNormMeanRstd | ShaderEntry::GroupNormCombineStats
+                ) || (d.shader == ShaderEntry::WinogradInputTransform
+                    && d.matmul_prologue.is_some())
+            });
+            let has_materialized_gn = dispatches.iter().any(|d| {
+                matches!(
+                    d.shader,
+                    ShaderEntry::GroupNorm | ShaderEntry::GroupNormSilu | ShaderEntry::GroupNormApply
+                )
+            });
+            (out, has_stats, has_fused_norm_prologue, has_materialized_gn)
+        };
+
+        let (reference, _, ref_fused_norm, ref_has_gn) = run(false);
+        assert!(
+            ref_has_gn && !ref_fused_norm,
+            "reference for hw={hw} must run materialized GroupNorm without split-norm prologue"
+        );
+        let (actual, has_stats, act_fused_norm, _) = run(true);
+        assert!(
+            has_stats && act_fused_norm,
+            "expected {expected_shader:?} + Winograd norm prologue for hw={hw} GroupNormSilu -> Winograd"
+        );
+        let max_err = reference
+            .iter()
+            .zip(&actual)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= 1e-3,
+            "GroupNormSilu -> Winograd (hw={hw}) max_err={max_err}"
+        );
+    }
+}

@@ -549,6 +549,24 @@ struct GroupNormStatsData {
     params: GroupNormParams,
 }
 
+/// Per-row LayerNorm statistics pass for fused contraction prologues.
+#[derive(blade_macros::ShaderData)]
+struct LayerNormStatsData {
+    src: blade_graphics::BufferPiece,
+    mean_out: blade_graphics::BufferPiece,
+    rstd_out: blade_graphics::BufferPiece,
+    params: MatMulParams,
+}
+
+/// Per-(batch, group) GroupNorm statistics pass for fused prologues.
+#[derive(blade_macros::ShaderData)]
+struct GroupNormMeanRstdData {
+    src: blade_graphics::BufferPiece,
+    mean_out: blade_graphics::BufferPiece,
+    rstd_out: blade_graphics::BufferPiece,
+    params: GroupNormParams,
+}
+
 /// Normalisation pass: reads the tensor and the partials, writes the result.
 #[derive(blade_macros::ShaderData)]
 struct GroupNormApplyData {
@@ -3338,6 +3356,7 @@ pub fn shader_data_layout(entry: &ShaderEntry) -> blade_graphics::ShaderDataLayo
         ShaderEntry::ToF16 | ShaderEntry::ToBF16 | ShaderEntry::FromBF16 => UnaryData::layout(),
         ShaderEntry::RoPE | ShaderEntry::RoPEGrad => RoPEData::layout(),
         ShaderEntry::LayerNorm => LayerNormData::layout(),
+        ShaderEntry::LayerNormStats => LayerNormStatsData::layout(),
         ShaderEntry::RmsNormAdd => RmsNormAddData::layout(),
         ShaderEntry::MultiHeadAttn
         | ShaderEntry::FlashAttention
@@ -3358,6 +3377,9 @@ pub fn shader_data_layout(entry: &ShaderEntry) -> blade_graphics::ShaderDataLayo
         ShaderEntry::GroupNorm | ShaderEntry::GroupNormSilu => GroupNormData::layout(),
         ShaderEntry::GroupNormApply => GroupNormApplyData::layout(),
         ShaderEntry::GroupNormStats => GroupNormStatsData::layout(),
+        ShaderEntry::GroupNormMeanRstd | ShaderEntry::GroupNormCombineStats => {
+            GroupNormMeanRstdData::layout()
+        }
         ShaderEntry::GroupNormGradInput
         | ShaderEntry::GroupNormGradWeightBias
         | ShaderEntry::GroupNormGradStats => GroupNormGradData::layout(),

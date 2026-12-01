@@ -384,10 +384,16 @@ pub enum ShaderEntry {
     LayerNormGradX,
     /// Precompute rsqrt for RmsNorm (phase 1 of two-phase fusion)
     RmsNormRsqrt,
+    /// Precompute per-row `(mean, rstd)` for LayerNorm (phase 1 of two-phase fusion).
+    LayerNormStats,
     GroupNorm,
     GroupNormSilu,
     /// Per-slice (sum, M2) of a group, first pass of chunked GroupNorm.
     GroupNormStats,
+    /// Per-(batch, group) `(mean, rstd)` directly from NCHW input (chunks == 1).
+    GroupNormMeanRstd,
+    /// Combine `GroupNormStats` `(sum, M2)` partials into per-(batch, group) `(mean, rstd)`.
+    GroupNormCombineStats,
     GroupNormApply,
     GroupNormGradInput,
     GroupNormGradWeightBias,
@@ -558,9 +564,12 @@ impl ShaderEntry {
             | ShaderEntry::LayerNormGradWB
             | ShaderEntry::LayerNormGradX
             | ShaderEntry::RmsNormRsqrt
+            | ShaderEntry::LayerNormStats
             | ShaderEntry::GroupNorm
             | ShaderEntry::GroupNormSilu
             | ShaderEntry::GroupNormStats
+            | ShaderEntry::GroupNormMeanRstd
+            | ShaderEntry::GroupNormCombineStats
             | ShaderEntry::GroupNormApply
             | ShaderEntry::GroupNormGradInput
             | ShaderEntry::GroupNormGradWeightBias
@@ -700,9 +709,13 @@ impl ShaderEntry {
                 ShaderGroup::LayerNormGrad
             }
             ShaderEntry::RmsNormRsqrt => ShaderGroup::RmsNormRsqrt,
+            ShaderEntry::LayerNormStats => ShaderGroup::LayerNormStats,
             ShaderEntry::GroupNorm => ShaderGroup::GroupNorm,
             ShaderEntry::GroupNormSilu => ShaderGroup::GroupNormSilu,
             ShaderEntry::GroupNormApply | ShaderEntry::GroupNormStats => ShaderGroup::GroupNorm,
+            ShaderEntry::GroupNormMeanRstd | ShaderEntry::GroupNormCombineStats => {
+                ShaderGroup::GroupNormMeanRstd
+            }
             ShaderEntry::GroupNormGradInput => ShaderGroup::GroupNormGrad,
             ShaderEntry::GroupNormGradWeightBias => ShaderGroup::GroupNormGrad,
             ShaderEntry::GroupNormGradStats => ShaderGroup::GroupNormGrad,
@@ -825,10 +838,12 @@ impl ShaderEntry {
             ShaderEntry::RmsNormGradX => "rms_norm_grad_x",
             ShaderEntry::LayerNormGradWB => "layer_norm_grad_wb",
             ShaderEntry::LayerNormGradX => "layer_norm_grad_x",
-            ShaderEntry::RmsNormRsqrt => "main",
+            ShaderEntry::RmsNormRsqrt | ShaderEntry::LayerNormStats => "main",
             ShaderEntry::GroupNorm | ShaderEntry::GroupNormSilu => "main",
             ShaderEntry::GroupNormApply => "apply",
             ShaderEntry::GroupNormStats => "stats",
+            ShaderEntry::GroupNormMeanRstd => "from_src",
+            ShaderEntry::GroupNormCombineStats => "from_partials",
             ShaderEntry::GroupNormGradInput => "grad_input",
             ShaderEntry::GroupNormGradWeightBias => "grad_weight_bias",
             ShaderEntry::GroupNormGradStats => "grad_stats",
@@ -2197,21 +2212,21 @@ impl ExecutionPlan {
             // effect (or had no effect) so structurally identical plans
             // deduplicate in measured search. Retain `unfuse_prologue` only
             // where late `fuse_rmsnorm_prologues` can still act on it.
-            let rmsnorm_outputs: HashSet<BufferRef> = self
+            let norm_outputs: HashSet<BufferRef> = self
                 .dispatches
                 .iter()
-                .filter(|d| is_plain_rmsnorm(d))
+                .filter(|d| is_plain_rmsnorm(d) || d.shader == ShaderEntry::LayerNorm)
                 .map(|d| d.output_buffer)
                 .collect();
             for d in &mut self.dispatches {
                 d.contraction_fusion.fuse_pointwise_prologue = false;
                 d.contraction_fusion.unfuse_epilogue = false;
-                let keeps_late_rmsnorm_guard = d.contraction_fusion.unfuse_prologue
+                let keeps_late_norm_guard = d.contraction_fusion.unfuse_prologue
                     && d.matmul_prologue.is_none()
                     && d.input_buffers
                         .first()
-                        .is_some_and(|b| rmsnorm_outputs.contains(b));
-                if !keeps_late_rmsnorm_guard {
+                        .is_some_and(|b| norm_outputs.contains(b));
+                if !keeps_late_norm_guard {
                     d.contraction_fusion.unfuse_prologue = false;
                 }
             }
@@ -3451,157 +3466,491 @@ pub fn fuse_rmsnorm_into_add(plan: &mut ExecutionPlan) {
     log::info!("fuse_rmsnorm_into_add: fused {fused} norm+add pairs");
 }
 
-/// Replace a single-consumer plain RmsNorm with a row factor and cooperative
-/// matmul prologue. Scalar matmuls keep their materialized normalized input.
-pub fn fuse_rmsnorm_prologues(plan: &mut ExecutionPlan) {
+/// Pointwise prologue DAG applying `(x - mean) * rstd * weight + bias`,
+/// optionally followed by `SiLU` (for `GroupNormSilu`).
+///
+/// Inputs: `0 = x`, `1 = mean`, `2 = rstd`, `3 = weight`, `4 = bias`.
+fn norm_apply_dag(apply_silu: bool) -> crate::schedule::PointwiseDAG {
+    use crate::schedule::{PointwiseDAG, Pw};
+    let mut ops = vec![
+        Pw::LoadInput(0), // 0: x
+        Pw::LoadInput(1), // 1: mean
+        Pw::Sub(0, 1),    // 2: x - mean
+        Pw::LoadInput(2), // 3: rstd
+        Pw::Mul(2, 3),    // 4: (x - mean) * rstd
+        Pw::LoadInput(3), // 5: weight
+        Pw::Mul(4, 5),    // 6: norm * weight
+        Pw::LoadInput(4), // 7: bias
+        Pw::Add(6, 7),    // 8: norm * weight + bias
+    ];
+    if apply_silu {
+        ops.push(Pw::Silu(8)); // 9: silu(norm * weight + bias)
+    }
+    let output = ops.len() as u16 - 1;
+    PointwiseDAG {
+        n_inputs: 5,
+        ops,
+        output,
+    }
+}
+
+/// Whether `d` is a cooperative or workgroup matmul that can absorb a split
+/// normalization prologue on `norm_out` (`[rows, cols]`).
+fn matmul_accepts_norm_prologue(
+    d: &Dispatch,
+    norm_out: BufferRef,
+    rows: u32,
+    cols: u32,
+    extra_factors: usize,
+    simple_multiplicative: bool,
+) -> bool {
+    if !matches!(
+        d.shader,
+        ShaderEntry::MatMul
+            | ShaderEntry::MatMulBT
+            | ShaderEntry::FusedMatMulAdd
+            | ShaderEntry::FusedMatMulBTAdd
+    ) || d.matmul_prologue.is_some()
+        || d.contraction_fusion.unfuse_prologue
+        || d.weight_format != WeightFormat::F32
+        || d.horizontal_batch > 1
+        || d.input_buffers.first() != Some(&norm_out)
+        || d.read_buffers().filter(|&b| b == norm_out).count() != 1
+        || !d.mnk().is_some_and(|(m, _n, k)| m == rows && k == cols)
+    {
+        return false;
+    }
+    let kernel_ok = match d.kernel {
+        Kernel::Cooperative => true,
+        Kernel::CooperativeTiled { .. } => {
+            simple_multiplicative
+                && d.matmul_epilogue.is_none()
+                && matches!(d.shader, ShaderEntry::MatMul | ShaderEntry::MatMulBT)
+        }
+        Kernel::CooperativeWorkgroup { shape, types, .. } => {
+            shape.subgroup_rows > 0 && types.is_none_or(|t| t.a == crate::DType::F32)
+        }
+        _ => false,
+    };
+    if !kernel_ok {
+        return false;
+    }
+    let base_storage = if matches!(
+        d.shader,
+        ShaderEntry::FusedMatMulAdd | ShaderEntry::FusedMatMulBTAdd
+    ) {
+        4
+    } else {
+        3
+    };
+    let epilogue_storage = d
+        .matmul_epilogue
+        .as_ref()
+        .map_or(0, MatMulEpilogue::storage_buffer_count);
+    base_storage + epilogue_storage + extra_factors <= 8
+}
+
+/// Replace normalization dispatches whose outputs are consumed solely by
+/// prologue-capable contractions with tiny statistics dispatches + fused
+/// contraction prologues (reduction-split fusion):
+///
+/// 1. Single- or multi-consumer plain `RmsNorm` → `RmsNormRsqrt` + multiplicative
+///    prologue on cooperative / workgroup matmuls (e.g. shared Q/K/V projections).
+/// 2. Single- or multi-consumer `LayerNorm` → `LayerNormStats` + affine DAG
+///    prologue on cooperative / workgroup matmuls.
+/// 3. Single- or multi-consumer `GroupNorm`, `GroupNormSilu`, or `GroupNormApply`
+///    → `GroupNormMeanRstd` / `GroupNormCombineStats` + broadcast affine (or
+///    affine + SiLU) DAG prologue on `WinogradInputTransform`.
+///
+/// Scalar matmuls keep their materialized normalized input.
+pub fn fuse_norm_prologues(plan: &mut ExecutionPlan) {
     use std::collections::HashMap;
 
-    let mut producer: HashMap<BufferRef, usize> = HashMap::new();
+    let mut readers: HashMap<BufferRef, Vec<usize>> = HashMap::new();
     for (i, d) in plan.dispatches.iter().enumerate() {
-        producer.insert(d.output_buffer, i);
-    }
-
-    let mut read_count: HashMap<BufferRef, usize> = HashMap::new();
-    for d in &plan.dispatches {
         for buf in d.read_buffers() {
-            *read_count.entry(buf).or_default() += 1;
+            readers.entry(buf).or_default().push(i);
         }
     }
 
     // Collect protected buffers (graph outputs, params, etc.)
     let external = plan.externally_visible_buffers();
 
-    let mut to_fuse: Vec<(usize, usize)> = Vec::new(); // (norm_idx, matmul_idx)
+    enum NormFusion {
+        Rms {
+            norm_idx: usize,
+            consumers: Vec<usize>,
+        },
+        Layer {
+            norm_idx: usize,
+            consumers: Vec<usize>,
+        },
+        Group {
+            norm_idx: usize,
+            consumers: Vec<usize>,
+            from_partials: bool,
+            apply_silu: bool,
+        },
+    }
 
-    for (i, d) in plan.dispatches.iter().enumerate() {
-        // Find plain or BT MatMul dispatches whose input_buffers[0] comes from
-        // a single-consumer RmsNorm. MatMulAT stores A as [K, M] so PerRow /
-        // PerKCol factors would be swapped; exclude AT layouts here. Only the
-        // F32/F16 cooperative kernels support prologues; explicit BF16 staging
-        // preserves its conversions.
-        if !matches!(
-            d.kernel,
-            Kernel::Cooperative | Kernel::CooperativeTiled { .. }
-        ) || !matches!(
-            d.shader,
-            ShaderEntry::MatMul
-                | ShaderEntry::FusedMatMulAdd
-                | ShaderEntry::MatMulBT
-                | ShaderEntry::FusedMatMulBTAdd
-        ) || d.matmul_prologue.is_some()
-            || d.contraction_fusion.unfuse_prologue
-            || (matches!(d.kernel, Kernel::CooperativeTiled { .. }) && d.matmul_epilogue.is_some())
+    let mut fusions: Vec<NormFusion> = Vec::new();
+
+    for (norm_idx, norm) in plan.dispatches.iter().enumerate() {
+        if norm.fusion_barrier || !norm.extra_outputs.is_empty() {
+            continue;
+        }
+        let norm_out = norm.output_buffer;
+        if external.contains(&norm_out) {
+            continue;
+        }
+        let Some(consumers) = readers.get(&norm_out) else {
+            continue;
+        };
+        if consumers.is_empty() || consumers.iter().any(|&ci| ci <= norm_idx) {
+            continue;
+        }
+
+        if is_plain_rmsnorm(norm) {
+            let x_buf = norm.input_buffers[0];
+            let w_buf = norm.input_buffers[1];
+            let rows = norm.params[0];
+            let cols = norm.params[1];
+            let all_ok = consumers.iter().all(|&ci| {
+                matmul_accepts_norm_prologue(&plan.dispatches[ci], norm_out, rows, cols, 2, true)
+                    && !written_between(&plan.dispatches, x_buf, norm_idx, ci)
+                    && !written_between(&plan.dispatches, w_buf, norm_idx, ci)
+            });
+            if all_ok {
+                fusions.push(NormFusion::Rms {
+                    norm_idx,
+                    consumers: consumers.clone(),
+                });
+            }
+            continue;
+        }
+
+        if norm.shader == ShaderEntry::LayerNorm
+            && norm.kernel == Kernel::Default
+            && norm.input_buffers.len() == 3
+            && norm.params.len() >= 3
         {
+            let x_buf = norm.input_buffers[0];
+            let w_buf = norm.input_buffers[1];
+            let b_buf = norm.input_buffers[2];
+            let rows = norm.params[0];
+            let cols = norm.params[1];
+            let all_ok = consumers.iter().all(|&ci| {
+                matmul_accepts_norm_prologue(&plan.dispatches[ci], norm_out, rows, cols, 4, false)
+                    && !written_between(&plan.dispatches, x_buf, norm_idx, ci)
+                    && !written_between(&plan.dispatches, w_buf, norm_idx, ci)
+                    && !written_between(&plan.dispatches, b_buf, norm_idx, ci)
+            });
+            if all_ok {
+                fusions.push(NormFusion::Layer {
+                    norm_idx,
+                    consumers: consumers.clone(),
+                });
+            }
             continue;
         }
-        let base_storage = if matches!(
-            d.shader,
-            ShaderEntry::FusedMatMulAdd
-                | ShaderEntry::FusedMatMulATAdd
-                | ShaderEntry::FusedMatMulBTAdd
-        ) {
-            4
-        } else {
-            3
-        };
-        let epilogue_storage = d
-            .matmul_epilogue
-            .as_ref()
-            .map_or(0, MatMulEpilogue::storage_buffer_count);
-        if base_storage + epilogue_storage + 2 > 8 {
-            continue;
+
+        if norm.kernel == Kernel::Default
+            && matches!(
+                norm.shader,
+                ShaderEntry::GroupNorm | ShaderEntry::GroupNormSilu | ShaderEntry::GroupNormApply
+            )
+        {
+            let (from_partials, apply_silu, x_buf, weight_buf, bias_buf) = match norm.shader {
+                ShaderEntry::GroupNorm
+                    if norm.input_buffers.len() == 3 && norm.params.len() >= 5 =>
+                {
+                    (
+                        false,
+                        false,
+                        norm.input_buffers[0],
+                        norm.input_buffers[1],
+                        norm.input_buffers[2],
+                    )
+                }
+                ShaderEntry::GroupNormSilu
+                    if norm.input_buffers.len() == 3 && norm.params.len() >= 5 =>
+                {
+                    (
+                        false,
+                        true,
+                        norm.input_buffers[0],
+                        norm.input_buffers[1],
+                        norm.input_buffers[2],
+                    )
+                }
+                ShaderEntry::GroupNormApply
+                    if norm.input_buffers.len() == 4 && norm.params.len() >= 7 =>
+                {
+                    (
+                        true,
+                        norm.params[6] != 0,
+                        norm.input_buffers[0],
+                        norm.input_buffers[2],
+                        norm.input_buffers[3],
+                    )
+                }
+                _ => continue,
+            };
+            let batch = norm.params[0];
+            let channels = norm.params[1];
+            let spatial = norm.params[2];
+            let num_groups = norm.params[3];
+            if batch == 0
+                || channels == 0
+                || spatial == 0
+                || num_groups == 0
+                || !channels.is_multiple_of(num_groups)
+            {
+                continue;
+            }
+            let all_ok = consumers.iter().all(|&ci| {
+                let d = &plan.dispatches[ci];
+                d.shader == ShaderEntry::WinogradInputTransform
+                    && matches!(d.kernel, Kernel::Default | Kernel::WinogradTransform(_))
+                    && d.matmul_prologue.is_none()
+                    && !d.contraction_fusion.unfuse_prologue
+                    && d.input_buffers.first() == Some(&norm_out)
+                    && d.read_buffers().filter(|&b| b == norm_out).count() == 1
+                    && WinogradInputParams::from_words(&d.params).is_some_and(|wp| {
+                        wp.batch == batch
+                            && wp.in_channels == channels
+                            && wp.in_h.checked_mul(wp.in_w) == Some(spatial)
+                    })
+                    && !written_between(&plan.dispatches, x_buf, norm_idx, ci)
+                    && !written_between(&plan.dispatches, weight_buf, norm_idx, ci)
+                    && !written_between(&plan.dispatches, bias_buf, norm_idx, ci)
+            });
+            if all_ok {
+                fusions.push(NormFusion::Group {
+                    norm_idx,
+                    consumers: consumers.clone(),
+                    from_partials,
+                    apply_silu,
+                });
+            }
         }
-        // Skip GEMV variants (M=1) — those use a different kernel path.
-        if matches!(
-            d.shader,
-            ShaderEntry::MatMulGemv
-                | ShaderEntry::MatMulGemvAdd
-                | ShaderEntry::MatMulGemvBT
-                | ShaderEntry::MatMulGemvBTAdd
-        ) {
-            continue;
-        }
-        if d.input_buffers.is_empty() {
-            continue;
-        }
-        let a_buf = d.input_buffers[0];
-        if external.contains(&a_buf) {
-            continue;
-        }
-        let Some(&norm_idx) = producer.get(&a_buf) else {
-            continue;
-        };
-        let norm = &plan.dispatches[norm_idx];
-        if !is_plain_rmsnorm(norm) {
-            continue;
-        }
-        // RmsNorm output must be single-consumer (only this matmul reads it).
-        if read_count.get(&a_buf).copied().unwrap_or(0) != 1 {
-            continue;
-        }
-        to_fuse.push((norm_idx, i));
     }
 
-    for &(norm_idx, matmul_idx) in &to_fuse {
-        let norm = &plan.dispatches[norm_idx];
-        let x_buf = norm.input_buffers[0]; // raw x
-        let w_norm_buf = norm.input_buffers[1]; // norm weight
-        let rows = norm.params[0];
-        let cols = norm.params[1];
-        let eps_bits = norm.params[2];
+    let mut rms_count = 0usize;
+    let mut ln_count = 0usize;
+    let mut gn_count = 0usize;
 
-        // Allocate rsqrt_cache buffer: one f32 per row.
-        let rsqrt_buf_idx = plan.buffers.len() as u32;
-        plan.buffers.push((rows as usize) * 4);
-        let rsqrt_buf = BufferRef(rsqrt_buf_idx);
+    for fusion in fusions {
+        match fusion {
+            NormFusion::Rms {
+                norm_idx,
+                consumers,
+            } => {
+                rms_count += 1;
+                let norm = &plan.dispatches[norm_idx];
+                let x_buf = norm.input_buffers[0];
+                let w_norm_buf = norm.input_buffers[1];
+                let rows = norm.params[0];
+                let cols = norm.params[1];
+                let eps_bits = norm.params[2];
+                let norm_origin = norm.origin.clone();
+                let norm_label = norm.label.clone();
 
-        // Replace the RmsNorm dispatch with RmsNormRsqrt, keeping its
-        // provenance.
-        let norm_origin = plan.dispatches[norm_idx].origin.clone();
-        let norm_label = plan.dispatches[norm_idx].label.clone();
-        plan.dispatches[norm_idx] = Dispatch {
-            shader: ShaderEntry::RmsNormRsqrt,
-            workgroups: [rows, 1, 1],
-            input_buffers: vec![x_buf],
-            output_buffer: rsqrt_buf,
-            extra_outputs: vec![],
-            params: vec![rows, cols, eps_bits, 0],
+                let rsqrt_buf = BufferRef(plan.buffers.len() as u32);
+                plan.buffers.push((rows as usize) * 4);
 
-            origin: norm_origin.clone(),
-            label: norm_label,
-            ..Default::default()
-        };
+                plan.dispatches[norm_idx] = Dispatch {
+                    shader: ShaderEntry::RmsNormRsqrt,
+                    workgroups: [rows, 1, 1],
+                    input_buffers: vec![x_buf],
+                    output_buffer: rsqrt_buf,
+                    extra_outputs: vec![],
+                    params: vec![rows, cols, eps_bits, 0],
+                    origin: norm_origin.clone(),
+                    label: norm_label,
+                    ..Default::default()
+                };
 
-        // Modify the matmul: read raw x instead of normalized x. The
-        // normalization now happens inside the matmul, so it inherits the
-        // norm node's provenance too.
-        plan.dispatches[matmul_idx].input_buffers[0] = x_buf;
-        plan.dispatches[matmul_idx].origin.extend(norm_origin);
+                let factors = vec![
+                    (rsqrt_buf, PrologueLoadKind::PerRow),
+                    (w_norm_buf, PrologueLoadKind::PerKCol),
+                ];
+                for ci in consumers {
+                    let d = &mut plan.dispatches[ci];
+                    d.input_buffers[0] = x_buf;
+                    d.origin.extend(norm_origin.iter().copied());
+                    d.input_buffers
+                        .extend(factors.iter().map(|&(buffer, _)| buffer));
+                    d.matmul_prologue = Some(MatMulPrologue {
+                        factors: factors.clone(),
+                        dag: None,
+                        gather: None,
+                    });
+                }
+            }
+            NormFusion::Layer {
+                norm_idx,
+                consumers,
+            } => {
+                ln_count += 1;
+                let norm = &plan.dispatches[norm_idx];
+                let x_buf = norm.input_buffers[0];
+                let w_buf = norm.input_buffers[1];
+                let b_buf = norm.input_buffers[2];
+                let rows = norm.params[0];
+                let cols = norm.params[1];
+                let eps_bits = norm.params[2];
+                let norm_origin = norm.origin.clone();
+                let norm_label = norm.label.clone();
 
-        // Attach the prologue: multiply A-elements by rsqrt[gr] and
-        // w_norm[tc]. Also declare both factor buffers as dispatch inputs so
-        // scheduling and memory planning preserve the producer dependency and
-        // lifetime; shader binding still uses the typed prologue metadata.
-        let factors = vec![
-            (rsqrt_buf, PrologueLoadKind::PerRow),
-            (w_norm_buf, PrologueLoadKind::PerKCol),
-        ];
-        plan.dispatches[matmul_idx]
-            .input_buffers
-            .extend(factors.iter().map(|&(buffer, _)| buffer));
-        plan.dispatches[matmul_idx].matmul_prologue = Some(MatMulPrologue {
-            factors,
-            dag: None,
-            gather: None,
-        });
+                let mean_buf = BufferRef(plan.buffers.len() as u32);
+                plan.buffers.push((rows as usize) * 4);
+                let rstd_buf = BufferRef(plan.buffers.len() as u32);
+                plan.buffers.push((rows as usize) * 4);
+
+                plan.dispatches[norm_idx] = Dispatch {
+                    shader: ShaderEntry::LayerNormStats,
+                    workgroups: [rows, 1, 1],
+                    input_buffers: vec![x_buf],
+                    output_buffer: mean_buf,
+                    extra_outputs: vec![rstd_buf],
+                    params: vec![rows, cols, eps_bits, 0],
+                    origin: norm_origin.clone(),
+                    label: norm_label,
+                    ..Default::default()
+                };
+
+                let factors = vec![
+                    (mean_buf, PrologueLoadKind::PerRow),
+                    (rstd_buf, PrologueLoadKind::PerRow),
+                    (w_buf, PrologueLoadKind::PerKCol),
+                    (b_buf, PrologueLoadKind::PerKCol),
+                ];
+                let dag = norm_apply_dag(false);
+                for ci in consumers {
+                    let d = &mut plan.dispatches[ci];
+                    d.input_buffers[0] = x_buf;
+                    d.origin.extend(norm_origin.iter().copied());
+                    d.input_buffers
+                        .extend(factors.iter().map(|&(buffer, _)| buffer));
+                    d.matmul_prologue = Some(MatMulPrologue {
+                        factors: factors.clone(),
+                        dag: Some(dag.clone()),
+                        gather: None,
+                    });
+                }
+            }
+            NormFusion::Group {
+                norm_idx,
+                consumers,
+                from_partials,
+                apply_silu,
+            } => {
+                gn_count += 1;
+                let norm = &plan.dispatches[norm_idx];
+                let batch = norm.params[0];
+                let channels = norm.params[1];
+                let spatial = norm.params[2];
+                let num_groups = norm.params[3];
+                let eps_bits = norm.params[4];
+                let (x_buf, stats_src, weight_buf, bias_buf, stats_params) = if from_partials {
+                    (
+                        norm.input_buffers[0],
+                        norm.input_buffers[1],
+                        norm.input_buffers[2],
+                        norm.input_buffers[3],
+                        norm.params.clone(),
+                    )
+                } else {
+                    (
+                        norm.input_buffers[0],
+                        norm.input_buffers[0],
+                        norm.input_buffers[1],
+                        norm.input_buffers[2],
+                        vec![
+                            batch,
+                            channels,
+                            spatial,
+                            num_groups,
+                            eps_bits,
+                            1,
+                            u32::from(apply_silu),
+                            0,
+                        ],
+                    )
+                };
+                let norm_origin = norm.origin.clone();
+                let norm_label = norm.label.clone();
+
+                let ng_total = batch * num_groups;
+                let mean_buf = BufferRef(plan.buffers.len() as u32);
+                plan.buffers.push((ng_total as usize) * 4);
+                let rstd_buf = BufferRef(plan.buffers.len() as u32);
+                plan.buffers.push((ng_total as usize) * 4);
+
+                plan.dispatches[norm_idx] = Dispatch {
+                    shader: if from_partials {
+                        ShaderEntry::GroupNormCombineStats
+                    } else {
+                        ShaderEntry::GroupNormMeanRstd
+                    },
+                    workgroups: [ng_total, 1, 1],
+                    input_buffers: vec![stats_src],
+                    output_buffer: mean_buf,
+                    extra_outputs: vec![rstd_buf],
+                    params: stats_params,
+                    origin: norm_origin.clone(),
+                    label: norm_label,
+                    ..Default::default()
+                };
+
+                let group_size = (channels / num_groups) * spatial;
+                let factors = vec![
+                    (
+                        mean_buf,
+                        PrologueLoadKind::Broadcast {
+                            divisor: group_size,
+                            modulus: ng_total,
+                        },
+                    ),
+                    (
+                        rstd_buf,
+                        PrologueLoadKind::Broadcast {
+                            divisor: group_size,
+                            modulus: ng_total,
+                        },
+                    ),
+                    (weight_buf, PrologueLoadKind::PerRow),
+                    (bias_buf, PrologueLoadKind::PerRow),
+                ];
+                let dag = norm_apply_dag(apply_silu);
+                for ci in consumers {
+                    let d = &mut plan.dispatches[ci];
+                    d.input_buffers[0] = x_buf;
+                    d.origin.extend(norm_origin.iter().copied());
+                    d.input_buffers
+                        .extend(factors.iter().map(|&(buffer, _)| buffer));
+                    d.matmul_prologue = Some(MatMulPrologue {
+                        factors: factors.clone(),
+                        dag: Some(dag.clone()),
+                        gather: None,
+                    });
+                }
+            }
+        }
     }
 
-    if !to_fuse.is_empty() {
+    if rms_count + ln_count + gn_count > 0 {
         log::info!(
-            "fuse_rmsnorm_prologues: fused {} RmsNorm+MatMul pairs",
-            to_fuse.len()
+            "fuse_norm_prologues: fused {rms_count} RmsNorm, {ln_count} LayerNorm, {gn_count} GroupNorm"
         );
     }
+}
+
+/// Replace eligible normalization dispatches with statistics dispatches and
+/// contraction prologues. Alias for [`fuse_norm_prologues`].
+pub fn fuse_rmsnorm_prologues(plan: &mut ExecutionPlan) {
+    fuse_norm_prologues(plan);
 }
 
 /// Fuse a residual addition into the Winograd output transform. Keep the
@@ -6527,6 +6876,182 @@ mod tests {
         assert_eq!(prologue.factors.len(), 2);
         for &(factor, _) in &prologue.factors {
             assert!(matmul.input_buffers.contains(&factor));
+        }
+    }
+
+    #[test]
+    fn fuse_norm_prologues_covers_multi_consumer_rms_layer_and_group_norm() {
+        // 1. Multi-consumer RmsNorm -> Q/K/V (mixing Cooperative and CooperativeWorkgroup).
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[64, 64]);
+            let wn = g.parameter("wn", &[64]);
+            let norm = g.rms_norm(x, wn, 1e-5);
+            let wq = g.parameter("wq", &[64, 64]);
+            let wk = g.parameter("wk", &[64, 64]);
+            let wv = g.parameter("wv", &[64, 64]);
+            let q = g.matmul(norm, wq);
+            let k = g.matmul(norm, wk);
+            let v = g.matmul(norm, wv);
+            g.set_outputs(vec![q, k, v]);
+
+            let mut plan = compile(&g);
+            let mut mm_indices = Vec::new();
+            for (i, d) in plan.dispatches.iter_mut().enumerate() {
+                if d.shader == ShaderEntry::MatMul {
+                    mm_indices.push(i);
+                    d.kernel = if mm_indices.len() == 1 {
+                        Kernel::CooperativeWorkgroup {
+                            shape: crate::codegen::WorkgroupMatmulShape {
+                                rows: 64,
+                                columns: 64,
+                                k_stage: 32,
+                                threads: 128,
+                                stage_operands: true,
+                                subgroup_rows: 2,
+                                prefetch: false,
+                            },
+                            types: None,
+                            splits: 1,
+                        }
+                    } else {
+                        Kernel::Cooperative
+                    };
+                }
+            }
+            assert_eq!(mm_indices.len(), 3);
+            fuse_norm_prologues(&mut plan);
+            assert!(
+                plan.dispatches
+                    .iter()
+                    .any(|d| d.shader == ShaderEntry::RmsNormRsqrt)
+            );
+            assert!(!plan.dispatches.iter().any(is_plain_rmsnorm));
+            for i in mm_indices {
+                let pro = plan.dispatches[i]
+                    .matmul_prologue
+                    .as_ref()
+                    .expect("RmsNorm prologue on Q/K/V");
+                assert_eq!(pro.factors.len(), 2);
+                assert!(pro.dag.is_none());
+            }
+        }
+
+        // 2. Multi-consumer LayerNorm -> Q/K/V with BiasAdd epilogues (8 storage buffers).
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[64, 64]);
+            let wn = g.parameter("wn", &[64]);
+            let bn = g.parameter("bn", &[64]);
+            let norm = g.layer_norm(x, wn, bn, 1e-5);
+            let wq = g.parameter("wq", &[64, 64]);
+            let bq = g.parameter("bq", &[64]);
+            let wk = g.parameter("wk", &[64, 64]);
+            let bk = g.parameter("bk", &[64]);
+            let wv = g.parameter("wv", &[64, 64]);
+            let bv = g.parameter("bv", &[64]);
+            let q_mm = g.matmul(norm, wq);
+            let q = g.bias_add(q_mm, bq);
+            let k_mm = g.matmul(norm, wk);
+            let k = g.bias_add(k_mm, bk);
+            let v_mm = g.matmul(norm, wv);
+            let v = g.bias_add(v_mm, bv);
+            g.set_outputs(vec![q, k, v]);
+
+            let mut plan = compile(&g);
+            let mut mm_indices = Vec::new();
+            for (i, d) in plan.dispatches.iter_mut().enumerate() {
+                if d.shader == ShaderEntry::MatMul {
+                    mm_indices.push(i);
+                    d.kernel = Kernel::Cooperative;
+                }
+            }
+            assert_eq!(mm_indices.len(), 3);
+            fuse_norm_prologues(&mut plan);
+            let stats = plan
+                .dispatches
+                .iter()
+                .find(|d| d.shader == ShaderEntry::LayerNormStats)
+                .expect("LayerNormStats dispatch");
+            assert_eq!(stats.extra_outputs.len(), 1);
+            assert!(
+                !plan
+                    .dispatches
+                    .iter()
+                    .any(|d| d.shader == ShaderEntry::LayerNorm)
+            );
+            for i in mm_indices {
+                let pro = plan.dispatches[i]
+                    .matmul_prologue
+                    .as_ref()
+                    .expect("LayerNorm prologue on Q/K/V");
+                assert_eq!(pro.factors.len(), 4);
+                assert!(pro.dag.is_some());
+                assert!(plan.dispatches[i].matmul_epilogue.is_some());
+            }
+        }
+
+        // 3. GroupNormSilu (chunks == 1 and chunks > 1) -> WinogradInputTransform.
+        for (hw, expected_stats_shader) in [
+            (8usize, ShaderEntry::GroupNormMeanRstd),
+            (64usize, ShaderEntry::GroupNormCombineStats),
+        ] {
+            let mut g = Graph::new();
+            let c = 64usize;
+            let x = g.input("x", &[c * hw * hw]);
+            let w = g.parameter("w", &[c]);
+            let b = g.parameter("b", &[c]);
+            let gn = g.group_norm(x, w, b, 1, c as u32, (hw * hw) as u32, 16, 1e-5);
+            let act = g.silu(gn);
+            let filt = g.parameter("filt", &[c * c * 9]);
+            let conv = g.conv2d(
+                act, filt, 1, c as u32, hw as u32, hw as u32, c as u32, 3, 3, 1, 1,
+            );
+            g.set_outputs(vec![conv]);
+            let mut opt = crate::optimize::optimize(&g);
+            let mut fusions = Vec::new();
+            crate::optimize::apply_group_norm_silu_fusions(&mut opt, &mut fusions);
+            crate::optimize::apply_winograd_conv_fusions(
+                &mut opt,
+                &mut fusions,
+                &Default::default(),
+            );
+            let mut plan = compile(&opt);
+            fuse_norm_prologues(&mut plan);
+            let stats = plan
+                .dispatches
+                .iter()
+                .find(|d| d.shader == expected_stats_shader)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "expected {expected_stats_shader:?} for hw={hw}, got: {:?}",
+                        plan.dispatches
+                            .iter()
+                            .map(|d| (&d.shader, &d.kernel, &d.input_buffers, d.output_buffer))
+                            .collect::<Vec<_>>()
+                    )
+                });
+            assert_eq!(stats.extra_outputs.len(), 1);
+            let wino = plan
+                .dispatches
+                .iter()
+                .find(|d| d.shader == ShaderEntry::WinogradInputTransform)
+                .expect("WinogradInputTransform dispatch");
+            let pro = wino
+                .matmul_prologue
+                .as_ref()
+                .expect("GroupNormSilu prologue on WinogradInputTransform");
+            assert_eq!(pro.factors.len(), 4);
+            assert!(matches!(
+                pro.factors[0].1,
+                PrologueLoadKind::Broadcast { .. }
+            ));
+            assert_eq!(pro.factors[2].1, PrologueLoadKind::PerRow);
+            let dag = pro.dag.as_ref().expect("GroupNormSilu DAG");
+            assert!(matches!(
+                dag.ops[dag.output as usize],
+                crate::schedule::Pw::Silu(_)
+            ));
         }
     }
 

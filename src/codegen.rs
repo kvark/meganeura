@@ -1304,6 +1304,7 @@ pub enum ShaderGroup {
     RoPE,
     RoPEGrad,
     LayerNorm,
+    LayerNormStats,
     MultiHeadAttn,
     /// Flash Attention 2 forward: BQ>1 multi-query tiling with shared K staging.
     FlashAttention,
@@ -1328,6 +1329,7 @@ pub enum ShaderGroup {
     BceLoss,
     RmsNormRsqrt,
     GroupNorm,
+    GroupNormMeanRstd,
     GroupNormGrad,
     Concat,
     Split,
@@ -1500,6 +1502,9 @@ pub fn generate_module(group: ShaderGroup, knobs: MatmulKnobs) -> ShaderModule {
             ShaderModule::new(&source)
         }
         ShaderGroup::LayerNorm => ShaderModule::new(include_str!("shaders/layer_norm.wgsl")),
+        ShaderGroup::LayerNormStats => {
+            ShaderModule::new(include_str!("shaders/layer_norm_stats.wgsl"))
+        }
         ShaderGroup::MultiHeadAttn => {
             // Default head_dim=64 fallback; runtime calls
             // generate_attention_module(head_dim) directly for the actual value.
@@ -1538,6 +1543,9 @@ pub fn generate_module(group: ShaderGroup, knobs: MatmulKnobs) -> ShaderModule {
         }
         ShaderGroup::BceLoss => ShaderModule::new(include_str!("shaders/bce.wgsl")),
         ShaderGroup::GroupNorm => ShaderModule::new(include_str!("shaders/group_norm.wgsl")),
+        ShaderGroup::GroupNormMeanRstd => {
+            ShaderModule::new(include_str!("shaders/group_norm_mean_rstd.wgsl"))
+        }
         ShaderGroup::GroupNormGrad => {
             ShaderModule::new(include_str!("shaders/group_norm_grad.wgsl"))
         }
@@ -5152,6 +5160,14 @@ mod tests {
             (ShaderGroup::RoPEGrad, naga::valid::Capabilities::empty()),
             (ShaderGroup::LayerNorm, naga::valid::Capabilities::empty()),
             (
+                ShaderGroup::LayerNormStats,
+                naga::valid::Capabilities::empty(),
+            ),
+            (
+                ShaderGroup::GroupNormMeanRstd,
+                naga::valid::Capabilities::empty(),
+            ),
+            (
                 ShaderGroup::MultiHeadAttn,
                 naga::valid::Capabilities::empty(),
             ),
@@ -5936,6 +5952,8 @@ mod tests {
             (ShaderGroup::RoPE, empty),
             (ShaderGroup::RoPEGrad, empty),
             (ShaderGroup::LayerNorm, empty),
+            (ShaderGroup::LayerNormStats, empty),
+            (ShaderGroup::GroupNormMeanRstd, empty),
             (ShaderGroup::MultiHeadAttn, empty),
             (
                 ShaderGroup::FlashAttention,
@@ -6214,6 +6232,11 @@ mod tests {
                     vec!["src", "src_b", "bias", "dst", "partials", "params"]
                 }
                 ShaderEntry::GroupNormStats => vec!["src", "dst", "params"],
+                ShaderEntry::LayerNormStats
+                | ShaderEntry::GroupNormMeanRstd
+                | ShaderEntry::GroupNormCombineStats => {
+                    vec!["src", "mean_out", "rstd_out", "params"]
+                }
                 ShaderEntry::GroupNormGradInput
                 | ShaderEntry::GroupNormGradWeightBias
                 | ShaderEntry::GroupNormGradStats => {
@@ -6334,6 +6357,7 @@ mod tests {
             ShaderEntry::LayerNormGradWB,
             ShaderEntry::LayerNormGradX,
             ShaderEntry::RmsNormRsqrt,
+            ShaderEntry::LayerNormStats,
             ShaderEntry::AdamUpdate,
             ShaderEntry::ScatterAdd,
             ShaderEntry::ScatterAddAtomic,
@@ -6341,6 +6365,8 @@ mod tests {
             ShaderEntry::GroupNorm,
             ShaderEntry::GroupNormSilu,
             ShaderEntry::GroupNormStats,
+            ShaderEntry::GroupNormMeanRstd,
+            ShaderEntry::GroupNormCombineStats,
             ShaderEntry::GroupNormApply,
             ShaderEntry::GroupNormGradInput,
             ShaderEntry::GroupNormGradWeightBias,

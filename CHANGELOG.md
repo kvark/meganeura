@@ -1,5 +1,23 @@
 # Unreleased
 
+- Generalized two-phase normalization prologue fusion (`fuse_norm_prologues`)
+  and expanded egglog contraction-fusion coverage:
+  - Added multi-consumer `RmsNorm → RmsNormRsqrt` prologue fusion (including
+    `Kernel::CooperativeWorkgroup` consumers, e.g. shared Q/K/V projections
+    with `RoPE`).
+  - Added single- and multi-consumer `LayerNorm → LayerNormStats` (`mean`,
+    `rstd`) prologue fusion using `MatMulPrologue.dag` (`(x - mean) * rstd * w + b`),
+    composing with `BiasAdd` epilogues within the 8-storage-buffer limit.
+  - Added `GroupNorm` / `GroupNormSilu` (`chunks == 1` → `GroupNormMeanRstd`)
+    and `GroupNormApply` (`chunks > 1` → `GroupNormCombineStats`) prologue
+    fusion into `WinogradInputTransform` via `PrologueLoadKind::Broadcast` +
+    `PerRow` and affine(+SiLU) `MatMulPrologue.dag`, avoiding full-image
+    normalized buffer materialization in U-Net ResBlocks.
+  - Expanded egglog `CanFusePrologue` to N-ary pointwise ops (`Add`, `Mul`,
+    `BiasAdd`, `BiasMul`, `SwiGLU`, `GeGLU`, `SiluGrad`), `HasGatherPrologue`
+    to `SwiGLUConcat` / `GeGLUConcat` / `RmsNorm` / `LayerNorm`, and
+    `CanUnfuseEpi` to `RoPE` / `RoPEPositions` / `CacheWrite`.
+
 - Added composable `PairwiseStage::RoPE` (`Static`, `DynamicOffset`, `PerRow`)
   to `MatMulEpilogue`, executing between the pre-scatter `PointwiseDAG` and
   `OutputScatter`:

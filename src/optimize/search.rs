@@ -1483,5 +1483,67 @@ mod tests {
                 "expected both 1-dispatch and 2-dispatch plans for mul(matmul(x, w), s), got {counts:?}"
             );
         }
+
+        // 5. Binary pointwise Add(a, b) -> MatMul exposes fuse_pointwise_prologue.
+        {
+            let mut g = Graph::new();
+            let a = g.input("a", &[32, 64]);
+            let b = g.input("b", &[32, 64]);
+            let w = g.parameter("w", &[64, 64]);
+            let sum = g.add(a, b);
+            let y = g.matmul(sum, w);
+            g.set_outputs(vec![y]);
+            let space = candidates(&g, Default::default(), 8, Default::default()).unwrap();
+            let fused = space
+                .candidates
+                .iter()
+                .find(|c| {
+                    c.graph
+                        .nodes()
+                        .iter()
+                        .any(|n| n.contraction_fusion.fuse_pointwise_prologue)
+                })
+                .expect("expected fuse_pointwise_prologue candidate for Add -> MatMul");
+            let plan = crate::compile::compile(&fused.graph);
+            assert_eq!(plan.dispatches.len(), 1);
+            assert!(
+                plan.dispatches[0]
+                    .matmul_prologue
+                    .as_ref()
+                    .is_some_and(|p| p.dag.is_some() && p.factors.len() == 1)
+            );
+        }
+
+        // 6. RmsNorm -> MatMul exposes unfuse_prologue and MatMul -> RoPE
+        //    exposes unfuse_epilogue.
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[32, 64]);
+            let wn = g.parameter("wn", &[64]);
+            let w = g.parameter("w", &[64, 64]);
+            let n = g.rms_norm(x, wn, 1e-5);
+            let y = g.matmul(n, w);
+            let r = g.rope(y, 10000.0, 64);
+            g.set_outputs(vec![r]);
+            let space = candidates(&g, Default::default(), 16, Default::default()).unwrap();
+            assert!(
+                space.candidates.iter().any(|c| {
+                    c.graph
+                        .nodes()
+                        .iter()
+                        .any(|node| node.contraction_fusion.unfuse_prologue)
+                }),
+                "expected unfuse_prologue candidate for RmsNorm -> MatMul"
+            );
+            assert!(
+                space.candidates.iter().any(|c| {
+                    c.graph
+                        .nodes()
+                        .iter()
+                        .any(|node| node.contraction_fusion.unfuse_epilogue)
+                }),
+                "expected unfuse_epilogue candidate for MatMul -> RoPE"
+            );
+        }
     }
 }

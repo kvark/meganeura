@@ -103,6 +103,9 @@ impl ExecutionPlan {
             target.workgroup_matmul,
             target.coop_policy,
         );
+        if !target.debug {
+            fuse_rmsnorm_prologues(self);
+        }
         if let Some(head_dim) = self
             .dispatches
             .iter()
