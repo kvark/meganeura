@@ -240,6 +240,16 @@ pub(crate) fn select_workgroup_matmuls(
                         ShaderEntry::MatMulAT | ShaderEntry::FusedMatMulATAdd
                     )))
             || (dispatch.matmul_epilogue.is_some() && shape.subgroup_rows == 0)
+            || dispatch
+                .matmul_epilogue
+                .as_ref()
+                .and_then(|e| e.pairwise.as_ref())
+                .is_some_and(|p| {
+                    let hd = p.head_dim();
+                    shape.columns < hd
+                        || !shape.columns.is_multiple_of(hd)
+                        || (shape.columns > 64 && caps.max_compute_shared_memory_size < 48 * 1024)
+                })
             || dispatch.full_precision()
             || dispatch.weight_format != WeightFormat::F32
             || (types.is_none() && dispatch.schedule_locked)

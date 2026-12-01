@@ -74,21 +74,19 @@ impl Session {
                 eps_bits: rn.eps_bits,
             };
             if let Some(ref epi) = dispatch.matmul_epilogue {
-                let cache_pos = match epi.scatter {
-                    Some(crate::compile::OutputScatter::CacheWriteRow { pos_buf, .. }) => {
-                        Some(pos_buf)
-                    }
-                    _ => None,
-                };
-                if !epi.inputs.is_empty() || cache_pos.is_some() {
-                    let mut buffers =
-                        Vec::with_capacity(4 + epi.inputs.len() + usize::from(cache_pos.is_some()));
+                let pairwise_pos = epi.pairwise_pos_buf();
+                let cache_pos = epi.scatter_pos_buf();
+                if !epi.inputs.is_empty() || pairwise_pos.is_some() || cache_pos.is_some() {
+                    let mut buffers = Vec::with_capacity(4 + epi.storage_buffer_count());
                     buffers.push(buf(dispatch.input_buffers[0]));
                     buffers.push(buf(rn.weight));
                     buffers.push(buf(dispatch.input_buffers[1]));
                     buffers.push(buf(dispatch.output_buffer));
                     for &(b, _) in &epi.inputs {
                         buffers.push(buf(b));
+                    }
+                    if let Some(pos_buf) = pairwise_pos {
+                        buffers.push(buf(pos_buf));
                     }
                     if let Some(pos_buf) = cache_pos {
                         buffers.push(buf(pos_buf));
@@ -216,13 +214,10 @@ impl Session {
             .matmul_prologue
             .as_ref()
             .is_some_and(|p| !p.factors.is_empty() || p.gather_indices_buf().is_some());
-        let extra_epilogue = dispatch.matmul_epilogue.as_ref().is_some_and(|e| {
-            !e.inputs.is_empty()
-                || matches!(
-                    e.scatter,
-                    Some(crate::compile::OutputScatter::CacheWriteRow { .. })
-                )
-        });
+        let extra_epilogue = dispatch
+            .matmul_epilogue
+            .as_ref()
+            .is_some_and(|e| e.storage_buffer_count() > 0);
         if extra_prologue || extra_epilogue {
             let append_modifiers = |buffers: &mut Vec<blade_graphics::BufferPiece>| {
                 if let Some(ref pro) = dispatch.matmul_prologue {
@@ -237,9 +232,10 @@ impl Session {
                     for &(b, _) in &epi.inputs {
                         buffers.push(buf(b));
                     }
-                    if let Some(crate::compile::OutputScatter::CacheWriteRow { pos_buf, .. }) =
-                        epi.scatter
-                    {
+                    if let Some(pos_buf) = epi.pairwise_pos_buf() {
+                        buffers.push(buf(pos_buf));
+                    }
+                    if let Some(pos_buf) = epi.scatter_pos_buf() {
                         buffers.push(buf(pos_buf));
                     }
                 }

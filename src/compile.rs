@@ -983,8 +983,53 @@ pub enum OutputScatter {
     CacheWriteRow { pos_buf: BufferRef, cache_rows: u32 },
 }
 
+/// Position source for a fused [`PairwiseStage::RoPE`] epilogue stage.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RoPEPositionSource {
+    /// Static `row + pos_offset` (0 extra storage buffers).
+    Static { pos_offset: u32 },
+    /// Dynamic offset `row + pos_offset + pairwise_pos_buf[0]` (1 u32 buffer).
+    DynamicOffset { pos_buf: BufferRef, pos_offset: u32 },
+    /// Per-row absolute position `pairwise_pos_buf[row]` (1 u32 buffer).
+    PerRow { pos_buf: BufferRef },
+}
+
+/// Pairwise column-coupling epilogue stage executed after the pre-scatter
+/// [`PointwiseDAG`] and before [`OutputScatter`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PairwiseStage {
+    /// Half-split per-head Rotary Position Embedding coupling
+    /// `(head * head_dim + d, head * head_dim + d + head_dim / 2)`.
+    RoPE {
+        head_dim: u32,
+        theta_bits: u32,
+        position: RoPEPositionSource,
+    },
+}
+
+impl PairwiseStage {
+    /// Optional `u32` position buffer read by this stage.
+    pub fn pos_buf(&self) -> Option<BufferRef> {
+        match *self {
+            Self::RoPE { ref position, .. } => match *position {
+                RoPEPositionSource::Static { .. } => None,
+                RoPEPositionSource::DynamicOffset { pos_buf, .. }
+                | RoPEPositionSource::PerRow { pos_buf } => Some(pos_buf),
+            },
+        }
+    }
+
+    /// Head dimension required to fit within one contraction column tile.
+    pub fn head_dim(&self) -> u32 {
+        match *self {
+            Self::RoPE { head_dim, .. } => head_dim,
+        }
+    }
+}
+
 /// A fused epilogue applied in the contraction store loop, expressed as a
-/// [`PointwiseDAG`] plus an optional [`OutputScatter`] relayout.
+/// [`PointwiseDAG`], an optional [`PairwiseStage`] (e.g. half-split RoPE),
+/// and an optional [`OutputScatter`] relayout.
 ///
 /// `LoadInput(0)` in the DAG = `val` (the contraction accumulator result).
 /// `LoadInput(1+)` indexes into `inputs`, each with its own buffer +
@@ -994,14 +1039,39 @@ pub struct MatMulEpilogue {
     pub dag: PointwiseDAG,
     pub inputs: Vec<(BufferRef, EpilogueLoadKind)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairwise: Option<PairwiseStage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scatter: Option<OutputScatter>,
 }
 
 impl MatMulEpilogue {
-    /// True when the epilogue DAG passes the accumulator straight through with
-    /// no pointwise transformations.
+    /// Optional `u32` position buffer read by `pairwise`.
+    pub fn pairwise_pos_buf(&self) -> Option<BufferRef> {
+        self.pairwise.as_ref().and_then(PairwiseStage::pos_buf)
+    }
+
+    /// Optional `u32` position buffer read by `scatter`.
+    pub fn scatter_pos_buf(&self) -> Option<BufferRef> {
+        match self.scatter {
+            Some(OutputScatter::CacheWriteRow { pos_buf, .. }) => Some(pos_buf),
+            _ => None,
+        }
+    }
+
+    /// Extra storage buffers bound by this epilogue (`inputs`, optional
+    /// `pairwise_pos_buf`, optional `scatter_pos_buf`).
+    pub fn storage_buffer_count(&self) -> usize {
+        self.inputs.len()
+            + usize::from(self.pairwise_pos_buf().is_some())
+            + usize::from(self.scatter_pos_buf().is_some())
+    }
+
+    /// True when `dag` is the bare identity `LoadInput(0)` with no extra inputs.
     pub fn is_identity_dag(&self) -> bool {
-        self.dag.ops.as_slice() == [crate::schedule::Pw::LoadInput(0)] && self.dag.output == 0
+        self.inputs.is_empty()
+            && self.dag.ops.len() == 1
+            && self.dag.ops[0] == Pw::LoadInput(0)
+            && self.dag.output == 0
     }
 }
 
@@ -1548,10 +1618,12 @@ impl Dispatch {
             .chain(
                 self.matmul_epilogue
                     .iter()
-                    .filter_map(|epi| match epi.scatter {
-                        Some(OutputScatter::CacheWriteRow { pos_buf, .. }) => Some(pos_buf),
-                        _ => None,
-                    }),
+                    .filter_map(MatMulEpilogue::pairwise_pos_buf),
+            )
+            .chain(
+                self.matmul_epilogue
+                    .iter()
+                    .filter_map(MatMulEpilogue::scatter_pos_buf),
             )
             // A partial row write into a persistent KV cache preserves all
             // other rows, so it logically depends on the cache's prior state
@@ -1805,6 +1877,23 @@ impl ExecutionPlan {
                     d.input_buffers.len(),
                     d.extra_outputs.len(),
                     d.matmul_epilogue.as_ref().map(|e| {
+                        let pairwise = e.pairwise.as_ref().map(|p| match *p {
+                            PairwiseStage::RoPE {
+                                head_dim,
+                                theta_bits,
+                                ref position,
+                            } => match *position {
+                                RoPEPositionSource::Static { pos_offset } => {
+                                    format!("RoPE({head_dim},{theta_bits:#x},+{pos_offset})")
+                                }
+                                RoPEPositionSource::DynamicOffset { pos_offset, .. } => {
+                                    format!("RoPEDyn({head_dim},{theta_bits:#x},+{pos_offset})")
+                                }
+                                RoPEPositionSource::PerRow { .. } => {
+                                    format!("RoPEPos({head_dim},{theta_bits:#x})")
+                                }
+                            },
+                        });
                         let scatter = e.scatter.as_ref().map(|s| match *s {
                             OutputScatter::Transpose2D => "Transpose2D".to_string(),
                             OutputScatter::Permute {
@@ -1815,7 +1904,7 @@ impl ExecutionPlan {
                                 format!("CacheWriteRow({cache_rows})")
                             }
                         });
-                        (&e.dag, kinds(e), scatter)
+                        (&e.dag, kinds(e), pairwise, scatter)
                     }),
                     d.matmul_prologue.as_ref().map(|p| {
                         let kinds: Vec<_> = p.factors.iter().map(|f| f.1.clone()).collect();
@@ -1906,6 +1995,24 @@ impl ExecutionPlan {
                     .iter()
                     .map(|entry| (value(&entry.0), entry.1.clone()))
                     .collect();
+                let pairwise = e.pairwise.as_ref().map(|p| match *p {
+                    PairwiseStage::RoPE {
+                        head_dim,
+                        theta_bits,
+                        ref position,
+                    } => match *position {
+                        RoPEPositionSource::Static { pos_offset } => {
+                            (0u8, head_dim, theta_bits, pos_offset, 0u64)
+                        }
+                        RoPEPositionSource::DynamicOffset {
+                            pos_buf,
+                            pos_offset,
+                        } => (1u8, head_dim, theta_bits, pos_offset, value(&pos_buf)),
+                        RoPEPositionSource::PerRow { pos_buf } => {
+                            (2u8, head_dim, theta_bits, 0u32, value(&pos_buf))
+                        }
+                    },
+                });
                 let scatter = e.scatter.as_ref().map(|s| match *s {
                     OutputScatter::Transpose2D => (0u8, Vec::new(), Vec::new(), 0u64),
                     OutputScatter::Permute {
@@ -1917,7 +2024,7 @@ impl ExecutionPlan {
                         cache_rows,
                     } => (2u8, vec![cache_rows], Vec::new(), value(&pos_buf)),
                 });
-                (structural_key(&e.dag), inputs, scatter)
+                (structural_key(&e.dag), inputs, pairwise, scatter)
             });
             let prologue = d.matmul_prologue.as_ref().map(|p| {
                 let factors: Vec<_> = p
@@ -3194,13 +3301,10 @@ pub fn fuse_rmsnorm_into_gemv(plan: &mut ExecutionPlan) {
         if consumers.is_empty()
             || consumers.iter().any(|&c| {
                 let d = &plan.dispatches[c];
-                let extra_storage = d.matmul_epilogue.as_ref().map_or(0, |e| {
-                    e.inputs.len()
-                        + usize::from(matches!(
-                            e.scatter,
-                            Some(OutputScatter::CacheWriteRow { .. })
-                        ))
-                });
+                let extra_storage = d
+                    .matmul_epilogue
+                    .as_ref()
+                    .map_or(0, MatMulEpilogue::storage_buffer_count);
                 !matches!(
                     d.shader,
                     ShaderEntry::MatMulGemv | ShaderEntry::MatMulGemvBT
@@ -3400,13 +3504,10 @@ pub fn fuse_rmsnorm_prologues(plan: &mut ExecutionPlan) {
         } else {
             3
         };
-        let epilogue_storage = d.matmul_epilogue.as_ref().map_or(0, |e| {
-            e.inputs.len()
-                + usize::from(matches!(
-                    e.scatter,
-                    Some(OutputScatter::CacheWriteRow { .. })
-                ))
-        });
+        let epilogue_storage = d
+            .matmul_epilogue
+            .as_ref()
+            .map_or(0, MatMulEpilogue::storage_buffer_count);
         if base_storage + epilogue_storage + 2 > 8 {
             continue;
         }
@@ -3779,9 +3880,15 @@ fn build_fused_epilogue(
         .matmul_epilogue
         .as_ref()
         .and_then(|e| e.scatter.clone());
-    // CacheWriteRow updates one row of a larger persistent cache buffer, so
-    // elementwise consumers over the cache cannot fold into the GEMV store.
-    if matches!(existing_scatter, Some(OutputScatter::CacheWriteRow { .. })) {
+    // CacheWriteRow updates one row of a larger persistent cache buffer, and a
+    // PairwiseStage (RoPE) executes after `dag`, so elementwise consumers
+    // trailing either cannot fold back into `dag`.
+    if matches!(existing_scatter, Some(OutputScatter::CacheWriteRow { .. }))
+        || prod
+            .matmul_epilogue
+            .as_ref()
+            .is_some_and(|e| e.pairwise.is_some())
+    {
         return None;
     }
     let post_scatter = existing_scatter.is_some();
@@ -3862,6 +3969,7 @@ fn build_fused_epilogue(
     Some(MatMulEpilogue {
         dag,
         inputs: epi_inputs,
+        pairwise: None,
         scatter: existing_scatter,
     })
 }
@@ -3917,8 +4025,10 @@ fn fuse_epilogues(plan: &mut ExecutionPlan) {
                         .matmul_epilogue
                         .as_ref()
                         .is_some_and(|e| e.scatter.is_some());
-                    let existing_epi_inputs =
-                        prod.matmul_epilogue.as_ref().map_or(0, |e| e.inputs.len());
+                    let existing_epi_storage = prod
+                        .matmul_epilogue
+                        .as_ref()
+                        .map_or(0, MatMulEpilogue::storage_buffer_count);
                     if matches!(
                         prod.shader,
                         ShaderEntry::MatMulGemv | ShaderEntry::MatMulGemvAdd
@@ -3927,7 +4037,7 @@ fn fuse_epilogues(plan: &mut ExecutionPlan) {
                         && let Some((_, m, n, base_storage)) = epilogue_producer_shape(prod)
                         && m == 1
                         && n.is_multiple_of(4)
-                        && base_storage + existing_epi_inputs < 8
+                        && base_storage + existing_epi_storage < 8
                         && consumer.params.first().copied() == Some(n)
                         && let Some(&cache_rows) = consumer.params.get(1)
                         && cache_rows > 0
@@ -3952,16 +4062,138 @@ fn fuse_epilogues(plan: &mut ExecutionPlan) {
                                 Some(ref prev) => MatMulEpilogue {
                                     dag: prev.dag.clone(),
                                     inputs: prev.inputs.clone(),
+                                    pairwise: prev.pairwise.clone(),
                                     scatter,
                                 },
                                 None => MatMulEpilogue {
                                     dag: pointwise(1, []),
                                     inputs: vec![],
+                                    pairwise: None,
                                     scatter,
                                 },
                             };
                             found = Some((pi, ci, !can_stay_at_prod, epilogue));
                             break 'consumer;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Case 1b: MatMul / forward GEMV → RoPE / RoPEDynamic / RoPEPositions (pairwise stage).
+            if matches!(
+                consumer.shader,
+                ShaderEntry::RoPE | ShaderEntry::RoPEDynamic | ShaderEntry::RoPEPositions
+            ) && let Some(rope) = RoPEParams::from_words(&consumer.params)
+                && rope.head_dim >= 2
+                && rope.head_dim.is_multiple_of(2)
+                && rope.dim > 0
+                && rope.dim.is_multiple_of(rope.head_dim)
+            {
+                let position = match consumer.shader {
+                    ShaderEntry::RoPE if consumer.input_buffers.len() == 1 => {
+                        Some(RoPEPositionSource::Static {
+                            pos_offset: rope.pos_offset,
+                        })
+                    }
+                    ShaderEntry::RoPEDynamic if consumer.input_buffers.len() == 2 => {
+                        Some(RoPEPositionSource::DynamicOffset {
+                            pos_buf: consumer.input_buffers[1],
+                            pos_offset: rope.pos_offset,
+                        })
+                    }
+                    ShaderEntry::RoPEPositions if consumer.input_buffers.len() == 2 => {
+                        Some(RoPEPositionSource::PerRow {
+                            pos_buf: consumer.input_buffers[1],
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(position) = position {
+                    let primary_buf = consumer.input_buffers[0];
+                    if !protected.contains(&primary_buf)
+                        && read_count.get(&primary_buf).copied().unwrap_or(0) == 1
+                        && let Some(&pi) = producer.get(&primary_buf)
+                        && pi < ci
+                    {
+                        let prod = &dispatches[pi];
+                        let has_pairwise_or_scatter = prod
+                            .matmul_epilogue
+                            .as_ref()
+                            .is_some_and(|e| e.pairwise.is_some() || e.scatter.is_some());
+                        let existing_epi_storage = prod
+                            .matmul_epilogue
+                            .as_ref()
+                            .map_or(0, MatMulEpilogue::storage_buffer_count);
+                        let pos_buf = match position {
+                            RoPEPositionSource::Static { .. } => None,
+                            RoPEPositionSource::DynamicOffset { pos_buf, .. }
+                            | RoPEPositionSource::PerRow { pos_buf } => Some(pos_buf),
+                        };
+                        let extra_pos = usize::from(pos_buf.is_some());
+                        let eligible_shader = if matches!(
+                            prod.shader,
+                            ShaderEntry::MatMulGemv | ShaderEntry::MatMulGemvAdd
+                        ) {
+                            !prod.gemv_int_dot()
+                                && prod.matmul_prologue.is_none()
+                                && rope.seq == 1
+                                && rope.head_dim >= 8
+                                && rope.head_dim.is_multiple_of(8)
+                        } else if prod.shader.is_matmul() {
+                            rope.head_dim <= 64
+                                && 64u32.is_multiple_of(rope.head_dim)
+                                && !matches!(
+                                    prod.kernel,
+                                    Kernel::ScalarMatmul(shape)
+                                        if shape.cols() < rope.head_dim
+                                            || !shape.cols().is_multiple_of(rope.head_dim)
+                                )
+                        } else {
+                            false
+                        };
+                        if eligible_shader
+                            && !has_pairwise_or_scatter
+                            && let Some((batch, m, n, base_storage)) = epilogue_producer_shape(prod)
+                            && batch == 1
+                            && m == rope.seq
+                            && n == rope.dim
+                            && base_storage + existing_epi_storage + extra_pos <= 8
+                        {
+                            let can_stay_at_prod = pos_buf.is_none_or(|pb| {
+                                producer.get(&pb).is_none_or(|&p| p < pi)
+                                    && !written_between(dispatches, pb, pi, ci)
+                            }) && !dispatches[pi + 1..ci].iter().any(|d| {
+                                d.read_buffers().any(|b| b == consumer.output_buffer)
+                                    || d.write_buffers().any(|b| b == consumer.output_buffer)
+                            });
+                            let can_move_to_consumer = !can_stay_at_prod
+                                && prod
+                                    .read_buffers()
+                                    .all(|b| !written_between(dispatches, b, pi, ci));
+                            if can_stay_at_prod || can_move_to_consumer {
+                                let pairwise = Some(PairwiseStage::RoPE {
+                                    head_dim: rope.head_dim,
+                                    theta_bits: rope.theta_bits,
+                                    position,
+                                });
+                                let epilogue = match prod.matmul_epilogue {
+                                    Some(ref prev) => MatMulEpilogue {
+                                        dag: prev.dag.clone(),
+                                        inputs: prev.inputs.clone(),
+                                        pairwise,
+                                        scatter: None,
+                                    },
+                                    None => MatMulEpilogue {
+                                        dag: pointwise(1, []),
+                                        inputs: vec![],
+                                        pairwise,
+                                        scatter: None,
+                                    },
+                                };
+                                found = Some((pi, ci, !can_stay_at_prod, epilogue));
+                                break 'consumer;
+                            }
                         }
                     }
                 }
@@ -4015,11 +4247,13 @@ fn fuse_epilogues(plan: &mut ExecutionPlan) {
                                 Some(ref prev) => MatMulEpilogue {
                                     dag: prev.dag.clone(),
                                     inputs: prev.inputs.clone(),
+                                    pairwise: prev.pairwise.clone(),
                                     scatter: Some(scatter),
                                 },
                                 None => MatMulEpilogue {
                                     dag: pointwise(1, []),
                                     inputs: vec![],
+                                    pairwise: None,
                                     scatter: Some(scatter),
                                 },
                             };
@@ -4126,7 +4360,30 @@ fn fuse_epilogues(plan: &mut ExecutionPlan) {
         let absorbed_origin = consumer.origin.clone();
 
         let mut fused = plan.dispatches[pi].clone();
+        let added_pairwise = fused
+            .matmul_epilogue
+            .as_ref()
+            .is_none_or(|e| e.pairwise.is_none())
+            && epilogue.pairwise.is_some();
+        let pairwise_head_dim = epilogue.pairwise.as_ref().map(PairwiseStage::head_dim);
         fused.matmul_epilogue = Some(epilogue);
+        if added_pairwise {
+            if matches!(
+                fused.shader,
+                ShaderEntry::MatMulGemv | ShaderEntry::MatMulGemvAdd
+            ) && let Some((_, n, _)) = fused.mnk()
+            {
+                let cols = fused.gemv_shape().map_or(1, |s| s.column_groups.max(1));
+                fused.workgroups = [(n / 8).div_ceil(cols), 1, 1];
+            } else if fused.kernel == Kernel::SmallTile
+                && let Some(hd) = pairwise_head_dim
+                && (hd > 32 || !32u32.is_multiple_of(hd))
+                && let Some((m, n, _)) = fused.mnk()
+            {
+                fused.kernel = Kernel::Default;
+                fused.workgroups = matmul_workgroups(m, n, 64);
+            }
+        }
         fused.requires_full_precision |= consumer_requires_full_precision;
         fused.is_derivative |= consumer_is_derivative;
         fused.output_buffer = elem_output;
@@ -4328,6 +4585,10 @@ fn fuse_prologues(plan: &mut ExecutionPlan) {
             if (!c.shader.is_matmul() && !is_gemv)
                 || c.use_coop()
                 || c.gemv_rmsnorm.is_some()
+                || (is_gemv
+                    && c.matmul_epilogue
+                        .as_ref()
+                        .is_some_and(|e| e.pairwise.is_some()))
                 || !matches!(
                     c.kernel,
                     Kernel::Default
@@ -4498,13 +4759,10 @@ fn fuse_prologues(plan: &mut ExecutionPlan) {
                 continue;
             }
 
-            let epilogue_storage = c.matmul_epilogue.as_ref().map_or(0, |e| {
-                e.inputs.len()
-                    + usize::from(matches!(
-                        e.scatter,
-                        Some(OutputScatter::CacheWriteRow { .. })
-                    ))
-            });
+            let epilogue_storage = c
+                .matmul_epilogue
+                .as_ref()
+                .map_or(0, MatMulEpilogue::storage_buffer_count);
 
             // Pattern 2: Embedding(indices, F32 table) -> InputGather::Embedding.
             if p.shader == ShaderEntry::Embedding
@@ -7806,6 +8064,98 @@ mod tests {
                 Some(InputGather::Upsample2x { in_h: 8, in_w: 8 })
             );
             assert!(pro.dag.is_some());
+        }
+    }
+
+    #[test]
+    fn fuse_epilogues_covers_pairwise_rope_on_gemv_and_matmul() {
+        // 1. RmsNorm -> GEMV -> BiasAdd -> RoPEDynamic -> CacheWrite collapses into 1 dispatch.
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[1, 64]);
+            let nw = g.parameter("nw", &[64]);
+            let w = g.parameter("w", &[64, 128]);
+            let b = g.parameter("b", &[128]);
+            let cache = g.parameter("cache", &[32, 128]);
+            let pos = g.input_u32("pos", &[1]);
+            let n = g.rms_norm(x, nw, 1e-5);
+            let h = g.matmul(n, w);
+            let h = g.bias_add(h, b);
+            let r = g.rope_dynamic_offset(h, 10000.0, pos, 64);
+            let out = g.cache_write(r, cache, pos);
+            g.set_outputs(vec![out]);
+            let mut plan = compile(&g);
+            fuse_rmsnorm_into_gemv(&mut plan);
+            assert_eq!(plan.dispatches.len(), 1);
+            let d = &plan.dispatches[0];
+            assert_eq!(d.shader, ShaderEntry::MatMulGemv);
+            assert!(d.gemv_rmsnorm.is_some());
+            let epi = d.matmul_epilogue.as_ref().expect("fused RoPE + CacheWrite");
+            assert_eq!(epi.inputs.len(), 1);
+            assert!(matches!(
+                epi.pairwise,
+                Some(PairwiseStage::RoPE { head_dim: 64, .. })
+            ));
+            assert!(matches!(
+                epi.scatter,
+                Some(OutputScatter::CacheWriteRow { cache_rows: 32, .. })
+            ));
+            let cols = d.gemv_shape().map_or(1, |s| s.column_groups.max(1));
+            assert_eq!(d.workgroups, [(128u32 / 8).div_ceil(cols), 1, 1]);
+        }
+
+        // 2. MatMul -> BiasAdd -> RoPE -> Permute (head split) collapses into 1 dispatch.
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[32, 64]);
+            let w = g.parameter("w", &[64, 128]);
+            let b = g.parameter("b", &[128]);
+            let h = g.matmul(x, w);
+            let h = g.bias_add(h, b);
+            let r = g.rope(h, 10000.0, 64);
+            let rs = g.reshape(r, &[32, 2, 64]);
+            let out = g.permute(rs, &[1, 0, 2]);
+            g.set_outputs(vec![out]);
+            let plan = compile(&g);
+            assert_eq!(plan.dispatches.len(), 1);
+            let epi = plan.dispatches[0]
+                .matmul_epilogue
+                .as_ref()
+                .expect("fused Bias + RoPE + Permute");
+            assert_eq!(epi.inputs.len(), 1);
+            assert!(matches!(
+                epi.pairwise,
+                Some(PairwiseStage::RoPE { head_dim: 64, .. })
+            ));
+            assert!(matches!(epi.scatter, Some(OutputScatter::Permute { .. })));
+        }
+
+        // 3. Pinned narrow ScalarMatmul (32-wide) must NOT absorb head_dim=64 RoPE.
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[32, 64]);
+            let w = g.parameter("w", &[64, 128]);
+            let h = g.matmul(x, w);
+            g.nodes_mut()[h as usize].matmul_impl = Some(crate::graph::MatmulImpl {
+                shape: crate::codegen::ScalarMatmulShape {
+                    tile_size: 32,
+                    tile_n: 0,
+                    k_stage: 16,
+                    interleave_columns: false,
+                    unroll_k: false,
+                    vector_fragments: false,
+                },
+                splits: 1,
+            });
+            let r = g.rope(h, 10000.0, 64);
+            g.set_outputs(vec![r]);
+            let plan = compile(&g);
+            assert_eq!(
+                plan.dispatches.len(),
+                2,
+                "pinned 32-wide ScalarMatmul must leave head_dim=64 RoPE materialized"
+            );
+            assert!(plan.dispatches[0].matmul_epilogue.is_none());
         }
     }
 }

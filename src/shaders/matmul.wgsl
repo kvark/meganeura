@@ -68,15 +68,5 @@ $ENTRY_SIGNATURE {
     }
 
     // Store results with bounds check and optional fused epilogue
-    let s = $ACC_ARRAY;
-    for (var i = 0u; i < $TM_U; i++) {
-        for (var j = 0u; j < $TN_U; j++) {
-            let row = tile_row + ty * $TM_U + i;
-            let col = tile_col + $OUTPUT_COLUMN;
-            if row < params.m && col < params.n {
-                let idx = ($C_INDEX) + split_id * params.m * params.n;
-                $STORE_BODY
-            }
-        }
-    }
+    $STORE_SECTION
 }

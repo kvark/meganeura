@@ -364,6 +364,7 @@ fn dataflow_digest_covers_fused_metadata() {
                     output: 1,
                 },
                 inputs: Vec::new(),
+                pairwise: None,
                 scatter: None,
             })
         }),

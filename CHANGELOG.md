@@ -1,5 +1,20 @@
 # Unreleased
 
+- Added composable `PairwiseStage::RoPE` (`Static`, `DynamicOffset`, `PerRow`)
+  to `MatMulEpilogue`, executing between the pre-scatter `PointwiseDAG` and
+  `OutputScatter`:
+  - Implemented paired-column forward GEMV RoPE (`generate_gemv_rope`, covering
+    `F32`, `F16`, block-quantized weights, folded `GemvRmsNorm`, `MatMulGemvAdd`,
+    pre-RoPE bias/activation DAGs, and trailing `CacheWriteRow` scatter),
+    collapsing `RmsNorm → K_gemv → RoPEDynamic → CacheWrite` (4→1) and
+    `RmsNorm → Q_gemv → RoPEDynamic` (3→1) in decode (−90 dispatches / −60
+    barrier groups in SmolLM2-135M decode).
+  - Implemented shared-memory RoPE epilogue staging across scalar `matmul.wgsl`
+    (4 KB row-band `pairwise_row`), subgroup-tiled cooperative `subgroup_kernel`,
+    and Apple Silicon 8×8 F32 `gen_matmul_coop_f32_8x8` (composing with pre-RoPE
+    `PointwiseDAG` and post-RoPE `OutputScatter`, collapsing 60× prefill Q/K
+    `MatMul → RoPE` dispatches in SmolLM2).
+
 - Extended composable `MatMulPrologue` fusion to paired-slice gated activations
   (`InputGather::PairedSlice`), GEMV kernels, and `WinogradInputTransform`:
   - Added `InputGather::PairedSlice { stride, offset }` (zero extra storage

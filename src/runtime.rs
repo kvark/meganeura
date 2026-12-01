@@ -2198,6 +2198,11 @@ impl Pipelines {
                     )
                 });
                 let n_epi = epi_code.as_ref().map_or(0, |e| e.input_kinds.len());
+                let has_pairwise_pos = epi_code.as_ref().is_some_and(|e| {
+                    e.pairwise
+                        .as_ref()
+                        .is_some_and(crate::kernels::matmul::PairwiseStageCode::has_pos_buf)
+                });
                 let has_cache_write = epi_code.as_ref().is_some_and(|e| {
                     matches!(
                         e.scatter,
@@ -2216,16 +2221,60 @@ impl Pipelines {
                 if dispatch.gemv_rmsnorm.is_some() {
                     layout = <MatMulRmsNormData as blade_graphics::ShaderData>::layout();
                 }
-                if n_pro > 0 || has_gather_idx || n_epi > 0 || has_cache_write {
+                if n_pro > 0 || has_gather_idx || n_epi > 0 || has_pairwise_pos || has_cache_write {
                     layout = layout_with_modifiers(
                         layout,
                         n_pro,
                         has_gather_idx,
                         n_epi,
+                        has_pairwise_pos,
                         has_cache_write,
                     );
                 }
                 match **base {
+                    Variant::Gemv(_, format, shape) | Variant::GemvRmsNorm(_, format, shape)
+                        if epi.as_ref().is_some_and(|e| e.pairwise.is_some()) =>
+                    {
+                        assert!(
+                            pro.is_none(),
+                            "GEMV pairwise RoPE cannot compose with a custom prologue"
+                        );
+                        crate::codegen::generate_gemv_rope(
+                            group,
+                            format,
+                            shape,
+                            dispatch.gemv_rmsnorm.is_some(),
+                            epi.as_ref().unwrap(),
+                        )
+                    }
+                    Variant::Weight(ref entry, format)
+                        if is_gemv_entry(entry)
+                            && epi.as_ref().is_some_and(|e| e.pairwise.is_some()) =>
+                    {
+                        assert!(pro.is_none());
+                        let shape = crate::codegen::GemvShape::initial(group);
+                        crate::codegen::generate_gemv_rope(
+                            group,
+                            format,
+                            shape,
+                            dispatch.gemv_rmsnorm.is_some(),
+                            epi.as_ref().unwrap(),
+                        )
+                    }
+                    Variant::Scalar(ref entry)
+                        if is_gemv_entry(entry)
+                            && epi.as_ref().is_some_and(|e| e.pairwise.is_some()) =>
+                    {
+                        assert!(pro.is_none());
+                        let shape = crate::codegen::GemvShape::initial(group);
+                        crate::codegen::generate_gemv_rope(
+                            group,
+                            crate::compile::WeightFormat::F32,
+                            shape,
+                            dispatch.gemv_rmsnorm.is_some(),
+                            epi.as_ref().unwrap(),
+                        )
+                    }
                     Variant::Gemv(_, _, shape)
                     | Variant::GemvIntDot(_, _, shape)
                     | Variant::GemvRmsNorm(_, _, shape)
@@ -3199,6 +3248,7 @@ pub(crate) fn layout_with_modifiers(
     n_prologue: usize,
     has_gather_idx: bool,
     n_epilogue: usize,
+    has_pairwise_pos: bool,
     has_scatter_pos: bool,
 ) -> blade_graphics::ShaderDataLayout {
     assert!(
@@ -3216,6 +3266,7 @@ pub(crate) fn layout_with_modifiers(
             + n_prologue
             + usize::from(has_gather_idx)
             + n_epilogue
+            + usize::from(has_pairwise_pos)
             + usize::from(has_scatter_pos),
     );
     let mut plains = Vec::new();
@@ -3233,6 +3284,9 @@ pub(crate) fn layout_with_modifiers(
     }
     for &name in &EPILOGUE_BUFFER_NAMES[..n_epilogue] {
         buffers.push((name, blade_graphics::ShaderBinding::Buffer));
+    }
+    if has_pairwise_pos {
+        buffers.push(("pairwise_pos_buf", blade_graphics::ShaderBinding::Buffer));
     }
     if has_scatter_pos {
         buffers.push(("scatter_pos_buf", blade_graphics::ShaderBinding::Buffer));
@@ -5714,6 +5768,7 @@ mod variant_tests {
                 output: 1,
             },
             inputs: Vec::new(),
+            pairwise: None,
             scatter: None,
         }
     }

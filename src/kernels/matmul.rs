@@ -334,11 +334,91 @@ impl OutputScatterCode {
     }
 }
 
+/// Pairwise-stage position source without buffer handles.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum RoPEPositionCode {
+    Static { pos_offset: u32 },
+    DynamicOffset { pos_offset: u32 },
+    PerRow,
+}
+
+/// Pairwise epilogue stage without buffer handles: everything that affects WGSL.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PairwiseStageCode {
+    RoPE {
+        head_dim: u32,
+        theta_bits: u32,
+        position: RoPEPositionCode,
+    },
+}
+
+impl PairwiseStageCode {
+    pub(crate) fn from_compile(stage: &crate::compile::PairwiseStage) -> Self {
+        use crate::compile::{PairwiseStage, RoPEPositionSource};
+        match *stage {
+            PairwiseStage::RoPE {
+                head_dim,
+                theta_bits,
+                ref position,
+            } => Self::RoPE {
+                head_dim,
+                theta_bits,
+                position: match *position {
+                    RoPEPositionSource::Static { pos_offset } => {
+                        RoPEPositionCode::Static { pos_offset }
+                    }
+                    RoPEPositionSource::DynamicOffset { pos_offset, .. } => {
+                        RoPEPositionCode::DynamicOffset { pos_offset }
+                    }
+                    RoPEPositionSource::PerRow { .. } => RoPEPositionCode::PerRow,
+                },
+            },
+        }
+    }
+
+    pub(crate) fn to_compile(&self) -> crate::compile::PairwiseStage {
+        use crate::compile::{PairwiseStage, RoPEPositionSource};
+        match *self {
+            Self::RoPE {
+                head_dim,
+                theta_bits,
+                ref position,
+            } => PairwiseStage::RoPE {
+                head_dim,
+                theta_bits,
+                position: match *position {
+                    RoPEPositionCode::Static { pos_offset } => {
+                        RoPEPositionSource::Static { pos_offset }
+                    }
+                    RoPEPositionCode::DynamicOffset { pos_offset } => {
+                        RoPEPositionSource::DynamicOffset {
+                            pos_buf: BufferRef(0),
+                            pos_offset,
+                        }
+                    }
+                    RoPEPositionCode::PerRow => RoPEPositionSource::PerRow {
+                        pos_buf: BufferRef(0),
+                    },
+                },
+            },
+        }
+    }
+
+    pub(crate) fn has_pos_buf(&self) -> bool {
+        match *self {
+            Self::RoPE { ref position, .. } => {
+                !matches!(*position, RoPEPositionCode::Static { .. })
+            }
+        }
+    }
+}
+
 /// Epilogue description without buffer handles: everything that affects WGSL.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct EpilogueCode {
     pub dag: PointwiseDAG,
     pub input_kinds: Vec<EpilogueLoadKind>,
+    pub pairwise: Option<PairwiseStageCode>,
     pub scatter: Option<OutputScatterCode>,
 }
 
@@ -347,6 +427,7 @@ impl EpilogueCode {
         Self {
             dag: epi.dag.clone(),
             input_kinds: epi.inputs.iter().map(|entry| entry.1.clone()).collect(),
+            pairwise: epi.pairwise.as_ref().map(PairwiseStageCode::from_compile),
             scatter: epi.scatter.as_ref().map(OutputScatterCode::from_compile),
         }
     }
@@ -359,6 +440,7 @@ impl EpilogueCode {
                 .iter()
                 .map(|kind| (BufferRef(0), kind.clone()))
                 .collect(),
+            pairwise: self.pairwise.as_ref().map(PairwiseStageCode::to_compile),
             scatter: self.scatter.as_ref().map(OutputScatterCode::to_compile),
         }
     }
@@ -823,16 +905,27 @@ pub(crate) fn module(
         .as_ref()
         .is_some_and(|p| matches!(p.gather, Some(InputGatherCode::Embedding { .. })));
     let n_epilogue = code.epilogue.as_ref().map_or(0, |e| e.input_kinds.len());
+    let has_pairwise_pos = code.epilogue.as_ref().is_some_and(|e| {
+        e.pairwise
+            .as_ref()
+            .is_some_and(PairwiseStageCode::has_pos_buf)
+    });
     let has_scatter_pos = code
         .epilogue
         .as_ref()
         .is_some_and(|e| matches!(e.scatter, Some(OutputScatterCode::CacheWriteRow { .. })));
-    let layout = if n_prologue > 0 || has_gather_idx || n_epilogue > 0 || has_scatter_pos {
+    let layout = if n_prologue > 0
+        || has_gather_idx
+        || n_epilogue > 0
+        || has_pairwise_pos
+        || has_scatter_pos
+    {
         crate::runtime::layout_with_modifiers(
             base,
             n_prologue,
             has_gather_idx,
             n_epilogue,
+            has_pairwise_pos,
             has_scatter_pos,
         )
     } else {
@@ -1008,6 +1101,9 @@ pub(crate) struct Problem {
     pub requires_full_precision: bool,
     /// A measured schedule or explicit storage policy fixed the kernel.
     pub pinned: bool,
+    /// Head dimension of a fused `PairwiseStage::RoPE`, which must divide the
+    /// column tile width.
+    pub pairwise_head_dim: Option<u32>,
     /// Any fused prologue or input gather, which only the tiled kernels apply.
     pub prologue: bool,
     /// Input gather on A (`InputGather`), which requires non-transposed A.
@@ -1030,6 +1126,7 @@ impl Problem {
             f16_weights: false,
             requires_full_precision: false,
             pinned: false,
+            pairwise_head_dim: None,
             prologue: false,
             prologue_gather: false,
             locked: false,
@@ -1056,6 +1153,11 @@ impl Problem {
                         | Kernel::CooperativeTyped { .. }
                         | Kernel::CooperativeWorkgroup { .. }
                 ),
+            pairwise_head_dim: dispatch
+                .matmul_epilogue
+                .as_ref()
+                .and_then(|e| e.pairwise.as_ref())
+                .map(crate::compile::PairwiseStage::head_dim),
             prologue: dispatch.matmul_prologue.is_some(),
             prologue_gather: dispatch
                 .matmul_prologue
@@ -1131,9 +1233,15 @@ impl Family for Path {
         target.prefer
     }
 
-    fn tile(self, _: &Problem, target: &Target) -> Option<[u32; 2]> {
+    fn tile(self, problem: &Problem, target: &Target) -> Option<[u32; 2]> {
         Some(match self {
-            Path::Cooperative => [target.cooperative?.matmul_output_tile(); 2],
+            Path::Cooperative => {
+                let c = target.cooperative?;
+                [
+                    c.matmul_output_tile(),
+                    c.matmul_output_tile_cols(problem.pairwise_head_dim),
+                ]
+            }
             Path::Register => [REGISTER_TILE.rows, 4],
             Path::SmallTile => [32; 2],
             Path::WideTile => [WIDE_TILE.rows(), WIDE_TILE.cols()],
@@ -1147,12 +1255,17 @@ impl Family for Path {
                 let Some(ref config) = target.cooperative else {
                     return Err("no cooperative matrices");
                 };
+                let tile_cols = config.matmul_output_tile_cols(problem.pairwise_head_dim);
                 if problem.pinned {
                     Err("the kernel is fixed by a schedule or storage policy")
                 } else if problem.prologue_gather
                     && matches!(problem.layout, Layout::TransposedA | Layout::TransposedAAdd)
                 {
                     Err("cooperative input gather requires non-transposed A")
+                } else if let Some(hd) = problem.pairwise_head_dim
+                    && (tile_cols < hd || !tile_cols.is_multiple_of(hd))
+                {
+                    Err("pairwise epilogue head_dim exceeds cooperative column tile")
                 } else if problem.layout.transposed_with_addend() && config.use_f16_input {
                     Err("f16 transposed addends are not qualified for automatic promotion")
                 } else if config.use_f16_input
@@ -1187,6 +1300,10 @@ impl Family for Path {
                     Err("packed weights keep their compiled kernel")
                 } else if problem.layout.transposed_with_addend() {
                     Err("no 32-wide kernel for transposed products with an addend")
+                } else if let Some(hd) = problem.pairwise_head_dim
+                    && (32 < hd || !32u32.is_multiple_of(hd))
+                {
+                    Err("pairwise epilogue head_dim exceeds 32-wide column tile")
                 } else if problem.compiled_workgroups >= occupancy::SMALL_TILE_BELOW_WORKGROUPS {
                     Err("64-wide tiles already occupy the device")
                 } else {
@@ -1269,6 +1386,8 @@ fn register_admits(problem: &Problem, target: &Target) -> Result<(), Rejection> 
         Err("packed weights keep their compiled kernel")
     } else if problem.prologue {
         Err("the register kernel has no prologue")
+    } else if problem.pairwise_head_dim.is_some() {
+        Err("the register kernel has no pairwise epilogue")
     } else {
         register_admits_product([problem.m, problem.n, problem.k], 1, target).map(|_| ())
     }
@@ -1298,8 +1417,13 @@ pub(crate) fn cooperative_geometry(
     problem: &Problem,
     config: &CoopConfig,
 ) -> Result<CooperativeGeometry, Rejection> {
-    let tile = config.matmul_output_tile();
-    let grid = [problem.m.div_ceil(tile), problem.n.div_ceil(tile), 1];
+    let tile_rows = config.matmul_output_tile();
+    let tile_cols = config.matmul_output_tile_cols(problem.pairwise_head_dim);
+    let grid = [
+        problem.m.div_ceil(tile_rows),
+        problem.n.div_ceil(tile_cols),
+        1,
+    ];
     // Direct stores write whole sub-tiles, so N must stay aligned for
     // stores never to straddle rows. The bottom edge is safe: the output
     // allocation rounds M up to whole tiles.
@@ -1313,8 +1437,9 @@ pub(crate) fn cooperative_geometry(
     } else if !crate::compile::workgroups_within_portable_limits(grid) {
         Err("grid exceeds the portable dispatch limit")
     } else {
-        let output_bytes = crate::compile::cooperative_output_bytes(problem.m, problem.n, 1, tile)
-            .ok_or("padded output exceeds the address space")?;
+        let output_bytes =
+            crate::compile::cooperative_output_bytes(problem.m, problem.n, 1, tile_rows)
+                .ok_or("padded output exceeds the address space")?;
         // The dense f32 8x8 kernel stages its addend through checked loads.
         let checked_addend = config.tile_size == 8 && !config.use_f16_input;
         Ok(CooperativeGeometry {

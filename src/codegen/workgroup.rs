@@ -1974,12 +1974,14 @@ pub(super) fn subgroup_kernel(
     if !prologue_cache_decls.is_empty() {
         s += &prologue_cache_decls;
     }
+    let epi_pairwise = layout.epilogue.and_then(|e| e.pairwise.as_ref());
     if scratch {
-        let _ = writeln!(
-            s,
-            "var<workgroup> scratch: array<f32, {}>;",
+        let scratch_len = if epi_pairwise.is_some() {
+            wr * nm * bn
+        } else {
             wr * wc * tile_elems
-        );
+        };
+        let _ = writeln!(s, "var<workgroup> scratch: array<f32, {scratch_len}>;");
     }
     let range = if let Some(Images {
         batch: Some(batch), ..
@@ -2419,83 +2421,189 @@ let wcol = (sg % {wc}u) * {}u;",
         }
         let mut staged = String::new();
         if scratch {
-            let epi_scatter = layout.epilogue.and_then(|e| e.scatter.as_ref());
-            let transpose_scratch = layout.scatter.is_none()
-                && matches!(
-                    epi_scatter,
-                    Some(crate::compile::OutputScatter::Transpose2D)
+            if let Some(stage) = epi_pairwise {
+                let epi = layout.epilogue.expect("pairwise requires epilogue");
+                let (head_dim, theta_expr, pos_expr) = super::pairwise_rope_exprs(stage, "r");
+                assert!(
+                    bn >= head_dim && bn.is_multiple_of(head_dim),
+                    "subgroup_kernel column tile {bn} must be a multiple of RoPE head_dim {head_dim}"
                 );
-            for i in 0..tr {
-                for j in 0..tc {
-                    let (r, cc) = tile_origin(i, j);
-                    let (coord_init, stored) = if transpose_scratch {
-                        // Read the staged nm×nn tile column-major so adjacent lanes
-                        // walk consecutive destination columns `r` of row `c`,
-                        // keeping transposed global stores coalesced.
-                        (
-                            format!(
-                                "let lc = e / {nm}u;\nlet lr = e % {nm}u;\nlet r = {r} + lr;\nlet c = {cc} + lc;"
-                            ),
-                            format!("scratch[sg * {tile_elems}u + lr * {nn}u + lc]"),
-                        )
-                    } else {
-                        (
-                            format!("let r = {r} + e / {nn}u;\nlet c = {cc} + e % {nn}u;"),
-                            format!("scratch[sg * {tile_elems}u + e]"),
-                        )
-                    };
-                    let base_val = match layout.addend {
-                        Some(src) if split_k => {
-                            format!("{stored} + select(0.0, {src}[r * ldc + c], group.z == 0u)")
-                        }
-                        Some(src) => format!("{stored} + {src}[r * ldc + c]"),
-                        None => stored,
-                    };
-                    let apply = if layout.epilogue.is_some() {
-                        let final_val = match types.output {
-                            DType::F32 => "val".to_owned(),
-                            DType::BF16 => "round_bf16(val)".to_owned(),
-                            dtype => format!("{}(val)", MatrixTypes::name(dtype)),
+                let half_head = head_dim / 2;
+                let epi_scatter = epi.scatter.as_ref();
+                let band_elems = wr * nm * bn;
+                let final_val = match types.output {
+                    DType::F32 => "val".to_owned(),
+                    DType::BF16 => "round_bf16(val)".to_owned(),
+                    dtype => format!("{}(val)", MatrixTypes::name(dtype)),
+                };
+                let batch_row_expr = if layout.images.is_some() {
+                    "image * m + r"
+                } else {
+                    "r"
+                };
+                let out_idx_expr = if let Some(s) = layout.scatter.as_deref() {
+                    s.to_owned()
+                } else {
+                    super::output_scatter_expr(epi_scatter, "idx", "c_base", "row", "col", "m")
+                };
+                let needs_pre_pass = layout.addend.is_some() || !epi.is_identity_dag();
+                for i in 0..tr {
+                    for j in 0..tc {
+                        let _ = writeln!(
+                            staged,
+                            "coopStoreT(acc{i}_{j}, &scratch[(sg / {wc}u) * {}u + wcol + {}u], {bn}u);",
+                            nm * bn,
+                            j * nn
+                        );
+                    }
+                    staged.push_str("workgroupBarrier();\n");
+                    if needs_pre_pass {
+                        let base_val = match layout.addend {
+                            Some(src) if split_k => {
+                                "scratch[e] + select(0.0, src[r * ldc + c], group.z == 0u)"
+                                    .replace("src", src)
+                            }
+                            Some(src) => format!("scratch[e] + {src}[r * ldc + c]"),
+                            None => "scratch[e]".to_owned(),
                         };
-                        let batch_row_expr = if layout.images.is_some() {
-                            "image * m + r"
+                        let dag_step = if epi.is_identity_dag() {
+                            String::new()
                         } else {
-                            "r"
+                            format!("{epi_body}\n")
                         };
-                        let out_idx_expr = if let Some(s) = layout.scatter.as_deref() {
-                            s.to_owned()
-                        } else {
-                            super::output_scatter_expr(
-                                epi_scatter,
-                                "idx",
-                                "c_base",
-                                "row",
-                                "col",
-                                "m",
-                            )
-                        };
-                        format!(
-                            "if r < m && c < n {{ let idx = c_base + r * ldc + c; let row = r; let col = c; let batch_row = {batch_row_expr}; let out_idx = {out_idx_expr}; var val = {base_val};\n{epi_body}\n{c_buf}[out_idx] = {final_val}; }}"
-                        )
-                    } else {
-                        let index = layout.scatter.as_deref().unwrap_or("c_base + r * ldc + c");
-                        let value = match types.output {
-                            DType::F32 => base_val,
-                            DType::BF16 => format!("round_bf16({base_val})"),
-                            dtype => format!("{}({base_val})", MatrixTypes::name(dtype)),
-                        };
-                        format!("if r < m && c < n {{ {c_buf}[{index}] = {value}; }}")
-                    };
+                        let _ = writeln!(
+                            staged,
+                            "for (var e = lid; e < {band_elems}u; e += {threads}u) {{\n\
+                                 let lr = e / {bn}u;\n\
+                                 let lc = e % {bn}u;\n\
+                                 let r = row + (lr / {nm}u) * {}u + {}u + (lr % {nm}u);\n\
+                                 let c = col + lc;\n\
+                                 if r < m && c < n {{\n\
+                                     let idx = c_base + r * ldc + c;\n\
+                                     let row = r;\n\
+                                     let col = c;\n\
+                                     let batch_row = {batch_row_expr};\n\
+                                     let out_idx = idx;\n\
+                                     var val = {base_val};\n\
+                                     {dag_step}\
+                                     scratch[e] = val;\n\
+                                 }}\n\
+                             }}\n\
+                             workgroupBarrier();",
+                            tr * nm,
+                            i * nm,
+                        );
+                    }
                     let _ = writeln!(
                         staged,
-                        "coopStoreT(acc{i}_{j}, &scratch[sg * {tile_elems}u], {nn}u);
+                        "for (var e = lid; e < {band_elems}u; e += {threads}u) {{\n\
+                             let lr = e / {bn}u;\n\
+                             let lc = e % {bn}u;\n\
+                             let r = row + (lr / {nm}u) * {}u + {}u + (lr % {nm}u);\n\
+                             let c = col + lc;\n\
+                             if r < m && c < n {{\n\
+                                 let idx = c_base + r * ldc + c;\n\
+                                 let row = r;\n\
+                                 let col = c;\n\
+                                 let in_head = lc % {head_dim}u;\n\
+                                 let is_first = in_head < {half_head}u;\n\
+                                 let pair_in_head = select(in_head - {half_head}u, in_head, is_first);\n\
+                                 let partner_lc = select(lc - {half_head}u, lc + {half_head}u, is_first);\n\
+                                 let v0 = scratch[lr * {bn}u + select(partner_lc, lc, is_first)];\n\
+                                 let v1 = scratch[lr * {bn}u + select(lc, partner_lc, is_first)];\n\
+                                 let rope_pos = {pos_expr};\n\
+                                 let angle = f32(rope_pos) * pow({theta_expr}, -2.0 * f32(pair_in_head) / f32({head_dim}u));\n\
+                                 let cos_v = cos(angle);\n\
+                                 let sin_v = sin(angle);\n\
+                                 let val = select(v0 * sin_v + v1 * cos_v, v0 * cos_v - v1 * sin_v, is_first);\n\
+                                 let out_idx = {out_idx_expr};\n\
+                                 {c_buf}[out_idx] = {final_val};\n\
+                             }}\n\
+                         }}\n\
+                         workgroupBarrier();",
+                        tr * nm,
+                        i * nm,
+                    );
+                }
+            } else {
+                let epi_scatter = layout.epilogue.and_then(|e| e.scatter.as_ref());
+                let transpose_scratch = layout.scatter.is_none()
+                    && matches!(
+                        epi_scatter,
+                        Some(crate::compile::OutputScatter::Transpose2D)
+                    );
+                for i in 0..tr {
+                    for j in 0..tc {
+                        let (r, cc) = tile_origin(i, j);
+                        let (coord_init, stored) = if transpose_scratch {
+                            // Read the staged nm×nn tile column-major so adjacent lanes
+                            // walk consecutive destination columns `r` of row `c`,
+                            // keeping transposed global stores coalesced.
+                            (
+                                format!(
+                                    "let lc = e / {nm}u;\nlet lr = e % {nm}u;\nlet r = {r} + lr;\nlet c = {cc} + lc;"
+                                ),
+                                format!("scratch[sg * {tile_elems}u + lr * {nn}u + lc]"),
+                            )
+                        } else {
+                            (
+                                format!("let r = {r} + e / {nn}u;\nlet c = {cc} + e % {nn}u;"),
+                                format!("scratch[sg * {tile_elems}u + e]"),
+                            )
+                        };
+                        let base_val = match layout.addend {
+                            Some(src) if split_k => {
+                                format!("{stored} + select(0.0, {src}[r * ldc + c], group.z == 0u)")
+                            }
+                            Some(src) => format!("{stored} + {src}[r * ldc + c]"),
+                            None => stored,
+                        };
+                        let apply = if layout.epilogue.is_some() {
+                            let final_val = match types.output {
+                                DType::F32 => "val".to_owned(),
+                                DType::BF16 => "round_bf16(val)".to_owned(),
+                                dtype => format!("{}(val)", MatrixTypes::name(dtype)),
+                            };
+                            let batch_row_expr = if layout.images.is_some() {
+                                "image * m + r"
+                            } else {
+                                "r"
+                            };
+                            let out_idx_expr = if let Some(s) = layout.scatter.as_deref() {
+                                s.to_owned()
+                            } else {
+                                super::output_scatter_expr(
+                                    epi_scatter,
+                                    "idx",
+                                    "c_base",
+                                    "row",
+                                    "col",
+                                    "m",
+                                )
+                            };
+                            format!(
+                                "if r < m && c < n {{ let idx = c_base + r * ldc + c; let row = r; let col = c; let batch_row = {batch_row_expr}; let out_idx = {out_idx_expr}; var val = {base_val};\n{epi_body}\n{c_buf}[out_idx] = {final_val}; }}"
+                            )
+                        } else {
+                            let index = layout.scatter.as_deref().unwrap_or("c_base + r * ldc + c");
+                            let value = match types.output {
+                                DType::F32 => base_val,
+                                DType::BF16 => format!("round_bf16({base_val})"),
+                                dtype => format!("{}({base_val})", MatrixTypes::name(dtype)),
+                            };
+                            format!("if r < m && c < n {{ {c_buf}[{index}] = {value}; }}")
+                        };
+                        let _ = writeln!(
+                            staged,
+                            "coopStoreT(acc{i}_{j}, &scratch[sg * {tile_elems}u], {nn}u);
 workgroupBarrier();
 for (var e = lane; e < {tile_elems}u; e += {subgroup}u) {{
 {coord_init}
 {apply}
 }}
 workgroupBarrier();"
-                    );
+                        );
+                    }
                 }
             }
         }
@@ -2731,6 +2839,7 @@ mod tests {
                 output: 1,
             },
             inputs: Vec::new(),
+            pairwise: None,
             scatter: None,
         };
         for (native, subgroup) in [

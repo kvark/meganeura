@@ -3123,3 +3123,199 @@ fn paired_slice_and_winograd_input_prologues_match_unfused() {
         }
     }
 }
+
+#[test]
+fn pairwise_rope_epilogues_match_unfused() {
+    use meganeura::CoopPolicy;
+
+    // 1. Decode: RmsNorm -> K_gemv -> BiasAdd -> RoPEDynamic -> CacheWrite (4->1)
+    //    and RmsNorm -> Q_gemv -> RoPEDynamic (3->1).
+    {
+        let (k, n, head_dim, cache_rows) = (64usize, 192usize, 64u32, 16usize);
+        let mut g = Graph::new();
+        let x = g.input("x", &[1, k]);
+        let nw = g.parameter("nw", &[k]);
+        let wk = g.parameter("wk", &[k, n]);
+        let bk = g.parameter("bk", &[n]);
+        let wq = g.parameter("wq", &[k, n]);
+        let cache = g.parameter("cache", &[cache_rows, n]);
+        let pos = g.input_u32("pos", &[1]);
+        let normed = g.rms_norm(x, nw, 1e-5);
+        let k_proj = g.matmul(normed, wk);
+        let k_bias = g.bias_add(k_proj, bk);
+        let k_rot = g.rope_dynamic_offset(k_bias, 10000.0, pos, head_dim);
+        let k_written = g.cache_write(k_rot, cache, pos);
+        let q_proj = g.matmul(normed, wq);
+        let q_rot = g.rope_dynamic_offset(q_proj, 10000.0, pos, head_dim);
+        g.set_outputs(vec![k_written, q_rot]);
+
+        let x_data: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.13).sin()).collect();
+        let nw_data: Vec<f32> = (0..k)
+            .map(|i| 0.8 + 0.2 * ((i as f32) * 0.07).cos())
+            .collect();
+        let wk_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i as f32) * 0.017).cos() * 0.12)
+            .collect();
+        let bk_data: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.09).sin() * 0.2).collect();
+        let wq_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i as f32) * 0.021).sin() * 0.11)
+            .collect();
+        let cache_init = vec![0.0f32; cache_rows * n];
+        let pos_data = [7u32];
+
+        let run = |fuse: bool| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.options.fuse_dispatches = fuse;
+            let mut session = meganeura::build(&g, cfg).0;
+            session.set_input("x", &x_data);
+            session.set_input_u32("pos", &pos_data);
+            session.set_parameter("nw", &nw_data);
+            session.set_parameter("wk", &wk_data);
+            session.set_parameter("bk", &bk_data);
+            session.set_parameter("wq", &wq_data);
+            session.set_parameter("cache", &cache_init);
+            session.step();
+            session.wait();
+            let mut k_out = vec![0.0f32; cache_rows * n];
+            let mut q_out = vec![0.0f32; n];
+            session.read_output_by_index(0, &mut k_out);
+            session.read_output_by_index(1, &mut q_out);
+            (k_out, q_out, session.plan().dispatches.len())
+        };
+
+        let (ref_k, ref_q, _) = run(false);
+        let (act_k, act_q, dispatches) = run(true);
+        assert_eq!(
+            dispatches, 2,
+            "expected 2 fused GEMV+RmsNorm+RoPE(+CacheWrite) dispatches"
+        );
+        let err_k = ref_k
+            .iter()
+            .zip(&act_k)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let err_q = ref_q
+            .iter()
+            .zip(&act_q)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(err_k <= 1e-4, "GEMV K RoPE+CacheWrite err={err_k}");
+        assert!(err_q <= 1e-4, "GEMV Q RoPE err={err_q}");
+    }
+
+    // 2. Prefill: MatMul(512x64x512) -> BiasAdd -> RoPE(head_dim=64) -> Permute(head split)
+    //    across both scalar and cooperative paths (16x8 = 128 workgroups at 32x64
+    //    so 16x16 / 8x16x16 cooperative devices keep prefill Q/K on Path::Cooperative).
+    {
+        let (s, k, h, hd) = (512usize, 64usize, 8usize, 64usize);
+        let n = h * hd;
+        let mut g = Graph::new();
+        let x = g.input("x", &[s, k]);
+        let w = g.parameter("w", &[k, n]);
+        let b = g.parameter("b", &[n]);
+        let y = g.matmul(x, w);
+        let y = g.bias_add(y, b);
+        let y = g.rope(y, 10000.0, hd as u32);
+        let y = g.reshape(y, &[s, h, hd]);
+        let out = g.permute(y, &[1, 0, 2]);
+        g.set_outputs(vec![out]);
+
+        let x_data: Vec<f32> = (0..s * k)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.3)
+            .collect();
+        let w_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i as f32) * 0.019).cos() * 0.12)
+            .collect();
+        let b_data: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.07).sin() * 0.2).collect();
+
+        let run = |fuse: bool, coop: CoopPolicy| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.options.fuse_dispatches = fuse;
+            cfg.runtime.coop = coop;
+            let mut session = meganeura::build(&g, cfg).0;
+            session.set_input("x", &x_data);
+            session.set_parameter("w", &w_data);
+            session.set_parameter("b", &b_data);
+            session.step();
+            session.wait();
+            let used_coop = session.plan().dispatches.iter().any(|d| d.use_coop());
+            (
+                session.read_output(s * n),
+                session.plan().dispatches.len(),
+                used_coop,
+            )
+        };
+
+        let caps = meganeura::runtime::auto_tune(&crate::support::gpu::gpu(), 0).coop_caps;
+        let expect_coop_64 = caps.f16_tile >= 16 || caps.f32_tile >= 16;
+        let (reference, _, _) = run(false, CoopPolicy::Disabled);
+        for (coop, tol) in [(CoopPolicy::Disabled, 1e-4), (CoopPolicy::AllowF16, 2e-2)] {
+            let (actual, dispatches, used_coop) = run(true, coop);
+            assert_eq!(
+                dispatches, 1,
+                "expected 1 fused MatMul+Bias+RoPE+Permute dispatch ({coop:?})"
+            );
+            if coop == CoopPolicy::AllowF16 && expect_coop_64 {
+                assert!(
+                    used_coop,
+                    "expected 32x64 cooperative matmul for head_dim=64 RoPE on 16-wide coop GPU"
+                );
+            }
+            let max_err = reference
+                .iter()
+                .zip(&actual)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err <= tol,
+                "MatMul+Bias+RoPE+Permute ({coop:?}) max_err={max_err} > {tol}"
+            );
+        }
+    }
+
+    // 3. Gated decode projection + dynamic RoPE:
+    //    `SwiGLUConcat(x[1,128]) -> MatMul(W[64,64]) -> rope_dynamic_offset(theta=10000, head_dim=64, pos=[1])`.
+    //    `fuse_prologues` must leave the gate materialized when GEMV already owns PairwiseStage::RoPE
+    //    rather than panicking at pipeline construction.
+    {
+        let (k, n, head_dim) = (64usize, 64usize, 64u32);
+        let mut g = Graph::new();
+        let x = g.input("x", &[1, 2 * k]);
+        let w = g.parameter("w", &[k, n]);
+        let pos = g.input_u32("pos", &[1]);
+        let act = g.swiglu_concat(x);
+        let proj = g.matmul(act, w);
+        let out = g.rope_dynamic_offset(proj, 10000.0, pos, head_dim);
+        g.set_outputs(vec![out]);
+
+        let x_data: Vec<f32> = (0..2 * k).map(|i| ((i as f32) * 0.11).sin()).collect();
+        let w_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i as f32) * 0.017).cos() * 0.15)
+            .collect();
+        let pos_data = [1u32];
+
+        let run = |fuse: bool| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.options.fuse_dispatches = fuse;
+            let mut session = meganeura::build(&g, cfg).0;
+            session.set_input("x", &x_data);
+            session.set_parameter("w", &w_data);
+            session.set_input_u32("pos", &pos_data);
+            session.step();
+            session.wait();
+            session.read_output(n)
+        };
+
+        let reference = run(false);
+        let actual = run(true);
+        let max_err = reference
+            .iter()
+            .zip(&actual)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= 1e-4,
+            "SwiGLUConcat + GEMV + dynamic RoPE diverged from unfused: max_err={max_err}"
+        );
+    }
+}
