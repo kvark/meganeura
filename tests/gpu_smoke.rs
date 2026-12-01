@@ -2073,7 +2073,7 @@ fn ragged_nonsquare_coop_scatter_matches_unfused() {
     };
 
     let caps = meganeura::runtime::auto_tune(&crate::support::gpu::gpu(), 0).coop_caps;
-    let expect_coop = caps.f16_tile > 0 || caps.f32_tile > 0;
+    let expect_coop = caps.f16_shape().is_some() || caps.f32_tile > 0;
     let (reference, _, _) = run(false, CoopPolicy::Disabled);
     for (coop, tol) in [(CoopPolicy::Disabled, 1e-3), (CoopPolicy::AllowF16, 3e-2)] {
         let (actual, dispatches, used_coop) = run(true, coop);
@@ -2632,7 +2632,7 @@ fn egraph_commuted_transpose_and_measured_prologue_match_reference() {
         };
 
         let caps = meganeura::runtime::auto_tune(&crate::support::gpu::gpu(), 0).coop_caps;
-        let expect_coop = caps.f16_tile > 0 || caps.f32_tile > 0;
+        let expect_coop = caps.f16_shape().is_some() || caps.f32_tile > 0;
         let (reference, _, _) = run(&g, false, CoopPolicy::Disabled);
         for (coop, tol) in [(CoopPolicy::Disabled, 1e-4), (CoopPolicy::AllowF16, 2e-2)] {
             let (actual, dispatches, used_coop) = run(&g_fused, true, coop);
@@ -3247,7 +3247,7 @@ fn pairwise_rope_epilogues_match_unfused() {
         };
 
         let caps = meganeura::runtime::auto_tune(&crate::support::gpu::gpu(), 0).coop_caps;
-        let expect_coop_64 = caps.f16_tile >= 16 || caps.f32_tile >= 16;
+        let expect_coop_64 = caps.f16_shape().is_some_and(|s| s[1] == 16) || caps.f32_tile >= 16;
         let (reference, _, _) = run(false, CoopPolicy::Disabled);
         for (coop, tol) in [(CoopPolicy::Disabled, 1e-4), (CoopPolicy::AllowF16, 2e-2)] {
             let (actual, dispatches, used_coop) = run(true, coop);
@@ -3565,4 +3565,57 @@ fn reduction_split_norm_prologues_match_unfused() {
             "GroupNormSilu -> Winograd (hw={hw}) max_err={max_err}"
         );
     }
+}
+
+#[test]
+fn split_k_scalar_matmul_with_prologue_matches_unfused() {
+    use meganeura::CoopPolicy;
+    use meganeura::compile::Kernel;
+
+    let (m, k, n) = (50usize, 1536usize, 576usize);
+    let mut g = Graph::new();
+    let x = g.input("x", &[m, 2 * k]);
+    let act = g.swiglu_concat(x);
+    let w = g.parameter("w", &[k, n]);
+    let y = g.matmul(act, w);
+    g.set_outputs(vec![y]);
+
+    let x_data: Vec<f32> = (0..m * 2 * k)
+        .map(|i| ((i as f32) * 0.011).sin() * 0.35)
+        .collect();
+    let w_data: Vec<f32> = (0..k * n)
+        .map(|i| ((i as f32) * 0.017).cos() * 0.05)
+        .collect();
+
+    let run = |fuse: bool| {
+        let mut cfg = crate::support::gpu::inference_config();
+        cfg.options.fuse_dispatches = fuse;
+        cfg.runtime.coop = CoopPolicy::Disabled;
+        let mut session = meganeura::build(&g, cfg).0;
+        session.set_input("x", &x_data);
+        session.set_parameter("w", &w_data);
+        session.step();
+        session.wait();
+        let has_split_pro = session.plan().dispatches.iter().any(|d| {
+            matches!(d.kernel, Kernel::SplitMatmul { splits, .. } if splits >= 2)
+                && d.matmul_prologue.is_some()
+        });
+        (session.read_output(m * n), has_split_pro)
+    };
+
+    let (reference, _) = run(false);
+    let (actual, has_split_pro) = run(true);
+    assert!(
+        has_split_pro,
+        "expected low-occupancy scalar SwiGLUConcat->MatMul to keep fused prologue across split-K"
+    );
+    let max_err = reference
+        .iter()
+        .zip(&actual)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_err <= 1e-4,
+        "SplitMatmul with PairedSlice SwiGLU prologue max_err={max_err}"
+    );
 }

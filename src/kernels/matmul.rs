@@ -1589,14 +1589,8 @@ mod tests {
         Problem::plain(Layout::Plain, [m, n, k], false)
     }
 
-    const F16: CoopConfig = CoopConfig {
-        tile_size: 16,
-        use_f16_input: true,
-    };
-    const F32: CoopConfig = CoopConfig {
-        tile_size: 8,
-        use_f16_input: false,
-    };
+    const F16: CoopConfig = CoopConfig::square(16, true);
+    const F32: CoopConfig = CoopConfig::square(8, false);
 
     fn target(config: &CoopConfig) -> Target {
         Target {

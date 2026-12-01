@@ -3086,16 +3086,7 @@ mod tests {
                 super::super::validate_shader_for_test(&mut module.module, capabilities, (1, 6))
                     .unwrap_or_else(|e| panic!("tiled {group:?} sg={subgroup}: {e}"));
             }
-            for config in [
-                CoopConfig {
-                    tile_size: 16,
-                    use_f16_input: false,
-                },
-                CoopConfig {
-                    tile_size: 16,
-                    use_f16_input: true,
-                },
-            ] {
+            for config in [CoopConfig::square(16, false), CoopConfig::square(16, true)] {
                 for (kh, kw, stride, dir) in [
                     (1, 1, 1, Conv2dCoopDirection::Forward),
                     (3, 3, 1, Conv2dCoopDirection::Forward),

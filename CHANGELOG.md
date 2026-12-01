@@ -1,5 +1,18 @@
 # Unreleased
 
+- Enabled rectangular hardware cooperative matrices (`8×16×16` F16→F32 on
+  Intel Xe2 / Battlemage XMX alongside square `16×16×16` and `8×8×8`) in
+  `auto_tune` / `CoopCaps::f16_shape` / `CoopConfig` and allowed scalar split-K
+  (`Kernel::SplitMatmul`) to preserve fused `MatMulPrologue`s:
+  - Added `CoopConfig::tile_rows` (`native_shape() -> [M, N, K]`) and passed
+    `config.native_shape()` into `subgroup_kernel` for both dense
+    (`gen_matmul_coop_stored`) and convolution (`generate_conv2d_coop_module`)
+    cooperative paths, preserving rectangular `tile_rows` through
+    `MatmulTile::CooperativeF16`.
+  - Enabled `MatMulPrologue` (including `InputGather::PairedSlice` /
+    `SwiGLUConcat`) on scalar `SplitMatmul` in `split_long_scalar_products`,
+    `split_low_occupancy_scalar_products`, and `generate_split_matmul`.
+
 - Generalized two-phase normalization prologue fusion (`fuse_norm_prologues`)
   and expanded egglog contraction-fusion coverage:
   - Added multi-consumer `RmsNorm → RmsNormRsqrt` prologue fusion (including

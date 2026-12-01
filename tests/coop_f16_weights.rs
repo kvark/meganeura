@@ -33,15 +33,15 @@ fn build(transposed: bool, relu: bool, coop: CoopPolicy) -> Session {
 fn expects_cooperative_f16_weights(session: &Session) -> bool {
     let caps = meganeura::runtime::auto_tune(&session.context(), 0).coop_caps;
     eprintln!(
-        "{}: f16 tile={}, f32 tile={}",
+        "{}: f16 shape={:?}, f32 tile={}",
         session.context().device_information().device_name,
-        caps.f16_tile,
+        caps.f16_shape(),
         caps.f32_tile
     );
     // Session policy currently prefers native-f32 tiles, which do not read
     // stored f16 weights. Do not mistake a selection regression on f16-only
-    // devices for missing hardware support.
-    caps.f32_tile == 0 && caps.f16_tile != 0
+    // devices (including rectangular 8×16×16 XMX) for missing hardware support.
+    caps.f32_tile == 0 && caps.f16_shape().is_some()
 }
 
 fn reference(transposed: bool, x: &[f32], w: &[f32]) -> Vec<f32> {
