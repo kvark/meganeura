@@ -3118,7 +3118,7 @@ fn pointwise_data_layout(n_inputs: u8) -> blade_graphics::ShaderDataLayout {
 }
 
 /// Binding names for extra prologue storage buffers, matching
-/// [`crate::codegen::matmul_prologue_to_wgsl`].
+/// `matmul_prologue_body_wgsl`.
 const PROLOGUE_BUFFER_NAMES: [&str; crate::compile::MAX_PROLOGUE_INPUTS] = [
     "prologue_buf_0",
     "prologue_buf_1",
@@ -3201,12 +3201,6 @@ pub(crate) fn layout_with_epilogue_and_scatter(
     has_scatter_pos: bool,
 ) -> blade_graphics::ShaderDataLayout {
     layout_with_modifiers(base, 0, false, n_epilogue, has_scatter_pos)
-}
-
-/// Get the ShaderDataLayout for a matmul with an N-factor prologue.
-pub fn matmul_with_prologue_layout(n_factors: usize) -> blade_graphics::ShaderDataLayout {
-    use blade_graphics::ShaderData;
-    layout_with_modifiers(MatMulData::layout(), n_factors, false, 0, false)
 }
 
 /// Get the ShaderDataLayout for a given shader entry.

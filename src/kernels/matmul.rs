@@ -368,7 +368,9 @@ impl EpilogueCode {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum InputGatherCode {
     Permute {
-        dims: [u32; 4],
+        /// Inner dimensions `[dims[1], dims[2], dims[3]]`; `dims[0]` does not
+        /// appear in the generated WGSL.
+        inner_dims: [u32; 3],
         in_strides: [u32; 4],
     },
     Embedding {
@@ -379,14 +381,23 @@ pub(crate) enum InputGatherCode {
 impl InputGatherCode {
     pub(crate) fn from_compile(gather: &InputGather) -> Self {
         match *gather {
-            InputGather::Permute { dims, in_strides } => Self::Permute { dims, in_strides },
+            InputGather::Permute { dims, in_strides } => Self::Permute {
+                inner_dims: [dims[1], dims[2], dims[3]],
+                in_strides,
+            },
             InputGather::Embedding { table_rows, .. } => Self::Embedding { table_rows },
         }
     }
 
     pub(crate) fn to_compile(&self) -> InputGather {
         match *self {
-            Self::Permute { dims, in_strides } => InputGather::Permute { dims, in_strides },
+            Self::Permute {
+                inner_dims: [d1, d2, d3],
+                in_strides,
+            } => InputGather::Permute {
+                dims: [1, d1, d2, d3],
+                in_strides,
+            },
             Self::Embedding { table_rows } => InputGather::Embedding {
                 indices_buf: BufferRef(0),
                 table_rows,
@@ -609,7 +620,7 @@ impl Code {
                     CodeImpl::SplitScalar { shape, splits },
                     dispatch.weight_format,
                     None,
-                    None,
+                    prologue,
                 )
             }
             Kernel::Cooperative if !dispatch.weight_format.is_quantized() => (
@@ -693,7 +704,15 @@ impl Code {
                 )
             }
             CodeImpl::SplitScalar { shape, splits } => {
-                format!("{e:?}:split-k-{:?}-{splits}-{shape:?}", self.weights)
+                if self.prologue.is_some() {
+                    format!(
+                        "{e:?}:split-k-{:?}-{splits}-{shape:?}:prologue:{}",
+                        self.weights,
+                        hash_suffix()
+                    )
+                } else {
+                    format!("{e:?}:split-k-{:?}-{splits}-{shape:?}", self.weights)
+                }
             }
             CodeImpl::Cooperative => {
                 if self.epilogue.is_some() {
@@ -868,9 +887,14 @@ pub(crate) fn module(
                 },
             )
         }
-        CodeImpl::SplitScalar { shape, splits } => {
-            crate::codegen::generate_split_matmul(group, shape, splits, code.weights, target.knobs)
-        }
+        CodeImpl::SplitScalar { shape, splits } => crate::codegen::generate_split_matmul(
+            group,
+            shape,
+            splits,
+            code.weights,
+            pro.as_ref(),
+            target.knobs,
+        ),
         CodeImpl::Cooperative => {
             let config = cooperative();
             let subgroup = target.capabilities.subgroup_size;

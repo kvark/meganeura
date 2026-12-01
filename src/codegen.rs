@@ -503,70 +503,6 @@ pub fn matmul_epilogue_to_wgsl(epi: &crate::compile::MatMulEpilogue) -> (String,
     (decls.join("\n"), full_body)
 }
 
-/// Generate WGSL for a [`crate::compile::MatMulPrologue`] — the multiplicative factors
-/// applied during A-tile staging in the coop matmul.
-///
-/// Returns `(declarations, cache_decl, cache_init, transform_expression)`:
-///   - `declarations` — `var<storage>` lines for prologue buffers (global).
-///   - `cache_decl` — `var<workgroup>` lines for per-row caches (if any).
-///   - `cache_init` — WG-entry code that reads PerRow factors into shared
-///     memory, ending with a barrier. Empty when no PerRow factor exists.
-///   - `transform_expression` — expression suffix. PerRow factors read from
-///     shared cache (cheap); PerKCol stay global.
-///
-/// Caching PerRow factors eliminates the per-A-element global read that
-/// caused the previous fused-prologue attempt to regress TTFT ~40%.
-pub fn matmul_prologue_to_wgsl(
-    prologue: &crate::compile::MatMulPrologue,
-    output_tile: u32,
-) -> (String, String, String, String) {
-    use crate::compile::PrologueLoadKind;
-
-    let mut decls = Vec::new();
-    let mut cache_decls = Vec::new();
-    let mut cache_inits = Vec::new();
-    let mut expr = String::new();
-    let mut has_per_row = false;
-    #[allow(clippy::pattern_type_mismatch)]
-    for (i, (_, kind)) in prologue.factors.iter().enumerate() {
-        let buf_name = format!("prologue_buf_{}", i);
-        decls.push(format!("var<storage> {}: array<f32>;", buf_name));
-        match *kind {
-            PrologueLoadKind::PerRow => {
-                has_per_row = true;
-                let cache_name = format!("prologue_cache_{}", i);
-                cache_decls.push(format!(
-                    "var<workgroup> {cache_name}: array<f32, {output_tile}>;"
-                ));
-                // Each thread in 0..output_tile loads one entry. For output_tile
-                // ≤ 64 (wg_size), this is one load per thread max.
-                cache_inits.push(format!(
-                    "    if lid.x < {output_tile}u {{\n\
-                     \x20       let gr = tile_row + lid.x;\n\
-                     \x20       var factor = 0.0;\n\
-                     \x20       if gr < m {{ factor = {buf_name}[gr]; }}\n\
-                     \x20       {cache_name}[lid.x] = factor;\n\
-                     \x20   }}"
-                ));
-                // Access: use shared cache with row index relative to tile_row.
-                expr.push_str(&format!(" * {cache_name}[gr - tile_row]"));
-            }
-            PrologueLoadKind::PerKCol => {
-                expr.push_str(&format!(" * {buf_name}[tc]"));
-            }
-            PrologueLoadKind::PerElement => {
-                expr.push_str(&format!(" * {buf_name}[gr * k + tc]"));
-            }
-        }
-    }
-    let cache_init = if has_per_row {
-        format!("{}\n    workgroupBarrier();", cache_inits.join("\n"))
-    } else {
-        String::new()
-    };
-    (decls.join("\n"), cache_decls.join("\n"), cache_init, expr)
-}
-
 /// WGSL declarations and scalar element gather function `gather_a_elem(gr, tc)`
 /// for scalar `matmul.wgsl` and Apple 8×8 F32 cooperative matmul.
 pub(crate) fn input_gather_elem_decl(gather: &crate::compile::InputGather) -> String {
@@ -739,6 +675,13 @@ pub(crate) fn matmul_prologue_body_wgsl(
     };
 
     let apply_body = if let Some(ref dag) = prologue.dag {
+        assert_eq!(
+            dag.n_inputs as usize,
+            1 + factor_exprs.len(),
+            "prologue DAG input count ({}) must equal 1 + factors.len() ({})",
+            dag.n_inputs,
+            1 + factor_exprs.len()
+        );
         let body = dag.emit_body(|idx| {
             if idx == 0 {
                 "a_val".to_string()
@@ -908,6 +851,7 @@ pub(crate) fn generate_split_matmul(
     shape: ScalarMatmulShape,
     splits: u32,
     format: WeightFormat,
+    prologue: Option<&crate::compile::MatMulPrologue>,
     knobs: MatmulKnobs,
 ) -> ShaderModule {
     assert!(splits >= 2);
@@ -915,7 +859,7 @@ pub(crate) fn generate_split_matmul(
     assert!(matches!(format, WeightFormat::F32 | WeightFormat::F16));
     generate_partitioned_matmul(
         group,
-        None,
+        prologue,
         None,
         MatMulOptions {
             format,
@@ -6982,7 +6926,6 @@ mod tests {
                 .validate(&coop_at.module)
                 .expect("coop MatMulAT prologue+epilogue should validate");
         }
->>>>>>> 8a2d819f (Fuse input gathers and general DAG prologues into matmuls)
     }
 }
 

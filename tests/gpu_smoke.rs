@@ -2422,7 +2422,114 @@ fn dag_prologue_matmul_matches_reference() {
         assert!(
             max_err <= tol,
             "DAG prologue matmul ({coop:?}) max_err={max_err} > {tol}"
->>>>>>> 8a2d819f (Fuse input gathers and general DAG prologues into matmuls)
         );
     }
+}
+
+#[test]
+fn rms_norm_transpose_matmul_matches_scalar() {
+    use meganeura::CoopPolicy;
+
+    // Pattern 1a turns `MatMul(Transpose(rms_norm(x)), W)` into `MatMulAT(rms_norm(x), W)`.
+    // `fuse_rmsnorm_prologues` must NOT attach plain-A (PerRow/PerKCol) factors to MatMulAT.
+    let (r, c, n) = (256usize, 512usize, 256usize);
+    let mut g = Graph::new();
+    let x = g.input("x", &[r, c]);
+    let nw = g.parameter("nw", &[c]);
+    let w = g.parameter("w", &[r, n]);
+    let normed = g.rms_norm(x, nw, 1e-5);
+    let t = g.transpose(normed);
+    let out = g.matmul(t, w);
+    g.set_outputs(vec![out]);
+
+    let x_data: Vec<f32> = (0..r * c)
+        .map(|i| ((i as f32) * 0.013).sin() * 0.7)
+        .collect();
+    let nw_data: Vec<f32> = (0..c)
+        .map(|i| 0.8 + ((i as f32) * 0.07).cos() * 0.3)
+        .collect();
+    let w_data: Vec<f32> = (0..r * n)
+        .map(|i| ((i as f32) * 0.019).cos() * 0.1)
+        .collect();
+
+    let run = |coop: CoopPolicy| {
+        let mut cfg = crate::support::gpu::inference_config();
+        cfg.runtime.coop = coop;
+        let mut session = meganeura::build(&g, cfg).0;
+        session.set_input("x", &x_data);
+        session.set_parameter("nw", &nw_data);
+        session.set_parameter("w", &w_data);
+        session.step();
+        session.wait();
+        session.read_output(c * n)
+    };
+
+    let reference = run(CoopPolicy::Disabled);
+    let actual = run(CoopPolicy::AllowF16);
+    let max_err = reference
+        .iter()
+        .zip(&actual)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_err <= 2e-2,
+        "rms_norm -> transpose -> matmul (AllowF16) diverged from scalar: max_err={max_err}"
+    );
+}
+
+#[test]
+fn long_k_embedding_matmul_preserves_split_k_accuracy() {
+    use meganeura::CoopPolicy;
+    use meganeura::compile::Kernel;
+
+    // Fused Embedding -> MatMul at K = 49,152 must keep 48-way scalar split-K
+    // so `+2^24 + 1 + ... - 2^24` preserves the exact 48,127 sum.
+    let (vocab, seq, k, n) = (2usize, 64usize, 49_152usize, 576usize);
+    let mut g = Graph::new();
+    let ids = g.input_u32("ids", &[seq]);
+    let table = g.parameter("table", &[vocab, k]);
+    let w = g.parameter("w", &[k, n]);
+    let emb = g.embedding(ids, table);
+    let out = g.matmul(emb, w);
+    g.set_outputs(vec![out]);
+
+    let id_data = vec![0u32; seq];
+    let mut table_data = vec![0.0f32; vocab * k];
+    for r in 0..vocab {
+        let row = &mut table_data[r * k..(r + 1) * k];
+        row[0] = 16_777_216.0; // 2^24
+        for v in &mut row[1024..k - 1] {
+            *v = 1.0;
+        }
+        row[k - 1] = -16_777_216.0;
+    }
+    let w_data = vec![1.0f32; k * n];
+
+    let mut cfg = crate::support::gpu::inference_config();
+    cfg.options.fuse_dispatches = true;
+    cfg.runtime.coop = CoopPolicy::Disabled;
+    let mut session = meganeura::build(&g, cfg).0;
+    assert!(
+        session.plan().dispatches.iter().any(|d| {
+            matches!(d.kernel, Kernel::SplitMatmul { splits: 48, .. })
+                && d.matmul_prologue.is_some()
+        }),
+        "expected 48-way SplitMatmul carrying the fused Embedding prologue"
+    );
+    session.set_input_u32("ids", &id_data);
+    session.set_parameter("table", &table_data);
+    session.set_parameter("w", &w_data);
+    session.step();
+    session.wait();
+    let out = session.read_output(seq * n);
+    let expected = (k - 1 - 1024) as f32; // 48,127
+    let max_err = out
+        .iter()
+        .map(|&v| (v - expected).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(
+        max_err, 0.0,
+        "long-K embedding+matmul lost precision: first={} expected={expected}",
+        out[0]
+    );
 }

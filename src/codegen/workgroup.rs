@@ -2172,12 +2172,12 @@ let wcol = (sg % {wc}u) * {}u;",
                         let (gr, tc) = if a_t {
                             (
                                 format!("row + {column} + {lane_idx}u"),
-                                format!("T + {line}"),
+                                format!("$k_stage + {line}"),
                             )
                         } else {
                             (
                                 format!("row + {line}"),
-                                format!("T + {column} + {lane_idx}u"),
+                                format!("$k_stage + {column} + {lane_idx}u"),
                             )
                         };
                         let _ = write!(
@@ -2209,7 +2209,7 @@ let wcol = (sg % {wc}u) * {}u;",
                          {value}[u] = {buf}[flat >> 2u][flat & 3u];\n\
                          }}\n\
                          }}\n\
-                         }}{prologue_stmt}\n\
+                         }}$prologue_stmt\n\
                          }}"
                     )
                 } else {
@@ -2238,21 +2238,29 @@ let wcol = (sg % {wc}u) * {}u;",
                         };
                         guard = "true".into();
                     }
-                    format!("if {in_tile}{guard} {{ {value} = {loaded};{prologue_stmt} }}")
+                    format!("if {in_tile}{guard} {{ {value} = {loaded};$prologue_stmt }}")
                 };
                 let _ = writeln!(
                     stage,
                     "var {value} = vec4<{scalar}>(0.0);\n{}",
-                    load_block.replace('T', "t"),
+                    load_block
+                        .replace('T', "t")
+                        .replace("$prologue_stmt", &prologue_stmt.replace("$k_stage", "t")),
                 );
                 let _ = writeln!(declare, "var {value} = vec4<{scalar}>(0.0);");
                 {
-                    let (value, scalar, load_block) =
-                        (value.clone(), scalar.to_owned(), load_block.clone());
+                    let (value, scalar, load_block, prologue_stmt) = (
+                        value.clone(),
+                        scalar.to_owned(),
+                        load_block.clone(),
+                        prologue_stmt.clone(),
+                    );
                     load_at.push(Box::new(move |k: &str| {
                         format!(
                             "{value} = vec4<{scalar}>(0.0);\n{}\n",
-                            load_block.replace('T', k),
+                            load_block
+                                .replace('T', k)
+                                .replace("$prologue_stmt", &prologue_stmt.replace("$k_stage", k)),
                         )
                     }));
                 }

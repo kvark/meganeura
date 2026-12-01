@@ -3308,14 +3308,21 @@ pub fn fuse_rmsnorm_prologues(plan: &mut ExecutionPlan) {
     let mut to_fuse: Vec<(usize, usize)> = Vec::new(); // (norm_idx, matmul_idx)
 
     for (i, d) in plan.dispatches.iter().enumerate() {
-        // Find MatMul dispatches whose input_buffers[0] comes from a
-        // single-consumer RmsNorm. Only the F32/F16 cooperative kernels
-        // support prologues; explicit BF16 staging preserves its conversions.
+        // Find plain or BT MatMul dispatches whose input_buffers[0] comes from
+        // a single-consumer RmsNorm. MatMulAT stores A as [K, M] so PerRow /
+        // PerKCol factors would be swapped; exclude AT layouts here. Only the
+        // F32/F16 cooperative kernels support prologues; explicit BF16 staging
+        // preserves its conversions.
         if !matches!(
             d.kernel,
             Kernel::Cooperative | Kernel::CooperativeTiled { .. }
-        ) || !d.shader.is_matmul()
-            || d.matmul_prologue.is_some()
+        ) || !matches!(
+            d.shader,
+            ShaderEntry::MatMul
+                | ShaderEntry::FusedMatMulAdd
+                | ShaderEntry::MatMulBT
+                | ShaderEntry::FusedMatMulBTAdd
+        ) || d.matmul_prologue.is_some()
             || (matches!(d.kernel, Kernel::CooperativeTiled { .. }) && d.matmul_epilogue.is_some())
         {
             continue;
