@@ -192,9 +192,13 @@ impl CostModel<Cost> for Excluding {
                     .is_ok(),
             ),
             estimate: self.costs.enode_cost(egraph, func, enode),
-            unscheduled: usize::from(
-                super::implementation_family(func.name()) == Some(func.name()),
-            ),
+            unscheduled: if super::implementation_family(func.name()) == Some(func.name()) {
+                2
+            } else if super::is_fusion_constructor(func.name()) {
+                1
+            } else {
+                0
+            },
         }
     }
 }
@@ -512,11 +516,41 @@ fn segment_candidates(
             }
             if let Some(logical) = super::implementation_family(&edge.head) {
                 if edge.head != logical {
-                    let axis = super::attention_family(&edge.head).unwrap_or("matrix");
+                    let axis = if let Some(attn) = super::attention_family(&edge.head) {
+                        attn
+                    } else if super::is_fusion_constructor(&edge.head) {
+                        "z_fusion"
+                    } else {
+                        "matrix"
+                    };
                     schedules_by_family
                         .entry(axis)
                         .or_default()
                         .push(edge.clone());
+                    // Excluding all matrix tile schedules together lets
+                    // fusion-policy constructors (`__fuse_pro`, `__unfuse_pro`,
+                    // `__unfuse_epi`) enter the frontier without waiting for
+                    // every scalar tile variant to be exhausted — only when
+                    // this e-class actually has a fusion-policy alternative.
+                    if axis == "matrix"
+                        && super::fusion_constructors().iter().any(|entry| {
+                            entry.1 == logical
+                                && super::lookup_value(&egraph, &entry.0, &edge.inputs).is_some()
+                        })
+                    {
+                        let tiles: Vec<_> = super::matrix_constructors()
+                            .iter()
+                            .filter(|entry| entry.1 == logical)
+                            .map(|entry| Edge {
+                                head: entry.0.clone(),
+                                inputs: edge.inputs.clone(),
+                            })
+                            .collect();
+                        schedules_by_family
+                            .entry("z_fusion")
+                            .or_default()
+                            .extend(tiles);
+                    }
                 }
                 let family: Vec<_> = std::iter::once(logical)
                     .chain(
@@ -1282,5 +1316,129 @@ mod tests {
         // A precision split leaves no verified region for the caller to pass.
         graph.nodes_mut()[region.start + region.period + 2].requires_full_precision = true;
         assert!(!crate::outline::detect_repeated_regions(&graph).contains(&region));
+    }
+
+    #[test]
+    fn measured_search_exposes_prologue_gather_and_epilogue_fusion_choices() {
+        // 1. Silu(x) -> MatMul exposes both fused pointwise prologue (1 dispatch)
+        //    and unfused (2 dispatches).
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[32, 64]);
+            let w = g.parameter("w", &[64, 64]);
+            let s = g.silu(x);
+            let y = g.matmul(s, w);
+            g.set_outputs(vec![y]);
+            let space = candidates(&g, Default::default(), 8, Default::default()).unwrap();
+            let fused = space
+                .candidates
+                .iter()
+                .find(|c| {
+                    c.graph
+                        .nodes()
+                        .iter()
+                        .any(|n| n.contraction_fusion.fuse_pointwise_prologue)
+                })
+                .expect("expected fuse_pointwise_prologue candidate");
+            let fused_plan = crate::compile::compile(&fused.graph);
+            assert_eq!(fused_plan.dispatches.len(), 1);
+            assert!(
+                fused_plan.dispatches[0]
+                    .matmul_prologue
+                    .as_ref()
+                    .is_some_and(|p| p.dag.is_some()),
+                "fused pointwise prologue candidate must lower into MatMulPrologue.dag"
+            );
+            let unfused = space
+                .candidates
+                .iter()
+                .find(|c| {
+                    c.graph
+                        .nodes()
+                        .iter()
+                        .all(|n| !n.contraction_fusion.fuse_pointwise_prologue)
+                })
+                .expect("expected unfused candidate");
+            let unfused_plan = crate::compile::compile(&unfused.graph);
+            assert!(
+                unfused_plan.dispatches.len() >= 2
+                    && unfused_plan
+                        .dispatches
+                        .iter()
+                        .all(|d| d.matmul_prologue.is_none()),
+                "unfused candidate must keep Silu materialized"
+            );
+        }
+
+        // 2. Embedding -> MatMul exposes both fused gather (1 dispatch) and
+        //    unfused_prologue (2 dispatches).
+        {
+            let mut g = Graph::new();
+            let ids = g.input_u32("ids", &[32]);
+            let table = g.parameter("table", &[128, 64]);
+            let w = g.parameter("w", &[64, 64]);
+            let e = g.embedding(ids, table);
+            let y = g.matmul(e, w);
+            g.set_outputs(vec![y]);
+            let space = candidates(&g, Default::default(), 8, Default::default()).unwrap();
+            let unfused = space
+                .candidates
+                .iter()
+                .find(|c| {
+                    c.graph
+                        .nodes()
+                        .iter()
+                        .any(|n| n.contraction_fusion.unfuse_prologue)
+                })
+                .expect("expected unfuse_prologue candidate");
+            assert_eq!(crate::compile::compile(&unfused.graph).dispatches.len(), 2);
+            let has_fused = space.candidates.iter().any(|c| {
+                let plan = crate::compile::compile(&c.graph);
+                plan.dispatches.len() == 1
+                    && plan.dispatches[0]
+                        .matmul_prologue
+                        .as_ref()
+                        .is_some_and(|p| p.gather.is_some())
+            });
+            assert!(
+                has_fused,
+                "expected fused InputGather::Embedding candidate in search space"
+            );
+        }
+
+        // 3. MatMul -> Transpose exposes both fused OutputScatter (1 dispatch)
+        //    and unfuse_epilogue (2 dispatches).
+        {
+            let mut g = Graph::new();
+            let a = g.input("a", &[32, 64]);
+            let b = g.parameter("b", &[64, 64]);
+            let mm = g.matmul(a, b);
+            let out = g.transpose(mm);
+            g.set_outputs(vec![out]);
+            let space = candidates(&g, Default::default(), 8, Default::default()).unwrap();
+            let unfused = space
+                .candidates
+                .iter()
+                .find(|c| {
+                    c.graph
+                        .nodes()
+                        .iter()
+                        .any(|n| n.contraction_fusion.unfuse_epilogue)
+                })
+                .expect("expected unfuse_epilogue candidate");
+            assert_eq!(crate::compile::compile(&unfused.graph).dispatches.len(), 2);
+            let has_fused = space.candidates.iter().any(|c| {
+                let plan = crate::compile::compile(&c.graph);
+                plan.dispatches.len() == 1
+                    && plan.dispatches[0]
+                        .matmul_epilogue
+                        .as_ref()
+                        .is_some_and(|e| e.scatter.is_some())
+            });
+            assert!(
+                has_fused,
+                "expected fused OutputScatter::Transpose2D candidate in search space"
+            );
+        }
     }
 }

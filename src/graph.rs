@@ -944,6 +944,31 @@ pub enum AttentionImpl {
     CooperativeF32,
 }
 
+/// Per-node contraction fusion policy selected by egglog / measured search to
+/// trade off fused prologues/epilogues against materialized intermediates.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct ContractionFusion {
+    /// Allow absorbing a single-consumer pointwise producer on A into
+    /// `MatMulPrologue.dag` (recomputed per output tile).
+    #[serde(default)]
+    pub fuse_pointwise_prologue: bool,
+    /// Keep A's producer materialized (skip input gather / prologue fusion).
+    #[serde(default)]
+    pub unfuse_prologue: bool,
+    /// Keep this contraction's output materialized (skip epilogue / scatter fusion).
+    #[serde(default)]
+    pub unfuse_epilogue: bool,
+}
+
+impl ContractionFusion {
+    /// True when no override is set (default compiler fusion heuristics apply).
+    pub const fn is_default(&self) -> bool {
+        !self.fuse_pointwise_prologue && !self.unfuse_prologue && !self.unfuse_epilogue
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Node {
     pub id: NodeId,
@@ -953,6 +978,9 @@ pub struct Node {
     /// Set when egglog extracted a concrete matrix implementation.
     #[serde(default)]
     pub matmul_impl: Option<MatmulImpl>,
+    /// Per-node contraction fusion override selected by measured extraction.
+    #[serde(default, skip_serializing_if = "ContractionFusion::is_default")]
+    pub contraction_fusion: ContractionFusion,
     /// Scalar attention-gradient layout selected by measured extraction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention_ept_cap: Option<u32>,
@@ -1256,6 +1284,7 @@ impl Graph {
             is_derivative,
             name: None,
             matmul_impl: None,
+            contraction_fusion: ContractionFusion::default(),
             attention_ept_cap: None,
             attention_impl: None,
         });

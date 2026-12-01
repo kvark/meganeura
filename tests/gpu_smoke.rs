@@ -2533,3 +2533,113 @@ fn long_k_embedding_matmul_preserves_split_k_accuracy() {
         out[0]
     );
 }
+
+#[test]
+fn egraph_commuted_transpose_and_measured_prologue_match_reference() {
+    use meganeura::CoopPolicy;
+
+    // 1. MatMul(Relu(Transpose(a)), b) commutes Transpose past Relu and folds into MatMulAT.
+    {
+        let (m, k, n) = (128usize, 64usize, 64usize);
+        let mut g = Graph::new();
+        let a = g.input("a", &[k, m]);
+        let b = g.parameter("b", &[k, n]);
+        let at = g.transpose(a);
+        let r = g.relu(at);
+        let out = g.matmul(r, b);
+        g.set_outputs(vec![out]);
+
+        let a_data: Vec<f32> = (0..k * m).map(|i| ((i as f32) * 0.037).sin()).collect();
+        let b_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i as f32) * 0.019).cos() * 0.15)
+            .collect();
+
+        let run = |opt_mode: meganeura::OptimizeMode, fuse: bool, coop: CoopPolicy| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.optimize.mode = opt_mode;
+            cfg.options.fuse_dispatches = fuse;
+            cfg.runtime.coop = coop;
+            let mut session = meganeura::build(&g, cfg).0;
+            session.set_input("a", &a_data);
+            session.set_parameter("b", &b_data);
+            session.step();
+            session.wait();
+            let has_transpose = session
+                .plan()
+                .dispatches
+                .iter()
+                .any(|d| d.shader == meganeura::compile::ShaderEntry::Transpose);
+            (session.read_output(m * n), has_transpose)
+        };
+
+        let (reference, _) = run(meganeura::OptimizeMode::Off, false, CoopPolicy::Disabled);
+        for (coop, tol) in [(CoopPolicy::Disabled, 1e-4), (CoopPolicy::AllowF16, 2e-2)] {
+            let (actual, has_transpose) = run(meganeura::OptimizeMode::EgglogOutlined, true, coop);
+            assert!(
+                !has_transpose,
+                "expected e-graph to eliminate Transpose in MatMul(Relu(Transpose(a)), b)"
+            );
+            let max_err = reference
+                .iter()
+                .zip(&actual)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err <= tol,
+                "commuted Transpose+Relu+MatMul ({coop:?}) max_err={max_err} > {tol}"
+            );
+        }
+    }
+
+    // 2. Silu(x) -> MatMul with fuse_pointwise_prologue = true lowers into 1 single
+    //    dispatch with MatMulPrologue.dag on both scalar and cooperative paths.
+    {
+        let (m, k, n) = (128usize, 64usize, 64usize);
+        let mut g = Graph::new();
+        let x = g.input("x", &[m, k]);
+        let w = g.parameter("w", &[k, n]);
+        let s = g.silu(x);
+        let y = g.matmul(s, w);
+        g.set_outputs(vec![y]);
+
+        let x_data: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.029).sin()).collect();
+        let w_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i as f32) * 0.017).cos() * 0.15)
+            .collect();
+
+        let mut g_fused = g.deep_clone();
+        g_fused.nodes_mut()[y as usize]
+            .contraction_fusion
+            .fuse_pointwise_prologue = true;
+
+        let run = |graph: &Graph, fuse: bool, coop: CoopPolicy| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.options.fuse_dispatches = fuse;
+            cfg.runtime.coop = coop;
+            let mut session = meganeura::build(graph, cfg).0;
+            session.set_input("x", &x_data);
+            session.set_parameter("w", &w_data);
+            session.step();
+            session.wait();
+            (session.read_output(m * n), session.plan().dispatches.len())
+        };
+
+        let (reference, _) = run(&g, false, CoopPolicy::Disabled);
+        for (coop, tol) in [(CoopPolicy::Disabled, 1e-4), (CoopPolicy::AllowF16, 2e-2)] {
+            let (actual, dispatches) = run(&g_fused, true, coop);
+            assert_eq!(
+                dispatches, 1,
+                "expected 1 fused Silu+MatMul prologue dispatch ({coop:?})"
+            );
+            let max_err = reference
+                .iter()
+                .zip(&actual)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err <= tol,
+                "fused Silu prologue ({coop:?}) max_err={max_err} > {tol}"
+            );
+        }
+    }
+}

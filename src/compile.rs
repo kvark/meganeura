@@ -1370,6 +1370,12 @@ pub struct Dispatch {
     /// Used for explicit memory-placement boundaries such as [`Op::Materialize`].
     #[serde(default)]
     pub fusion_barrier: bool,
+    /// Per-dispatch contraction fusion override from measured extraction.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::graph::ContractionFusion::is_default"
+    )]
+    pub contraction_fusion: crate::graph::ContractionFusion,
     /// Reads only parameters and writes a buffer that nothing else writes, so
     /// its result holds until a parameter changes. Sessions without
     /// gradients skip it on later steps; its output is never aliased.
@@ -3323,6 +3329,7 @@ pub fn fuse_rmsnorm_prologues(plan: &mut ExecutionPlan) {
                 | ShaderEntry::MatMulBT
                 | ShaderEntry::FusedMatMulBTAdd
         ) || d.matmul_prologue.is_some()
+            || d.contraction_fusion.unfuse_prologue
             || (matches!(d.kernel, Kernel::CooperativeTiled { .. }) && d.matmul_epilogue.is_some())
         {
             continue;
@@ -3500,6 +3507,7 @@ fn fuse_winograd_add(plan: &mut ExecutionPlan) {
 fn epilogue_producer_shape(d: &Dispatch) -> Option<(u32, u32, u32, usize)> {
     if d.use_coop()
         || d.fusion_barrier
+        || d.contraction_fusion.unfuse_epilogue
         || d.horizontal_batch >= 2
         || !d.extra_outputs.is_empty()
         || !matches!(
@@ -4053,6 +4061,12 @@ fn fuse_prologues(plan: &mut ExecutionPlan) {
             src: BufferRef,
             gather: InputGather,
         },
+        AttachPointwise {
+            pi: usize,
+            ci: usize,
+            src: BufferRef,
+            prologue: MatMulPrologue,
+        },
     }
 
     loop {
@@ -4072,6 +4086,7 @@ fn fuse_prologues(plan: &mut ExecutionPlan) {
             if !c.shader.is_matmul()
                 || c.use_coop()
                 || c.fusion_barrier
+                || c.contraction_fusion.unfuse_prologue
                 || c.horizontal_batch >= 2
                 || !c.extra_outputs.is_empty()
                 || !matches!(
@@ -4279,6 +4294,29 @@ fn fuse_prologues(plan: &mut ExecutionPlan) {
                     break;
                 }
             }
+
+            // Pattern 4: PointwiseDAG producer on A -> MatMulPrologue.dag
+            // (recomputed per output tile; opted into via ContractionFusion).
+            if c.contraction_fusion.fuse_pointwise_prologue
+                && p.pointwise_storage == crate::schedule::PointwiseStorage::default()
+                && let Kernel::Pointwise(ref p_dag) = p.kernel
+                && !p.input_buffers.is_empty()
+                && p.params.first().copied() == m.checked_mul(k)
+                && !p
+                    .input_buffers
+                    .iter()
+                    .any(|&b| written_between(dispatches, b, pi, ci))
+                && let Some((primary_in, prologue)) =
+                    build_pointwise_prologue(p, p_dag, m, k, base_storage + epilogue_storage)
+            {
+                action = Some(Action::AttachPointwise {
+                    pi,
+                    ci,
+                    src: primary_in,
+                    prologue,
+                });
+                break;
+            }
         }
 
         let Some(action) = action else {
@@ -4335,8 +4373,101 @@ fn fuse_prologues(plan: &mut ExecutionPlan) {
                 c.is_derivative |= prod_deriv;
                 plan.dispatches.remove(pi);
             }
+            Action::AttachPointwise {
+                pi,
+                ci,
+                src,
+                prologue,
+            } => {
+                let prod_origin = plan.dispatches[pi].origin.clone();
+                let prod_fp = plan.dispatches[pi].requires_full_precision;
+                let prod_deriv = plan.dispatches[pi].is_derivative;
+                let c = &mut plan.dispatches[ci];
+                c.input_buffers[0] = src;
+                c.matmul_prologue = Some(prologue);
+                c.origin.extend(prod_origin);
+                c.requires_full_precision |= prod_fp;
+                c.is_derivative |= prod_deriv;
+                plan.dispatches.remove(pi);
+            }
         }
     }
+}
+
+/// Convert a single-consumer `Kernel::Pointwise` producer on A (`[m, k]`) into
+/// `(primary_a_buf, MatMulPrologue { factors, dag: Some(...), gather: None })`.
+fn build_pointwise_prologue(
+    prod: &Dispatch,
+    dag: &PointwiseDAG,
+    m: u32,
+    k: u32,
+    used_storage: usize,
+) -> Option<(BufferRef, MatMulPrologue)> {
+    let primary = *prod.input_buffers.first()?;
+    let mut factors: Vec<(BufferRef, PrologueLoadKind)> = Vec::new();
+    let mut intern = |buf: BufferRef, kind: PrologueLoadKind| -> Option<u8> {
+        if let Some(pos) = factors.iter().position(|e| e.0 == buf && e.1 == kind) {
+            return Some((pos + 1) as u8);
+        }
+        if factors.len() >= MAX_PROLOGUE_INPUTS || used_storage + factors.len() >= 8 {
+            return None;
+        }
+        factors.push((buf, kind));
+        Some(factors.len() as u8)
+    };
+    let mut primary_loaded = false;
+    let mut ops = Vec::with_capacity(dag.ops.len());
+    for op in &dag.ops {
+        let rewritten = match *op {
+            Pw::LoadInput(slot) => {
+                let buf = *prod.input_buffers.get(slot as usize)?;
+                if buf == primary {
+                    primary_loaded = true;
+                    Pw::LoadInput(0)
+                } else {
+                    let idx = intern(buf, PrologueLoadKind::PerElement)?;
+                    Pw::LoadInput(idx)
+                }
+            }
+            Pw::LoadBroadcast {
+                input: slot,
+                divisor,
+                modulus,
+            } => {
+                let buf = *prod.input_buffers.get(slot as usize)?;
+                if buf == primary {
+                    return None;
+                }
+                let kind = if divisor == 1 && modulus == k {
+                    PrologueLoadKind::PerKCol
+                } else if divisor == k && modulus == m {
+                    PrologueLoadKind::PerRow
+                } else {
+                    return None;
+                };
+                let idx = intern(buf, kind)?;
+                Pw::LoadInput(idx)
+            }
+            ref other => other.clone(),
+        };
+        ops.push(rewritten);
+    }
+    if !primary_loaded {
+        return None;
+    }
+    let n_inputs = u8::try_from(1 + factors.len()).ok()?;
+    Some((
+        primary,
+        MatMulPrologue {
+            factors,
+            dag: Some(PointwiseDAG {
+                n_inputs,
+                ops,
+                output: dag.output,
+            }),
+            gather: None,
+        },
+    ))
 }
 
 /// A pointwise DAG over `n_inputs` loads followed by `ops`, whose operand

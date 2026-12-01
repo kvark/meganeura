@@ -650,11 +650,53 @@ fn egglog_prelude(prog: &mut String, pack_swiglu: bool) {
 )
 (relation AttentionLayout (i64 i64))
 (relation AttentionNativeF32 (i64))
+(relation Rank2 (Op))
+(relation CanFusePrologue (Op))
+(relation HasGatherPrologue (Op))
+(relation CanUnfuseEpi (Op))
 
-; --- Algebraic simplifications ---
+; --- Rank-2 F32 type propagation for transpose-contraction equalities ---
+(rule ((= ?e (Transpose ?x)) (Rank2 ?x)) ((Rank2 ?e)))
+(rule ((= ?e (Relu ?x)) (Rank2 ?x)) ((Rank2 ?e)))
+(rule ((= ?e (Sigmoid ?x)) (Rank2 ?x)) ((Rank2 ?e)))
+(rule ((= ?e (Silu ?x)) (Rank2 ?x)) ((Rank2 ?e)))
+(rule ((= ?e (Gelu ?x)) (Rank2 ?x)) ((Rank2 ?e)))
+(rule ((= ?e (Neg ?x)) (Rank2 ?x)) ((Rank2 ?e)))
+(rule ((= ?e (Add ?x ?y)) (Rank2 ?x) (Rank2 ?y)) ((Rank2 ?e)))
+(rule ((= ?e (Mul ?x ?y)) (Rank2 ?x) (Rank2 ?y)) ((Rank2 ?e)))
+(rule ((= ?e (MatMul ?a ?b)) (Rank2 ?a) (Rank2 ?b)) ((Rank2 ?e)))
+(rule ((= ?e (MatMulAT ?a ?b)) (Rank2 ?a) (Rank2 ?b)) ((Rank2 ?e)))
+(rule ((= ?e (MatMulBT ?a ?b)) (Rank2 ?a) (Rank2 ?b)) ((Rank2 ?e)))
+(rule ((= ?e (FusedMatMulAdd ?a ?b ?d)) (Rank2 ?a) (Rank2 ?b)) ((Rank2 ?e)))
+(rule ((= ?e (FusedMatMulATAdd ?a ?b ?d)) (Rank2 ?a) (Rank2 ?b)) ((Rank2 ?e)))
+(rule ((= ?e (FusedMatMulBTAdd ?a ?b ?d)) (Rank2 ?a) (Rank2 ?b)) ((Rank2 ?e)))
+
+; --- Algebraic simplifications & view/pointwise commutation ---
 (rewrite (Neg (Neg ?x)) ?x)
 (rewrite (Transpose (Transpose ?x)) ?x)
 (rewrite (Relu (Relu ?x)) (Relu ?x))
+(rewrite (Transpose (Relu ?x)) (Relu (Transpose ?x)))
+(rewrite (Relu (Transpose ?x)) (Transpose (Relu ?x)))
+(rewrite (Transpose (Sigmoid ?x)) (Sigmoid (Transpose ?x)))
+(rewrite (Sigmoid (Transpose ?x)) (Transpose (Sigmoid ?x)))
+(rewrite (Transpose (Silu ?x)) (Silu (Transpose ?x)))
+(rewrite (Silu (Transpose ?x)) (Transpose (Silu ?x)))
+(rewrite (Transpose (Gelu ?x)) (Gelu (Transpose ?x)))
+(rewrite (Gelu (Transpose ?x)) (Transpose (Gelu ?x)))
+(rewrite (Transpose (Neg ?x)) (Neg (Transpose ?x)))
+(rewrite (Neg (Transpose ?x)) (Transpose (Neg ?x)))
+
+; --- 2D F32 transpose-contraction equalities & matrix-transpose duality ---
+(rewrite (MatMul (Transpose ?a) ?b) (MatMulAT ?a ?b) :when ((Rank2 ?a) (Rank2 ?b)))
+(rewrite (MatMulAT ?a ?b) (MatMul (Transpose ?a) ?b) :when ((Rank2 ?a) (Rank2 ?b)))
+(rewrite (MatMul ?a (Transpose ?b)) (MatMulBT ?a ?b) :when ((Rank2 ?a) (Rank2 ?b)))
+(rewrite (MatMulBT ?a ?b) (MatMul ?a (Transpose ?b)) :when ((Rank2 ?a) (Rank2 ?b)))
+(rewrite (FusedMatMulAdd (Transpose ?a) ?b ?d) (FusedMatMulATAdd ?a ?b ?d) :when ((Rank2 ?a) (Rank2 ?b)))
+(rewrite (FusedMatMulATAdd ?a ?b ?d) (FusedMatMulAdd (Transpose ?a) ?b ?d) :when ((Rank2 ?a) (Rank2 ?b)))
+(rewrite (FusedMatMulAdd ?a (Transpose ?b) ?d) (FusedMatMulBTAdd ?a ?b ?d) :when ((Rank2 ?a) (Rank2 ?b)))
+(rewrite (FusedMatMulBTAdd ?a ?b ?d) (FusedMatMulAdd ?a (Transpose ?b) ?d) :when ((Rank2 ?a) (Rank2 ?b)))
+(rewrite (Transpose (MatMulAT ?a ?b)) (MatMulAT ?b ?a) :when ((Rank2 ?a) (Rank2 ?b)))
+(rewrite (Transpose (MatMulBT ?a ?b)) (MatMulBT ?b ?a) :when ((Rank2 ?a) (Rank2 ?b)))
 
 ; --- Kernel fusion: Add(MatMul*(a,b), d) -> FusedMatMul*Add(a,b,d) ---
 ; Both argument orders handled explicitly (no general Add commutativity
@@ -823,9 +865,97 @@ fn segment_program(g: &Graph, seg: &Segment) -> (String, Vec<usize>) {
     }
     externals.sort_unstable();
 
+    let mut consumer_counts: HashMap<usize, usize> = HashMap::new();
+    let mut single_consumer: HashMap<usize, usize> = HashMap::new();
+    for node in g.nodes() {
+        if matches!(node.op, Op::Nop) {
+            continue;
+        }
+        for &inp in &node.inputs {
+            let k = inp as usize;
+            let count = consumer_counts.entry(k).or_default();
+            *count += 1;
+            if *count == 1 {
+                single_consumer.insert(k, node.id as usize);
+            } else {
+                single_consumer.remove(&k);
+            }
+        }
+    }
+    let output_set: HashSet<usize> = g.outputs().iter().map(|&o| o as usize).collect();
+
+    let emit_facts = |prog: &mut String, id: usize| {
+        let node = &g.nodes()[id];
+        let b = binding(id);
+        let is_f32_rank2 = node.ty.shape.len() == 2 && node.ty.dtype == crate::graph::DType::F32;
+        if is_f32_rank2 {
+            prog.push_str(&format!("(Rank2 {b})\n"));
+        }
+        let is_single_private =
+            !output_set.contains(&id) && consumer_counts.get(&id).copied().unwrap_or(0) == 1;
+        if is_single_private && is_f32_rank2 {
+            let is_unary_pointwise = matches!(
+                node.op,
+                Op::Relu
+                    | Op::Sigmoid
+                    | Op::Silu
+                    | Op::Gelu
+                    | Op::GeluErf
+                    | Op::Neg
+                    | Op::Tanh
+                    | Op::Exp
+                    | Op::Sqrt
+                    | Op::Recip
+                    | Op::Abs
+                    | Op::Scale { .. }
+            );
+            if is_unary_pointwise {
+                prog.push_str(&format!("(CanFusePrologue {b})\n"));
+            }
+            let is_gather = matches!(node.op, Op::Permute { .. })
+                || (matches!(node.op, Op::Embedding)
+                    && node
+                        .inputs
+                        .get(1)
+                        .is_some_and(|&tbl| g.node(tbl).ty.dtype == crate::graph::DType::F32));
+            if is_gather {
+                prog.push_str(&format!("(HasGatherPrologue {b})\n"));
+            }
+            let is_matmul = matches!(
+                node.op,
+                Op::MatMul
+                    | Op::MatMulAT
+                    | Op::MatMulBT
+                    | Op::FusedMatMulAdd
+                    | Op::FusedMatMulATAdd
+                    | Op::FusedMatMulBTAdd
+            );
+            if is_matmul
+                && let Some(&cid) = single_consumer.get(&id)
+                && matches!(
+                    g.nodes()[cid].op,
+                    Op::Transpose
+                        | Op::Permute { .. }
+                        | Op::BiasAdd
+                        | Op::Relu
+                        | Op::Sigmoid
+                        | Op::Silu
+                        | Op::Gelu
+                        | Op::GeluErf
+                        | Op::Neg
+                        | Op::Tanh
+                        | Op::Scale { .. }
+                )
+            {
+                prog.push_str(&format!("(CanUnfuseEpi {b})\n"));
+            }
+        }
+    };
+
     let mut prog = String::new();
     for &e in &externals {
         prog.push_str(&format!("(let {} (Leaf {e}))\n", binding(e)));
+        emit_facts(&mut prog, e);
     }
     for &id in &seg.ids {
         let node = &g.nodes()[id];
@@ -837,6 +967,7 @@ fn segment_program(g: &Graph, seg: &Segment) -> (String, Vec<usize>) {
             binding(id),
             node_to_egglog_expr(node)
         ));
+        emit_facts(&mut prog, id);
         let dimensions = match node.op {
             Op::MultiHeadAttnGradQ { head_dim, .. } => Some((1, head_dim)),
             Op::MultiHeadAttnGradK { head_dim, .. } => Some((2, head_dim)),
@@ -915,6 +1046,25 @@ fn eclass_sizes(
             && let Some(value) = lookup_value(egraph, product, &inputs)
         {
             sizes.insert(value, node.ty.size_bytes() as u64);
+        }
+    }
+    // Propagate byte sizes through newly created shape-preserving e-classes
+    // (such as `Transpose(a)` materialized by `MatMulAT(a, b) -> MatMul(Transpose(a), b)`
+    // or commuted unary activations) so `TensorTraffic` prices them accurately.
+    for _ in 0..3 {
+        let snapshot: Vec<(egglog::Value, u64)> = sizes.iter().map(|(&k, &v)| (k, v)).collect();
+        let mut added = false;
+        for (val, bytes) in snapshot {
+            for op in ["Transpose", "Relu", "Sigmoid", "Silu", "Gelu", "Neg"] {
+                if let Some(out) = lookup_value(egraph, op, &[val])
+                    && sizes.insert(out, bytes).is_none()
+                {
+                    added = true;
+                }
+            }
+        }
+        if !added {
+            break;
         }
     }
     sizes
@@ -1339,6 +1489,7 @@ impl Stamper<'_> {
         };
         let id = self.place(op, inputs.clone(), ty, target);
         self.g.nodes_mut()[id as usize].matmul_impl = scheduled_matmul(name);
+        self.g.nodes_mut()[id as usize].contraction_fusion = scheduled_contraction_fusion(name);
         self.index.insert(
             (
                 static_constructor(name)?,
@@ -1451,6 +1602,8 @@ impl Stamper<'_> {
             ),
         };
         self.g.nodes_mut()[id as usize].matmul_impl = None;
+        self.g.nodes_mut()[id as usize].contraction_fusion =
+            crate::graph::ContractionFusion::default();
         self.g.nodes_mut()[id as usize].attention_ept_cap = None;
         self.g.nodes_mut()[id as usize].attention_impl = None;
         id
@@ -1535,6 +1688,60 @@ fn matrix_constructors() -> &'static [(String, &'static str)] {
     &NAMES
 }
 
+/// Contraction fusion-policy overrides explored during measured extraction.
+const FUSION_PROLOGUE_FAMILIES: [&str; 4] =
+    ["MatMul", "MatMulBT", "FusedMatMulAdd", "FusedMatMulBTAdd"];
+const FUSION_EPILOGUE_FAMILIES: [&str; 6] = [
+    "MatMul",
+    "MatMulAT",
+    "MatMulBT",
+    "FusedMatMulAdd",
+    "FusedMatMulATAdd",
+    "FusedMatMulBTAdd",
+];
+
+fn fusion_constructors() -> &'static [(String, &'static str)] {
+    static NAMES: std::sync::LazyLock<Vec<(String, &'static str)>> =
+        std::sync::LazyLock::new(|| {
+            let mut out = Vec::new();
+            for &logical in &FUSION_PROLOGUE_FAMILIES {
+                out.push((format!("{logical}__fuse_pro"), logical));
+                out.push((format!("{logical}__unfuse_pro"), logical));
+            }
+            for &logical in &FUSION_EPILOGUE_FAMILIES {
+                out.push((format!("{logical}__unfuse_epi"), logical));
+            }
+            out
+        });
+    &NAMES
+}
+
+pub(super) fn is_fusion_constructor(name: &str) -> bool {
+    matches!(
+        name.split_once("__").map(|(_, s)| s),
+        Some("fuse_pro" | "unfuse_pro" | "unfuse_epi")
+    )
+}
+
+fn scheduled_contraction_fusion(name: &str) -> crate::graph::ContractionFusion {
+    use crate::graph::ContractionFusion;
+    match name.split_once("__").map(|(_, s)| s) {
+        Some("fuse_pro") => ContractionFusion {
+            fuse_pointwise_prologue: true,
+            ..ContractionFusion::default()
+        },
+        Some("unfuse_pro") => ContractionFusion {
+            unfuse_prologue: true,
+            ..ContractionFusion::default()
+        },
+        Some("unfuse_epi") => ContractionFusion {
+            unfuse_epilogue: true,
+            ..ContractionFusion::default()
+        },
+        _ => ContractionFusion::default(),
+    }
+}
+
 fn scheduled_matmul(name: &str) -> Option<crate::graph::MatmulImpl> {
     let (_, layout) = name.split_once("__")?;
     MATRIX_IMPLEMENTATIONS
@@ -1601,6 +1808,7 @@ fn native_attention_constructors() -> &'static [(String, &'static str)] {
 fn implementation_constructors() -> impl Iterator<Item = &'static (String, &'static str)> {
     matrix_constructors()
         .iter()
+        .chain(fusion_constructors())
         .chain(native_attention_constructors())
         .chain(attention_gradient_constructors())
 }
@@ -1618,6 +1826,35 @@ fn tile_equality_rules() -> String {
             program,
             "(constructor {name} ({sorts}) Op)\n(rewrite ({logical} {args}) ({name} {args}))"
         );
+    }
+    for &(ref name, logical) in fusion_constructors() {
+        let (sorts, args) = if logical.ends_with("Add") {
+            ("Op Op Op", "?a ?b ?d")
+        } else {
+            ("Op Op", "?a ?b")
+        };
+        let _ = writeln!(program, "(constructor {name} ({sorts}) Op)");
+        match name.split_once("__").map(|(_, s)| s) {
+            Some("fuse_pro") => {
+                let _ = writeln!(
+                    program,
+                    "(rewrite ({logical} {args}) ({name} {args}) :when ((CanFusePrologue ?a)))"
+                );
+            }
+            Some("unfuse_pro") => {
+                let _ = writeln!(
+                    program,
+                    "(rewrite ({logical} {args}) ({name} {args}) :when ((HasGatherPrologue ?a)))"
+                );
+            }
+            Some("unfuse_epi") => {
+                let _ = writeln!(
+                    program,
+                    "(rule ((= ?e ({logical} {args})) (CanUnfuseEpi ?e)) ((union ?e ({name} {args}))))"
+                );
+            }
+            _ => unreachable!(),
+        }
     }
     for &(ref name, logical) in native_attention_constructors() {
         let (sorts, args) = if logical == "AttentionForward" {
@@ -1647,10 +1884,14 @@ fn tile_equality_rules() -> String {
 /// Interns a constructor name to the `'static` string used as the
 /// structural-index key.
 fn static_constructor(name: &str) -> Result<&'static str, String> {
-    if name.contains("__")
-        && let Some(entry) = matrix_constructors().iter().find(|entry| entry.0 == name)
-    {
-        return Ok(entry.0.as_str());
+    if name.contains("__") {
+        if let Some(entry) = matrix_constructors()
+            .iter()
+            .chain(fusion_constructors())
+            .find(|entry| entry.0 == name)
+        {
+            return Ok(entry.0.as_str());
+        }
     }
     const OTHERS: [&str; 10] = [
         "Add",
@@ -2473,5 +2714,79 @@ mod tests {
             "{:?}",
             live_ops(&opt)
         );
+    }
+
+    #[test]
+    fn egraph_discovers_view_commutation_transpose_folding_and_duality() {
+        // 1. Transpose(Relu(Transpose(x))) -> Relu(x).
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[8, 16]);
+            let t1 = g.transpose(x);
+            let r = g.relu(t1);
+            let t2 = g.transpose(r);
+            g.set_outputs(vec![t2]);
+            let opt = optimize(&g);
+            let ops = live_ops(&opt);
+            assert!(
+                ops.iter().all(|op| !matches!(op, Op::Transpose)),
+                "expected both transposes to cancel through Relu: {ops:?}"
+            );
+            assert!(ops.iter().any(|op| matches!(op, Op::Relu)));
+        }
+
+        // 2. MatMul(Relu(Transpose(a)), b) -> MatMulAT(Relu(a), b) with zero transposes.
+        {
+            let mut g = Graph::new();
+            let a = g.input("a", &[16, 8]);
+            let b = g.parameter("b", &[16, 12]);
+            let at = g.transpose(a);
+            let r = g.relu(at);
+            let out = g.matmul(r, b);
+            g.set_outputs(vec![out]);
+            let opt = optimize(&g);
+            let ops = live_ops(&opt);
+            assert!(
+                ops.iter().all(|op| !matches!(op, Op::Transpose)),
+                "expected Transpose to commute past Relu and fold into MatMulAT: {ops:?}"
+            );
+            assert!(ops.iter().any(|op| matches!(op, Op::MatMulAT)));
+        }
+
+        // 3. Transpose(MatMulAT(a, b)) -> MatMulAT(b, a) and Transpose(MatMulBT(a, b)) -> MatMulBT(b, a).
+        {
+            let mut g = Graph::new();
+            let a = g.input("a", &[16, 8]);
+            let b = g.parameter("b", &[16, 12]);
+            let mm = g.matmul_at(a, b);
+            let out = g.transpose(mm);
+            g.set_outputs(vec![out]);
+            let opt = optimize(&g);
+            let ops = live_ops(&opt);
+            assert!(
+                ops.iter().all(|op| !matches!(op, Op::Transpose)),
+                "expected MatMulAT duality to eliminate Transpose: {ops:?}"
+            );
+            let out_node = opt.node(opt.outputs()[0]);
+            assert!(matches!(out_node.op, Op::MatMulAT));
+            assert_eq!(out_node.inputs, vec![b, a]);
+        }
+        {
+            let mut g = Graph::new();
+            let a = g.input("a", &[8, 16]);
+            let b = g.parameter("b", &[12, 16]);
+            let mm = g.matmul_bt(a, b);
+            let out = g.transpose(mm);
+            g.set_outputs(vec![out]);
+            let opt = optimize(&g);
+            let ops = live_ops(&opt);
+            assert!(
+                ops.iter().all(|op| !matches!(op, Op::Transpose)),
+                "expected MatMulBT duality to eliminate Transpose: {ops:?}"
+            );
+            let out_node = opt.node(opt.outputs()[0]);
+            assert!(matches!(out_node.op, Op::MatMulBT));
+            assert_eq!(out_node.inputs, vec![b, a]);
+        }
     }
 }

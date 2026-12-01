@@ -1,5 +1,18 @@
 # Unreleased
 
+- Egglog equality saturation and measured search (`optimize::search` /
+  `train::build_measured`) now reason about contraction view/layout and
+  prologue/epilogue fusion boundaries:
+  - Added bidirectional 2D F32 `Transpose ↔ MatMulAT/MatMulBT` equalities,
+    `Transpose ↔ {Relu, Sigmoid, Silu, Gelu, Neg}` commutation, and exact
+    `Transpose(MatMulAT/BT(a, b)) → MatMulAT/BT(b, a)` duality rules with
+    exact intermediate byte-size propagation in `eclass_sizes`.
+  - Added `ContractionFusion` policy overrides (`fuse_pointwise_prologue`,
+    `unfuse_prologue`, `unfuse_epilogue`) exposed as egglog search constructors
+    so measured search empirically evaluates fused unary/pointwise prologues
+    (`MatMulPrologue.dag`), unfused gather prologues, and unfused output
+    scatters on GPU alongside tile choices.
+
 - Contraction prologues now support fused A-operand input gathers
   (`InputGather::Embedding`, `InputGather::Permute`), general `PointwiseDAG`
   prologues with `PerRow`/`PerKCol`/`PerElement` factors, and full composition

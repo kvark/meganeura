@@ -3939,6 +3939,9 @@ impl<'a> Compiler<'a> {
         for dispatch in &mut self.plan.dispatches[dispatch_start..] {
             dispatch.requires_full_precision = node.requires_full_precision;
             dispatch.is_derivative = node.is_derivative;
+            if dispatch.shader.is_matmul() {
+                dispatch.contraction_fusion = node.contraction_fusion;
+            }
             // The session policy can still clear this. F16 staging is a
             // measured choice because conversions can cost more than they save.
             dispatch.attention_f16_tiles = scalar_flash_attention(&dispatch.shader)
