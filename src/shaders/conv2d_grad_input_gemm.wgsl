@@ -23,6 +23,7 @@ $PARAMS_TYPE
 var<storage> grad_out: array<f32>;         // grad_output [N, Co, oH, oW]
 var<storage> weight: array<f32>;           // kernel [Co, Ci, kH, kW]
 var<storage, read_write> dst: array<f32>;  // grad_input [N, Ci, H, W]
+$EPILOGUE_DECL
 $PARAMS_DECL
 var<workgroup> shared_a: array<f32, $SHARED_A_SIZE>; // A tile: [BM, K], padded stride
 var<workgroup> shared_b: array<f32, $SHARED_B_SIZE>; // B tile: [K, BM], padded stride
@@ -148,7 +149,7 @@ fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) li
                 let ih = ph + stride * out_r;
                 let iw = pw + stride * (hw - out_r * phase_w);
                 if ih < params.in_h && iw < params.in_w {
-                    dst[n * output_stride + ci * in_hw + ih * params.in_w + iw] = s[i][j];
+                    $STORE_BODY
                 }
             }
         }

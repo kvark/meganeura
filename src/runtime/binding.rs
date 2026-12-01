@@ -73,21 +73,29 @@ impl Session {
                 k,
                 eps_bits: rn.eps_bits,
             };
-            if let Some(ref epi) = dispatch.matmul_epilogue
-                && let Some(crate::compile::OutputScatter::CacheWriteRow { pos_buf, .. }) =
-                    epi.scatter
-            {
-                let mut buffers = Vec::with_capacity(5 + epi.inputs.len());
-                buffers.push(buf(dispatch.input_buffers[0]));
-                buffers.push(buf(rn.weight));
-                buffers.push(buf(dispatch.input_buffers[1]));
-                buffers.push(buf(dispatch.output_buffer));
-                for &(b, _) in &epi.inputs {
-                    buffers.push(buf(b));
+            if let Some(ref epi) = dispatch.matmul_epilogue {
+                let cache_pos = match epi.scatter {
+                    Some(crate::compile::OutputScatter::CacheWriteRow { pos_buf, .. }) => {
+                        Some(pos_buf)
+                    }
+                    _ => None,
+                };
+                if !epi.inputs.is_empty() || cache_pos.is_some() {
+                    let mut buffers =
+                        Vec::with_capacity(4 + epi.inputs.len() + usize::from(cache_pos.is_some()));
+                    buffers.push(buf(dispatch.input_buffers[0]));
+                    buffers.push(buf(rn.weight));
+                    buffers.push(buf(dispatch.input_buffers[1]));
+                    buffers.push(buf(dispatch.output_buffer));
+                    for &(b, _) in &epi.inputs {
+                        buffers.push(buf(b));
+                    }
+                    if let Some(pos_buf) = cache_pos {
+                        buffers.push(buf(pos_buf));
+                    }
+                    pc.bind(0, &BufferListData { buffers, params });
+                    return;
                 }
-                buffers.push(buf(pos_buf));
-                pc.bind(0, &BufferListData { buffers, params });
-                return;
             }
             pc.bind(
                 0,
@@ -240,7 +248,8 @@ impl Session {
                 ShaderEntry::MatMul
                 | ShaderEntry::MatMulAT
                 | ShaderEntry::MatMulBT
-                | ShaderEntry::MatMulGemv => {
+                | ShaderEntry::MatMulGemv
+                | ShaderEntry::MatMulGemvBT => {
                     let mut buffers = Vec::with_capacity(8);
                     buffers.push(buf(dispatch.input_buffers[0]));
                     buffers.push(buf(dispatch.input_buffers[1]));
@@ -257,7 +266,9 @@ impl Session {
                 }
                 ShaderEntry::FusedMatMulAdd
                 | ShaderEntry::FusedMatMulATAdd
-                | ShaderEntry::FusedMatMulBTAdd => {
+                | ShaderEntry::FusedMatMulBTAdd
+                | ShaderEntry::MatMulGemvAdd
+                | ShaderEntry::MatMulGemvBTAdd => {
                     let mut buffers = Vec::with_capacity(8);
                     buffers.push(buf(dispatch.input_buffers[0]));
                     buffers.push(buf(dispatch.input_buffers[1]));
@@ -276,7 +287,11 @@ impl Session {
                 ShaderEntry::Conv2dGemm
                 | ShaderEntry::Conv2dGemmSmall
                 | ShaderEntry::Conv2dGemm16
-                | ShaderEntry::Conv2dGemmCoopGen(..) => {
+                | ShaderEntry::Conv2dGemmCoopGen(..)
+                | ShaderEntry::Conv2dGradInputGemm
+                | ShaderEntry::Conv2dGradInputGemmSmall
+                | ShaderEntry::Conv2dGradInputGemm16
+                | ShaderEntry::Conv2dGradInputGemmCoopGen(..) => {
                     let mut buffers = Vec::with_capacity(8);
                     buffers.push(buf(dispatch.input_buffers[0]));
                     buffers.push(buf(dispatch.input_buffers[1]));

@@ -1,5 +1,13 @@
 # Unreleased
 
+- Extended composable `MatMulEpilogue` fusion (`PointwiseDAG` + multi-input
+  `epi_buf_*` + optional `CacheWriteRow` scatter) uniformly to all GEMV kernels
+  (`MatMulGemv`, `MatMulGemvBT`, `MatMulGemvAdd`, `MatMulGemvBTAdd`, including
+  folded `GemvRmsNorm`, quantized/F16 weights, and int-dot variants) and to
+  backward `Conv2dGradInputGemm*` / `Conv2dGradInputGemmCoopGen` (both scalar
+  and cooperative paths), eliminating trailing bias/activation dispatches on
+  `M = 1` projections and backward `Conv2dGradInput → ReluGrad + Add` chains.
+
 - Egglog equality saturation and measured search (`optimize::search` /
   `train::build_measured`) now reason about contraction view/layout and
   prologue/epilogue fusion boundaries:

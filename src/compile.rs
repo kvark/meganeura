@@ -3170,10 +3170,20 @@ pub fn fuse_rmsnorm_into_gemv(plan: &mut ExecutionPlan) {
         if consumers.is_empty()
             || consumers.iter().any(|&c| {
                 let d = &plan.dispatches[c];
+                let extra_storage = d.matmul_epilogue.as_ref().map_or(0, |e| {
+                    e.inputs.len()
+                        + usize::from(matches!(
+                            e.scatter,
+                            Some(OutputScatter::CacheWriteRow { .. })
+                        ))
+                });
                 !matches!(
                     d.shader,
                     ShaderEntry::MatMulGemv | ShaderEntry::MatMulGemvBT
                 ) || d.input_buffers.first() != Some(&normed)
+                    || d.read_buffers().filter(|&b| b == normed).count() != 1
+                    || d.matmul_prologue.is_some()
+                    || 4 + extra_storage > 8
             })
         {
             continue;
@@ -3537,6 +3547,7 @@ fn epilogue_producer_shape(d: &Dispatch) -> Option<(u32, u32, u32, usize)> {
             Kernel::Default
                 | Kernel::SmallTile
                 | Kernel::ScalarMatmul(_)
+                | Kernel::Gemv { .. }
                 | Kernel::SpecializedConv { .. }
         )
     {
@@ -3546,6 +3557,7 @@ fn epilogue_producer_shape(d: &Dispatch) -> Option<(u32, u32, u32, usize)> {
         .matmul_prologue
         .as_ref()
         .map_or(0, MatMulPrologue::storage_buffer_count);
+    let rms_storage = usize::from(d.gemv_rmsnorm.is_some());
     match d.shader {
         ShaderEntry::MatMul | ShaderEntry::MatMulAT | ShaderEntry::MatMulBT => {
             let (m, n, k) = d.mnk()?;
@@ -3565,6 +3577,34 @@ fn epilogue_producer_shape(d: &Dispatch) -> Option<(u32, u32, u32, usize)> {
             }
             Some((1, m, n, 4 + pro_storage))
         }
+        ShaderEntry::MatMulGemv => {
+            let (m, n, _k) = d.mnk()?;
+            if m != 1 || !n.is_multiple_of(4) {
+                return None;
+            }
+            Some((1, m, n, 3 + rms_storage + pro_storage))
+        }
+        ShaderEntry::MatMulGemvBT => {
+            let (m, n, _k) = d.mnk()?;
+            if m != 1 {
+                return None;
+            }
+            Some((1, m, n, 3 + rms_storage + pro_storage))
+        }
+        ShaderEntry::MatMulGemvAdd => {
+            let (m, n, _k) = d.mnk()?;
+            if m != 1 || !n.is_multiple_of(4) {
+                return None;
+            }
+            Some((1, m, n, 4 + rms_storage + pro_storage))
+        }
+        ShaderEntry::MatMulGemvBTAdd => {
+            let (m, n, _k) = d.mnk()?;
+            if m != 1 {
+                return None;
+            }
+            Some((1, m, n, 4 + rms_storage + pro_storage))
+        }
         ShaderEntry::Conv2dGemm | ShaderEntry::Conv2dGemmSmall | ShaderEntry::Conv2dGemm16 => {
             let p = &d.params;
             if p.len() < 11 {
@@ -3572,6 +3612,16 @@ fn epilogue_producer_shape(d: &Dispatch) -> Option<(u32, u32, u32, usize)> {
             }
             let n = p[9].checked_mul(p[10])?;
             Some((p[0], p[4], n, 3))
+        }
+        ShaderEntry::Conv2dGradInputGemm
+        | ShaderEntry::Conv2dGradInputGemmSmall
+        | ShaderEntry::Conv2dGradInputGemm16 => {
+            let p = &d.params;
+            if p.len() < 11 {
+                return None;
+            }
+            let n = p[2].checked_mul(p[3])?;
+            Some((p[0], p[1], n, 3))
         }
         ShaderEntry::WinogradOutputTransform { fused } => {
             let p = &d.params;
@@ -3839,16 +3889,21 @@ fn fuse_epilogues(plan: &mut ExecutionPlan) {
                     && pi < ci
                 {
                     let prod = &dispatches[pi];
-                    if prod.shader == ShaderEntry::MatMulGemv
-                        && !prod.use_coop()
-                        && !prod.fusion_barrier
+                    let has_scatter = prod
+                        .matmul_epilogue
+                        .as_ref()
+                        .is_some_and(|e| e.scatter.is_some());
+                    let existing_epi_inputs =
+                        prod.matmul_epilogue.as_ref().map_or(0, |e| e.inputs.len());
+                    if matches!(
+                        prod.shader,
+                        ShaderEntry::MatMulGemv | ShaderEntry::MatMulGemvAdd
+                    ) && !has_scatter
                         && prod.matmul_prologue.is_none()
-                        && prod.matmul_epilogue.is_none()
-                        && prod.horizontal_batch < 2
-                        && prod.extra_outputs.is_empty()
-                        && let Some((m, n, _k)) = prod.mnk()
+                        && let Some((_, m, n, base_storage)) = epilogue_producer_shape(prod)
                         && m == 1
                         && n.is_multiple_of(4)
+                        && base_storage + existing_epi_inputs < 8
                         && consumer.params.first().copied() == Some(n)
                         && let Some(&cache_rows) = consumer.params.get(1)
                         && cache_rows > 0
@@ -3865,13 +3920,21 @@ fn fuse_epilogues(plan: &mut ExecutionPlan) {
                                 .read_buffers()
                                 .all(|b| !written_between(dispatches, b, pi, ci));
                         if can_stay_at_prod || can_move_to_consumer {
-                            let epilogue = MatMulEpilogue {
-                                dag: pointwise(1, []),
-                                inputs: vec![],
-                                scatter: Some(OutputScatter::CacheWriteRow {
-                                    pos_buf,
-                                    cache_rows,
-                                }),
+                            let scatter = Some(OutputScatter::CacheWriteRow {
+                                pos_buf,
+                                cache_rows,
+                            });
+                            let epilogue = match prod.matmul_epilogue {
+                                Some(ref prev) => MatMulEpilogue {
+                                    dag: prev.dag.clone(),
+                                    inputs: prev.inputs.clone(),
+                                    scatter,
+                                },
+                                None => MatMulEpilogue {
+                                    dag: pointwise(1, []),
+                                    inputs: vec![],
+                                    scatter,
+                                },
                             };
                             found = Some((pi, ci, !can_stay_at_prod, epilogue));
                             break 'consumer;
@@ -3899,6 +3962,13 @@ fn fuse_epilogues(plan: &mut ExecutionPlan) {
                         .as_ref()
                         .is_some_and(|e| e.scatter.is_some());
                     if !has_scatter
+                        && !matches!(
+                            prod.shader,
+                            ShaderEntry::MatMulGemv
+                                | ShaderEntry::MatMulGemvBT
+                                | ShaderEntry::MatMulGemvAdd
+                                | ShaderEntry::MatMulGemvBTAdd
+                        )
                         && let Some((batch, m, n, _)) = epilogue_producer_shape(prod)
                         && let Some(scatter) = match consumer.shader {
                             ShaderEntry::Transpose => transpose_scatter(consumer, (batch, m, n)),
@@ -7309,6 +7379,111 @@ mod tests {
             let mm = &plan.dispatches[mm_idx];
             assert!(mm.matmul_prologue.is_some(), "expected RmsNorm prologue");
             assert!(mm.matmul_epilogue.is_some(), "expected Bias+ReLU epilogue");
+        }
+    }
+
+    #[test]
+    fn fuse_epilogues_covers_gemv_and_conv2d_grad_input() {
+        // 1. Forward GEMV (M=1, N%4==0) -> BiasAdd -> SiLU fuses into 1 MatMulGemv dispatch.
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[1, 64]);
+            let w = g.parameter("w", &[64, 128]);
+            let b = g.parameter("b", &[128]);
+            let h = g.matmul(x, w);
+            let h = g.bias_add(h, b);
+            let out = g.silu(h);
+            g.set_outputs(vec![out]);
+            let plan = compile(&g);
+            assert_eq!(plan.dispatches.len(), 1);
+            assert_eq!(plan.dispatches[0].shader, ShaderEntry::MatMulGemv);
+            let epi = plan.dispatches[0]
+                .matmul_epilogue
+                .as_ref()
+                .expect("expected fused GEMV epilogue");
+            assert_eq!(epi.inputs.len(), 1);
+            assert!(epi.scatter.is_none());
+        }
+
+        // 2. BT GEMV (M=1, non-multiple-of-4 N) -> BiasAdd -> SiLU fuses into 1 MatMulGemvBT dispatch.
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[1, 64]);
+            let w = g.parameter("w", &[19, 64]);
+            let b = g.parameter("b", &[19]);
+            let h = g.matmul_bt(x, w);
+            let h = g.bias_add(h, b);
+            let out = g.silu(h);
+            g.set_outputs(vec![out]);
+            let plan = compile(&g);
+            assert_eq!(plan.dispatches.len(), 1);
+            assert_eq!(plan.dispatches[0].shader, ShaderEntry::MatMulGemvBT);
+            let epi = plan.dispatches[0]
+                .matmul_epilogue
+                .as_ref()
+                .expect("expected fused GEMV BT epilogue");
+            assert_eq!(epi.inputs.len(), 1);
+        }
+
+        // 3. RmsNorm -> GEMV -> BiasAdd -> CacheWrite composes into 1 dispatch.
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[1, 64]);
+            let nw = g.parameter("nw", &[64]);
+            let w = g.parameter("w", &[64, 128]);
+            let b = g.parameter("b", &[128]);
+            let cache = g.parameter("cache", &[32, 128]);
+            let pos = g.input_u32("pos", &[1]);
+            let n = g.rms_norm(x, nw, 1e-5);
+            let h = g.matmul(n, w);
+            let h = g.bias_add(h, b);
+            let out = g.cache_write(h, cache, pos);
+            g.set_outputs(vec![out]);
+            let mut plan = compile(&g);
+            fuse_rmsnorm_into_gemv(&mut plan);
+            assert_eq!(plan.dispatches.len(), 1);
+            let d = &plan.dispatches[0];
+            assert_eq!(d.shader, ShaderEntry::MatMulGemv);
+            assert!(d.gemv_rmsnorm.is_some());
+            let epi = d
+                .matmul_epilogue
+                .as_ref()
+                .expect("fused epilogue + scatter");
+            assert_eq!(epi.inputs.len(), 1);
+            assert!(matches!(
+                epi.scatter,
+                Some(OutputScatter::CacheWriteRow { cache_rows: 32, .. })
+            ));
+        }
+
+        // 4. Backward Conv2d -> ReLU -> Conv2d fuses ReluGrad into Conv2dGradInputGemm.
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[2 * 8 * 16 * 16]);
+            let w1 = g.parameter("w1", &[8 * 8 * 3 * 3]);
+            let w2 = g.parameter("w2", &[8 * 8 * 3 * 3]);
+            let h = g.conv2d(x, w1, 2, 8, 16, 16, 8, 3, 3, 1, 1);
+            let h = g.relu(h);
+            let y = g.conv2d(h, w2, 2, 8, 16, 16, 8, 3, 3, 1, 1);
+            let loss = g.mean_all(y);
+            g.set_outputs(vec![loss]);
+            let (plan, _) = crate::train::compile_training_graph(&g);
+            let grad_in = plan
+                .dispatches
+                .iter()
+                .find(|d| {
+                    matches!(
+                        d.shader,
+                        ShaderEntry::Conv2dGradInputGemm
+                            | ShaderEntry::Conv2dGradInputGemmSmall
+                            | ShaderEntry::Conv2dGradInputGemm16
+                    )
+                })
+                .expect("expected Conv2dGradInputGemm dispatch");
+            assert!(
+                grad_in.matmul_epilogue.is_some(),
+                "expected ReluGrad fused into Conv2dGradInputGemm epilogue"
+            );
         }
     }
 }

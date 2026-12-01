@@ -390,19 +390,95 @@ pub(crate) fn output_scatter_expr(
     }
 }
 
-/// Template slot substitutions `($GEMV_MODIFIER_DECL, $GEMV_STORE_VEC4)` for
-/// forward vec4 GEMV templates with optional [`crate::compile::OutputScatter::CacheWriteRow`].
-fn gemv_scatter_slots(cache_write_rows: Option<u32>) -> (String, String) {
-    if let Some(cache_rows) = cache_write_rows {
-        (
-            "var<storage> scatter_pos_buf: array<u32>;".to_string(),
-            format!(
-                "let scatter_row = scatter_pos_buf[0]; if scatter_row < {cache_rows}u {{ matrix_c[scatter_row * (params.n / 4u) + col4] = $TOTAL$ADDEND; }}"
-            ),
+/// Template slot substitutions `($GEMV_MODIFIER_DECL, $GEMV_STORE_VEC4,
+/// $GEMV_BT_STORE, $GEMV_BT_ROW_STORE)` for GEMV templates with an optional
+/// [`crate::compile::MatMulEpilogue`].
+///
+/// For multi-row BT stores, `var val = total.$COMPONENT$ADDEND;` is evaluated
+/// before binding `col = c_idx`, so `$ADDEND` (`+ src[col + $ROWu]`) always
+/// indexes relative to the workgroup's base `col` rather than applying `$ROWu`
+/// twice.
+fn gemv_epilogue_slots(
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
+) -> (String, String, String, String) {
+    use crate::compile::OutputScatter;
+
+    let Some(epi) = epilogue else {
+        return (
+            String::new(),
+            "matrix_c[col4] = $TOTAL$ADDEND;".to_string(),
+            "matrix_c[col] = $TOTAL$ADDEND;".to_string(),
+            "matrix_c[col + $ROWu] = total.$COMPONENT$ADDEND;".to_string(),
+        );
+    };
+
+    let cache_rows = match epi.scatter {
+        Some(OutputScatter::CacheWriteRow { cache_rows, .. }) => Some(cache_rows),
+        None => None,
+        Some(ref other) => panic!("unsupported GEMV output scatter: {other:?}"),
+    };
+    let is_identity = epi.inputs.is_empty() && epi.is_identity_dag();
+    let (epi_decl, epi_body) = if is_identity {
+        (String::new(), String::new())
+    } else {
+        matmul_epilogue_to_wgsl(epi)
+    };
+
+    let mut decls = String::new();
+    if !epi_decl.is_empty() {
+        decls.push_str(&epi_decl);
+        decls.push('\n');
+    }
+    if cache_rows.is_some() {
+        decls.push_str("var<storage> scatter_pos_buf: array<u32>;");
+    }
+
+    let store_stmt = if let Some(rows) = cache_rows {
+        format!(
+            "let scatter_row = scatter_pos_buf[0]; if scatter_row < {rows}u {{ matrix_c[scatter_row * (params.n / 4u) + col4] = gemv_v; }}"
         )
     } else {
-        (String::new(), "matrix_c[col4] = $TOTAL$ADDEND;".to_string())
-    }
+        "matrix_c[col4] = gemv_v;".to_string()
+    };
+    let store_vec4 = if is_identity {
+        if let Some(rows) = cache_rows {
+            format!(
+                "let scatter_row = scatter_pos_buf[0]; if scatter_row < {rows}u {{ matrix_c[scatter_row * (params.n / 4u) + col4] = $TOTAL$ADDEND; }}"
+            )
+        } else {
+            "matrix_c[col4] = $TOTAL$ADDEND;".to_string()
+        }
+    } else {
+        format!(
+            "var gemv_v = $TOTAL$ADDEND;\n\
+             for (var epi_lane = 0u; epi_lane < 4u; epi_lane++) {{\n\
+                 let row = 0u;\n\
+                 let batch_row = 0u;\n\
+                 let col = col4 * 4u + epi_lane;\n\
+                 let idx = col;\n\
+                 let out_idx = col;\n\
+                 var val = gemv_v[epi_lane];\n\
+                 {epi_body}\n\
+                 gemv_v[epi_lane] = val;\n\
+             }}\n\
+             {store_stmt}"
+        )
+    };
+    let bt_store = if is_identity {
+        "matrix_c[col] = $TOTAL$ADDEND;".to_string()
+    } else {
+        format!(
+            "{{ var val = $TOTAL$ADDEND; let row = 0u; let batch_row = 0u; let idx = col; let out_idx = col; {epi_body} matrix_c[col] = val; }}"
+        )
+    };
+    let bt_row_store = if is_identity {
+        "matrix_c[col + $ROWu] = total.$COMPONENT$ADDEND;".to_string()
+    } else {
+        format!(
+            "var val = total.$COMPONENT$ADDEND; let c_idx = col + $ROWu; let row = 0u; let batch_row = 0u; let col = c_idx; let idx = c_idx; let out_idx = c_idx; {epi_body} matrix_c[c_idx] = val;"
+        )
+    };
+    (decls, store_vec4, bt_store, bt_row_store)
 }
 
 /// Emit the WGSL `fn scatter_index(idx_in: u32) -> u32` helper for a general
@@ -2423,7 +2499,7 @@ pub(crate) fn generate_conv_module_with_epilogue(
         }
         _ => panic!("not an ordinary scalar convolution: {group:?}"),
     };
-    conv_gemm_tiled(source, tile, k_tile, interleave_columns, params)
+    conv_gemm_tiled(source, tile, k_tile, interleave_columns, params, epilogue)
 }
 
 /// All three implicit-GEMM conv skeletons stage A at stride K and B at
@@ -2434,6 +2510,7 @@ fn conv_gemm_tiled(
     k_tile: u32,
     interleave_columns: bool,
     params: Option<&[u32]>,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     assert!(matches!(k_tile, 16 | 32));
     let bm = tile.bm();
@@ -2466,12 +2543,37 @@ fn conv_gemm_tiled(
             crate::divisor::SHADER,
         )
     };
+    let (epi_decl, epi_body) = epilogue.map(matmul_epilogue_to_wgsl).unwrap_or_default();
+    let store_body = if let Some(epi) = epilogue {
+        let store_idx = output_scatter_expr(
+            epi.scatter.as_ref(),
+            "idx",
+            "n * output_stride",
+            "row",
+            "col",
+            "m_total",
+        );
+        format!(
+            "let row = ci;\n\
+             let col = ih * params.in_w + iw;\n\
+             let batch_row = n * m_total + ci;\n\
+             let idx = n * output_stride + ci * in_hw + col;\n\
+             let out_idx = {store_idx};\n\
+             var val = s[i][j];\n\
+             {epi_body}\n\
+             dst[out_idx] = val;"
+        )
+    } else {
+        "dst[n * output_stride + ci * in_hw + ih * params.in_w + iw] = s[i][j];".to_string()
+    };
     let helpers = format!("{divisor}\n{}", include_str!("shaders/digits.wgsl"));
     let src = preprocess(
         src,
         &[
             ("$DIVISOR", &helpers),
             ("$PARAMS_TYPE", include_str!("shaders/conv2d_params.wgsl")),
+            ("$EPILOGUE_DECL", &epi_decl),
+            ("$STORE_BODY", &store_body),
             ("$PARAMS_DECL", &declaration),
             ("$BM_U", &format!("{bm}u")),
             ("$TM_U", &format!("{tm}u")),
@@ -2547,7 +2649,7 @@ fn conv_forward_tiled(
             ("$STORE_BODY", &store_body),
         ],
     );
-    conv_gemm_tiled(&source, tile, k_tile, interleave_columns, params)
+    conv_gemm_tiled(&source, tile, k_tile, interleave_columns, params, None)
 }
 
 fn conv_grad_weight_tiled(
@@ -2584,7 +2686,7 @@ fn conv_grad_weight_tiled(
             ("$OUTPUT_OFFSET", offset),
         ],
     );
-    conv_gemm_tiled(&source, tile, k_tile, interleave_columns, params)
+    conv_gemm_tiled(&source, tile, k_tile, interleave_columns, params, None)
 }
 
 /// Shared unroll generator for every register-tiled GEMM skeleton
@@ -3361,20 +3463,20 @@ pub fn generate_module_gemv_rmsnorm(
     shape: GemvShape,
     format: WeightFormat,
 ) -> ShaderModule {
-    generate_module_gemv_rmsnorm_with_scatter(group, shape, format, None)
+    generate_module_gemv_rmsnorm_with_epilogue(group, shape, format, None)
 }
 
-pub(crate) fn generate_module_gemv_rmsnorm_with_scatter(
+pub(crate) fn generate_module_gemv_rmsnorm_with_epilogue(
     group: ShaderGroup,
     shape: GemvShape,
     format: WeightFormat,
-    cache_write_rows: Option<u32>,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     assert!(matches!(
         group,
         ShaderGroup::MatMulGemv | ShaderGroup::MatMulGemvBT
     ));
-    generate_gemv(group, format, shape, true, cache_write_rows)
+    generate_gemv(group, format, shape, true, epilogue)
 }
 
 pub(crate) fn generate_module_gemv(
@@ -3385,13 +3487,13 @@ pub(crate) fn generate_module_gemv(
     generate_gemv(group, format, shape, false, None)
 }
 
-pub(crate) fn generate_module_gemv_with_scatter(
+pub(crate) fn generate_module_gemv_with_epilogue(
     group: ShaderGroup,
     format: WeightFormat,
     shape: GemvShape,
-    cache_write_rows: Option<u32>,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
-    generate_gemv(group, format, shape, false, cache_write_rows)
+    generate_gemv(group, format, shape, false, epilogue)
 }
 
 fn generate_gemv(
@@ -3399,7 +3501,7 @@ fn generate_gemv(
     format: WeightFormat,
     shape: GemvShape,
     norm: bool,
-    cache_write_rows: Option<u32>,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     let (transposed, add) = match group {
         ShaderGroup::MatMulGemv => (false, false),
@@ -3457,13 +3559,21 @@ fn generate_gemv(
             ),
         ),
     };
+    assert!(
+        !transposed || epilogue.is_none_or(|e| e.scatter.is_none()),
+        "CacheWriteRow scatter requires a forward vec4 GEMV shader"
+    );
+    let (modifier_decl, store_vec4, bt_store, bt_row_store) = gemv_epilogue_slots(epilogue);
     let (accumulate, store) = if rows == 1 {
         (
             preprocess(
                 fragment("bt_accumulate"),
                 &[("$B_VALUE", &load("row_off + kk_v4"))],
             ),
-            preprocess(fragment("bt_store"), &[("$ADDEND", &addend("col"))]),
+            preprocess(
+                fragment("bt_store"),
+                &[("$GEMV_BT_STORE", &bt_store), ("$ADDEND", &addend("col"))],
+            ),
         )
     } else {
         let mut accumulate = String::new();
@@ -3471,6 +3581,7 @@ fn generate_gemv(
         for (row, component) in ["x", "y", "z", "w"].iter().take(rows as usize).enumerate() {
             let index = format!("col + {row}u");
             let vars = [
+                ("$GEMV_BT_ROW_STORE", bt_row_store.clone()),
                 ("$ROW", row.to_string()),
                 ("$COMPONENT", component.to_string()),
                 (
@@ -3516,11 +3627,6 @@ fn generate_gemv(
     } else {
         format!("vec{rows}<f32>")
     };
-    assert!(
-        cache_write_rows.is_none() || !transposed,
-        "CacheWriteRow scatter requires a forward vec4 GEMV shader"
-    );
-    let (modifier_decl, store_vec4) = gemv_scatter_slots(cache_write_rows);
     let source = preprocess(
         fragment(if transposed { "transposed" } else { "forward" }),
         &[
@@ -3609,13 +3715,13 @@ fn generate_gemv(
 /// the device reports `shader_integer_dot_product`; other devices run the
 /// exact scalar expansion of the same integer arithmetic. `norm` folds an
 /// RmsNorm prologue in, matching the non-integer fused form.
-pub(crate) fn generate_module_gemv_int_dot_with_scatter(
+pub(crate) fn generate_module_gemv_int_dot_with_epilogue(
     group: ShaderGroup,
     format: WeightFormat,
     shape: GemvShape,
     packed_dot: bool,
     norm: bool,
-    cache_write_rows: Option<u32>,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     assert!(
         shape.column_groups == 1 || format == WeightFormat::Q8,
@@ -3672,7 +3778,7 @@ pub(crate) fn generate_module_gemv_int_dot_with_scatter(
     } else {
         ("", include_str!("shaders/matmul_gemv_int_dot_a.wgsl"), "")
     };
-    let (modifier_decl, store_vec4) = gemv_scatter_slots(cache_write_rows);
+    let (modifier_decl, store_vec4, _, _) = gemv_epilogue_slots(epilogue);
     let source = preprocess(
         base,
         &[
@@ -5997,6 +6103,18 @@ mod tests {
         let gemv_caps = Capabilities::SHADER_FLOAT16
             | Capabilities::SHADER_FLOAT16_IN_FLOAT32
             | Capabilities::SUBGROUP;
+        let cache_epi = MatMulEpilogue {
+            dag: PointwiseDAG {
+                n_inputs: 1,
+                ops: vec![Pw::LoadInput(0)],
+                output: 0,
+            },
+            inputs: Vec::new(),
+            scatter: Some(OutputScatter::CacheWriteRow {
+                pos_buf: BufferRef(12),
+                cache_rows: 256,
+            }),
+        };
         for (format, norm) in [
             (WeightFormat::F32, false),
             (WeightFormat::F32, true),
@@ -6004,30 +6122,232 @@ mod tests {
             (WeightFormat::Q40, true),
         ] {
             let sm = if norm {
-                generate_module_gemv_rmsnorm_with_scatter(
+                generate_module_gemv_rmsnorm_with_epilogue(
                     ShaderGroup::MatMulGemv,
                     shape,
                     format,
-                    Some(256),
+                    Some(&cache_epi),
                 )
             } else {
-                generate_module_gemv_with_scatter(ShaderGroup::MatMulGemv, format, shape, Some(256))
+                generate_module_gemv_with_epilogue(
+                    ShaderGroup::MatMulGemv,
+                    format,
+                    shape,
+                    Some(&cache_epi),
+                )
             };
             Validator::new(flags, gemv_caps)
                 .validate(&sm.module)
                 .expect("GEMV CacheWriteRow should validate");
         }
-        let int_dot_cw = generate_module_gemv_int_dot_with_scatter(
+        let int_dot_cw = generate_module_gemv_int_dot_with_epilogue(
             ShaderGroup::MatMulGemv,
             WeightFormat::Q40,
             shape,
             false,
             true,
-            Some(256),
+            Some(&cache_epi),
         );
         Validator::new(flags, gemv_caps)
             .validate(&int_dot_cw.module)
             .expect("int-dot GEMV RmsNorm CacheWriteRow should validate");
+    }
+
+    #[test]
+    fn gemv_and_conv2d_grad_input_epilogues_validate() {
+        use crate::compile::{BufferRef, EpilogueLoadKind, MatMulEpilogue, OutputScatter};
+        use crate::schedule::{PointwiseDAG, Pw};
+        use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+        let flags = ValidationFlags::all() ^ ValidationFlags::BINDINGS;
+        let gemv_caps = Capabilities::SHADER_FLOAT16
+            | Capabilities::SHADER_FLOAT16_IN_FLOAT32
+            | Capabilities::SUBGROUP;
+        let coop_caps = Capabilities::SHADER_FLOAT16
+            | Capabilities::SHADER_FLOAT16_IN_FLOAT32
+            | Capabilities::COOPERATIVE_MATRIX
+            | Capabilities::SUBGROUP;
+
+        // Multi-input DAG: silu(val + bias[col]) + residual[idx]
+        let multi_dag = PointwiseDAG {
+            n_inputs: 3,
+            ops: vec![
+                Pw::LoadInput(0),
+                Pw::LoadInput(1),
+                Pw::Add(0, 1),
+                Pw::Silu(2),
+                Pw::LoadInput(2),
+                Pw::Add(3, 4),
+            ],
+            output: 5,
+        };
+        let epi_plain = MatMulEpilogue {
+            dag: multi_dag.clone(),
+            inputs: vec![
+                (BufferRef(10), EpilogueLoadKind::PerCol),
+                (BufferRef(11), EpilogueLoadKind::PerElement),
+            ],
+            scatter: None,
+        };
+        let epi_cache = MatMulEpilogue {
+            dag: multi_dag,
+            inputs: vec![
+                (BufferRef(10), EpilogueLoadKind::PerCol),
+                (BufferRef(11), EpilogueLoadKind::PerElement),
+            ],
+            scatter: Some(OutputScatter::CacheWriteRow {
+                pos_buf: BufferRef(12),
+                cache_rows: 256,
+            }),
+        };
+
+        // 1. Forward vec4 GEMV (F32, F16, Q40, RmsNorm, int-dot, Add) with & without CacheWriteRow.
+        let fwd_shape = GemvShape::initial(ShaderGroup::MatMulGemv);
+        for (group, format, norm, epi) in [
+            (
+                ShaderGroup::MatMulGemv,
+                WeightFormat::F32,
+                false,
+                &epi_plain,
+            ),
+            (ShaderGroup::MatMulGemv, WeightFormat::F32, true, &epi_plain),
+            (
+                ShaderGroup::MatMulGemv,
+                WeightFormat::F16,
+                false,
+                &epi_plain,
+            ),
+            (ShaderGroup::MatMulGemv, WeightFormat::Q40, true, &epi_plain),
+            (
+                ShaderGroup::MatMulGemvAdd,
+                WeightFormat::F32,
+                false,
+                &epi_plain,
+            ),
+            (ShaderGroup::MatMulGemv, WeightFormat::F32, true, &epi_cache),
+            (
+                ShaderGroup::MatMulGemvAdd,
+                WeightFormat::F32,
+                false,
+                &epi_cache,
+            ),
+        ] {
+            let sm = if norm {
+                generate_module_gemv_rmsnorm_with_epilogue(group, fwd_shape, format, Some(epi))
+            } else {
+                generate_module_gemv_with_epilogue(group, format, fwd_shape, Some(epi))
+            };
+            Validator::new(flags, gemv_caps)
+                .validate(&sm.module)
+                .unwrap_or_else(|e| {
+                    panic!("GEMV {group:?} ({format:?}, norm={norm}) epilogue failed: {e}")
+                });
+        }
+        for epi in [&epi_plain, &epi_cache] {
+            let sm = generate_module_gemv_int_dot_with_epilogue(
+                ShaderGroup::MatMulGemv,
+                WeightFormat::Q40,
+                fwd_shape,
+                false,
+                true,
+                Some(epi),
+            );
+            Validator::new(flags, gemv_caps)
+                .validate(&sm.module)
+                .expect("int-dot GEMV RmsNorm epilogue should validate");
+        }
+
+        // 2. BT GEMV: 1-row (`matrix_c[col]`) and 4-row (`matrix_c[col + Ru]`), plain + Add + RmsNorm.
+        for bt_rows in [1u32, 4u32] {
+            let mut bt_shape = GemvShape::initial(ShaderGroup::MatMulGemvBT);
+            bt_shape.bt_rows = bt_rows;
+            for (group, norm) in [
+                (ShaderGroup::MatMulGemvBT, false),
+                (ShaderGroup::MatMulGemvBT, true),
+                (ShaderGroup::MatMulGemvBTAdd, false),
+            ] {
+                let sm = if norm {
+                    generate_module_gemv_rmsnorm_with_epilogue(
+                        group,
+                        bt_shape,
+                        WeightFormat::F32,
+                        Some(&epi_plain),
+                    )
+                } else {
+                    generate_module_gemv_with_epilogue(
+                        group,
+                        WeightFormat::F32,
+                        bt_shape,
+                        Some(&epi_plain),
+                    )
+                };
+                Validator::new(flags, gemv_caps)
+                    .validate(&sm.module)
+                    .unwrap_or_else(|e| {
+                        panic!("BT GEMV {group:?} (bt_rows={bt_rows}, norm={norm}) failed: {e}")
+                    });
+            }
+        }
+
+        // 3. Conv2dGradInputGemm scalar (64/32/16 tiles) + cooperative (16x16 F16 and Apple 8x8 F32,
+        //    stride 1 and stride 2) with ReluGrad + Add epilogue.
+        let grad_epi = MatMulEpilogue {
+            dag: PointwiseDAG {
+                n_inputs: 3,
+                ops: vec![
+                    Pw::LoadInput(0),
+                    Pw::LoadInput(1),
+                    Pw::const_f32(0.0),
+                    Pw::Greater(1, 2),
+                    Pw::Mul(0, 3),
+                    Pw::LoadInput(2),
+                    Pw::Add(4, 5),
+                ],
+                output: 6,
+            },
+            inputs: vec![
+                (BufferRef(20), EpilogueLoadKind::PerElement),
+                (BufferRef(21), EpilogueLoadKind::PerElement),
+            ],
+            scatter: None,
+        };
+        for group in [
+            ShaderGroup::Conv2dGradInputGemm,
+            ShaderGroup::Conv2dGradInputGemmSmall,
+            ShaderGroup::Conv2dGradInputGemm16,
+        ] {
+            let sm = generate_conv_module_with_epilogue(group, 16, false, None, Some(&grad_epi));
+            Validator::new(flags, Capabilities::empty())
+                .validate(&sm.module)
+                .unwrap_or_else(|e| panic!("scalar {group:?} epilogue failed: {e}"));
+        }
+        for stride in [1u32, 2u32] {
+            for cfg in [
+                CoopConfig {
+                    tile_size: 16,
+                    use_f16_input: true,
+                },
+                CoopConfig {
+                    tile_size: 8,
+                    use_f16_input: false,
+                },
+            ] {
+                let sm = generate_conv2d_coop_module(
+                    3,
+                    3,
+                    stride,
+                    Conv2dCoopDirection::GradInput,
+                    &cfg,
+                    workgroup::SUBGROUP_WIDTH,
+                    Some(&grad_epi),
+                );
+                Validator::new(flags, coop_caps)
+                    .validate(&sm.module)
+                    .unwrap_or_else(|e| {
+                        panic!("coop Conv2dGradInput (stride={stride}, cfg={cfg:?}) failed: {e}")
+                    });
+            }
+        }
     }
 
     /// The BT groups are deliberately absent: Q4 blocks run along the
@@ -6263,7 +6583,7 @@ mod tests {
                         }
                         for packed_dot in [true, false] {
                             for norm in [false, true] {
-                                let module = generate_module_gemv_int_dot_with_scatter(
+                                let module = generate_module_gemv_int_dot_with_epilogue(
                                     group, format, shape, packed_dot, norm, None,
                                 );
                                 let caps = naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32

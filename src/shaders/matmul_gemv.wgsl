@@ -113,13 +113,13 @@ $STORE
         if col + $ROWu < params.n { acc.$COMPONENT += dot(a, $B_VALUE); }
 
 // @section bt_store
-        matrix_c[col] = $TOTAL$ADDEND;
+        $GEMV_BT_STORE
 
 // @section bt_total
         let total = $TOTAL;
 
 // @section bt_row_store
-        if col + $ROWu < params.n { matrix_c[col + $ROWu] = total.$COMPONENT$ADDEND; }
+        if col + $ROWu < params.n { $GEMV_BT_ROW_STORE }
 
 // @section addend
 var<storage> src: array<vec4<f32>>;

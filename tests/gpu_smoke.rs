@@ -2658,3 +2658,296 @@ fn egraph_commuted_transpose_and_measured_prologue_match_reference() {
         }
     }
 }
+
+#[test]
+fn gemv_and_conv2d_grad_input_epilogues_match_unfused() {
+    use meganeura::CoopPolicy;
+
+    // 1. RmsNorm -> MatMulGemv -> BiasAdd -> SiLU -> CacheWrite fuses into 1 dispatch.
+    {
+        let (k, n, cache_rows) = (64usize, 128usize, 16usize);
+        let mut g = Graph::new();
+        let x = g.input("x", &[1, k]);
+        let nw = g.parameter("nw", &[k]);
+        let w = g.parameter("w", &[k, n]);
+        let b = g.parameter("b", &[n]);
+        let cache = g.parameter("cache", &[cache_rows, n]);
+        let pos = g.input_u32("pos", &[1]);
+        let normed = g.rms_norm(x, nw, 1e-5);
+        let h = g.matmul(normed, w);
+        let h = g.bias_add(h, b);
+        let h = g.silu(h);
+        let out = g.cache_write(h, cache, pos);
+        g.set_outputs(vec![out]);
+
+        let x_data: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.13).sin()).collect();
+        let nw_data: Vec<f32> = (0..k)
+            .map(|i| 0.8 + 0.2 * ((i as f32) * 0.07).cos())
+            .collect();
+        let w_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i as f32) * 0.017).cos() * 0.12)
+            .collect();
+        let b_data: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.09).sin() * 0.2).collect();
+        let cache_init = vec![0.0f32; cache_rows * n];
+        let pos_data = [5u32];
+
+        let run = |fuse: bool| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.options.fuse_dispatches = fuse;
+            let mut session = meganeura::build(&g, cfg).0;
+            session.set_input("x", &x_data);
+            session.set_input_u32("pos", &pos_data);
+            session.set_parameter("nw", &nw_data);
+            session.set_parameter("w", &w_data);
+            session.set_parameter("b", &b_data);
+            session.set_parameter("cache", &cache_init);
+            session.step();
+            session.wait();
+            (
+                session.read_output(cache_rows * n),
+                session.plan().dispatches.len(),
+            )
+        };
+
+        let (reference, _) = run(false);
+        let (actual, dispatches) = run(true);
+        assert_eq!(
+            dispatches, 1,
+            "expected 1 fused RmsNorm+GEMV+Bias+SiLU+CacheWrite dispatch"
+        );
+        let max_err = reference
+            .iter()
+            .zip(&actual)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= 1e-4,
+            "RmsNorm+GEMV+Bias+SiLU+CacheWrite max_err={max_err}"
+        );
+    }
+
+    // 2. MatMulGemvBT (M=1, N=19 non-multiple-of-4) -> BiasAdd -> SiLU + residual Add.
+    {
+        let (k, n) = (64usize, 19usize);
+        let mut g = Graph::new();
+        let x = g.input("x", &[1, k]);
+        let w = g.parameter("w", &[n, k]);
+        let b = g.parameter("b", &[n]);
+        let r = g.input("r", &[1, n]);
+        let h = g.matmul_bt(x, w);
+        let h = g.bias_add(h, b);
+        let h = g.silu(h);
+        let out = g.add(h, r);
+        g.set_outputs(vec![out]);
+
+        let x_data: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.11).sin()).collect();
+        let w_data: Vec<f32> = (0..n * k)
+            .map(|i| ((i as f32) * 0.023).cos() * 0.15)
+            .collect();
+        let b_data: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.17).sin() * 0.25).collect();
+        let r_data: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.29).cos() * 0.3).collect();
+
+        let run = |fuse: bool| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.options.fuse_dispatches = fuse;
+            let mut session = meganeura::build(&g, cfg).0;
+            session.set_input("x", &x_data);
+            session.set_input("r", &r_data);
+            session.set_parameter("w", &w_data);
+            session.set_parameter("b", &b_data);
+            session.step();
+            session.wait();
+            (session.read_output(n), session.plan().dispatches.len())
+        };
+
+        let (reference, _) = run(false);
+        let (actual, dispatches) = run(true);
+        assert_eq!(dispatches, 1, "expected 1 fused GEMV BT epilogue dispatch");
+        let max_err = reference
+            .iter()
+            .zip(&actual)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err <= 1e-4, "GEMV BT epilogue max_err={max_err}");
+    }
+
+    // 2b. Multi-row BT GEMV (`bt_rows = 4`) with fused addend + ReLU epilogue:
+    //     verifies the addend `src[col + R]` is evaluated before rebinding `col`
+    //     for the epilogue (catching double row-offset bugs).
+    {
+        use meganeura::codegen::{GemvReduction, GemvShape};
+        use meganeura::compile::{Kernel, ShaderEntry};
+
+        let (k, n) = (64usize, 16usize);
+        let mut g = Graph::new();
+        let x = g.input("x", &[1, k]);
+        let w = g.parameter("w", &[n, k]);
+        let b = g.parameter("b", &[1, n]);
+        let mm = g.matmul_bt(x, w);
+        let added = g.add(mm, b);
+        let out = g.relu(added);
+        g.set_outputs(vec![out]);
+
+        let opt = meganeura::optimize::optimize(&g);
+        let mut plan = meganeura::compile::compile(&opt);
+        assert_eq!(plan.dispatches.len(), 1);
+        assert_eq!(plan.dispatches[0].shader, ShaderEntry::MatMulGemvBTAdd);
+        assert!(plan.dispatches[0].matmul_epilogue.is_some());
+        // Force `bt_rows = 4`, tree reduction, 64 threads on the fused BTAdd dispatch.
+        let bt4 = GemvShape {
+            threads: 64,
+            reduction: GemvReduction::Tree,
+            bt_rows: 4,
+            column_groups: 1,
+        };
+        plan.dispatches[0].kernel = Kernel::Gemv {
+            shape: bt4,
+            integer_dot: false,
+        };
+        plan.dispatches[0].workgroups = [(n as u32).div_ceil(bt4.bt_rows), 1, 1];
+
+        let mut session = meganeura::Session::with_context_opts(
+            plan,
+            crate::support::gpu::gpu(),
+            meganeura::SessionOptions::default(),
+        );
+        let x_data = vec![0.0f32; k];
+        let w_data = vec![0.0f32; n * k];
+        let b_data: Vec<f32> = (1..=n).map(|i| i as f32).collect();
+        session.set_input("x", &x_data);
+        session.set_parameter("w", &w_data);
+        session.set_parameter("b", &b_data);
+        session.step();
+        session.wait();
+        let actual = session.read_output(n);
+        assert_eq!(
+            actual, b_data,
+            "multi-row BT GEMV addend + ReLU epilogue corrupted addend indexing"
+        );
+    }
+
+    // 2c. RmsNorm -> GEMV whose fused epilogue ALSO reads the normalized
+    //     output (`mul(matmul(normed, w), normed)`): `fuse_rmsnorm_into_gemv`
+    //     must NOT delete the RmsNorm dispatch while the epilogue still reads it.
+    {
+        let n = 64usize;
+        let mut g = Graph::new();
+        let x = g.input("x", &[1, n]);
+        let nw = g.parameter("nw", &[n]);
+        let w = g.parameter("w", &[n, n]);
+        let normed = g.rms_norm(x, nw, 1e-5);
+        let mm = g.matmul(normed, w);
+        let out = g.mul(mm, normed);
+        g.set_outputs(vec![out]);
+
+        let x_data: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.13).sin() + 0.25).collect();
+        let nw_data: Vec<f32> = (0..n)
+            .map(|i| 0.8 + ((i as f32) * 0.07).cos() * 0.2)
+            .collect();
+        let w_data: Vec<f32> = (0..n * n)
+            .map(|i| ((i as f32) * 0.017).cos() * 0.15)
+            .collect();
+
+        let run = |fuse: bool| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.options.fuse_dispatches = fuse;
+            let mut session = meganeura::build(&g, cfg).0;
+            session.set_input("x", &x_data);
+            session.set_parameter("nw", &nw_data);
+            session.set_parameter("w", &w_data);
+            session.step();
+            session.wait();
+            session.read_output(n)
+        };
+
+        let reference = run(false);
+        let actual = run(true);
+        assert!(
+            actual.iter().all(|v| v.is_finite()),
+            "GEMV epilogue reading RmsNorm output produced non-finite values"
+        );
+        let max_err = reference
+            .iter()
+            .zip(&actual)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= 1e-4,
+            "GEMV epilogue reading RmsNorm output diverged: max_err={max_err}"
+        );
+    }
+
+    // 3. Backward Conv2d -> ReLU + residual -> Conv2d (1x1 stride 1 and 3x3 stride 2):
+    //    verifies Conv2dGradInputGemm epilogue (ReluGrad + Add) on scalar and coop paths.
+    for (k_size, stride, pad) in [(1u32, 1u32, 0u32), (3u32, 2u32, 1u32)] {
+        let (batch, c, h, w) = (2u32, 64u32, 16u32, 16u32);
+        let mut g = Graph::new();
+        let x = g.input("x", &[(batch * c * h * w) as usize]);
+        let w1 = g.parameter("w1", &[(c * c * 9) as usize]);
+        let w2 = g.parameter("w2", &[(c * c * k_size * k_size) as usize]);
+        let w3 = g.parameter("w3", &[(c * c) as usize]);
+        let a = g.conv2d(x, w1, batch, c, h, w, c, 3, 3, 1, 1);
+        let b = g.relu(a);
+        let c1 = g.conv2d(b, w2, batch, c, h, w, c, k_size, k_size, stride, pad);
+        let c2 = g.conv2d(b, w3, batch, c, h, w, c, 1, 1, stride, 0);
+        let sum = g.add(c1, c2);
+        let loss = g.mean_all(sum);
+        g.set_outputs(vec![loss]);
+
+        let x_data: Vec<f32> = (0..(batch * c * h * w) as usize)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.25)
+            .collect();
+        let w1_data: Vec<f32> = (0..(c * c * 9) as usize)
+            .map(|i| ((i as f32) * 0.019).cos() * 0.05)
+            .collect();
+        let w2_data: Vec<f32> = (0..(c * c * k_size * k_size) as usize)
+            .map(|i| ((i as f32) * 0.023).sin() * 0.05)
+            .collect();
+        let w3_data: Vec<f32> = (0..(c * c) as usize)
+            .map(|i| ((i as f32) * 0.031).cos() * 0.08)
+            .collect();
+
+        let run = |fuse: bool, coop: CoopPolicy| {
+            let mut cfg = crate::support::gpu::config();
+            cfg.options.fuse_dispatches = fuse;
+            cfg.runtime.coop = coop;
+            let mut session = meganeura::build(&g, cfg).0;
+            session.set_input("x", &x_data);
+            session.set_parameter("w1", &w1_data);
+            session.set_parameter("w2", &w2_data);
+            session.set_parameter("w3", &w3_data);
+            session.step();
+            session.wait();
+            let mut grad_w1 = vec![0.0f32; w1_data.len()];
+            session.read_param_grad("w1", &mut grad_w1);
+            let fused_grad_in = session.plan().dispatches.iter().any(|d| {
+                matches!(
+                    d.shader,
+                    meganeura::compile::ShaderEntry::Conv2dGradInputGemm
+                        | meganeura::compile::ShaderEntry::Conv2dGradInputGemmSmall
+                        | meganeura::compile::ShaderEntry::Conv2dGradInputGemm16
+                        | meganeura::compile::ShaderEntry::Conv2dGradInputGemmCoopGen(..)
+                ) && d.matmul_epilogue.is_some()
+            });
+            (grad_w1, fused_grad_in)
+        };
+
+        let (reference, _) = run(false, CoopPolicy::Disabled);
+        for (coop, tol) in [(CoopPolicy::Disabled, 1e-4), (CoopPolicy::AllowF16, 2e-2)] {
+            let (actual, fused_grad_in) = run(true, coop);
+            assert!(
+                fused_grad_in,
+                "expected Conv2dGradInputGemm epilogue fusion (k={k_size}, stride={stride}, {coop:?})"
+            );
+            let max_err = reference
+                .iter()
+                .zip(&actual)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err <= tol,
+                "Conv2dGradInputGemm epilogue (k={k_size}, stride={stride}, {coop:?}) max_err={max_err} > {tol}"
+            );
+        }
+    }
+}
