@@ -391,21 +391,102 @@ pub(crate) fn output_scatter_expr(
 }
 
 /// Template slot substitutions `($GEMV_MODIFIER_DECL, $GEMV_STORE_VEC4,
-/// $GEMV_BT_STORE, $GEMV_BT_ROW_STORE)` for GEMV templates with an optional
-/// [`crate::compile::MatMulEpilogue`].
+/// $GEMV_BT_STORE, $GEMV_BT_ROW_STORE)` for GEMV templates with optional
+/// [`crate::compile::MatMulPrologue`] and [`crate::compile::MatMulEpilogue`].
 ///
 /// For multi-row BT stores, `var val = total.$COMPONENT$ADDEND;` is evaluated
 /// before binding `col = c_idx`, so `$ADDEND` (`+ src[col + $ROWu]`) always
 /// indexes relative to the workgroup's base `col` rather than applying `$ROWu`
 /// twice.
-fn gemv_epilogue_slots(
+fn gemv_modifier_slots(
+    prologue: Option<&crate::compile::MatMulPrologue>,
     epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> (String, String, String, String) {
-    use crate::compile::OutputScatter;
+    use crate::compile::{InputGather, OutputScatter, PrologueLoadKind};
+
+    let epi_uses_erf = epilogue.is_some_and(|e| !e.is_identity_dag() && e.dag.uses_erf());
+    let mut decls = String::new();
+
+    if let Some(pro) = prologue {
+        let mut factor_exprs = Vec::with_capacity(pro.factors.len());
+        for (i, entry) in pro.factors.iter().enumerate() {
+            let name = format!("prologue_buf_{i}");
+            decls.push_str(&format!("var<storage> {name}: array<f32>;\n"));
+            let access = match entry.1 {
+                PrologueLoadKind::PerRow => format!("{name}[0u]"),
+                PrologueLoadKind::PerKCol | PrologueLoadKind::PerElement => format!("{name}[tc]"),
+                PrologueLoadKind::Broadcast { divisor, modulus } => {
+                    if modulus == 1 {
+                        format!("{name}[0u]")
+                    } else if divisor == 1 {
+                        format!("{name}[tc % {modulus}u]")
+                    } else {
+                        format!("{name}[(tc / {divisor}u) % {modulus}u]")
+                    }
+                }
+            };
+            factor_exprs.push(access);
+        }
+        if let Some(ref gather) = pro.gather {
+            decls.push_str(&input_gather_elem_decl(gather));
+            decls.push('\n');
+        }
+        if !epi_uses_erf
+            && pro
+                .dag
+                .as_ref()
+                .is_some_and(crate::schedule::PointwiseDAG::uses_erf)
+        {
+            decls.push_str(crate::schedule::ERF_WGSL.trim_end());
+            decls.push('\n');
+        }
+        let load_raw = if pro.gather.is_some() {
+            "var a_val = gather_a_elem(0u, tc);"
+        } else {
+            "var a_val = matrix_a[tc];"
+        };
+        let paired_offset = match pro.gather {
+            Some(InputGather::PairedSlice { offset, .. }) => Some(offset),
+            _ => None,
+        };
+        let apply_body = if let Some(ref dag) = pro.dag {
+            let expected_inputs = if paired_offset.is_some() { 2 } else { 1 } + factor_exprs.len();
+            assert_eq!(
+                dag.n_inputs as usize, expected_inputs,
+                "GEMV prologue DAG input count ({}) must equal {expected_inputs}",
+                dag.n_inputs,
+            );
+            let body = dag.emit_body(|idx| {
+                if idx == 0 {
+                    "a_val".to_string()
+                } else if let Some(offset) = paired_offset {
+                    if idx == 1 {
+                        format!("matrix_a[{offset}u + tc]")
+                    } else {
+                        factor_exprs[(idx - 2) as usize].clone()
+                    }
+                } else {
+                    factor_exprs[(idx - 1) as usize].clone()
+                }
+            });
+            format!("{}\na_val = v{};", body.trim_end(), dag.output)
+        } else if !factor_exprs.is_empty() {
+            format!("a_val = a_val * {};", factor_exprs.join(" * "))
+        } else {
+            String::new()
+        };
+        decls.push_str(&format!(
+            "fn gemv_prologue_a(tc: u32) -> f32 {{\n\
+                 {load_raw}\n\
+                 {apply_body}\n\
+                 return a_val;\n\
+             }}\n"
+        ));
+    }
 
     let Some(epi) = epilogue else {
         return (
-            String::new(),
+            decls,
             "matrix_c[col4] = $TOTAL$ADDEND;".to_string(),
             "matrix_c[col] = $TOTAL$ADDEND;".to_string(),
             "matrix_c[col + $ROWu] = total.$COMPONENT$ADDEND;".to_string(),
@@ -424,7 +505,6 @@ fn gemv_epilogue_slots(
         matmul_epilogue_to_wgsl(epi)
     };
 
-    let mut decls = String::new();
     if !epi_decl.is_empty() {
         decls.push_str(&epi_decl);
         decls.push('\n');
@@ -610,6 +690,14 @@ pub(crate) fn input_gather_elem_decl(gather: &crate::compile::InputGather) -> St
                  }}"
             )
         }
+        InputGather::PairedSlice { stride, .. } => format!(
+            "fn gather_a_elem(gr: u32, tc: u32) -> f32 {{\n\
+                 return matrix_a[gr * {stride}u + tc];\n\
+             }}"
+        ),
+        InputGather::Upsample2x { .. } => {
+            panic!("InputGather::Upsample2x is only supported on WinogradInputTransform")
+        }
     }
 }
 
@@ -676,6 +764,25 @@ pub(crate) fn input_gather_subgroup_decl(gather: &crate::compile::InputGather) -
                  }}\n"
             )
         }
+        InputGather::PairedSlice { stride, .. } => format!(
+            "fn gather_a(_img: u32, gr: u32, tc: u32) -> f32 {{\n\
+                 if gr >= params.m || tc >= params.k {{ return 0.0; }}\n\
+                 return matrix_a[gr * {stride}u + tc];\n\
+             }}\n\
+             fn gather_a4(_img: u32, gr: u32, tc0: u32, end: u32) -> vec4<f32> {{\n\
+                 var out = vec4<f32>(0.0);\n\
+                 if gr >= params.m {{ return out; }}\n\
+                 let base = gr * {stride}u + tc0;\n\
+                 let lim = min(end, params.k);\n\
+                 for (var e = 0u; e < 4u; e++) {{\n\
+                     if tc0 + e < lim {{ out[e] = matrix_a[base + e]; }}\n\
+                 }}\n\
+                 return out;\n\
+             }}\n"
+        ),
+        InputGather::Upsample2x { .. } => {
+            panic!("InputGather::Upsample2x is only supported on WinogradInputTransform")
+        }
     }
 }
 
@@ -728,6 +835,15 @@ pub(crate) fn matmul_prologue_body_wgsl(
             }
             PrologueLoadKind::PerKCol => format!("{buf_name}[tc]"),
             PrologueLoadKind::PerElement => format!("{buf_name}[gr * {k_expr} + tc]"),
+            PrologueLoadKind::Broadcast { divisor, modulus } => {
+                if modulus == 1 {
+                    format!("{buf_name}[0u]")
+                } else if divisor == 1 {
+                    format!("{buf_name}[(gr * {k_expr} + tc) % {modulus}u]")
+                } else {
+                    format!("{buf_name}[((gr * {k_expr} + tc) / {divisor}u) % {modulus}u]")
+                }
+            }
         };
         factor_exprs.push(access);
     }
@@ -750,17 +866,26 @@ pub(crate) fn matmul_prologue_body_wgsl(
         String::new()
     };
 
+    let paired_slice = match prologue.gather {
+        Some(crate::compile::InputGather::PairedSlice { stride, offset }) => Some((stride, offset)),
+        _ => None,
+    };
     let apply_body = if let Some(ref dag) = prologue.dag {
+        let expected_inputs = if paired_slice.is_some() { 2 } else { 1 } + factor_exprs.len();
         assert_eq!(
-            dag.n_inputs as usize,
-            1 + factor_exprs.len(),
-            "prologue DAG input count ({}) must equal 1 + factors.len() ({})",
+            dag.n_inputs as usize, expected_inputs,
+            "prologue DAG input count ({}) must equal {expected_inputs}",
             dag.n_inputs,
-            1 + factor_exprs.len()
         );
         let body = dag.emit_body(|idx| {
             if idx == 0 {
                 "a_val".to_string()
+            } else if let Some((stride, offset)) = paired_slice {
+                if idx == 1 {
+                    format!("matrix_a[gr * {stride}u + {offset}u + tc]")
+                } else {
+                    factor_exprs[(idx - 2) as usize].clone()
+                }
             } else {
                 factor_exprs[(idx - 1) as usize].clone()
             }
@@ -3463,20 +3588,21 @@ pub fn generate_module_gemv_rmsnorm(
     shape: GemvShape,
     format: WeightFormat,
 ) -> ShaderModule {
-    generate_module_gemv_rmsnorm_with_epilogue(group, shape, format, None)
+    generate_module_gemv_rmsnorm_with_modifiers(group, shape, format, None, None)
 }
 
-pub(crate) fn generate_module_gemv_rmsnorm_with_epilogue(
+pub(crate) fn generate_module_gemv_rmsnorm_with_modifiers(
     group: ShaderGroup,
     shape: GemvShape,
     format: WeightFormat,
+    prologue: Option<&crate::compile::MatMulPrologue>,
     epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     assert!(matches!(
         group,
         ShaderGroup::MatMulGemv | ShaderGroup::MatMulGemvBT
     ));
-    generate_gemv(group, format, shape, true, epilogue)
+    generate_gemv(group, format, shape, true, prologue, epilogue)
 }
 
 pub(crate) fn generate_module_gemv(
@@ -3484,16 +3610,17 @@ pub(crate) fn generate_module_gemv(
     format: WeightFormat,
     shape: GemvShape,
 ) -> ShaderModule {
-    generate_gemv(group, format, shape, false, None)
+    generate_gemv(group, format, shape, false, None, None)
 }
 
-pub(crate) fn generate_module_gemv_with_epilogue(
+pub(crate) fn generate_module_gemv_with_modifiers(
     group: ShaderGroup,
     format: WeightFormat,
     shape: GemvShape,
+    prologue: Option<&crate::compile::MatMulPrologue>,
     epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
-    generate_gemv(group, format, shape, false, epilogue)
+    generate_gemv(group, format, shape, false, prologue, epilogue)
 }
 
 fn generate_gemv(
@@ -3501,6 +3628,7 @@ fn generate_gemv(
     format: WeightFormat,
     shape: GemvShape,
     norm: bool,
+    prologue: Option<&crate::compile::MatMulPrologue>,
     epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     let (transposed, add) = match group {
@@ -3563,7 +3691,8 @@ fn generate_gemv(
         !transposed || epilogue.is_none_or(|e| e.scatter.is_none()),
         "CacheWriteRow scatter requires a forward vec4 GEMV shader"
     );
-    let (modifier_decl, store_vec4, bt_store, bt_row_store) = gemv_epilogue_slots(epilogue);
+    let (modifier_decl, store_vec4, bt_store, bt_row_store) =
+        gemv_modifier_slots(prologue, epilogue);
     let (accumulate, store) = if rows == 1 {
         (
             preprocess(
@@ -3600,19 +3729,19 @@ fn generate_gemv(
         (accumulate, store)
     };
     let norm_prologue = if norm {
-        let prologue = preprocess(
+        let norm_val = if prologue.is_some() {
+            "gemv_prologue_a(si)"
+        } else if transposed {
+            "matrix_a[si / 4u][si % 4u]"
+        } else {
+            "matrix_a[si]"
+        };
+        let norm_src = preprocess(
             include_str!("shaders/matmul_gemv_norm_prologue.wgsl"),
-            &[(
-                "$NORM_VALUE",
-                if transposed {
-                    "matrix_a[si / 4u][si % 4u]"
-                } else {
-                    "matrix_a[si]"
-                },
-            )],
+            &[("$NORM_VALUE", norm_val)],
         );
         format!(
-            "{prologue}{}",
+            "{norm_src}{}",
             if transposed {
                 fragment("bt_norm_end")
             } else {
@@ -3627,11 +3756,36 @@ fn generate_gemv(
     } else {
         format!("vec{rows}<f32>")
     };
+    let bt_a_load = if prologue.is_some() {
+        if norm {
+            "        let at = kk_v4 * 4u;\n        let a = vec4<f32>(gemv_prologue_a(at), gemv_prologue_a(at + 1u), gemv_prologue_a(at + 2u), gemv_prologue_a(at + 3u)) * rs * vec4<f32>(norm_w[at], norm_w[at+1u], norm_w[at+2u], norm_w[at+3u]);"
+        } else {
+            "        let at = kk_v4 * 4u;\n        let a = vec4<f32>(gemv_prologue_a(at), gemv_prologue_a(at + 1u), gemv_prologue_a(at + 2u), gemv_prologue_a(at + 3u));"
+        }
+    } else {
+        fragment(if norm { "bt_norm_a" } else { "bt_a" })
+    };
     let source = preprocess(
         fragment(if transposed { "transposed" } else { "forward" }),
         &[
             ("$GEMV_MODIFIER_DECL", &modifier_decl),
             ("$GEMV_STORE_VEC4", &store_vec4),
+            (
+                "$GEMV_FWD_A",
+                if prologue.is_some() {
+                    "gemv_prologue_a(kk)"
+                } else {
+                    "matrix_a[kk]"
+                },
+            ),
+            (
+                "$A_STORAGE",
+                if prologue.is_some() {
+                    "array<f32>"
+                } else {
+                    "array<vec4<f32>>"
+                },
+            ),
             ("$ACCUMULATE", &accumulate),
             ("$STORE", &store),
             ("$WEIGHT_LOAD", &weight_load),
@@ -3662,7 +3816,7 @@ fn generate_gemv(
                     ""
                 },
             ),
-            ("$A_LOAD", fragment(if norm { "bt_norm_a" } else { "bt_a" })),
+            ("$A_LOAD", bt_a_load),
             ("$A_SCALE", if norm { " * rs * norm_w[kk]" } else { "" }),
             ("$B_STORAGE", b_storage),
             (
@@ -3715,12 +3869,13 @@ fn generate_gemv(
 /// the device reports `shader_integer_dot_product`; other devices run the
 /// exact scalar expansion of the same integer arithmetic. `norm` folds an
 /// RmsNorm prologue in, matching the non-integer fused form.
-pub(crate) fn generate_module_gemv_int_dot_with_epilogue(
+pub(crate) fn generate_module_gemv_int_dot_with_modifiers(
     group: ShaderGroup,
     format: WeightFormat,
     shape: GemvShape,
     packed_dot: bool,
     norm: bool,
+    prologue: Option<&crate::compile::MatMulPrologue>,
     epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     assert!(
@@ -3770,15 +3925,25 @@ pub(crate) fn generate_module_gemv_int_dot_with_epilogue(
         _ => unreachable!("checked above"),
     };
     let (norm_decl, a_fn, norm_prologue) = if norm {
+        let a_fn = if prologue.is_some() {
+            "fn a_val(at: u32) -> f32 {\n    return gemv_prologue_a(at) * inv_rms * norm_w[at];\n}"
+        } else {
+            include_str!("shaders/matmul_gemv_int_dot_norm_a.wgsl")
+        };
         (
             include_str!("shaders/matmul_gemv_int_dot_norm_decl.wgsl"),
-            include_str!("shaders/matmul_gemv_int_dot_norm_a.wgsl"),
+            a_fn,
             include_str!("shaders/matmul_gemv_norm_prologue.wgsl"),
         )
     } else {
-        ("", include_str!("shaders/matmul_gemv_int_dot_a.wgsl"), "")
+        let a_fn = if prologue.is_some() {
+            "fn a_val(at: u32) -> f32 {\n    return gemv_prologue_a(at);\n}"
+        } else {
+            include_str!("shaders/matmul_gemv_int_dot_a.wgsl")
+        };
+        ("", a_fn, "")
     };
-    let (modifier_decl, store_vec4, _, _) = gemv_epilogue_slots(epilogue);
+    let (modifier_decl, store_vec4, _, _) = gemv_modifier_slots(prologue, epilogue);
     let source = preprocess(
         base,
         &[
@@ -3788,7 +3953,14 @@ pub(crate) fn generate_module_gemv_int_dot_with_epilogue(
             ("$A_FN_DECL", a_fn),
             ("$NORM_DECL", norm_decl),
             ("$NORM_PROLOGUE", norm_prologue),
-            ("$NORM_VALUE", "matrix_a[si]"),
+            (
+                "$NORM_VALUE",
+                if prologue.is_some() {
+                    "gemv_prologue_a(si)"
+                } else {
+                    "matrix_a[si]"
+                },
+            ),
             ("$ADDEND_DECL", addend_decl),
             ("$ADDEND", addend),
             ("$WEIGHT_HELPERS", weight_helpers.as_str()),
@@ -6122,17 +6294,19 @@ mod tests {
             (WeightFormat::Q40, true),
         ] {
             let sm = if norm {
-                generate_module_gemv_rmsnorm_with_epilogue(
+                generate_module_gemv_rmsnorm_with_modifiers(
                     ShaderGroup::MatMulGemv,
                     shape,
                     format,
+                    None,
                     Some(&cache_epi),
                 )
             } else {
-                generate_module_gemv_with_epilogue(
+                generate_module_gemv_with_modifiers(
                     ShaderGroup::MatMulGemv,
                     format,
                     shape,
+                    None,
                     Some(&cache_epi),
                 )
             };
@@ -6140,12 +6314,13 @@ mod tests {
                 .validate(&sm.module)
                 .expect("GEMV CacheWriteRow should validate");
         }
-        let int_dot_cw = generate_module_gemv_int_dot_with_epilogue(
+        let int_dot_cw = generate_module_gemv_int_dot_with_modifiers(
             ShaderGroup::MatMulGemv,
             WeightFormat::Q40,
             shape,
             false,
             true,
+            None,
             Some(&cache_epi),
         );
         Validator::new(flags, gemv_caps)
@@ -6233,9 +6408,15 @@ mod tests {
             ),
         ] {
             let sm = if norm {
-                generate_module_gemv_rmsnorm_with_epilogue(group, fwd_shape, format, Some(epi))
+                generate_module_gemv_rmsnorm_with_modifiers(
+                    group,
+                    fwd_shape,
+                    format,
+                    None,
+                    Some(epi),
+                )
             } else {
-                generate_module_gemv_with_epilogue(group, format, fwd_shape, Some(epi))
+                generate_module_gemv_with_modifiers(group, format, fwd_shape, None, Some(epi))
             };
             Validator::new(flags, gemv_caps)
                 .validate(&sm.module)
@@ -6244,12 +6425,13 @@ mod tests {
                 });
         }
         for epi in [&epi_plain, &epi_cache] {
-            let sm = generate_module_gemv_int_dot_with_epilogue(
+            let sm = generate_module_gemv_int_dot_with_modifiers(
                 ShaderGroup::MatMulGemv,
                 WeightFormat::Q40,
                 fwd_shape,
                 false,
                 true,
+                None,
                 Some(epi),
             );
             Validator::new(flags, gemv_caps)
@@ -6267,17 +6449,19 @@ mod tests {
                 (ShaderGroup::MatMulGemvBTAdd, false),
             ] {
                 let sm = if norm {
-                    generate_module_gemv_rmsnorm_with_epilogue(
+                    generate_module_gemv_rmsnorm_with_modifiers(
                         group,
                         bt_shape,
                         WeightFormat::F32,
+                        None,
                         Some(&epi_plain),
                     )
                 } else {
-                    generate_module_gemv_with_epilogue(
+                    generate_module_gemv_with_modifiers(
                         group,
                         WeightFormat::F32,
                         bt_shape,
+                        None,
                         Some(&epi_plain),
                     )
                 };
@@ -6347,6 +6531,177 @@ mod tests {
                         panic!("coop Conv2dGradInput (stride={stride}, cfg={cfg:?}) failed: {e}")
                     });
             }
+        }
+    }
+
+    #[test]
+    fn paired_slice_and_winograd_input_prologues_validate() {
+        use crate::compile::{
+            BufferRef, EpilogueLoadKind, InputGather, MatMulEpilogue, MatMulPrologue,
+            OutputScatter, PrologueLoadKind,
+        };
+        use crate::schedule::{PointwiseDAG, Pw};
+        use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+        let flags = ValidationFlags::all() ^ ValidationFlags::BINDINGS;
+        let gemv_caps = Capabilities::SHADER_FLOAT16
+            | Capabilities::SHADER_FLOAT16_IN_FLOAT32
+            | Capabilities::SUBGROUP;
+        let coop_caps = Capabilities::SHADER_FLOAT16
+            | Capabilities::SHADER_FLOAT16_IN_FLOAT32
+            | Capabilities::COOPERATIVE_MATRIX
+            | Capabilities::SUBGROUP;
+        let wino_caps = Capabilities::SHADER_FLOAT16
+            | Capabilities::SHADER_FLOAT16_IN_FLOAT32
+            | Capabilities::SHADER_BFLOAT16;
+
+        // SwiGLU PairedSlice prologue: silu(a0) * a1 with zero extra buffers.
+        let swiglu_pro = MatMulPrologue {
+            factors: Vec::new(),
+            dag: Some(PointwiseDAG {
+                n_inputs: 2,
+                ops: vec![
+                    Pw::LoadInput(0),
+                    Pw::LoadInput(1),
+                    Pw::Silu(0),
+                    Pw::Mul(2, 1),
+                ],
+                output: 3,
+            }),
+            gather: Some(InputGather::PairedSlice {
+                stride: 128,
+                offset: 64,
+            }),
+        };
+        let bias_epi = MatMulEpilogue {
+            dag: PointwiseDAG {
+                n_inputs: 2,
+                ops: vec![Pw::LoadInput(0), Pw::LoadInput(1), Pw::Add(0, 1)],
+                output: 2,
+            },
+            inputs: vec![(BufferRef(10), EpilogueLoadKind::PerCol)],
+            scatter: None,
+        };
+
+        // 1. Scalar, subgroup coop (16x16 F16), and Apple 8x8 F32 matmul generators.
+        for group in [ShaderGroup::MatMul, ShaderGroup::MatMulBT] {
+            let scalar = generate_matmul_with_modifiers(
+                group,
+                Some(&swiglu_pro),
+                Some(&bias_epi),
+                MatMulOptions::default(),
+            );
+            Validator::new(flags, Capabilities::empty())
+                .validate(&scalar.module)
+                .unwrap_or_else(|e| panic!("scalar {group:?} PairedSlice failed: {e}"));
+
+            let (add, variant) = coop_shape(group).unwrap();
+            for cfg in [
+                CoopConfig {
+                    tile_size: 16,
+                    use_f16_input: true,
+                },
+                CoopConfig {
+                    tile_size: 8,
+                    use_f16_input: false,
+                },
+            ] {
+                let coop = gen_matmul_coop_with_modifiers(
+                    add,
+                    variant,
+                    &cfg,
+                    Some(&swiglu_pro),
+                    Some(&bias_epi),
+                    WeightFormat::F32,
+                    workgroup::SUBGROUP_WIDTH,
+                );
+                Validator::new(flags, coop_caps)
+                    .validate(&coop.module)
+                    .unwrap_or_else(|e| panic!("coop {group:?} ({cfg:?}) PairedSlice failed: {e}"));
+            }
+        }
+
+        // 2. GEMV: forward (F32, F16, Q40, int-dot) + BT (1-row & 4-row), with epilogue & CacheWriteRow.
+        let fwd_shape = GemvShape::initial(ShaderGroup::MatMulGemv);
+        let cw_epi = MatMulEpilogue {
+            scatter: Some(OutputScatter::CacheWriteRow {
+                pos_buf: BufferRef(11),
+                cache_rows: 128,
+            }),
+            ..bias_epi.clone()
+        };
+        for format in [WeightFormat::F32, WeightFormat::F16, WeightFormat::Q40] {
+            let sm = generate_module_gemv_with_modifiers(
+                ShaderGroup::MatMulGemv,
+                format,
+                fwd_shape,
+                Some(&swiglu_pro),
+                Some(&cw_epi),
+            );
+            Validator::new(flags, gemv_caps)
+                .validate(&sm.module)
+                .unwrap_or_else(|e| panic!("GEMV ({format:?}) PairedSlice+epilogue failed: {e}"));
+        }
+        let int_dot_mod = generate_module_gemv_int_dot_with_modifiers(
+            ShaderGroup::MatMulGemv,
+            WeightFormat::Q40,
+            fwd_shape,
+            false,
+            false,
+            Some(&swiglu_pro),
+            Some(&bias_epi),
+        );
+        Validator::new(flags, gemv_caps)
+            .validate(&int_dot_mod.module)
+            .expect("int-dot GEMV PairedSlice+epilogue should validate");
+
+        for bt_rows in [1u32, 4u32] {
+            let mut bt_shape = GemvShape::initial(ShaderGroup::MatMulGemvBT);
+            bt_shape.bt_rows = bt_rows;
+            let sm = generate_module_gemv_with_modifiers(
+                ShaderGroup::MatMulGemvBT,
+                WeightFormat::F32,
+                bt_shape,
+                Some(&swiglu_pro),
+                Some(&bias_epi),
+            );
+            Validator::new(flags, gemv_caps)
+                .validate(&sm.module)
+                .unwrap_or_else(|e| panic!("BT GEMV (rows={bt_rows}) PairedSlice failed: {e}"));
+        }
+
+        // 3. WinogradInputTransform with Upsample2x + SiLU + Broadcast bias across F32/F16/BF16.
+        let wino_pro = MatMulPrologue {
+            factors: vec![(
+                BufferRef(20),
+                PrologueLoadKind::Broadcast {
+                    divisor: 256,
+                    modulus: 64,
+                },
+            )],
+            dag: Some(PointwiseDAG {
+                n_inputs: 2,
+                ops: vec![
+                    Pw::LoadInput(0),
+                    Pw::LoadInput(1),
+                    Pw::Add(0, 1),
+                    Pw::Silu(2),
+                ],
+                output: 3,
+            }),
+            gather: Some(InputGather::Upsample2x { in_h: 8, in_w: 8 }),
+        };
+        for storage in [crate::DType::F32, crate::DType::F16, crate::DType::BF16] {
+            let sm = winograd::transform_with_prologue(
+                ShaderGroup::WinogradInputTransform,
+                storage,
+                Some(&wino_pro),
+            );
+            Validator::new(flags, wino_caps)
+                .validate(&sm.module)
+                .unwrap_or_else(|e| {
+                    panic!("WinogradInputTransform ({storage:?}) Upsample2x+DAG failed: {e}")
+                });
         }
     }
 
@@ -6583,8 +6938,8 @@ mod tests {
                         }
                         for packed_dot in [true, false] {
                             for norm in [false, true] {
-                                let module = generate_module_gemv_int_dot_with_epilogue(
-                                    group, format, shape, packed_dot, norm, None,
+                                let module = generate_module_gemv_int_dot_with_modifiers(
+                                    group, format, shape, packed_dot, norm, None, None,
                                 );
                                 let caps = naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32
                                     | match reduction {

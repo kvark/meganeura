@@ -2951,3 +2951,175 @@ fn gemv_and_conv2d_grad_input_epilogues_match_unfused() {
         }
     }
 }
+
+#[test]
+fn paired_slice_and_winograd_input_prologues_match_unfused() {
+    use meganeura::CoopPolicy;
+
+    // 1. SwiGLUConcat -> MatMul (prefill M=64, scalar + coop) and GeGLUConcat -> MatMulGemv / MatMulGemvBT -> BiasAdd -> SiLU.
+    {
+        let (m, k, n) = (64usize, 64usize, 64usize);
+        let mut g = Graph::new();
+        let x = g.input("x", &[m, 2 * k]);
+        let w = g.parameter("w", &[k, n]);
+        let b = g.parameter("b", &[n]);
+        let gated = g.swiglu_concat(x);
+        let h = g.matmul(gated, w);
+        let out = g.bias_add(h, b);
+        g.set_outputs(vec![out]);
+
+        let x_data: Vec<f32> = (0..m * 2 * k).map(|i| ((i as f32) * 0.017).sin()).collect();
+        let w_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i as f32) * 0.023).cos() * 0.15)
+            .collect();
+        let b_data: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.11).sin() * 0.2).collect();
+
+        let run = |fuse: bool, coop: CoopPolicy| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.options.fuse_dispatches = fuse;
+            cfg.runtime.coop = coop;
+            let mut session = meganeura::build(&g, cfg).0;
+            session.set_input("x", &x_data);
+            session.set_parameter("w", &w_data);
+            session.set_parameter("b", &b_data);
+            session.step();
+            session.wait();
+            (session.read_output(m * n), session.plan().dispatches.len())
+        };
+
+        let (reference, _) = run(false, CoopPolicy::Disabled);
+        for (coop, tol) in [(CoopPolicy::Disabled, 1e-4), (CoopPolicy::AllowF16, 2e-2)] {
+            let (actual, dispatches) = run(true, coop);
+            assert_eq!(
+                dispatches, 1,
+                "expected 1 fused SwiGLUConcat+MatMul+Bias dispatch ({coop:?})"
+            );
+            let max_err = reference
+                .iter()
+                .zip(&actual)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err <= tol,
+                "SwiGLUConcat+MatMul+Bias ({coop:?}) max_err={max_err} > {tol}"
+            );
+        }
+    }
+
+    // 2. GeGLUConcat -> MatMulGemv (forward) and SwiGLUConcat -> MatMulGemvBT (M=1, N=19) + epilogue.
+    for bt in [false, true] {
+        let (k, n) = (64usize, if bt { 19usize } else { 64usize });
+        let mut g = Graph::new();
+        let x = g.input("x", &[1, 2 * k]);
+        let w_shape = if bt { [n, k] } else { [k, n] };
+        let w = g.parameter("w", &w_shape);
+        let b = g.parameter("b", &[n]);
+        let gated = if bt {
+            g.swiglu_concat(x)
+        } else {
+            g.geglu_concat(x)
+        };
+        let h = if bt {
+            g.matmul_bt(gated, w)
+        } else {
+            g.matmul(gated, w)
+        };
+        let h = g.bias_add(h, b);
+        let out = g.silu(h);
+        g.set_outputs(vec![out]);
+
+        let x_data: Vec<f32> = (0..2 * k).map(|i| ((i as f32) * 0.07).sin()).collect();
+        let w_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i as f32) * 0.019).cos() * 0.15)
+            .collect();
+        let b_data: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.13).sin() * 0.2).collect();
+
+        let run = |fuse: bool| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.options.fuse_dispatches = fuse;
+            let mut session = meganeura::build(&g, cfg).0;
+            session.set_input("x", &x_data);
+            session.set_parameter("w", &w_data);
+            session.set_parameter("b", &b_data);
+            session.step();
+            session.wait();
+            (session.read_output(n), session.plan().dispatches.len())
+        };
+
+        let (reference, _) = run(false);
+        let (actual, dispatches) = run(true);
+        assert_eq!(dispatches, 1, "expected 1 fused PairedSlice+GEMV (bt={bt})");
+        let max_err = reference
+            .iter()
+            .zip(&actual)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= 1e-4,
+            "PairedSlice+GEMV (bt={bt}) max_err={max_err}"
+        );
+    }
+
+    // 3. Upsample2x -> AddPerChannel -> SiLU -> Conv2d(3x3, stride 1) via WinogradInputTransform prologue.
+    {
+        let (batch, c, in_h, in_w) = (2u32, 64u32, 8u32, 8u32);
+        let (h, w) = (in_h * 2, in_w * 2);
+        let mut g = Graph::new();
+        let x = g.input("x", &[(batch * c * in_h * in_w) as usize]);
+        let bias = g.parameter("bias", &[c as usize]);
+        let kw = g.parameter("kw", &[(c * c * 9) as usize]);
+        let up = g.upsample_2x(x, batch, c, in_h, in_w);
+        let biased = g.add_per_channel(up, bias, c, h * w);
+        let act = g.silu(biased);
+        let out = g.conv2d(act, kw, batch, c, h, w, c, 3, 3, 1, 1);
+        g.set_outputs(vec![out]);
+
+        let x_data: Vec<f32> = (0..(batch * c * in_h * in_w) as usize)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.4)
+            .collect();
+        let b_data: Vec<f32> = (0..c as usize)
+            .map(|i| ((i as f32) * 0.09).cos() * 0.2)
+            .collect();
+        let kw_data: Vec<f32> = (0..(c * c * 9) as usize)
+            .map(|i| ((i as f32) * 0.017).cos() * 0.04)
+            .collect();
+
+        let run = |fuse: bool, coop: CoopPolicy| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.options.fuse_dispatches = fuse;
+            cfg.runtime.coop = coop;
+            let mut session = meganeura::build(&g, cfg).0;
+            session.set_input("x", &x_data);
+            session.set_parameter("bias", &b_data);
+            session.set_parameter("kw", &kw_data);
+            session.step();
+            session.wait();
+            let has_wino_pro = session.plan().dispatches.iter().any(|d| {
+                d.shader == meganeura::compile::ShaderEntry::WinogradInputTransform
+                    && d.matmul_prologue.is_some()
+            });
+            (
+                session.read_output((batch * c * h * w) as usize),
+                has_wino_pro,
+            )
+        };
+
+        let (reference, _) = run(false, CoopPolicy::Disabled);
+        for (coop, tol) in [(CoopPolicy::Disabled, 1e-3), (CoopPolicy::AllowF16, 2e-2)] {
+            let (actual, has_wino_pro) = run(true, coop);
+            assert!(
+                has_wino_pro,
+                "expected fused WinogradInputTransform prologue ({coop:?})"
+            );
+            let max_err = reference
+                .iter()
+                .zip(&actual)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err <= tol,
+                "Upsample2x+Bias+SiLU+Winograd ({coop:?}) max_err={max_err} > {tol}"
+            );
+        }
+    }
+}

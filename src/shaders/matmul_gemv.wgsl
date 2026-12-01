@@ -35,7 +35,7 @@ $NORM_PROLOGUE
     var kk = lane;
     loop {
         if kk >= k { break; }
-        let a = matrix_a[kk]$A_SCALE;
+        let a = $GEMV_FWD_A$A_SCALE;
 $WEIGHT_LOAD
         acc = acc + vec4<f32>(a) * b;
         kk += LANES;
@@ -53,7 +53,7 @@ struct Params {
     k: u32,
     $EPS_FIELD: u32,
 }
-var<storage> matrix_a: array<vec4<f32>>;
+var<storage> matrix_a: $A_STORAGE;
 $NORM_WEIGHT
 var<storage> matrix_b: $B_STORAGE;
 var<storage, read_write> matrix_c: array<f32>;

@@ -11,14 +11,106 @@ fn extension(storage: DType) -> &'static str {
 }
 
 pub(crate) fn transform(group: ShaderGroup, storage: DType) -> ShaderModule {
+    transform_with_prologue(group, storage, None)
+}
+
+pub(crate) fn transform_with_prologue(
+    group: ShaderGroup,
+    storage: DType,
+    prologue: Option<&crate::compile::MatMulPrologue>,
+) -> ShaderModule {
+    use crate::compile::{InputGather, PrologueLoadKind};
+
     let source = match group {
         ShaderGroup::WinogradInputTransform => {
             include_str!("../shaders/winograd_input_transform.wgsl")
         }
         ShaderGroup::WinogradWeightTransform => {
+            assert!(
+                prologue.is_none(),
+                "WinogradWeightTransform does not support a prologue"
+            );
             include_str!("../shaders/winograd_weight_transform.wgsl")
         }
         _ => unreachable!(),
+    };
+    let (prologue_decl, load_pixel) = if let Some(pro) = prologue {
+        let mut decls = Vec::new();
+        let mut factor_exprs = Vec::with_capacity(pro.factors.len());
+        for (i, entry) in pro.factors.iter().enumerate() {
+            let name = format!("prologue_buf_{i}");
+            decls.push(format!("var<storage> {name}: array<f32>;"));
+            let access = match entry.1 {
+                PrologueLoadKind::PerRow => format!("{name}[ci]"),
+                PrologueLoadKind::PerKCol => format!("{name}[ih * params.in_w + iw]"),
+                PrologueLoadKind::PerElement => format!("{name}[flat]"),
+                PrologueLoadKind::Broadcast { divisor, modulus } => {
+                    format!("{name}[(flat / {divisor}u) % {modulus}u]")
+                }
+            };
+            factor_exprs.push(access);
+        }
+        if pro
+            .dag
+            .as_ref()
+            .is_some_and(crate::schedule::PointwiseDAG::uses_erf)
+        {
+            decls.push(crate::schedule::ERF_WGSL.trim_end().to_string());
+        }
+        let load_raw = match pro.gather {
+            None => "var a_val = src[flat];".to_string(),
+            Some(InputGather::Upsample2x { in_h, in_w }) => format!(
+                "let u_hw = {in_h}u * {in_w}u;\n\
+                 var a_val = src[(n * params.in_channels + ci) * u_hw + (ih / 2u) * {in_w}u + (iw / 2u)];"
+            ),
+            Some(InputGather::Permute { dims, in_strides }) => {
+                let [_, d1, d2, d3] = dims;
+                let [s0, s1, s2, s3] = in_strides;
+                format!(
+                    "let o3 = flat % {d3}u;\n\
+                     let r2 = flat / {d3}u;\n\
+                     let o2 = r2 % {d2}u;\n\
+                     let r1 = r2 / {d2}u;\n\
+                     let o1 = r1 % {d1}u;\n\
+                     let o0 = r1 / {d1}u;\n\
+                     var a_val = src[o0 * {s0}u + o1 * {s1}u + o2 * {s2}u + o3 * {s3}u];"
+                )
+            }
+            Some(ref other) => {
+                panic!("unsupported WinogradInputTransform input gather: {other:?}")
+            }
+        };
+        let apply_body = if let Some(ref dag) = pro.dag {
+            let body = dag.emit_body(|idx| {
+                if idx == 0 {
+                    "a_val".to_string()
+                } else {
+                    factor_exprs[(idx - 1) as usize].clone()
+                }
+            });
+            format!("{}\na_val = v{};", body.trim_end(), dag.output)
+        } else if !factor_exprs.is_empty() {
+            format!("a_val = a_val * {};", factor_exprs.join(" * "))
+        } else {
+            String::new()
+        };
+        decls.push(format!(
+            "fn load_winograd_pixel(n: u32, ci: u32, ih: u32, iw: u32, flat: u32) -> f32 {{\n\
+                 {load_raw}\n\
+                 {apply_body}\n\
+                 return a_val;\n\
+             }}"
+        ));
+        (
+            decls.join("\n"),
+            "val = load_winograd_pixel(n, ci, u32(ih), u32(iw), input_base + u32(ih) * params.in_w + u32(iw));"
+                .to_string(),
+        )
+    } else {
+        (
+            String::new(),
+            "val = src[input_base + u32(ih) * params.in_w + u32(iw)];".to_string(),
+        )
     };
     let mut source = preprocess(
         source,
@@ -33,6 +125,8 @@ pub(crate) fn transform(group: ShaderGroup, storage: DType) -> ShaderModule {
                     MatrixTypes::name(storage)
                 },
             ),
+            ("$PROLOGUE_DECL", &prologue_decl),
+            ("$LOAD_PIXEL", &load_pixel),
         ],
     );
     if storage == DType::BF16 {

@@ -1,5 +1,20 @@
 # Unreleased
 
+- Extended composable `MatMulPrologue` fusion to paired-slice gated activations
+  (`InputGather::PairedSlice`), GEMV kernels, and `WinogradInputTransform`:
+  - Added `InputGather::PairedSlice { stride, offset }` (zero extra storage
+    buffers, loading `a0` and `a1` from a single `matrix_a` into
+    `MatMulPrologue.dag`) across scalar `matmul.wgsl`, subgroup-tiled
+    cooperative `subgroup_kernel`, Apple Silicon 8×8 F32 cooperative matmul,
+    and all GEMV kernels (forward, BT, F16/quantized, and int-dot via
+    `apply_gemv_modifiers`), fusing `SwiGLUConcat` / `GeGLUConcat → down_proj`
+    in both prefill and decode.
+  - Added `PrologueLoadKind::Broadcast` and `InputGather::Upsample2x`, enabling
+    `Upsample2x`, `Permute`, and general `PointwiseDAG` prologues (including
+    composed `Upsample2x → PointwiseDAG`) on F32/F16/BF16 `WinogradInputTransform`.
+  - Admitted `Kernel::CooperativeWorkgroup` on F32-A matmuls with fused
+    prologues and generalized `Variant::Epilogue` into `Variant::Modified`.
+
 - Extended composable `MatMulEpilogue` fusion (`PointwiseDAG` + multi-input
   `epi_buf_*` + optional `CacheWriteRow` scatter) uniformly to all GEMV kernels
   (`MatMulGemv`, `MatMulGemvBT`, `MatMulGemvAdd`, `MatMulGemvBTAdd`, including

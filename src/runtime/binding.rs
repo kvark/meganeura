@@ -306,6 +306,16 @@ impl Session {
                     );
                     return;
                 }
+                ShaderEntry::WinogradInputTransform => {
+                    let params = WinogradInputParams::from_words(&dispatch.params)
+                        .expect("Winograd input transform parameters");
+                    let mut buffers = Vec::with_capacity(8);
+                    buffers.push(buf(dispatch.input_buffers[0]));
+                    buffers.push(buf(dispatch.output_buffer));
+                    append_modifiers(&mut buffers);
+                    pc.bind(0, &BufferListData { buffers, params });
+                    return;
+                }
                 ShaderEntry::WinogradOutputTransform { fused } => {
                     let params = WinogradOutputParams::from_words(&dispatch.params)
                         .expect("Winograd output transform parameters");

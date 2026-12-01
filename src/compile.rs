@@ -1009,23 +1009,27 @@ impl MatMulEpilogue {
 /// contraction's own inputs and output.
 pub const MAX_PROLOGUE_INPUTS: usize = 4;
 
-/// How a prologue buffer is indexed during matmul A-tile staging.
+/// How a prologue buffer is indexed during matmul A-tile staging or
+/// Winograd input-transform loading.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PrologueLoadKind {
-    /// Load at `gr` (global row of the A matrix).
+    /// Load at `gr` (global row of the A matrix, or `ci` in Winograd).
     PerRow,
-    /// Load at `tc` (global K column of the A matrix).
+    /// Load at `tc` (global K column of the A matrix, or `ih * in_w + iw` in Winograd).
     PerKCol,
-    /// Load at flat logical A element index `gr * k + tc`.
+    /// Load at flat logical A element index (`gr * k + tc` or NCHW flat index).
     PerElement,
+    /// General broadcast load `(flat / divisor) % modulus`.
+    Broadcast { divisor: u32, modulus: u32 },
 }
 
-/// Input-index gather transform applied when loading A elements during matmul
-/// staging.
+/// Input-index gather transform applied when loading A elements during matmul,
+/// GEMV, or Winograd input-transform staging.
 ///
 /// The contraction's `input_buffers[0]` holds the underlying source buffer
-/// (the permuted source tensor or F32 embedding weight table), and the gather
-/// computes each logical `A[gr, tc]` element directly from it.
+/// (the permuted source tensor, F32 embedding weight table, concatenated
+/// gate+up tensor, or lower-resolution NCHW feature map), and the gather
+/// computes each logical element directly from it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum InputGather {
     /// Rank-`<= 4` axis permutation (or broadcast with zero stride) mapping
@@ -1041,6 +1045,14 @@ pub enum InputGather {
         indices_buf: BufferRef,
         table_rows: u32,
     },
+    /// Paired row-strided slice from a single `matrix_a` buffer (e.g.
+    /// `SwiGLUConcat` / `GeGLUConcat` over `[M, 2*K]`): `LoadInput(0)` reads
+    /// `matrix_a[gr * stride + tc]` and `LoadInput(1)` reads
+    /// `matrix_a[gr * stride + offset + tc]` with zero extra storage buffers.
+    PairedSlice { stride: u32, offset: u32 },
+    /// Nearest-neighbor 2× spatial upsample for NCHW `WinogradInputTransform`:
+    /// `(n, ci, ih, iw)` reads `src[(n * Ci + ci) * (in_h * in_w) + (ih / 2) * in_w + (iw / 2)]`.
+    Upsample2x { in_h: u32, in_w: u32 },
 }
 
 /// Prologue applied during matmul A-tile staging: an optional [`InputGather`]
@@ -1814,6 +1826,12 @@ impl ExecutionPlan {
                             InputGather::Embedding { table_rows, .. } => {
                                 format!("Embedding({table_rows})")
                             }
+                            InputGather::PairedSlice { stride, offset } => {
+                                format!("PairedSlice({stride},{offset})")
+                            }
+                            InputGather::Upsample2x { in_h, in_w } => {
+                                format!("Upsample2x({in_h},{in_w})")
+                            }
                         });
                         (&p.dag, kinds, gather)
                     }),
@@ -1916,6 +1934,12 @@ impl ExecutionPlan {
                         indices_buf,
                         table_rows,
                     } => (1u8, [0; 4], [0; 4], table_rows, value(&indices_buf)),
+                    InputGather::PairedSlice { stride, offset } => {
+                        (2u8, [stride, offset, 0, 0], [0; 4], 0u32, 0u64)
+                    }
+                    InputGather::Upsample2x { in_h, in_w } => {
+                        (3u8, [in_h, in_w, 0, 0], [0; 4], 0u32, 0u64)
+                    }
                 });
                 (factors, dag, gather)
             });
@@ -4123,15 +4147,19 @@ fn fuse_epilogues(plan: &mut ExecutionPlan) {
     }
 }
 
-/// Absorb single-consumer input relayouts, gathers, and opted-in pointwise DAGs
-/// into a following dense matrix product:
+/// Absorb single-consumer input relayouts, gathers, paired gated activations,
+/// and pointwise prologues into a following dense matrix product, GEMV, or
+/// Winograd input transform:
 /// 1. Exact 2D `Transpose` on A or F32 B folds into `MatMulAT` / `MatMulBT`
 ///    (and reverses back to plain `MatMul` if already transposed).
-/// 2. `Embedding(indices, F32 table) → MatMul` folds into `InputGather::Embedding`.
-/// 3. `Permute(x) → MatMul` (including `BroadcastTo` and reshaped/batched
-///    `Transpose`) folds into `InputGather::Permute`.
-/// 4. Pointwise DAG producer on A (`[M, K]`) folds into `MatMulPrologue.dag`
-///    when opted in via `ContractionFusion::fuse_pointwise_prologue`.
+/// 2. `Embedding(indices, F32 table) → MatMul/GEMV` folds into `InputGather::Embedding`.
+/// 3. `Permute(x) → MatMul/GEMV/WinogradInputTransform` (including `BroadcastTo`
+///    and reshaped/batched `Transpose`) folds into `InputGather::Permute`.
+/// 4. `SwiGLUConcat` / `GeGLUConcat → MatMul/GEMV` folds into
+///    `InputGather::PairedSlice` + `MatMulPrologue.dag` (zero extra buffers).
+/// 5. `PointwiseDAG → MatMul/GEMV` (when opted in via `ContractionFusion`) or
+///    `PointwiseDAG` / `Upsample2x → WinogradInputTransform` folds into
+///    `MatMulPrologue`.
 fn fuse_prologues(plan: &mut ExecutionPlan) {
     use crate::kernels::matmul::Layout;
     use std::collections::{HashMap, HashSet};
@@ -4177,118 +4205,280 @@ fn fuse_prologues(plan: &mut ExecutionPlan) {
         let mut action: Option<Action> = None;
 
         for (ci, c) in dispatches.iter().enumerate() {
-            if !c.shader.is_matmul()
-                || c.use_coop()
-                || c.fusion_barrier
+            if c.fusion_barrier
                 || c.contraction_fusion.unfuse_prologue
                 || c.horizontal_batch >= 2
                 || !c.extra_outputs.is_empty()
+            {
+                continue;
+            }
+
+            // WinogradInputTransform consumer: Upsample2x, Permute, and PointwiseDAG prologues.
+            if c.shader == ShaderEntry::WinogradInputTransform
+                && matches!(c.kernel, Kernel::Default | Kernel::WinogradTransform(_))
+                && c.params.len() >= 8
+            {
+                let (batch, in_c, in_h, in_w) =
+                    (c.params[0], c.params[1], c.params[2], c.params[3]);
+                let Some(spatial) = in_h.checked_mul(in_w) else {
+                    continue;
+                };
+                let Some(total) = batch.checked_mul(in_c).and_then(|v| v.checked_mul(spatial))
+                else {
+                    continue;
+                };
+                let Some(&a_buf) = c.input_buffers.first() else {
+                    continue;
+                };
+                if protected.contains(&a_buf) || read_count.get(&a_buf).copied().unwrap_or(0) != 1 {
+                    continue;
+                }
+                let Some(&pi) = producer.get(&a_buf) else {
+                    continue;
+                };
+                if pi >= ci {
+                    continue;
+                }
+                let p = &dispatches[pi];
+                if p.fusion_barrier {
+                    continue;
+                }
+
+                let has_gather = c
+                    .matmul_prologue
+                    .as_ref()
+                    .is_some_and(|pr| pr.gather.is_some());
+                if !has_gather
+                    && p.shader == ShaderEntry::Upsample2x
+                    && p.input_buffers.len() == 1
+                    && p.params.len() >= 4
+                    && p.params[0] == batch
+                    && p.params[1] == in_c
+                    && p.params[2].checked_mul(2) == Some(in_h)
+                    && p.params[3].checked_mul(2) == Some(in_w)
+                    && !written_between(dispatches, p.input_buffers[0], pi, ci)
+                {
+                    action = Some(Action::AttachGather {
+                        pi,
+                        ci,
+                        src: p.input_buffers[0],
+                        gather: InputGather::Upsample2x {
+                            in_h: p.params[2],
+                            in_w: p.params[3],
+                        },
+                    });
+                    break;
+                }
+
+                if !has_gather
+                    && p.shader == ShaderEntry::Permute
+                    && p.input_buffers.len() == 1
+                    && p.params.len() >= 8
+                    && p.params[0] == total
+                    && !written_between(dispatches, p.input_buffers[0], pi, ci)
+                {
+                    let (d1, d2, d3) = (p.params[1], p.params[2], p.params[3]);
+                    if let Some(inner) = d1.checked_mul(d2).and_then(|v| v.checked_mul(d3))
+                        && inner > 0
+                        && total.is_multiple_of(inner)
+                    {
+                        action = Some(Action::AttachGather {
+                            pi,
+                            ci,
+                            src: p.input_buffers[0],
+                            gather: InputGather::Permute {
+                                dims: [total / inner, d1, d2, d3],
+                                in_strides: [p.params[4], p.params[5], p.params[6], p.params[7]],
+                            },
+                        });
+                        break;
+                    }
+                }
+
+                if c.matmul_prologue.is_none()
+                    && p.pointwise_storage == crate::schedule::PointwiseStorage::default()
+                    && let Kernel::Pointwise(ref p_dag) = p.kernel
+                    && !p.input_buffers.is_empty()
+                    && p.params.first().copied() == Some(total)
+                    && !p
+                        .input_buffers
+                        .iter()
+                        .any(|&b| written_between(dispatches, b, pi, ci))
+                    && let Some((primary_in, prologue)) =
+                        build_pointwise_prologue(p, p_dag, in_c, spatial, batch == 1, 2)
+                {
+                    action = Some(Action::AttachPointwise {
+                        pi,
+                        ci,
+                        src: primary_in,
+                        prologue,
+                    });
+                    break;
+                }
+                continue;
+            }
+
+            let is_gemv = matches!(
+                c.shader,
+                ShaderEntry::MatMulGemv
+                    | ShaderEntry::MatMulGemvBT
+                    | ShaderEntry::MatMulGemvAdd
+                    | ShaderEntry::MatMulGemvBTAdd
+            );
+            if (!c.shader.is_matmul() && !is_gemv)
+                || c.use_coop()
+                || c.gemv_rmsnorm.is_some()
                 || !matches!(
                     c.kernel,
-                    Kernel::Default | Kernel::SmallTile | Kernel::ScalarMatmul(_)
+                    Kernel::Default
+                        | Kernel::SmallTile
+                        | Kernel::ScalarMatmul(_)
+                        | Kernel::Gemv { .. }
                 )
             {
                 continue;
             }
-            let Some(product) = c.product() else {
+
+            if let Some(product) = c.product() {
+                let (m, n, k) = (product.m, product.n, product.k);
+
+                // Pattern 1a: exact 2D Transpose on A -> flip Plain <-> TransposedA.
+                if c.matmul_prologue.is_none()
+                    && let Some(&a_buf) = c.input_buffers.first()
+                    && !protected.contains(&a_buf)
+                    && read_count.get(&a_buf).copied().unwrap_or(0) == 1
+                    && let Some(&pi) = producer.get(&a_buf)
+                    && pi < ci
+                {
+                    let p = &dispatches[pi];
+                    if p.shader == ShaderEntry::Transpose
+                        && !p.fusion_barrier
+                        && p.workgroups[2] == 1
+                        && p.input_buffers.len() == 1
+                        && p.params.len() >= 2
+                    {
+                        let src = p.input_buffers[0];
+                        let new_layout = match (product.layout, p.params[0], p.params[1]) {
+                            (Layout::Plain, tm, tn) if tm == k && tn == m => {
+                                Some(Layout::TransposedA)
+                            }
+                            (Layout::PlainAdd, tm, tn) if tm == k && tn == m => {
+                                Some(Layout::TransposedAAdd)
+                            }
+                            (Layout::TransposedA, tm, tn) if tm == m && tn == k => {
+                                Some(Layout::Plain)
+                            }
+                            (Layout::TransposedAAdd, tm, tn) if tm == m && tn == k => {
+                                Some(Layout::PlainAdd)
+                            }
+                            _ => None,
+                        };
+                        if let Some(new_layout) = new_layout
+                            && !written_between(dispatches, src, pi, ci)
+                        {
+                            action = Some(Action::FlipLayout {
+                                pi,
+                                ci,
+                                operand_slot: 0,
+                                src,
+                                new_layout,
+                                m,
+                                n,
+                                k,
+                            });
+                            break;
+                        }
+                    }
+                }
+
+                // Pattern 1b: exact 2D Transpose on F32 B -> flip Plain <-> TransposedB.
+                if c.weight_format == WeightFormat::F32
+                    && let Some(&b_buf) = c.input_buffers.get(1)
+                    && !protected.contains(&b_buf)
+                    && read_count.get(&b_buf).copied().unwrap_or(0) == 1
+                    && let Some(&pi) = producer.get(&b_buf)
+                    && pi < ci
+                {
+                    let p = &dispatches[pi];
+                    if p.shader == ShaderEntry::Transpose
+                        && !p.fusion_barrier
+                        && p.workgroups[2] == 1
+                        && p.input_buffers.len() == 1
+                        && p.params.len() >= 2
+                    {
+                        let src = p.input_buffers[0];
+                        let new_layout = match (product.layout, p.params[0], p.params[1]) {
+                            (Layout::Plain, tm, tn) if tm == n && tn == k => {
+                                Some(Layout::TransposedB)
+                            }
+                            (Layout::PlainAdd, tm, tn) if tm == n && tn == k => {
+                                Some(Layout::TransposedBAdd)
+                            }
+                            (Layout::TransposedB, tm, tn) if tm == k && tn == n => {
+                                Some(Layout::Plain)
+                            }
+                            (Layout::TransposedBAdd, tm, tn) if tm == k && tn == n => {
+                                Some(Layout::PlainAdd)
+                            }
+                            _ => None,
+                        };
+                        if let Some(new_layout) = new_layout
+                            && !written_between(dispatches, src, pi, ci)
+                        {
+                            action = Some(Action::FlipLayout {
+                                pi,
+                                ci,
+                                operand_slot: 1,
+                                src,
+                                new_layout,
+                                m,
+                                n,
+                                k,
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Patterns 2, 3, 3b, 4 require a non-transposed A operand and no existing prologue.
+            let (m, k, base_storage) = if let Some(product) = c.product() {
+                if matches!(product.layout, Layout::TransposedA | Layout::TransposedAAdd) {
+                    continue;
+                }
+                (
+                    product.m,
+                    product.k,
+                    if product.layout.has_addend() { 4 } else { 3 },
+                )
+            } else if is_gemv {
+                let Some((m, _n, k)) = c.mnk() else {
+                    continue;
+                };
+                if m != 1 {
+                    continue;
+                }
+                if matches!(
+                    c.shader,
+                    ShaderEntry::MatMulGemvBT | ShaderEntry::MatMulGemvBTAdd
+                ) && !k.is_multiple_of(4)
+                {
+                    continue;
+                }
+                let base = if matches!(
+                    c.shader,
+                    ShaderEntry::MatMulGemvAdd | ShaderEntry::MatMulGemvBTAdd
+                ) {
+                    4
+                } else {
+                    3
+                };
+                (m, k, base)
+            } else {
                 continue;
             };
-            let (m, n, k) = (product.m, product.n, product.k);
 
-            // Pattern 1a: exact 2D Transpose on A -> flip Plain <-> TransposedA.
-            if c.matmul_prologue.is_none()
-                && let Some(&a_buf) = c.input_buffers.first()
-                && !protected.contains(&a_buf)
-                && read_count.get(&a_buf).copied().unwrap_or(0) == 1
-                && let Some(&pi) = producer.get(&a_buf)
-                && pi < ci
-            {
-                let p = &dispatches[pi];
-                if p.shader == ShaderEntry::Transpose
-                    && !p.fusion_barrier
-                    && p.workgroups[2] == 1
-                    && p.input_buffers.len() == 1
-                    && p.params.len() >= 2
-                {
-                    let src = p.input_buffers[0];
-                    let new_layout = match (product.layout, p.params[0], p.params[1]) {
-                        (Layout::Plain, tm, tn) if tm == k && tn == m => Some(Layout::TransposedA),
-                        (Layout::PlainAdd, tm, tn) if tm == k && tn == m => {
-                            Some(Layout::TransposedAAdd)
-                        }
-                        (Layout::TransposedA, tm, tn) if tm == m && tn == k => Some(Layout::Plain),
-                        (Layout::TransposedAAdd, tm, tn) if tm == m && tn == k => {
-                            Some(Layout::PlainAdd)
-                        }
-                        _ => None,
-                    };
-                    if let Some(new_layout) = new_layout
-                        && !written_between(dispatches, src, pi, ci)
-                    {
-                        action = Some(Action::FlipLayout {
-                            pi,
-                            ci,
-                            operand_slot: 0,
-                            src,
-                            new_layout,
-                            m,
-                            n,
-                            k,
-                        });
-                        break;
-                    }
-                }
-            }
-
-            // Pattern 1b: exact 2D Transpose on F32 B -> flip Plain <-> TransposedB.
-            if c.weight_format == WeightFormat::F32
-                && let Some(&b_buf) = c.input_buffers.get(1)
-                && !protected.contains(&b_buf)
-                && read_count.get(&b_buf).copied().unwrap_or(0) == 1
-                && let Some(&pi) = producer.get(&b_buf)
-                && pi < ci
-            {
-                let p = &dispatches[pi];
-                if p.shader == ShaderEntry::Transpose
-                    && !p.fusion_barrier
-                    && p.workgroups[2] == 1
-                    && p.input_buffers.len() == 1
-                    && p.params.len() >= 2
-                {
-                    let src = p.input_buffers[0];
-                    let new_layout = match (product.layout, p.params[0], p.params[1]) {
-                        (Layout::Plain, tm, tn) if tm == n && tn == k => Some(Layout::TransposedB),
-                        (Layout::PlainAdd, tm, tn) if tm == n && tn == k => {
-                            Some(Layout::TransposedBAdd)
-                        }
-                        (Layout::TransposedB, tm, tn) if tm == k && tn == n => Some(Layout::Plain),
-                        (Layout::TransposedBAdd, tm, tn) if tm == k && tn == n => {
-                            Some(Layout::PlainAdd)
-                        }
-                        _ => None,
-                    };
-                    if let Some(new_layout) = new_layout
-                        && !written_between(dispatches, src, pi, ci)
-                    {
-                        action = Some(Action::FlipLayout {
-                            pi,
-                            ci,
-                            operand_slot: 1,
-                            src,
-                            new_layout,
-                            m,
-                            n,
-                            k,
-                        });
-                        break;
-                    }
-                }
-            }
-
-            // Patterns 2 & 3 require a non-transposed A operand and no existing prologue.
-            if c.matmul_prologue.is_some()
-                || matches!(product.layout, Layout::TransposedA | Layout::TransposedAAdd)
-            {
+            if c.matmul_prologue.is_some() {
                 continue;
             }
             let Some(&a_buf) = c.input_buffers.first() else {
@@ -4308,7 +4498,6 @@ fn fuse_prologues(plan: &mut ExecutionPlan) {
                 continue;
             }
 
-            let base_storage = if product.layout.has_addend() { 4 } else { 3 };
             let epilogue_storage = c.matmul_epilogue.as_ref().map_or(0, |e| {
                 e.inputs.len()
                     + usize::from(matches!(
@@ -4389,6 +4578,38 @@ fn fuse_prologues(plan: &mut ExecutionPlan) {
                 }
             }
 
+            // Pattern 3b: SwiGLUConcat / GeGLUConcat -> PairedSlice + PointwiseDAG (0 extra buffers).
+            if matches!(
+                p.shader,
+                ShaderEntry::SwiGLUConcat | ShaderEntry::GeGLUConcat
+            ) && p.pointwise_storage == crate::schedule::PointwiseStorage::default()
+                && !p.input_buffers.is_empty()
+                && p.params.len() >= 2
+                && p.params[0] == m.saturating_mul(k)
+                && p.params[1] == k
+                && let Some(stride) = k.checked_mul(2)
+                && !written_between(dispatches, p.input_buffers[0], pi, ci)
+            {
+                let dag = if p.shader == ShaderEntry::SwiGLUConcat {
+                    pointwise(2, [Pw::Silu(0), Pw::Mul(2, 1)])
+                } else {
+                    let mut ops = gelu_ops(0, 2).to_vec();
+                    ops.push(Pw::Mul(10, 1));
+                    pointwise(2, ops)
+                };
+                action = Some(Action::AttachPointwise {
+                    pi,
+                    ci,
+                    src: p.input_buffers[0],
+                    prologue: MatMulPrologue {
+                        factors: Vec::new(),
+                        dag: Some(dag),
+                        gather: Some(InputGather::PairedSlice { stride, offset: k }),
+                    },
+                });
+                break;
+            }
+
             // Pattern 4: PointwiseDAG producer on A -> MatMulPrologue.dag
             // (recomputed per output tile; opted into via ContractionFusion).
             if c.contraction_fusion.fuse_pointwise_prologue
@@ -4401,7 +4622,7 @@ fn fuse_prologues(plan: &mut ExecutionPlan) {
                     .iter()
                     .any(|&b| written_between(dispatches, b, pi, ci))
                 && let Some((primary_in, prologue)) =
-                    build_pointwise_prologue(p, p_dag, m, k, base_storage + epilogue_storage)
+                    build_pointwise_prologue(p, p_dag, m, k, true, base_storage + epilogue_storage)
             {
                 action = Some(Action::AttachPointwise {
                     pi,
@@ -4457,11 +4678,16 @@ fn fuse_prologues(plan: &mut ExecutionPlan) {
                 let prod_deriv = plan.dispatches[pi].is_derivative;
                 let c = &mut plan.dispatches[ci];
                 c.input_buffers[0] = src;
-                c.matmul_prologue = Some(MatMulPrologue {
-                    factors: Vec::new(),
-                    dag: None,
-                    gather: Some(gather),
-                });
+                match c.matmul_prologue {
+                    Some(ref mut prev) => prev.gather = Some(gather),
+                    None => {
+                        c.matmul_prologue = Some(MatMulPrologue {
+                            factors: Vec::new(),
+                            dag: None,
+                            gather: Some(gather),
+                        });
+                    }
+                }
                 c.origin.extend(prod_origin);
                 c.requires_full_precision |= prod_fp;
                 c.is_derivative |= prod_deriv;
@@ -4488,13 +4714,15 @@ fn fuse_prologues(plan: &mut ExecutionPlan) {
     }
 }
 
-/// Convert a single-consumer `Kernel::Pointwise` producer on A (`[m, k]`) into
+/// Convert a single-consumer `Kernel::Pointwise` producer on A (`[m, k]` or
+/// batched NCHW `[batch, in_c, spatial]`) into
 /// `(primary_a_buf, MatMulPrologue { factors, dag: Some(...), gather: None })`.
 fn build_pointwise_prologue(
     prod: &Dispatch,
     dag: &PointwiseDAG,
     m: u32,
     k: u32,
+    allow_per_row: bool,
     used_storage: usize,
 ) -> Option<(BufferRef, MatMulPrologue)> {
     let primary = *prod.input_buffers.first()?;
@@ -4529,15 +4757,15 @@ fn build_pointwise_prologue(
                 modulus,
             } => {
                 let buf = *prod.input_buffers.get(slot as usize)?;
-                if buf == primary {
+                if buf == primary || divisor == 0 || modulus == 0 {
                     return None;
                 }
-                let kind = if divisor == 1 && modulus == k {
+                let kind = if allow_per_row && divisor == 1 && modulus == k {
                     PrologueLoadKind::PerKCol
-                } else if divisor == k && modulus == m {
+                } else if allow_per_row && divisor == k && modulus == m {
                     PrologueLoadKind::PerRow
                 } else {
-                    return None;
+                    PrologueLoadKind::Broadcast { divisor, modulus }
                 };
                 let idx = intern(buf, kind)?;
                 Pw::LoadInput(idx)
@@ -7484,6 +7712,100 @@ mod tests {
                 grad_in.matmul_epilogue.is_some(),
                 "expected ReluGrad fused into Conv2dGradInputGemm epilogue"
             );
+        }
+    }
+
+    #[test]
+    fn fuse_prologues_covers_paired_slice_and_winograd_input() {
+        // 1. SwiGLUConcat -> MatMul (prefill M=16) fuses into 1 MatMul with PairedSlice.
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[16, 128]);
+            let w = g.parameter("w", &[64, 32]);
+            let gated = g.swiglu_concat(x);
+            let out = g.matmul(gated, w);
+            g.set_outputs(vec![out]);
+            let plan = compile(&g);
+            assert_eq!(plan.dispatches.len(), 1);
+            assert_eq!(plan.dispatches[0].shader, ShaderEntry::MatMul);
+            let pro = plan.dispatches[0]
+                .matmul_prologue
+                .as_ref()
+                .expect("expected PairedSlice prologue");
+            assert!(pro.factors.is_empty());
+            assert_eq!(
+                pro.gather,
+                Some(InputGather::PairedSlice {
+                    stride: 128,
+                    offset: 64
+                })
+            );
+            assert!(pro.dag.is_some());
+        }
+
+        // 2. GeGLUConcat -> MatMulGemv -> BiasAdd -> SiLU fuses into 1 GEMV with prologue + epilogue.
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[1, 128]);
+            let w = g.parameter("w", &[64, 32]);
+            let b = g.parameter("b", &[32]);
+            let gated = g.geglu_concat(x);
+            let h = g.matmul(gated, w);
+            let h = g.bias_add(h, b);
+            let out = g.silu(h);
+            g.set_outputs(vec![out]);
+            let plan = compile(&g);
+            assert_eq!(plan.dispatches.len(), 1);
+            assert_eq!(plan.dispatches[0].shader, ShaderEntry::MatMulGemv);
+            assert!(matches!(
+                plan.dispatches[0]
+                    .matmul_prologue
+                    .as_ref()
+                    .and_then(|p| p.gather.as_ref()),
+                Some(InputGather::PairedSlice {
+                    stride: 128,
+                    offset: 64
+                })
+            ));
+            assert!(plan.dispatches[0].matmul_epilogue.is_some());
+        }
+
+        // 3. Upsample2x -> SiLU -> Conv2d(3x3, stride 1) fuses BOTH Upsample2x and SiLU into WinogradInputTransform.
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[64 * 8 * 8]);
+            let w = g.parameter("w", &[64 * 64 * 9]);
+            let up = g.upsample_2x(x, 1, 64, 8, 8);
+            let act = g.silu(up);
+            let out = g.conv2d(act, w, 1, 64, 16, 16, 64, 3, 3, 1, 1);
+            g.set_outputs(vec![out]);
+            crate::optimize::apply_winograd_conv_fusions(
+                &mut g,
+                &mut Vec::new(),
+                &Default::default(),
+            );
+            let plan = compile(&g);
+            assert!(
+                !plan
+                    .dispatches
+                    .iter()
+                    .any(|d| d.shader == ShaderEntry::Upsample2x || d.pointwise().is_some()),
+                "expected Upsample2x and SiLU both absorbed into WinogradInputTransform"
+            );
+            let wino_in = plan
+                .dispatches
+                .iter()
+                .find(|d| d.shader == ShaderEntry::WinogradInputTransform)
+                .expect("expected WinogradInputTransform");
+            let pro = wino_in
+                .matmul_prologue
+                .as_ref()
+                .expect("expected fused Winograd prologue");
+            assert_eq!(
+                pro.gather,
+                Some(InputGather::Upsample2x { in_h: 8, in_w: 8 })
+            );
+            assert!(pro.dag.is_some());
         }
     }
 }

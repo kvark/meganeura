@@ -1285,4 +1285,29 @@ mod tests {
         );
         assert_eq!(plan.dispatches[1].shader, ShaderEntry::SumRows);
     }
+
+    #[test]
+    fn split_low_occupancy_scalar_products_preserves_paired_slice_prologue() {
+        let mut g = crate::Graph::new();
+        let x = g.input("x", &[64, 3072]);
+        let act = g.swiglu_concat(x);
+        let w = g.parameter("w", &[1536, 576]);
+        let y = g.matmul(act, w);
+        g.set_outputs(vec![y]);
+
+        let mut plan = crate::compile::compile(&g);
+        assert_eq!(plan.dispatches.len(), 1);
+        assert!(plan.dispatches[0].matmul_prologue.is_some());
+        plan.split_low_occupancy_scalar_products();
+        assert_eq!(plan.dispatches.len(), 2);
+        assert!(matches!(
+            plan.dispatches[0].kernel,
+            crate::compile::Kernel::SplitMatmul { splits, .. } if splits >= 2
+        ));
+        assert!(
+            plan.dispatches[0].matmul_prologue.is_some(),
+            "low-occupancy split producer must keep its fused PairedSlice prologue"
+        );
+        assert_eq!(plan.dispatches[1].shader, ShaderEntry::SumRows);
+    }
 }

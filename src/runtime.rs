@@ -975,8 +975,13 @@ enum Variant {
     /// Same-A matmul pack (D1). The kind is part of the key so scalar and
     /// cooperative packs of the same arity cannot share a pipeline.
     Horizontal(ShaderEntry, u32, HorizMatMulKind),
-    /// Non-product contraction (conv2d / Winograd output) with a fused epilogue.
-    Epilogue(Box<Variant>, crate::kernels::matmul::EpilogueCode),
+    /// Non-product contraction (GEMV / conv2d / Winograd) with a fused
+    /// prologue and/or epilogue.
+    Modified(
+        Box<Variant>,
+        Option<crate::kernels::matmul::PrologueCode>,
+        Option<crate::kernels::matmul::EpilogueCode>,
+    ),
     SmallTile(ShaderEntry),
     /// The unmodified pipeline.
     Scalar(ShaderEntry),
@@ -1003,7 +1008,7 @@ impl Variant {
         match *self {
             Variant::Reduction { .. } | Variant::Pointwise { .. } => None,
             Variant::Product(ref code) => Some(code.layout.entry_ref()),
-            Variant::Epilogue(ref base, _) => base.entry(),
+            Variant::Modified(ref base, _, _) => base.entry(),
             Variant::StoredGate(ref e, _)
             | Variant::WinogradTransform(ref e, _)
             | Variant::WinogradMatmul(ref e, _, _)
@@ -1087,11 +1092,18 @@ impl Variant {
             Variant::Coop(ref e, crate::compile::WeightFormat::F32) => format!("{e:?}:cooperative"),
             Variant::Coop(ref e, format) => format!("{e:?}:cooperative-{format:?}-weights"),
             Variant::Horizontal(ref e, n, kind) => format!("{e:?}:horizontal-{n}-{kind:?}"),
-            Variant::Epilogue(ref base, ref epi) => {
+            Variant::Modified(ref base, ref pro, ref epi) => {
                 use std::hash::{Hash, Hasher};
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                pro.hash(&mut hasher);
                 epi.hash(&mut hasher);
-                format!("{}:epilogue:{:016x}", base.label(), hasher.finish())
+                let tag = match (pro.is_some(), epi.is_some()) {
+                    (true, true) => "pro-epi",
+                    (true, false) => "prologue",
+                    (false, true) => "epilogue",
+                    (false, false) => "modified",
+                };
+                format!("{}:{tag}:{:016x}", base.label(), hasher.finish())
             }
             Variant::SmallTile(ref e) => format!("{e:?}:small-tile"),
             Variant::Scalar(ref e) => format!("{e:?}:scalar"),
@@ -2175,12 +2187,23 @@ impl Pipelines {
             || *coop_config.expect("cooperative dispatch needs a qualified device configuration");
         let module = match *key {
             Variant::Product(_) => unreachable!(),
-            Variant::Epilogue(ref base, ref epi_code) => {
-                let epi = epi_code.to_compile();
-                let has_cache_write = matches!(
-                    epi_code.scatter,
-                    Some(crate::kernels::matmul::OutputScatterCode::CacheWriteRow { .. })
-                );
+            Variant::Modified(ref base, ref pro_code, ref epi_code) => {
+                let pro = pro_code.as_ref().map(|p| p.to_compile());
+                let epi = epi_code.as_ref().map(|e| e.to_compile());
+                let n_pro = pro_code.as_ref().map_or(0, |p| p.factor_kinds.len());
+                let has_gather_idx = pro_code.as_ref().is_some_and(|p| {
+                    matches!(
+                        p.gather,
+                        Some(crate::kernels::matmul::InputGatherCode::Embedding { .. })
+                    )
+                });
+                let n_epi = epi_code.as_ref().map_or(0, |e| e.input_kinds.len());
+                let has_cache_write = epi_code.as_ref().is_some_and(|e| {
+                    matches!(
+                        e.scatter,
+                        Some(crate::kernels::matmul::OutputScatterCode::CacheWriteRow { .. })
+                    )
+                });
                 let is_gemv_entry = |entry: &ShaderEntry| {
                     matches!(
                         entry,
@@ -2193,10 +2216,12 @@ impl Pipelines {
                 if dispatch.gemv_rmsnorm.is_some() {
                     layout = <MatMulRmsNormData as blade_graphics::ShaderData>::layout();
                 }
-                if !epi_code.input_kinds.is_empty() || has_cache_write {
-                    layout = layout_with_epilogue_and_scatter(
+                if n_pro > 0 || has_gather_idx || n_epi > 0 || has_cache_write {
+                    layout = layout_with_modifiers(
                         layout,
-                        epi_code.input_kinds.len(),
+                        n_pro,
+                        has_gather_idx,
+                        n_epi,
                         has_cache_write,
                     );
                 }
@@ -2212,24 +2237,44 @@ impl Pipelines {
                     ),
                     Variant::Weight(ref entry, format) if is_gemv_entry(entry) => {
                         let shape = crate::codegen::GemvShape::initial(group);
-                        crate::codegen::generate_module_gemv_with_epilogue(
+                        crate::codegen::generate_module_gemv_with_modifiers(
                             group,
                             format,
                             shape,
-                            Some(&epi),
+                            pro.as_ref(),
+                            epi.as_ref(),
                         )
                     }
                     Variant::Scalar(ref entry) if is_gemv_entry(entry) => {
                         let shape = crate::codegen::GemvShape::initial(group);
-                        crate::codegen::generate_module_gemv_with_epilogue(
+                        crate::codegen::generate_module_gemv_with_modifiers(
                             group,
                             crate::compile::WeightFormat::F32,
                             shape,
-                            Some(&epi),
+                            pro.as_ref(),
+                            epi.as_ref(),
                         )
                     }
-                    Variant::Scalar(ShaderEntry::WinogradOutputTransform { fused }) => {
-                        crate::codegen::generate_winograd_output_with_epilogue(fused, Some(&epi))
+                    Variant::WinogradTransform(ShaderEntry::WinogradInputTransform, storage)
+                        if epi.is_none() =>
+                    {
+                        crate::codegen::winograd::transform_with_prologue(
+                            group,
+                            storage,
+                            pro.as_ref(),
+                        )
+                    }
+                    Variant::Scalar(ShaderEntry::WinogradInputTransform) if epi.is_none() => {
+                        crate::codegen::winograd::transform_with_prologue(
+                            group,
+                            crate::DType::F32,
+                            pro.as_ref(),
+                        )
+                    }
+                    Variant::Scalar(ShaderEntry::WinogradOutputTransform { fused })
+                        if pro.is_none() =>
+                    {
+                        crate::codegen::generate_winograd_output_with_epilogue(fused, epi.as_ref())
                     }
                     Variant::Scalar(
                         ref entry @ (ShaderEntry::Conv2dGemm
@@ -2238,27 +2283,27 @@ impl Pipelines {
                         | ShaderEntry::Conv2dGradInputGemm
                         | ShaderEntry::Conv2dGradInputGemmSmall
                         | ShaderEntry::Conv2dGradInputGemm16),
-                    ) => crate::codegen::generate_conv_module_with_epilogue(
+                    ) if pro.is_none() => crate::codegen::generate_conv_module_with_epilogue(
                         entry.shader_group(),
                         16,
                         false,
                         None,
-                        Some(&epi),
+                        epi.as_ref(),
                     ),
-                    Variant::SpecializedConv(ref entry, _, k_tile, interleave) => {
+                    Variant::SpecializedConv(ref entry, _, k_tile, interleave) if pro.is_none() => {
                         let params = Conv2dParams::from(dispatch);
                         crate::codegen::generate_conv_module_with_epilogue(
                             entry.shader_group(),
                             k_tile,
                             interleave,
                             Some(bytemuck::cast_slice(std::slice::from_ref(&params))),
-                            Some(&epi),
+                            epi.as_ref(),
                         )
                     }
-                    Variant::RegisterConv(_, ref params, block) => {
-                        crate::codegen::generate_register_conv(params, block, Some(&epi))
+                    Variant::RegisterConv(_, ref params, block) if pro.is_none() => {
+                        crate::codegen::generate_register_conv(params, block, epi.as_ref())
                     }
-                    Variant::RegisterMatmul(ref entry, mnk, tile) => {
+                    Variant::RegisterMatmul(ref entry, mnk, tile) if pro.is_none() => {
                         let bindings = if entry.shader_group()
                             == crate::codegen::ShaderGroup::MatMul
                             || entry.shader_group() == crate::codegen::ShaderGroup::BatchMatMul
@@ -2267,9 +2312,11 @@ impl Pipelines {
                         } else {
                             crate::codegen::ProductBindings::Conv
                         };
-                        crate::codegen::generate_register_matmul(mnk, tile, bindings, Some(&epi))
+                        crate::codegen::generate_register_matmul(mnk, tile, bindings, epi.as_ref())
                     }
-                    Variant::Coop(ShaderEntry::Conv2dGemmCoopGen(kh, kw, stride), _) => {
+                    Variant::Coop(ShaderEntry::Conv2dGemmCoopGen(kh, kw, stride), _)
+                        if pro.is_none() =>
+                    {
                         let config = cooperative();
                         crate::codegen::generate_conv2d_coop_module(
                             kh,
@@ -2278,10 +2325,12 @@ impl Pipelines {
                             crate::codegen::Conv2dCoopDirection::Forward,
                             &config,
                             gpu.capabilities().subgroup_size,
-                            Some(&epi),
+                            epi.as_ref(),
                         )
                     }
-                    Variant::Coop(ShaderEntry::Conv2dGradInputGemmCoopGen(kh, kw, stride), _) => {
+                    Variant::Coop(ShaderEntry::Conv2dGradInputGemmCoopGen(kh, kw, stride), _)
+                        if pro.is_none() =>
+                    {
                         let config = cooperative();
                         crate::codegen::generate_conv2d_coop_module(
                             kh,
@@ -2290,12 +2339,12 @@ impl Pipelines {
                             crate::codegen::Conv2dCoopDirection::GradInput,
                             &config,
                             gpu.capabilities().subgroup_size,
-                            Some(&epi),
+                            epi.as_ref(),
                         )
                     }
                     _ => {
                         return Err(format!(
-                            "epilogue is not supported on pipeline variant {base:?}"
+                            "prologue/epilogue is not supported on pipeline variant {base:?}"
                         ));
                     }
                 }
@@ -2671,11 +2720,18 @@ impl Pipelines {
     fn key(dispatch: &Dispatch, caps: &blade_graphics::Capabilities) -> Variant {
         let base = Self::key_base(dispatch, caps);
         if !matches!(base, Variant::Product(_))
-            && let Some(ref epi) = dispatch.matmul_epilogue
+            && (dispatch.matmul_prologue.is_some() || dispatch.matmul_epilogue.is_some())
         {
-            return Variant::Epilogue(
+            return Variant::Modified(
                 Box::new(base),
-                crate::kernels::matmul::EpilogueCode::from_compile(epi),
+                dispatch
+                    .matmul_prologue
+                    .as_ref()
+                    .map(crate::kernels::matmul::PrologueCode::from_compile),
+                dispatch
+                    .matmul_epilogue
+                    .as_ref()
+                    .map(crate::kernels::matmul::EpilogueCode::from_compile),
             );
         }
         base
@@ -3183,17 +3239,6 @@ pub(crate) fn layout_with_modifiers(
     }
     buffers.extend(plains);
     blade_graphics::ShaderDataLayout { bindings: buffers }
-}
-
-/// Extend a contraction's base `ShaderDataLayout` with `n_epilogue` extra
-/// storage buffers (`epi_buf_0..`) and an optional `scatter_pos_buf` u32
-/// index buffer (for fused GEMV `CacheWriteRow`).
-pub(crate) fn layout_with_epilogue_and_scatter(
-    base: blade_graphics::ShaderDataLayout,
-    n_epilogue: usize,
-    has_scatter_pos: bool,
-) -> blade_graphics::ShaderDataLayout {
-    layout_with_modifiers(base, 0, false, n_epilogue, has_scatter_pos)
 }
 
 /// Get the ShaderDataLayout for a given shader entry.

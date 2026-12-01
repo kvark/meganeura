@@ -232,7 +232,13 @@ pub(crate) fn select_workgroup_matmuls(
                 | ShaderEntry::FusedMatMulATAdd
                 | ShaderEntry::FusedMatMulBTAdd
         ) || dispatch.horizontal_batch > 1
-            || dispatch.matmul_prologue.is_some()
+            || (dispatch.matmul_prologue.is_some()
+                && (shape.subgroup_rows == 0
+                    || types.is_some_and(|t| t.a != crate::DType::F32)
+                    || matches!(
+                        dispatch.shader,
+                        ShaderEntry::MatMulAT | ShaderEntry::FusedMatMulATAdd
+                    )))
             || (dispatch.matmul_epilogue.is_some() && shape.subgroup_rows == 0)
             || dispatch.full_precision()
             || dispatch.weight_format != WeightFormat::F32

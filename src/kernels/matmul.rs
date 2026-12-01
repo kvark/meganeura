@@ -376,6 +376,14 @@ pub(crate) enum InputGatherCode {
     Embedding {
         table_rows: u32,
     },
+    PairedSlice {
+        stride: u32,
+        offset: u32,
+    },
+    Upsample2x {
+        in_h: u32,
+        in_w: u32,
+    },
 }
 
 impl InputGatherCode {
@@ -386,6 +394,8 @@ impl InputGatherCode {
                 in_strides,
             },
             InputGather::Embedding { table_rows, .. } => Self::Embedding { table_rows },
+            InputGather::PairedSlice { stride, offset } => Self::PairedSlice { stride, offset },
+            InputGather::Upsample2x { in_h, in_w } => Self::Upsample2x { in_h, in_w },
         }
     }
 
@@ -402,6 +412,8 @@ impl InputGatherCode {
                 indices_buf: BufferRef(0),
                 table_rows,
             },
+            Self::PairedSlice { stride, offset } => InputGather::PairedSlice { stride, offset },
+            Self::Upsample2x { in_h, in_w } => InputGather::Upsample2x { in_h, in_w },
         }
     }
 }

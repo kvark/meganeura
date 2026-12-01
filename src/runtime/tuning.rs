@@ -517,29 +517,33 @@ pub(super) fn tile_module(
         // Generating the ordinary GEMV here would quietly swap the
         // activation back to f32 and change what the plan computes.
         let group = crate::tune::gemv_group(entry).expect("GEMV candidate on a GEMV entry");
+        let prologue = dispatch.matmul_prologue.as_ref();
         let epilogue = dispatch.matmul_epilogue.as_ref();
         if dispatch.gemv_int_dot() {
-            return crate::codegen::generate_module_gemv_int_dot_with_epilogue(
+            return crate::codegen::generate_module_gemv_int_dot_with_modifiers(
                 group,
                 dispatch.weight_format,
                 shape,
                 knobs.integer_dot,
                 dispatch.gemv_rmsnorm.is_some(),
+                prologue,
                 epilogue,
             );
         }
         if dispatch.gemv_rmsnorm.is_some() {
-            return crate::codegen::generate_module_gemv_rmsnorm_with_epilogue(
+            return crate::codegen::generate_module_gemv_rmsnorm_with_modifiers(
                 group,
                 shape,
                 dispatch.weight_format,
+                prologue,
                 epilogue,
             );
         }
-        return crate::codegen::generate_module_gemv_with_epilogue(
+        return crate::codegen::generate_module_gemv_with_modifiers(
             group,
             dispatch.weight_format,
             shape,
+            prologue,
             epilogue,
         );
     }
