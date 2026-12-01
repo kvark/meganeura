@@ -1,0 +1,15 @@
+{"variant":"cublas","M":1024,"N":1024,"K":1024,"us":40.834,"tflops":52.59,"max_abs_err_rel":0,"regs":0,"local_bytes":0,"smem":0,"threads":0,"samples":30}
+{"variant":"sync","M":1024,"N":1024,"K":1024,"us":58.752,"tflops":36.55,"max_abs_err_rel":0,"regs":142,"local_bytes":0,"smem":33888,"threads":256,"samples":30}
+{"variant":"sync-d2","M":1024,"N":1024,"K":1024,"us":55.887,"tflops":38.43,"max_abs_err_rel":0,"regs":154,"local_bytes":0,"smem":33888,"threads":256,"samples":30}
+{"variant":"sync-d2-256","M":1024,"N":1024,"K":1024,"us":53.627,"tflops":40.05,"max_abs_err_rel":0,"regs":242,"local_bytes":0,"smem":50272,"threads":256,"samples":30}
+{"variant":"cpasync","M":1024,"N":1024,"K":1024,"us":58.142,"tflops":36.94,"max_abs_err_rel":0,"regs":128,"local_bytes":0,"smem":50288,"threads":256,"samples":30}
+{"variant":"tma","M":1024,"N":1024,"K":1024,"us":54.177,"tflops":39.64,"max_abs_err_rel":0,"regs":114,"local_bytes":0,"smem":50288,"threads":256,"samples":30}
+{"variant":"tma-s2","M":1024,"N":1024,"K":1024,"us":50.480,"tflops":42.54,"max_abs_err_rel":0,"regs":119,"local_bytes":0,"smem":33888,"threads":256,"samples":30}
+{"variant":"tma-256","M":1024,"N":1024,"K":1024,"us":51.037,"tflops":42.08,"max_abs_err_rel":0,"regs":186,"local_bytes":0,"smem":99456,"threads":256,"samples":30}
+{"variant":"tma-256-s2","M":1024,"N":1024,"K":1024,"us":51.282,"tflops":41.88,"max_abs_err_rel":0,"regs":184,"local_bytes":0,"smem":50272,"threads":256,"samples":30}
+{"variant":"ws","M":1024,"N":1024,"K":1024,"us":49.983,"tflops":42.96,"max_abs_err_rel":0,"regs":168,"local_bytes":8,"smem":99456,"threads":384,"samples":30}
+{"variant":"ws-realloc","M":1024,"N":1024,"K":1024,"us":49.575,"tflops":43.32,"max_abs_err_rel":0,"regs":168,"local_bytes":0,"smem":99456,"threads":384,"samples":30}
+{"variant":"tma-192","M":1024,"N":1024,"K":1024,"skipped":"tile does not divide"}
+{"variant":"ws192","M":1024,"N":1024,"K":1024,"skipped":"tile does not divide"}
+{"variant":"ws192-realloc","M":1024,"N":1024,"K":1024,"skipped":"tile does not divide"}
+{"variant":"tma-mc","M":1024,"N":1024,"K":1024,"us":646479.675,"tflops":0.00,"max_abs_err_rel":0,"regs":124,"local_bytes":8,"smem":50288,"threads":256,"samples":3}

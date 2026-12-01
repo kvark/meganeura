@@ -1,0 +1,15 @@
+{"variant":"tma-mc","M":1024,"N":1024,"K":1024,"us":643028.625,"tflops":0.00,"max_abs_err_rel":0,"regs":124,"local_bytes":8,"smem":50288,"threads":256,"samples":3}
+{"variant":"ws192-realloc","M":1024,"N":1024,"K":1024,"skipped":"tile does not divide"}
+{"variant":"ws192","M":1024,"N":1024,"K":1024,"skipped":"tile does not divide"}
+{"variant":"tma-192","M":1024,"N":1024,"K":1024,"skipped":"tile does not divide"}
+{"variant":"ws-realloc","M":1024,"N":1024,"K":1024,"us":49.435,"tflops":43.44,"max_abs_err_rel":0,"regs":168,"local_bytes":0,"smem":99456,"threads":384,"samples":30}
+{"variant":"ws","M":1024,"N":1024,"K":1024,"us":50.002,"tflops":42.95,"max_abs_err_rel":0,"regs":168,"local_bytes":8,"smem":99456,"threads":384,"samples":30}
+{"variant":"tma-256-s2","M":1024,"N":1024,"K":1024,"us":51.313,"tflops":41.85,"max_abs_err_rel":0,"regs":184,"local_bytes":0,"smem":50272,"threads":256,"samples":30}
+{"variant":"tma-256","M":1024,"N":1024,"K":1024,"us":51.027,"tflops":42.09,"max_abs_err_rel":0,"regs":186,"local_bytes":0,"smem":99456,"threads":256,"samples":30}
+{"variant":"tma-s2","M":1024,"N":1024,"K":1024,"us":50.458,"tflops":42.56,"max_abs_err_rel":0,"regs":119,"local_bytes":0,"smem":33888,"threads":256,"samples":30}
+{"variant":"tma","M":1024,"N":1024,"K":1024,"us":54.241,"tflops":39.59,"max_abs_err_rel":0,"regs":114,"local_bytes":0,"smem":50288,"threads":256,"samples":30}
+{"variant":"cpasync","M":1024,"N":1024,"K":1024,"us":58.162,"tflops":36.92,"max_abs_err_rel":0,"regs":128,"local_bytes":0,"smem":50288,"threads":256,"samples":30}
+{"variant":"sync-d2-256","M":1024,"N":1024,"K":1024,"us":53.591,"tflops":40.07,"max_abs_err_rel":0,"regs":242,"local_bytes":0,"smem":50272,"threads":256,"samples":30}
+{"variant":"sync-d2","M":1024,"N":1024,"K":1024,"us":55.906,"tflops":38.41,"max_abs_err_rel":0,"regs":154,"local_bytes":0,"smem":33888,"threads":256,"samples":30}
+{"variant":"sync","M":1024,"N":1024,"K":1024,"us":58.665,"tflops":36.61,"max_abs_err_rel":0,"regs":142,"local_bytes":0,"smem":33888,"threads":256,"samples":30}
+{"variant":"cublas","M":1024,"N":1024,"K":1024,"us":41.482,"tflops":51.77,"max_abs_err_rel":0,"regs":0,"local_bytes":0,"smem":0,"threads":0,"samples":30}

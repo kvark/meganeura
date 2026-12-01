@@ -1,0 +1,15 @@
+[package]
+name = "cm2probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# A standalone probe, not part of Meganeura's build.
+[workspace]
+
+[dependencies]
+ash = "0.38"
+half = "2"
+
+[profile.release]
+debug = false

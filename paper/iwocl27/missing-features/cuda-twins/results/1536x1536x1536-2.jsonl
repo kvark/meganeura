@@ -1,0 +1,15 @@
+{"variant":"cublas","M":1536,"N":1536,"K":1536,"us":122.638,"tflops":59.10,"max_abs_err_rel":0,"regs":0,"local_bytes":0,"smem":0,"threads":0,"samples":30}
+{"variant":"sync","M":1536,"N":1536,"K":1536,"us":137.373,"tflops":52.76,"max_abs_err_rel":0,"regs":142,"local_bytes":0,"smem":33888,"threads":256,"samples":30}
+{"variant":"sync-d2","M":1536,"N":1536,"K":1536,"us":129.220,"tflops":56.09,"max_abs_err_rel":0,"regs":154,"local_bytes":0,"smem":33888,"threads":256,"samples":30}
+{"variant":"sync-d2-256","M":1536,"N":1536,"K":1536,"us":156.865,"tflops":46.20,"max_abs_err_rel":0,"regs":242,"local_bytes":0,"smem":50272,"threads":256,"samples":30}
+{"variant":"cpasync","M":1536,"N":1536,"K":1536,"us":133.075,"tflops":54.46,"max_abs_err_rel":0,"regs":128,"local_bytes":0,"smem":50288,"threads":256,"samples":30}
+{"variant":"tma","M":1536,"N":1536,"K":1536,"us":124.496,"tflops":58.22,"max_abs_err_rel":0,"regs":114,"local_bytes":0,"smem":50288,"threads":256,"samples":30}
+{"variant":"tma-s2","M":1536,"N":1536,"K":1536,"us":117.212,"tflops":61.83,"max_abs_err_rel":0,"regs":119,"local_bytes":0,"smem":33888,"threads":256,"samples":30}
+{"variant":"tma-256","M":1536,"N":1536,"K":1536,"us":149.243,"tflops":48.56,"max_abs_err_rel":0,"regs":186,"local_bytes":0,"smem":99456,"threads":256,"samples":30}
+{"variant":"tma-256-s2","M":1536,"N":1536,"K":1536,"us":150.199,"tflops":48.25,"max_abs_err_rel":0,"regs":184,"local_bytes":0,"smem":50272,"threads":256,"samples":30}
+{"variant":"ws","M":1536,"N":1536,"K":1536,"us":145.655,"tflops":49.76,"max_abs_err_rel":0,"regs":168,"local_bytes":8,"smem":99456,"threads":384,"samples":30}
+{"variant":"ws-realloc","M":1536,"N":1536,"K":1536,"us":145.046,"tflops":49.97,"max_abs_err_rel":0,"regs":168,"local_bytes":0,"smem":99456,"threads":384,"samples":30}
+{"variant":"tma-192","M":1536,"N":1536,"K":1536,"us":116.506,"tflops":62.21,"max_abs_err_rel":0,"regs":242,"local_bytes":0,"smem":87152,"threads":256,"samples":30}
+{"variant":"ws192","M":1536,"N":1536,"K":1536,"us":347.292,"tflops":20.87,"max_abs_err_rel":0,"regs":168,"local_bytes":1000,"smem":87152,"threads":384,"samples":30}
+{"variant":"ws192-realloc","M":1536,"N":1536,"K":1536,"us":113.970,"tflops":63.59,"max_abs_err_rel":0,"regs":168,"local_bytes":8,"smem":87152,"threads":384,"samples":30}
+{"variant":"tma-mc","M":1536,"N":1536,"K":1536,"us":1462305.054,"tflops":0.00,"max_abs_err_rel":0,"regs":124,"local_bytes":8,"smem":50288,"threads":256,"samples":3}
