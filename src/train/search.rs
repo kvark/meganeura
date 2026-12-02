@@ -277,7 +277,9 @@ pub fn build_measured_with_inputs(
         {
             let source = super::recognize(forward_graph, cfg.mode, &cfg.optimize).into_toposort();
             let limit = max_graphs - 1;
-            let space = optimize::search::candidates(&source, cfg.optimize, limit, target);
+            let uses = optimize::GraphUseInfo::of(&source);
+            let space =
+                optimize::search::candidates_with_uses(&source, &uses, cfg.optimize, limit, target);
             let spaces = if space.is_ok()
                 || source.nodes().len()
                     <= cfg
@@ -297,9 +299,10 @@ pub fn build_measured_with_inputs(
                     .into_iter()
                     .take(1)
                     .map(|region| {
-                        optimize::search::repeated_candidates(
+                        optimize::search::repeated_candidates_with_uses(
                             &source,
                             region,
+                            &uses,
                             cfg.optimize,
                             limit,
                             target,

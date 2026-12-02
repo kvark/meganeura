@@ -832,41 +832,155 @@ pub(crate) fn binding(id: impl std::fmt::Display) -> String {
 /// for traffic-aware extraction).
 /// Graph-wide consumer counts and output membership, computed once per
 /// optimization pass instead of once per segment.
-pub(super) struct GraphUseInfo {
-    consumer_counts: HashMap<usize, usize>,
-    single_consumer: HashMap<usize, usize>,
-    output_set: HashSet<usize>,
+/// Precomputed graph-wide facts for a single node, computed once per graph in
+/// [`GraphUseInfo::of`] and reused across every segment and repeated-region search.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NodeFacts {
+    is_f32: bool,
+    is_rank2_f32: bool,
+    single_use: bool,
+    can_fuse_prologue: bool,
+    has_gather_prologue: bool,
+    can_unfuse_epi: bool,
+}
+
+impl NodeFacts {
+    const ALL: Self = Self {
+        is_f32: true,
+        is_rank2_f32: true,
+        single_use: true,
+        can_fuse_prologue: true,
+        has_gather_prologue: true,
+        can_unfuse_epi: true,
+    };
+
+    const fn intersect(self, other: Self) -> Self {
+        Self {
+            is_f32: self.is_f32 && other.is_f32,
+            is_rank2_f32: self.is_rank2_f32 && other.is_rank2_f32,
+            single_use: self.single_use && other.single_use,
+            can_fuse_prologue: self.can_fuse_prologue && other.can_fuse_prologue,
+            has_gather_prologue: self.has_gather_prologue && other.has_gather_prologue,
+            can_unfuse_epi: self.can_unfuse_epi && other.can_unfuse_epi,
+        }
+    }
+}
+
+/// Graph-wide consumer counts, output membership, and precomputed egglog search
+/// facts, computed once per graph instead of per segment.
+pub(crate) struct GraphUseInfo {
+    facts: Vec<NodeFacts>,
 }
 
 impl GraphUseInfo {
-    pub(super) fn of(g: &Graph) -> Self {
-        let mut consumer_counts: HashMap<usize, usize> = HashMap::new();
-        let mut single_consumer: HashMap<usize, usize> = HashMap::new();
+    pub(crate) fn of(g: &Graph) -> Self {
+        let n = g.nodes().len();
+        let mut consumer_counts = vec![0usize; n];
+        let mut single_consumer = vec![None::<usize>; n];
         for node in g.nodes() {
             if matches!(node.op, Op::Nop) {
                 continue;
             }
             for &inp in &node.inputs {
                 let k = inp as usize;
-                let count = consumer_counts.entry(k).or_default();
-                *count += 1;
-                if *count == 1 {
-                    single_consumer.insert(k, node.id as usize);
+                consumer_counts[k] += 1;
+                if consumer_counts[k] == 1 {
+                    single_consumer[k] = Some(node.id as usize);
                 } else {
-                    single_consumer.remove(&k);
+                    single_consumer[k] = None;
                 }
             }
         }
-        let output_set: HashSet<usize> = g.outputs().iter().map(|&o| o as usize).collect();
-        Self {
-            consumer_counts,
-            single_consumer,
-            output_set,
+        let mut is_output = vec![false; n];
+        for &o in g.outputs() {
+            is_output[o as usize] = true;
         }
+        let mut facts = Vec::with_capacity(n);
+        for (id, node) in g.nodes().iter().enumerate() {
+            let is_f32 = node.ty.dtype == crate::graph::DType::F32;
+            let is_rank2_f32 = node.ty.shape.len() == 2 && is_f32;
+            let is_private = !is_output[id];
+            let single_use = is_private && consumer_counts[id] == 1;
+
+            let can_fuse_prologue = single_use
+                && is_rank2_f32
+                && node.inputs.len() <= 4
+                && matches!(
+                    node.op,
+                    Op::Relu
+                        | Op::Sigmoid
+                        | Op::Silu
+                        | Op::Gelu
+                        | Op::GeluErf
+                        | Op::Neg
+                        | Op::Tanh
+                        | Op::Exp
+                        | Op::Sqrt
+                        | Op::Recip
+                        | Op::Abs
+                        | Op::Scale { .. }
+                        | Op::Add
+                        | Op::Mul
+                        | Op::BiasAdd
+                        | Op::BiasMul
+                        | Op::SwiGLU
+                        | Op::GeGLU
+                        | Op::SiluGrad
+                );
+            let is_gather = single_use
+                && is_rank2_f32
+                && (matches!(
+                    node.op,
+                    Op::Permute { .. } | Op::SwiGLUConcat | Op::GeGLUConcat
+                ) || (matches!(node.op, Op::Embedding)
+                    && node
+                        .inputs
+                        .get(1)
+                        .is_some_and(|&tbl| g.node(tbl).ty.dtype == crate::graph::DType::F32)));
+            let is_norm = is_private
+                && is_rank2_f32
+                && matches!(node.op, Op::RmsNorm { .. } | Op::LayerNorm { .. });
+            let has_gather_prologue = is_gather || is_norm;
+
+            let can_unfuse_epi = single_use
+                && is_rank2_f32
+                && matches!(node.op, Op::MatMul | Op::MatMulAT | Op::MatMulBT)
+                && single_consumer[id].is_some_and(|cid| {
+                    matches!(
+                        g.nodes()[cid].op,
+                        Op::Transpose
+                            | Op::Permute { .. }
+                            | Op::RoPE { .. }
+                            | Op::RoPEPositions { .. }
+                            | Op::BiasAdd
+                            | Op::AddPerChannel { .. }
+                            | Op::Add
+                            | Op::Mul
+                            | Op::Relu
+                            | Op::Sigmoid
+                            | Op::Silu
+                            | Op::Gelu
+                            | Op::GeluErf
+                            | Op::Neg
+                            | Op::Tanh
+                            | Op::Scale { .. }
+                    )
+                });
+
+            facts.push(NodeFacts {
+                is_f32,
+                is_rank2_f32,
+                single_use,
+                can_fuse_prologue,
+                has_gather_prologue,
+                can_unfuse_epi,
+            });
+        }
+        Self { facts }
     }
 
-    fn is_single_private(&self, id: usize) -> bool {
-        !self.output_set.contains(&id) && self.consumer_counts.get(&id).copied().unwrap_or(0) == 1
+    fn facts(&self, id: usize) -> NodeFacts {
+        self.facts.get(id).copied().unwrap_or_default()
     }
 }
 
@@ -893,99 +1007,56 @@ fn segment_program(
     }
     externals.sort_unstable();
 
-    let emit_facts = |prog: &mut String, id: usize| {
-        let node = &g.nodes()[id];
+    // For repeated regions (`seg.shifts.len() > 1`), map each external edge to
+    // its concrete producer in every instance so cross-region facts are
+    // intersected soundly across all instances.
+    let ext_maps: Vec<HashMap<usize, NodeId>> = if seg.shifts.len() > 1 {
+        let ext_uses = external_uses(g, seg);
+        seg.shifts
+            .iter()
+            .filter_map(|&shift| instance_ext_map(g, seg, &ext_uses, shift))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let emit_facts = |prog: &mut String, id: usize, facts: NodeFacts| {
         let b = binding(id);
-        let is_f32 = node.ty.dtype == crate::graph::DType::F32;
-        if is_f32 {
+        if facts.is_f32 {
             prog.push_str(&format!("(IsF32 {b})\n"));
         }
-        let is_f32_rank2 = node.ty.shape.len() == 2 && is_f32;
-        if is_f32_rank2 {
+        if facts.is_rank2_f32 {
             prog.push_str(&format!("(Rank2 {b})\n"));
         }
-        let is_single_private = uses.is_single_private(id);
-        let is_private = !uses.output_set.contains(&id);
-        if is_single_private {
+        if facts.single_use {
             prog.push_str(&format!("(SingleUse {b})\n"));
         }
-        if include_search_facts && is_single_private && is_f32_rank2 {
-            let is_pointwise_prologue = node.inputs.len() <= 4
-                && matches!(
-                    node.op,
-                    Op::Relu
-                        | Op::Sigmoid
-                        | Op::Silu
-                        | Op::Gelu
-                        | Op::GeluErf
-                        | Op::Neg
-                        | Op::Tanh
-                        | Op::Exp
-                        | Op::Sqrt
-                        | Op::Recip
-                        | Op::Abs
-                        | Op::Scale { .. }
-                        | Op::Add
-                        | Op::Mul
-                        | Op::BiasAdd
-                        | Op::BiasMul
-                        | Op::SwiGLU
-                        | Op::GeGLU
-                        | Op::SiluGrad
-                );
-            if is_pointwise_prologue {
+        if include_search_facts {
+            if facts.can_fuse_prologue {
                 prog.push_str(&format!("(CanFusePrologue {b})\n"));
             }
-            let is_gather = matches!(
-                node.op,
-                Op::Permute { .. } | Op::SwiGLUConcat | Op::GeGLUConcat
-            ) || (matches!(node.op, Op::Embedding)
-                && node
-                    .inputs
-                    .get(1)
-                    .is_some_and(|&tbl| g.node(tbl).ty.dtype == crate::graph::DType::F32));
-            if is_gather {
+            if facts.has_gather_prologue {
                 prog.push_str(&format!("(HasGatherPrologue {b})\n"));
             }
-            let is_matmul = matches!(node.op, Op::MatMul | Op::MatMulAT | Op::MatMulBT);
-            if is_matmul
-                && let Some(&cid) = uses.single_consumer.get(&id)
-                && matches!(
-                    g.nodes()[cid].op,
-                    Op::Transpose
-                        | Op::Permute { .. }
-                        | Op::RoPE { .. }
-                        | Op::RoPEPositions { .. }
-                        | Op::BiasAdd
-                        | Op::AddPerChannel { .. }
-                        | Op::Add
-                        | Op::Mul
-                        | Op::Relu
-                        | Op::Sigmoid
-                        | Op::Silu
-                        | Op::Gelu
-                        | Op::GeluErf
-                        | Op::Neg
-                        | Op::Tanh
-                        | Op::Scale { .. }
-                )
-            {
+            if facts.can_unfuse_epi {
                 prog.push_str(&format!("(CanUnfuseEpi {b})\n"));
             }
-        }
-        if include_search_facts
-            && is_private
-            && is_f32_rank2
-            && matches!(node.op, Op::RmsNorm { .. } | Op::LayerNorm { .. })
-        {
-            prog.push_str(&format!("(HasGatherPrologue {b})\n"));
         }
     };
 
     let mut prog = String::new();
     for &e in &externals {
         prog.push_str(&format!("(let {} (Leaf {e}))\n", binding(e)));
-        emit_facts(&mut prog, e);
+        let facts = if seg.shifts.len() <= 1 || ext_maps.is_empty() {
+            uses.facts(e)
+        } else {
+            ext_maps.iter().fold(NodeFacts::ALL, |acc, map| {
+                map.get(&e).map_or(NodeFacts::default(), |&inst_e| {
+                    acc.intersect(uses.facts(inst_e as usize))
+                })
+            })
+        };
+        emit_facts(&mut prog, e, facts);
     }
     for &id in &seg.ids {
         let node = &g.nodes()[id];
@@ -997,7 +1068,10 @@ fn segment_program(
             binding(id),
             node_to_egglog_expr(node)
         ));
-        emit_facts(&mut prog, id);
+        let facts = seg.shifts.iter().fold(NodeFacts::ALL, |acc, &shift| {
+            acc.intersect(uses.facts(id + shift))
+        });
+        emit_facts(&mut prog, id, facts);
         let dimensions = match node.op {
             Op::MultiHeadAttnGradQ { head_dim, .. } => Some((1, head_dim)),
             Op::MultiHeadAttnGradK { head_dim, .. } => Some((2, head_dim)),
@@ -2823,5 +2897,142 @@ mod tests {
                 "expected Transpose to remain when MatMulBT is shared: {ops:?}"
             );
         }
+    }
+
+    #[test]
+    fn repeated_region_intersects_global_use_facts_across_all_instances() {
+        // 4 identical layers: `mm = MatMulBT(h, w); h = Transpose(mm)`.
+        // When only the final `h` is an output, every instance's `mm` is
+        // single-use private so `SingleUse` is asserted for the region.
+        // When the LAST layer's `mm` is ALSO a graph output, `SingleUse` must
+        // NOT be asserted for the repeated region so `Transpose(MatMulBT)`
+        // duality cannot duplicate the shared last-layer product.
+        let build = |expose_last_mm: bool| {
+            let mut g = Graph::new();
+            let mut h = g.input("x", &[8, 8]);
+            let mut last_mm = 0;
+            for l in 0..8 {
+                let w = g.parameter(&format!("w{l}"), &[8, 8]);
+                let b = g.parameter(&format!("b{l}"), &[8]);
+                let mm = g.matmul_bt(h, w);
+                let t = g.transpose(mm);
+                h = g.bias_add(t, b);
+                last_mm = mm;
+            }
+            if expose_last_mm {
+                g.set_outputs(vec![h, last_mm]);
+            } else {
+                g.set_outputs(vec![h]);
+            }
+            g
+        };
+
+        let private_g = build(false);
+        let region = crate::outline::detect_repeated_regions(&private_g)[0];
+        let seg = Segment {
+            ids: (region.start..region.start + region.period).collect(),
+            shifts: (0..region.count).map(|i| i * region.period).collect(),
+        };
+        let mm0 = seg
+            .ids
+            .iter()
+            .copied()
+            .find(|&id| matches!(private_g.nodes()[id].op, Op::MatMulBT))
+            .unwrap();
+        let private_uses = GraphUseInfo::of(&private_g);
+        let (private_prog, _) = segment_program(&private_g, &seg, &private_uses, true);
+        assert!(
+            private_prog.contains(&format!("(SingleUse {})", binding(mm0))),
+            "expected SingleUse when every repeated instance is private:\n{private_prog}"
+        );
+        assert!(
+            private_prog.contains(&format!("(CanUnfuseEpi {})", binding(mm0))),
+            "expected CanUnfuseEpi when every repeated instance is private:\n{private_prog}"
+        );
+
+        let shared_last_g = build(true);
+        let shared_uses = GraphUseInfo::of(&shared_last_g);
+        let (shared_prog, _) = segment_program(&shared_last_g, &seg, &shared_uses, true);
+        assert!(
+            !shared_prog.contains(&format!("(SingleUse {})", binding(mm0))),
+            "must NOT assert SingleUse when the last repeated instance is a graph output:\n{shared_prog}"
+        );
+        assert!(
+            !shared_prog.contains(&format!("(CanUnfuseEpi {})", binding(mm0))),
+            "must NOT assert CanUnfuseEpi when the last repeated instance is a graph output:\n{shared_prog}"
+        );
+    }
+
+    #[test]
+    fn segmented_cut_edge_preserves_global_search_facts_and_plan_fusion() {
+        // Multi-consumer RmsNorm feeding 3 MatMuls (Q/K/V) + BiasAdd + Relu,
+        // forced across egglog segment cut edges via `saturation_cutoff = 2`.
+        let mut g = Graph::new();
+        let x = g.input("x", &[128, 64]);
+        let nw = g.parameter("nw", &[64]);
+        let norm = g.rms_norm(x, nw, 1e-5);
+        let mut outs = Vec::new();
+        for name in ["q", "k", "v"] {
+            let w = g.parameter(&format!("w_{name}"), &[64, 64]);
+            let b = g.parameter(&format!("b_{name}"), &[64]);
+            let mm = g.matmul(norm, w);
+            let biased = g.bias_add(mm, b);
+            outs.push(g.relu(biased));
+        }
+        g.set_outputs(outs);
+
+        // 1. Cut-edge external node `norm` in a consumer-only segment still
+        //    carries global `(HasGatherPrologue ...)` from `GraphUseInfo`.
+        let first_mm = g
+            .nodes()
+            .iter()
+            .find(|n| matches!(n.op, Op::MatMul))
+            .unwrap()
+            .id as usize;
+        let seg = Segment {
+            ids: vec![first_mm],
+            shifts: vec![0],
+        };
+        let uses = GraphUseInfo::of(&g);
+        let (prog, externals) = segment_program(&g, &seg, &uses, true);
+        assert!(externals.contains(&(norm as usize)));
+        assert!(
+            prog.contains(&format!("(HasGatherPrologue {})", binding(norm))),
+            "global HasGatherPrologue fact for multi-consumer RmsNorm must cross cut edges:\n{prog}"
+        );
+
+        // 2. Windowed segmentation (`saturation_cutoff = 2`) and whole-graph
+        //    optimization compile to the exact same fused ExecutionPlan (with
+        //    RmsNormRsqrt + 3 MatMuls carrying both prologue and epilogue).
+        let (whole_opt, _) = optimize_with_config(
+            &g,
+            OptimizeConfig {
+                mode: OptimizeMode::EgglogWhole,
+                ..Default::default()
+            },
+        );
+        let (windowed_opt, _) = optimize_with_config(
+            &g,
+            OptimizeConfig {
+                mode: OptimizeMode::EgglogWindowed,
+                saturation_cutoff: 2,
+                ..Default::default()
+            },
+        );
+        let mut whole_plan = crate::compile::compile(&whole_opt);
+        let mut windowed_plan = crate::compile::compile(&windowed_opt);
+        let f16 = crate::codegen::CoopConfig::square(16, true);
+        crate::compile::lower::select_variants(&mut whole_plan, Some(&f16), true, false);
+        crate::compile::lower::select_variants(&mut windowed_plan, Some(&f16), true, false);
+        assert_eq!(whole_plan.dispatches.len(), 4);
+        assert_eq!(windowed_plan.dispatches.len(), 4);
+        assert_eq!(
+            whole_plan.dispatch_inventory(),
+            windowed_plan.dispatch_inventory()
+        );
+        assert_eq!(
+            whole_plan.dataflow_digest(),
+            windowed_plan.dataflow_digest()
+        );
     }
 }

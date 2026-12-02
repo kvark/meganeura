@@ -251,8 +251,20 @@ fn edges(
 /// enumeration, not a globally optimal or k-best schedule search. The estimate
 /// orders exploration only; callers must measure complete lowered candidates.
 /// `truncated` reports an unfinished search. No GPU measurement happens here.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn candidates(
     graph: &Graph,
+    config: super::OptimizeConfig,
+    limit: usize,
+    target: Target,
+) -> Result<SearchSpace, String> {
+    let uses = super::GraphUseInfo::of(graph);
+    candidates_with_uses(graph, &uses, config, limit, target)
+}
+
+pub(crate) fn candidates_with_uses(
+    graph: &Graph,
+    uses: &super::GraphUseInfo,
     config: super::OptimizeConfig,
     limit: usize,
     target: Target,
@@ -270,7 +282,7 @@ pub(crate) fn candidates(
                 .collect(),
             shifts: vec![0],
         };
-        return segment_candidates(graph, segment, config, limit, target);
+        return segment_candidates(graph, segment, uses, config, limit, target);
     }
     // Parameters and opaque operators need not consume the saturation bound.
     // Extract the rewritable operators together, including independent
@@ -303,6 +315,7 @@ pub(crate) fn candidates(
             ids,
             shifts: vec![0],
         },
+        uses,
         config,
         limit,
         target,
@@ -313,9 +326,23 @@ pub(crate) fn candidates(
 /// complete model. Parameters and cut-edge placement remain model properties,
 /// not newly introduced host-visible region inputs. `region` must be one that
 /// [`crate::outline::detect_repeated_regions`] found in `graph`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn repeated_candidates(
     graph: &Graph,
     region: crate::outline::Region,
+    config: super::OptimizeConfig,
+    limit: usize,
+    target: Target,
+) -> Result<SearchSpace, String> {
+    let uses = super::GraphUseInfo::of(graph);
+    repeated_candidates_with_uses(graph, region, &uses, config, limit, target)
+}
+
+/// Same as [`repeated_candidates`], reusing precomputed graph-wide [`super::GraphUseInfo`].
+pub(crate) fn repeated_candidates_with_uses(
+    graph: &Graph,
+    region: crate::outline::Region,
+    uses: &super::GraphUseInfo,
     config: super::OptimizeConfig,
     limit: usize,
     target: Target,
@@ -332,6 +359,7 @@ pub(crate) fn repeated_candidates(
                 .collect(),
             shifts: (0..region.count).map(|i| i * region.period).collect(),
         },
+        uses,
         config,
         limit,
         target,
@@ -361,12 +389,14 @@ pub(crate) fn backward_candidates(
     if ids.len() > config.saturation_cutoff.min(super::SATURATION_CUTOFF) {
         return Err("attention gradients exceed a bounded region".into());
     }
+    let uses = super::GraphUseInfo::of(graph);
     segment_candidates(
         graph,
         Segment {
             ids,
             shifts: vec![0],
         },
+        &uses,
         config,
         limit,
         target,
@@ -376,6 +406,7 @@ pub(crate) fn backward_candidates(
 fn segment_candidates(
     graph: &Graph,
     segment: Segment,
+    uses: &super::GraphUseInfo,
     config: super::OptimizeConfig,
     limit: usize,
     target: Target,
@@ -414,8 +445,7 @@ fn segment_candidates(
             return Err("region contains an unsupported operator arity".into());
         }
     }
-    let uses = super::GraphUseInfo::of(graph);
-    let (body, externals) = super::segment_program(graph, &segment, &uses, true);
+    let (body, externals) = super::segment_program(graph, &segment, uses, true);
     let mut program = String::new();
     for &id in &segment.ids {
         // Every repeated instance must admit the same extracted schedule.
@@ -1251,9 +1281,16 @@ mod tests {
             ids: (et as usize..=mm2 as usize).collect(),
             shifts: vec![0],
         };
-        let region =
-            super::segment_candidates(&graph, segment, Default::default(), 8, Default::default())
-                .unwrap();
+        let uses = super::super::GraphUseInfo::of(&graph);
+        let region = super::segment_candidates(
+            &graph,
+            segment,
+            &uses,
+            Default::default(),
+            8,
+            Default::default(),
+        )
+        .unwrap();
         assert!(region.candidates.len() >= 2);
         assert!(region.candidates.iter().all(|candidate| {
             let untouched = candidate
