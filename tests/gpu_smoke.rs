@@ -2826,9 +2826,14 @@ fn gemv_and_conv2d_grad_input_epilogues_match_unfused() {
         let opt = meganeura::optimize::optimize(&g);
         let mut plan = meganeura::compile::compile(&opt);
         assert_eq!(plan.dispatches.len(), 1);
-        assert_eq!(plan.dispatches[0].shader, ShaderEntry::MatMulGemvBTAdd);
-        assert!(plan.dispatches[0].matmul_epilogue.is_some());
-        // Force `bt_rows = 4`, tree reduction, 64 threads on the fused BTAdd dispatch.
+        assert_eq!(plan.dispatches[0].shader, ShaderEntry::MatMulGemvBT);
+        assert!(
+            plan.dispatches[0]
+                .matmul_epilogue
+                .as_ref()
+                .is_some_and(|e| e.inputs.len() == 1)
+        );
+        // Force `bt_rows = 4`, tree reduction, 64 threads on the fused BT dispatch.
         let bt4 = GemvShape {
             threads: 64,
             reduction: GemvReduction::Tree,
@@ -3896,52 +3901,80 @@ fn gemv_bt_rows_4_add_bias_epilogue_matches_unfused() {
         session.read_output(n)
     };
 
-    // Fused MatMulGemvBTAdd explicitly forced to bt_rows = 4.
-    let mut plan = meganeura::compile::compile(&meganeura::optimize::optimize(&g));
+    // 1. Default optimized path: `MatMulBT -> Add -> BiasAdd` folds into one
+    //    `MatMulGemvBT` with a 2-input `StoreSlot` epilogue (forced to bt_rows = 4).
+    // 2. Explicit `Op::FusedMatMulBTAdd -> BiasAdd`: exercises `MatMulGemvBTAdd`
+    //    with `bt_rows = 4` + bias epilogue directly.
+    let mut g_explicit = Graph::new();
+    let ex_x = g_explicit.input("x", &[1, k]);
+    let ex_w = g_explicit.parameter("w", &[n, k]);
+    let ex_res = g_explicit.input("res", &[1, n]);
+    let ex_bias = g_explicit.parameter("bias", &[n]);
+    let ex_mm = g_explicit.add_raw_node(
+        meganeura::graph::Op::FusedMatMulBTAdd,
+        vec![ex_x, ex_w, ex_res],
+        meganeura::graph::TensorType::f32(vec![1, n]),
+    );
+    let ex_out = g_explicit.bias_add(ex_mm, ex_bias);
+    g_explicit.set_outputs(vec![ex_out]);
+
     let bt4 = GemvShape {
         threads: 32,
         reduction: GemvReduction::Tree,
         bt_rows: 4,
         column_groups: 1,
     };
-    let mut forced = false;
-    for d in &mut plan.dispatches {
-        if d.shader == ShaderEntry::MatMulGemvBTAdd {
-            d.kernel = Kernel::Gemv {
-                shape: bt4,
-                integer_dot: false,
-            };
-            d.workgroups = [(n as u32).div_ceil(4), 1, 1];
-            assert!(
-                d.matmul_epilogue.is_some(),
-                "expected BiasAdd epilogue fused into MatMulGemvBTAdd"
-            );
-            forced = true;
+    for (label, target_shader, mut plan) in [
+        (
+            "MatMulGemvBT + Add/Bias StoreSlot",
+            ShaderEntry::MatMulGemvBT,
+            meganeura::compile::compile(&meganeura::optimize::optimize(&g)),
+        ),
+        (
+            "MatMulGemvBTAdd + Bias StoreSlot",
+            ShaderEntry::MatMulGemvBTAdd,
+            meganeura::compile::compile(&g_explicit),
+        ),
+    ] {
+        let mut forced = false;
+        for d in &mut plan.dispatches {
+            if d.shader == target_shader {
+                d.kernel = Kernel::Gemv {
+                    shape: bt4,
+                    integer_dot: false,
+                };
+                d.workgroups = [(n as u32).div_ceil(4), 1, 1];
+                assert!(
+                    d.matmul_epilogue.is_some(),
+                    "{label}: expected fused StoreSlot epilogue"
+                );
+                forced = true;
+            }
         }
+        assert!(forced, "{label}: expected {target_shader:?} dispatch");
+        plan.validate().expect("bt_rows=4 plan is valid");
+
+        let mut session = meganeura::Session::with_context(plan, crate::support::gpu::gpu());
+        session.set_input("x", &x_data);
+        session.set_parameter("w", &w_data);
+        session.set_input("res", &res_data);
+        session.set_parameter("bias", &bias_data);
+        session.step();
+        session.wait();
+        let actual = session.read_output(n);
+
+        let max_err = reference
+            .iter()
+            .zip(&actual)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= 1e-4,
+            "{label} bt_rows=4 diverged: max_err={max_err}\nref={:?}\ngot={:?}",
+            &reference[..8],
+            &actual[..8]
+        );
     }
-    assert!(forced, "expected MatMulGemvBTAdd dispatch");
-    plan.validate().expect("bt_rows=4 plan is valid");
-
-    let mut session = meganeura::Session::with_context(plan, crate::support::gpu::gpu());
-    session.set_input("x", &x_data);
-    session.set_parameter("w", &w_data);
-    session.set_input("res", &res_data);
-    session.set_parameter("bias", &bias_data);
-    session.step();
-    session.wait();
-    let actual = session.read_output(n);
-
-    let max_err = reference
-        .iter()
-        .zip(&actual)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
-    assert!(
-        max_err <= 1e-4,
-        "MatMulGemvBTAdd bt_rows=4 + linear bias epilogue diverged: max_err={max_err}\nref={:?}\ngot={:?}",
-        &reference[..8],
-        &actual[..8]
-    );
 }
 
 #[test]

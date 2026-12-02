@@ -870,18 +870,21 @@ mod tests {
     }
 
     fn has_fused_schedule(candidate: &super::Candidate, scheduled: bool) -> bool {
-        candidate.graph.nodes().iter().any(|node| {
-            matches!(node.op, Op::FusedMatMulAdd) && node.matmul_impl.is_some() == scheduled
-        })
+        candidate
+            .graph
+            .nodes()
+            .iter()
+            .any(|node| matches!(node.op, Op::MatMulBT) && node.matmul_impl.is_some() == scheduled)
     }
 
     fn has_unfused_schedule(candidate: &super::Candidate, scheduled: bool) -> bool {
         candidate.graph.nodes().iter().any(|node| {
-            matches!(node.op, Op::Add)
-                && node.inputs.iter().any(|&id| {
-                    let child = candidate.graph.node(id);
-                    matches!(child.op, Op::MatMul) && child.matmul_impl.is_some() == scheduled
-                })
+            matches!(node.op, Op::MatMul)
+                && node.matmul_impl.is_some() == scheduled
+                && node
+                    .inputs
+                    .get(1)
+                    .is_some_and(|&id| matches!(candidate.graph.node(id).op, Op::Transpose))
         })
     }
 
@@ -1110,16 +1113,20 @@ mod tests {
         graph.set_outputs(vec![out]);
         let space = candidates(&graph, Default::default(), 8, Default::default()).unwrap();
         let choices = space.candidates;
-        assert!(
-            choices
+        // MatMul+Add is fused at plan level by default (`unfuse_epilogue: false`)
+        // and unfused via `CanUnfuseEpi` (`unfuse_epilogue: true`).
+        assert!(choices.iter().any(|c| {
+            c.graph
+                .nodes()
                 .iter()
-                .any(|c| matches!(c.graph.node(c.graph.outputs()[0]).op, Op::Add))
-        );
-        assert!(
-            choices
+                .any(|n| matches!(n.op, Op::MatMul) && !n.contraction_fusion.unfuse_epilogue)
+        }));
+        assert!(choices.iter().any(|c| {
+            c.graph
+                .nodes()
                 .iter()
-                .any(|c| matches!(c.graph.node(c.graph.outputs()[0]).op, Op::FusedMatMulAdd))
-        );
+                .any(|n| matches!(n.op, Op::MatMul) && n.contraction_fusion.unfuse_epilogue)
+        }));
         assert!(
             choices
                 .iter()
@@ -1129,10 +1136,11 @@ mod tests {
         let optimized = crate::optimize::optimize(&graph);
         let recovered = candidates(&optimized, Default::default(), 8, Default::default()).unwrap();
         assert!(recovered.candidates.iter().any(|candidate| {
-            matches!(
-                candidate.graph.node(candidate.graph.outputs()[0]).op,
-                Op::Add
-            )
+            candidate
+                .graph
+                .nodes()
+                .iter()
+                .any(|n| matches!(n.op, Op::MatMul) && n.contraction_fusion.unfuse_epilogue)
         }));
         graph.set_outputs(vec![product, out]);
         let space = candidates(&graph, Default::default(), 8, Default::default()).unwrap();
@@ -1168,11 +1176,10 @@ mod tests {
     fn explores_inner_choices_without_committing_to_the_cheapest_child() {
         let mut graph = Graph::new();
         let a = graph.input("a", &[3, 7]);
-        let b = graph.parameter("b", &[7, 5]);
-        let c = graph.input("c", &[3, 5]);
-        let mm = graph.matmul(a, b);
-        let add = graph.add(mm, c);
-        let out = graph.neg(add);
+        let b = graph.parameter("b", &[5, 7]);
+        let bt = graph.transpose(b);
+        let mm = graph.matmul(a, bt);
+        let out = graph.neg(mm);
         graph.set_outputs(vec![out]);
         let space = candidates(&graph, Default::default(), 8, Default::default()).unwrap();
         for scheduled in [false, true] {
@@ -1192,11 +1199,10 @@ mod tests {
         }
 
         let d = graph.input("d", &[3, 7]);
-        let e = graph.parameter("e", &[7, 5]);
-        let f = graph.input("f", &[3, 5]);
-        let mm2 = graph.matmul(d, e);
-        let add2 = graph.add(mm2, f);
-        let out = graph.mul(add, add2);
+        let e = graph.parameter("e", &[5, 7]);
+        let et = graph.transpose(e);
+        let mm2 = graph.matmul(d, et);
+        let out = graph.mul(mm, mm2);
         graph.set_outputs(vec![out]);
         let space = candidates(&graph, Default::default(), 16, Default::default()).unwrap();
         assert!(space.candidates.len() > 4);
@@ -1242,7 +1248,7 @@ mod tests {
         // Search only the second pair. External inputs keep their identities,
         // and the first independent pair is not rewritten as a side effect.
         let segment = super::Segment {
-            ids: (mm2 as usize..=add2 as usize).collect(),
+            ids: (et as usize..=mm2 as usize).collect(),
             shifts: vec![0],
         };
         let region =
@@ -1257,11 +1263,11 @@ mod tests {
                 .find(|node| matches!(&node.op, Op::Parameter { name } if name == "b"))
                 .unwrap()
                 .id;
-            candidate.graph.nodes().iter().any(|node| {
-                matches!(node.op, Op::MatMul)
-                    && node.matmul_impl.is_none()
-                    && node.inputs.contains(&untouched)
-            })
+            candidate
+                .graph
+                .nodes()
+                .iter()
+                .any(|node| matches!(node.op, Op::Transpose) && node.inputs.contains(&untouched))
         }));
         assert!(candidates(&Graph::new(), Default::default(), 8, Default::default()).is_err());
 
@@ -1284,7 +1290,7 @@ mod tests {
                 .graph
                 .nodes()
                 .iter()
-                .filter(|node| matches!(node.op, Op::FusedMatMulAdd) && node.matmul_impl.is_some())
+                .filter(|node| matches!(node.op, Op::MatMul) && node.matmul_impl.is_some())
                 .count()
                 == region.count
         }));
@@ -1312,7 +1318,7 @@ mod tests {
             scheduled
                 .nodes()
                 .iter()
-                .filter(|node| matches!(node.op, Op::MatMul | Op::FusedMatMulAdd))
+                .filter(|node| matches!(node.op, Op::MatMul))
                 .all(|node| node.matmul_impl.is_some())
         );
         // A precision split leaves no verified region for the caller to pass.
