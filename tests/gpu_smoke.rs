@@ -4502,7 +4502,7 @@ fn register_matmul_transposed_layouts_match_reference() {
         );
     }
 
-    // 2. MatMulBT with BOTH PairedSlice SwiGLU load prologue AND Bias+ReLU epilogue.
+    // 2. MatMulBT behind a SwiGLU gate, with a Bias+ReLU epilogue.
     {
         let mut g = Graph::new();
         let x = g.input("x", &[m, 2 * k]);
@@ -4526,11 +4526,15 @@ fn register_matmul_transposed_layouts_match_reference() {
             }
             let mut session = meganeura::build(&g, cfg).0;
             if prefer_register {
-                assert_eq!(session.plan().dispatches.len(), 1);
-                let d = &session.plan().dispatches[0];
+                // The register kernel takes no pointwise load stage: the
+                // gate stays a pass of its own, and the bias and ReLU fuse.
+                let plan = session.plan();
+                assert_eq!(plan.dispatches.len(), 2);
+                assert_eq!(plan.dispatches[0].shader, ShaderEntry::SwiGLUConcat);
+                let d = &plan.dispatches[1];
                 assert_eq!(d.shader, ShaderEntry::MatMulBT);
                 assert!(matches!(d.kernel, Kernel::RegisterMatmul(_)));
-                assert!(d.matmul_prologue.is_some() && d.matmul_epilogue.is_some());
+                assert!(d.matmul_prologue.is_none() && d.matmul_epilogue.is_some());
             }
             session.set_input("x", &x_data);
             session.set_parameter("w", &b_data);
@@ -4548,7 +4552,7 @@ fn register_matmul_transposed_layouts_match_reference() {
             .fold(0.0f32, f32::max);
         assert!(
             max_err <= 1e-4,
-            "RegisterMatmul MatMulBT SwiGLU prologue + Bias+ReLU max_err={max_err}"
+            "RegisterMatmul MatMulBT behind SwiGLU + Bias+ReLU max_err={max_err}"
         );
     }
 }
