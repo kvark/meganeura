@@ -2296,18 +2296,25 @@ fn optimizer_module(source: &str) -> ShaderModule {
 }
 
 /// Generate a split-K `SumRows` reduction shader with a fused [`crate::compile::StoreSlot`]
-/// (pointwise DAG + optional extra inputs + optional output scatter).
+/// (pointwise DAG + optional extra inputs + optional neighbour stage +
+/// optional output scatter).
 ///
 /// The `Params` uniform uses `[splits, total_elems, mat_m, mat_n]` (`16 bytes`,
 /// matching `UnaryData` layout), always executing the 256-column serial-row
 /// reduction (`1 thread per output element`).
+///
+/// A neighbour stage needs the reduced value of the element's partner in
+/// the same row. The thread sums that column of partials as well, so the
+/// product ahead of it keeps its K partitions: each thread reads `2 * splits`
+/// partial values where the unfused chain read `splits` here and two more in
+/// a separate rotation pass.
 pub(crate) fn generate_sum_rows_with_epilogue(
     epilogue: &crate::compile::MatMulEpilogue,
 ) -> ShaderModule {
     use std::fmt::Write;
     assert!(
-        epilogue.neighbour.is_none(),
-        "SumRows epilogue does not support neighbour stages"
+        epilogue.neighbour.is_none() || epilogue.paired.is_none(),
+        "SumRows epilogue does not combine a neighbour stage with a paired store"
     );
     let env = crate::compile::slot::CoordEnv {
         m: "params.mat_m",
@@ -2337,15 +2344,7 @@ pub(crate) fn generate_sum_rows_with_epilogue(
     if cache_rows.is_some() {
         s.push_str("var<storage> scatter_pos_buf: array<u32>;\n");
     }
-    let epi_paired = matmul_epilogue_paired_body_with_suffix(
-        epilogue,
-        &crate::compile::slot::CoordEnv {
-            m: "params.mat_m",
-            n: "params.mat_n",
-            ..crate::compile::slot::CoordEnv::STORE_DEFAULT
-        },
-        "",
-    );
+    let epi_paired = matmul_epilogue_paired_body_with_suffix(epilogue, &env, "");
     let _ = writeln!(
         s,
         "fn apply_epilogue(val_in: f32, row: u32, col: u32, batch_row: u32, idx: u32, out_idx: u32) -> f32 {{\n    \
@@ -2364,6 +2363,22 @@ pub(crate) fn generate_sum_rows_with_epilogue(
              }}"
         );
     }
+    // Sum the partials of element `at` into `into`. Split-K products
+    // commonly leave eight partials; a fixed bound lets the driver unroll.
+    let sum = |into: &str, at: &str| {
+        format!(
+            "        var {into} = 0.0;\n        \
+                 if params.m == 8u {{\n            \
+                     for (var s = 0u; s < 8u; s += 1u) {{\n                \
+                         {into} += src[s * params.n + {at}];\n            \
+                     }}\n        \
+                 }} else {{\n            \
+                     for (var s = 0u; s < params.m; s += 1u) {{\n                \
+                         {into} += src[s * params.n + {at}];\n            \
+                     }}\n        \
+                 }}\n"
+        )
+    };
     let _ = writeln!(
         s,
         "\n@compute @workgroup_size(32, 8)\n\
@@ -2373,28 +2388,53 @@ pub(crate) fn generate_sum_rows_with_epilogue(
          ) {{\n    \
              let idx = wgid.x * 256u + lid.y * 32u + lid.x;\n    \
              if idx < params.n {{\n        \
-                 var acc = 0.0;\n        \
-                 if params.m == 8u {{\n            \
-                     for (var s = 0u; s < 8u; s += 1u) {{\n                \
-                         acc += src[s * params.n + idx];\n            \
-                     }}\n        \
-                 }} else {{\n            \
-                     for (var s = 0u; s < params.m; s += 1u) {{\n                \
-                         acc += src[s * params.n + idx];\n            \
-                     }}\n        \
-                 }}\n        \
                  let row = idx / params.mat_n;\n        \
                  let col = idx % params.mat_n;\n        \
                  let batch_row = row;"
     );
+    s.push_str(&sum("acc", "idx"));
+    // `value(out_idx)` is the WGSL expression stored at `out_idx`.
+    let value: Box<dyn Fn(&str) -> String> = if let Some(ref stage) = epilogue.neighbour {
+        // The stage runs after the pointwise DAG, as in the tiled kernels:
+        // both members of the pair go through the DAG at their own
+        // coordinates, then rotate.
+        let (head_dim, theta_expr, pos_expr, inverse) = pairwise_rope_exprs(stage, "row");
+        let sin_expr = if inverse { "-sin(angle)" } else { "sin(angle)" };
+        let half_head = head_dim / 2;
+        let _ = writeln!(
+            s,
+            "        let in_head = col % {head_dim}u;\n        \
+                 let is_first = in_head < {half_head}u;\n        \
+                 let pair_in_head = select(in_head - {half_head}u, in_head, is_first);\n        \
+                 let partner_col = select(col - {half_head}u, col + {half_head}u, is_first);\n        \
+                 let partner_idx = row * params.mat_n + partner_col;"
+        );
+        s.push_str(&sum("partner_acc", "partner_idx"));
+        let _ = writeln!(
+            s,
+            "        let own = apply_epilogue(acc, row, col, batch_row, idx, idx);\n        \
+                 let partner = apply_epilogue(partner_acc, row, partner_col, batch_row, partner_idx, partner_idx);\n        \
+                 let v0 = select(partner, own, is_first);\n        \
+                 let v1 = select(own, partner, is_first);\n        \
+                 let rope_pos = {pos_expr};\n        \
+                 let angle = f32(rope_pos) * pow({theta_expr}, -2.0 * f32(pair_in_head) / f32({head_dim}u));\n        \
+                 let cos_v = cos(angle);\n        \
+                 let sin_v = {sin_expr};\n        \
+                 let rotated = select(v0 * sin_v + v1 * cos_v, v0 * cos_v - v1 * sin_v, is_first);"
+        );
+        Box::new(|_| "rotated".to_string())
+    } else {
+        Box::new(|out_idx| format!("apply_epilogue(acc, row, col, batch_row, idx, {out_idx})"))
+    };
     if let Some(limit) = cache_rows {
         let _ = writeln!(
             s,
             "        let cache_pos = scatter_pos_buf[0u];\n        \
                  if cache_pos < {limit}u {{\n            \
                      let out_idx = cache_pos * params.mat_n + col;\n            \
-                     dst[out_idx] = apply_epilogue(acc, row, col, batch_row, idx, out_idx);\n        \
-                 }}"
+                     dst[out_idx] = {};\n        \
+                 }}",
+            value("out_idx")
         );
     } else {
         let scatter_expr = output_scatter_expr(
@@ -2408,7 +2448,8 @@ pub(crate) fn generate_sum_rows_with_epilogue(
         let _ = writeln!(
             s,
             "        let out_idx = {scatter_expr};\n        \
-                 dst[out_idx] = apply_epilogue(acc, row, col, batch_row, idx, out_idx);"
+                 dst[out_idx] = {};",
+            value("out_idx")
         );
         if let Some((_, offset)) = epi_paired {
             let _ = writeln!(
@@ -9037,6 +9078,84 @@ mod tests {
             let mut m = generate_sum_rows_with_epilogue(&epi);
             validate_shader_for_test(&mut m.module, Capabilities::empty(), (1, 5))
                 .unwrap_or_else(|e| panic!("SumRows epilogue ({label}): {e}"));
+        }
+    }
+
+    #[test]
+    fn sum_rows_neighbour_epilogues_validate() {
+        use crate::compile::{
+            BufferRef, IndexMap, NeighbourStage, RoPEPosition, SlotInput, StoreSlot,
+        };
+        use crate::schedule::{PointwiseDAG, Pw};
+        use naga::valid::Capabilities;
+
+        let rope = |position, inverse| NeighbourStage::RoPE {
+            head_dim: 64,
+            theta_bits: 10000.0f32.to_bits(),
+            position,
+            inverse,
+        };
+        let identity = PointwiseDAG {
+            n_inputs: 1,
+            ops: vec![Pw::LoadInput(0)],
+            output: 0,
+        };
+        let bias = PointwiseDAG {
+            n_inputs: 2,
+            ops: vec![Pw::LoadInput(0), Pw::LoadInput(1), Pw::Add(0, 1)],
+            output: 2,
+        };
+        let bias_input = SlotInput {
+            buf: BufferRef(10),
+            map: IndexMap::per_col(),
+        };
+        let cases = [
+            (
+                "static",
+                StoreSlot {
+                    dag: identity.clone(),
+                    inputs: vec![],
+                    neighbour: Some(rope(RoPEPosition::Static { pos_offset: 3 }, false)),
+                    scatter: None,
+                    paired: None,
+                },
+            ),
+            (
+                "bias, dynamic offset, inverse",
+                StoreSlot {
+                    dag: bias.clone(),
+                    inputs: vec![bias_input.clone()],
+                    neighbour: Some(rope(
+                        RoPEPosition::DynamicOffset {
+                            pos_buf: BufferRef(11),
+                            pos_offset: 0,
+                        },
+                        true,
+                    )),
+                    scatter: None,
+                    paired: None,
+                },
+            ),
+            (
+                "bias, per-row positions, cache write",
+                StoreSlot {
+                    dag: bias,
+                    inputs: vec![bias_input],
+                    neighbour: Some(rope(
+                        RoPEPosition::PerRow {
+                            pos_buf: BufferRef(11),
+                        },
+                        false,
+                    )),
+                    scatter: Some(IndexMap::cache_write_row(BufferRef(12), 256)),
+                    paired: None,
+                },
+            ),
+        ];
+        for (label, epilogue) in cases {
+            let mut m = generate_sum_rows_with_epilogue(&epilogue);
+            validate_shader_for_test(&mut m.module, Capabilities::empty(), (1, 5))
+                .unwrap_or_else(|e| panic!("SumRows neighbour epilogue ({label}): {e}"));
         }
     }
 

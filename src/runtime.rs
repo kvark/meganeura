@@ -2115,9 +2115,6 @@ impl Pipelines {
                 return crate::kernels::winograd::module(code, &code_target);
             }
             Variant::SumRowsEpilogue(ref epi) => {
-                if epi.neighbour.is_some() {
-                    return Err("SumRows epilogue does not support neighbour stages".to_owned());
-                }
                 let layout = crate::kernels::matmul::layout_for_modifiers(
                     shader_data_layout(&ShaderEntry::SumRows),
                     None,

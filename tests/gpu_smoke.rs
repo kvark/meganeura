@@ -3813,6 +3813,82 @@ fn split_k_scalar_matmul_with_prologue_matches_unfused() {
     );
 }
 
+/// A product that splits K keeps its partitions when RoPE is fused: the
+/// rotation rides on the `SumRows` that adds the partials. Covers the
+/// low-occupancy split (SmolLM2's key projection at prefill) and the
+/// long-reduction split, each with a bias ahead of the rotation.
+#[test]
+fn split_k_matmul_keeps_partitions_under_fused_rope() {
+    use meganeura::CoopPolicy;
+    use meganeura::compile::{Kernel, ShaderEntry};
+
+    for (m, k, n) in [(128usize, 576usize, 192usize), (8, 8192, 128)] {
+        let mut g = Graph::new();
+        let x = g.input("x", &[m, k]);
+        let w = g.parameter("w", &[k, n]);
+        let b = g.parameter("b", &[n]);
+        let y = g.matmul(x, w);
+        let y = g.bias_add(y, b);
+        let y = g.rope(y, 10000.0, 64);
+        g.set_outputs(vec![y]);
+
+        let x_data: Vec<f32> = (0..m * k)
+            .map(|i| ((i as f32) * 0.011).sin() * 0.35)
+            .collect();
+        let w_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i as f32) * 0.017).cos() * 0.05)
+            .collect();
+        let b_data: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.3).sin()).collect();
+
+        let run = |fuse: bool| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.options.fuse_dispatches = fuse;
+            cfg.runtime.coop = CoopPolicy::Disabled;
+            cfg.options.knobs.prefer_matmul = Some(meganeura::kernels::matmul::Path::Compiled);
+            let mut session = meganeura::build(&g, cfg).0;
+            session.set_input("x", &x_data);
+            session.set_parameter("w", &w_data);
+            session.set_parameter("b", &b_data);
+            session.step();
+            session.wait();
+            let plan = session.plan();
+            let split = plan
+                .dispatches
+                .iter()
+                .any(|d| matches!(d.kernel, Kernel::SplitMatmul { splits, .. } if splits >= 2));
+            let rotating_sum = plan.dispatches.iter().any(|d| {
+                d.shader == ShaderEntry::SumRows
+                    && d.matmul_epilogue
+                        .as_ref()
+                        .is_some_and(|e| e.neighbour.is_some())
+            });
+            let dispatches = plan.dispatches.len();
+            (session.read_output(m * n), split, rotating_sum, dispatches)
+        };
+
+        let (reference, reference_split, _, _) = run(false);
+        let (actual, split, rotating_sum, dispatches) = run(true);
+        assert!(reference_split, "{m}x{k}x{n}: the unfused product splits K");
+        assert!(
+            split,
+            "{m}x{k}x{n}: the fused product keeps its K partitions"
+        );
+        assert!(
+            rotating_sum && dispatches == 2,
+            "{m}x{k}x{n}: bias and RoPE ride on the SumRows ({dispatches} dispatches)"
+        );
+        let max_err = reference
+            .iter()
+            .zip(&actual)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= 1e-4,
+            "{m}x{k}x{n}: split-K with RoPE on SumRows max_err={max_err}"
+        );
+    }
+}
+
 #[test]
 fn non_coop_kernel_census_preserves_register_paths_and_matches_reference() {
     use meganeura::CoopPolicy;

@@ -454,10 +454,7 @@ fn resolve_fusion_with_kernel_selection(
                                 | matmul::Path::WideTile
                                 | matmul::Path::Compiled
                         )
-                        && epi.is_some_and(|e| {
-                            e.neighbour.is_some()
-                                || 2 + e.storage_buffer_count() > super::MAX_STORAGE_BINDINGS
-                        });
+                        && !super::split_k::epilogue_fits_sum_rows(epi, cand_problem.n);
                     let tier = if hard_split_blocked {
                         u8::MAX
                     } else if target.prefer == Some(path) || (wg_ok && target.prefer.is_none()) {
@@ -1294,9 +1291,9 @@ mod tests {
         };
         select_target_variants(&mut plan, &scalar_target, false, None);
         plan.validate().expect("long-K split plan is valid");
-        // Hard precision split peels off RoPE, splits MatMul into SplitMatmul + SumRows
-        // with BiasAdd fused onto SumRows, followed by RoPE.
-        assert_eq!(plan.dispatches.len(), 3);
+        // The hard precision split keeps the whole epilogue: MatMul becomes
+        // SplitMatmul + SumRows, and the SumRows adds the bias and rotates.
+        assert_eq!(plan.dispatches.len(), 2);
         assert!(matches!(
             plan.dispatches[0].kernel,
             Kernel::SplitMatmul { .. }
@@ -1307,9 +1304,8 @@ mod tests {
             plan.dispatches[1]
                 .matmul_epilogue
                 .as_ref()
-                .is_some_and(|e| e.neighbour.is_none() && e.inputs.len() == 1)
+                .is_some_and(|e| e.neighbour.is_some() && e.inputs.len() == 1)
         );
-        assert_eq!(plan.dispatches[2].shader, ShaderEntry::RoPE);
     }
 
     #[test]

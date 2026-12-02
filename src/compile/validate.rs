@@ -589,7 +589,7 @@ fn validate_attachments(index: usize, d: &Dispatch) -> Result<(), String> {
     }
 
     // 5. Split-K SumRows partial reduction: admits store epilogue + scatter
-    //    (no load prologue, no neighbour stage, no gemv_rmsnorm).
+    //    (no load prologue, no gemv_rmsnorm).
     if d.shader == super::ShaderEntry::SumRows && has_epi {
         if has_pro || has_rms {
             return Err(format!(
@@ -597,11 +597,6 @@ fn validate_attachments(index: usize, d: &Dispatch) -> Result<(), String> {
             ));
         }
         let epi = d.matmul_epilogue.as_ref().expect("has_epi");
-        if epi.neighbour.is_some() {
-            return Err(format!(
-                "dispatch {index} (SumRows): store epilogue does not support neighbour stages"
-            ));
-        }
         let valid_dims = d.params.len() == 4
             && d.params[2] > 0
             && d.params[3] > 0
@@ -610,6 +605,12 @@ fn validate_attachments(index: usize, d: &Dispatch) -> Result<(), String> {
             return Err(format!(
                 "dispatch {index} (SumRows): epilogue requires params = [splits, m*n, m, n], got {:?}",
                 d.params
+            ));
+        }
+        if !super::split_k::epilogue_fits_sum_rows(Some(epi), d.params[3]) {
+            return Err(format!(
+                "dispatch {index} (SumRows): store epilogue exceeds the binding budget, or its neighbour stage does not pair whole column groups of n = {}",
+                d.params[3]
             ));
         }
         return Ok(());

@@ -53,6 +53,17 @@ impl Dispatch {
     }
 }
 
+impl Dispatch {
+    /// Whether this product's store epilogue, if any, can move onto the
+    /// `SumRows` that adds its K partitions. See [`epilogue_fits_sum_rows`].
+    fn epilogue_fits_sum_rows(&self) -> bool {
+        self.matmul_epilogue.as_ref().is_none_or(|epilogue| {
+            self.product()
+                .is_some_and(|product| epilogue_fits_sum_rows(Some(epilogue), product.n))
+        })
+    }
+}
+
 /// Output columns one SumRows workgroup covers.
 fn sum_rows_columns(serial_rows: bool) -> u32 {
     if serial_rows { 256 } else { 32 }
@@ -94,11 +105,20 @@ fn partial_bytes(
 }
 
 /// Whether an optional contraction store epilogue can be transferred onto a
-/// split-K `SumRows` reduction (no neighbour stage, and fits the 8-storage-binding
-/// budget alongside `src` and `dst`).
-fn epilogue_fits_sum_rows(epilogue: Option<&super::MatMulEpilogue>) -> bool {
+/// split-K `SumRows` reduction of an `[m, n]` product: it fits the
+/// 8-storage-binding budget alongside `src` and `dst`, and a neighbour stage
+/// finds each element's partner in the same row (`n` holds whole column
+/// groups) and does not also write a paired output.
+pub(crate) fn epilogue_fits_sum_rows(epilogue: Option<&super::MatMulEpilogue>, n: u32) -> bool {
     epilogue.is_none_or(|epi| {
-        epi.neighbour.is_none() && 2 + epi.storage_buffer_count() <= super::MAX_STORAGE_BINDINGS
+        2 + epi.storage_buffer_count() <= super::MAX_STORAGE_BINDINGS
+            && epi.neighbour.as_ref().is_none_or(|stage| {
+                let group = stage.footprint().col_group;
+                group >= 2
+                    && group.is_multiple_of(2)
+                    && n.is_multiple_of(group)
+                    && epi.paired.is_none()
+            })
     })
 }
 
@@ -113,7 +133,7 @@ impl ExecutionPlan {
         for index in (0..self.dispatches.len()).rev() {
             let dispatch = &self.dispatches[index];
             if dispatch.use_coop()
-                || !epilogue_fits_sum_rows(dispatch.matmul_epilogue.as_ref())
+                || !dispatch.epilogue_fits_sum_rows()
                 || dispatch.schedule_locked
                 || dispatch.horizontal_batch >= 2
                 || !dispatch.extra_outputs.is_empty()
@@ -179,7 +199,7 @@ impl ExecutionPlan {
         for index in (0..self.dispatches.len()).rev() {
             let dispatch = &self.dispatches[index];
             if dispatch.use_coop()
-                || !epilogue_fits_sum_rows(dispatch.matmul_epilogue.as_ref())
+                || !dispatch.epilogue_fits_sum_rows()
                 || dispatch.schedule_locked
                 || dispatch.horizontal_batch >= 2
                 || !dispatch.extra_outputs.is_empty()
@@ -238,7 +258,7 @@ impl ExecutionPlan {
             || dispatch.weight_format != super::WeightFormat::F32
             || dispatch.horizontal_batch > 1
             || (splits == 1 && dispatch.matmul_epilogue.is_some())
-            || (splits > 1 && !epilogue_fits_sum_rows(dispatch.matmul_epilogue.as_ref()))
+            || (splits > 1 && !dispatch.epilogue_fits_sum_rows())
             || dispatch.workgroups[2] != 1
             || !dispatch.shader.is_matmul()
         {
@@ -393,7 +413,7 @@ impl ExecutionPlan {
         let mut reduction =
             dispatch.partial_sum(partial, dispatch.output_buffer, columns, splits, true);
         if let Some(epilogue) = producer.matmul_epilogue.take() {
-            debug_assert!(epilogue_fits_sum_rows(Some(&epilogue)));
+            debug_assert!(epilogue_fits_sum_rows(Some(&epilogue), mat_n));
             reduction.matmul_epilogue = Some(epilogue);
             reduction.params = vec![splits, columns, mat_m, mat_n];
         }
@@ -490,7 +510,7 @@ impl ExecutionPlan {
                 .as_ref()
                 .is_some_and(|p| p.gather.is_some());
             if dispatch.use_coop()
-                || !epilogue_fits_sum_rows(dispatch.matmul_epilogue.as_ref())
+                || !dispatch.epilogue_fits_sum_rows()
                 || dispatch.schedule_locked
                 || dispatch.horizontal_batch >= 2
                 || !dispatch.extra_outputs.is_empty()
@@ -1341,5 +1361,61 @@ mod tests {
             "low-occupancy split producer must keep its fused PairedSlice prologue"
         );
         assert_eq!(plan.dispatches[1].shader, ShaderEntry::SumRows);
+    }
+
+    #[test]
+    fn split_low_occupancy_scalar_products_carries_rope_on_sum_rows() {
+        // SmolLM2-135M's key projection at prefill: 24 workgroups of 32x32.
+        let mut g = crate::Graph::new();
+        let x = g.input("x", &[128, 576]);
+        let w = g.parameter("w", &[576, 192]);
+        let y = g.matmul(x, w);
+        let y = g.rope(y, 10000.0, 64);
+        g.set_outputs(vec![y]);
+
+        let mut plan = crate::compile::compile(&g);
+        assert_eq!(plan.dispatches.len(), 1);
+        let rotates = |d: &Dispatch| {
+            d.matmul_epilogue
+                .as_ref()
+                .is_some_and(|e| e.neighbour.is_some())
+        };
+        assert!(rotates(&plan.dispatches[0]));
+        plan.split_low_occupancy_scalar_products();
+        plan.validate().expect("split plan is valid");
+        assert_eq!(plan.dispatches.len(), 2);
+        assert!(matches!(
+            plan.dispatches[0].kernel,
+            crate::compile::Kernel::SplitMatmul { splits, .. } if splits >= 2
+        ));
+        assert!(
+            plan.dispatches[0].matmul_epilogue.is_none(),
+            "the partial products are rotated only after they are summed"
+        );
+        assert_eq!(plan.dispatches[1].shader, ShaderEntry::SumRows);
+        assert!(rotates(&plan.dispatches[1]));
+    }
+
+    #[test]
+    fn neighbour_stage_needs_whole_column_groups_on_sum_rows() {
+        let stage = |paired| crate::compile::MatMulEpilogue {
+            dag: crate::schedule::PointwiseDAG {
+                n_inputs: 1,
+                ops: vec![crate::schedule::Pw::LoadInput(0)],
+                output: 0,
+            },
+            inputs: vec![],
+            neighbour: Some(crate::compile::NeighbourStage::RoPE {
+                head_dim: 64,
+                theta_bits: 10000.0f32.to_bits(),
+                position: crate::compile::RoPEPosition::Static { pos_offset: 0 },
+                inverse: false,
+            }),
+            scatter: None,
+            paired,
+        };
+        assert!(epilogue_fits_sum_rows(Some(&stage(None)), 192));
+        assert!(!epilogue_fits_sum_rows(Some(&stage(None)), 96));
+        assert!(epilogue_fits_sum_rows(None, 96));
     }
 }
