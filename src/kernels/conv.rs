@@ -846,6 +846,7 @@ pub(crate) fn module(
         CodeImpl::RegisterProduct { mnk, tile } => crate::codegen::generate_register_matmul(
             mnk,
             tile,
+            crate::kernels::matmul::Layout::Plain,
             crate::codegen::ProductBindings::Conv,
             None,
             epi.as_ref(),

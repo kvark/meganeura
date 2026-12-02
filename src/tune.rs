@@ -850,7 +850,10 @@ impl MatmulTile {
                     store_neighbour: false,
                 }
             };
-            if !(class.shader == ShaderEntry::MatMul && class.conv2d.is_none()
+            if !(matches!(
+                class.shader,
+                ShaderEntry::MatMul | ShaderEntry::MatMulAT | ShaderEntry::MatMulBT
+            ) && class.conv2d.is_none()
                 || class.conv_product())
                 || class.weight_format != crate::compile::WeightFormat::F32
                 || crate::kernels::matmul::register_tile(class.m, class.n, class.k).is_none()

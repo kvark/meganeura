@@ -2144,6 +2144,7 @@ impl Pipelines {
                 crate::codegen::generate_register_matmul(
                     mnk,
                     tile,
+                    crate::kernels::matmul::Layout::Plain,
                     crate::codegen::ProductBindings::Matmul,
                     None,
                     None,

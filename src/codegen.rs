@@ -2291,19 +2291,40 @@ pub(crate) fn generate_sum_rows_with_epilogue(
 /// A 1×1 convolution is the same product per image, `out[Co, HW] = W[Co, Ci]
 /// · x[Ci, HW]`: it binds its weight as A, shared by every image, its input
 /// as B and its output as C ([`ProductBindings::Conv`]).
+/// Direct register-blocked matmul (`Kernel::RegisterMatmul`) for `Plain`,
+/// `TransposedA`, and `TransposedB` layouts, with optional `LoadSlot` prologue
+/// (`Plain`/`TransposedB`) and `StoreSlot` epilogue/scatter.
 pub(crate) fn generate_register_matmul(
     [m, n, k]: [u32; 3],
     tile: crate::kernels::matmul::RegisterTile,
+    layout: crate::kernels::matmul::Layout,
     bindings: ProductBindings,
     prologue: Option<&crate::compile::MatMulPrologue>,
     epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
+    use crate::kernels::matmul::Layout;
     use std::fmt::Write;
+    assert!(
+        matches!(
+            layout,
+            Layout::Plain | Layout::TransposedA | Layout::TransposedB
+        ),
+        "register matmul supports Plain, TransposedA, and TransposedB only, got {layout:?}"
+    );
+    let transposed_a = layout == Layout::TransposedA;
+    let transposed_b = layout == Layout::TransposedB;
     let crate::kernels::matmul::RegisterTile { rows, threads } = tile;
     let (n4, k4) = (n / 4, k / 4);
     let (a, b, c, a_stride) = match bindings {
         ProductBindings::Matmul => ("matrix_a", "matrix_b", "matrix_c", m * k4),
-        ProductBindings::Conv => ("weight", "src", "dst", 0),
+        ProductBindings::Conv => {
+            assert_eq!(
+                layout,
+                Layout::Plain,
+                "convolution register product requires Plain layout"
+            );
+            ("weight", "src", "dst", 0)
+        }
     };
     if prologue.is_some() {
         assert_eq!(
@@ -2311,11 +2332,15 @@ pub(crate) fn generate_register_matmul(
             ProductBindings::Matmul,
             "register matmul prologue requires Matmul bindings"
         );
+        assert!(
+            !transposed_a,
+            "register matmul prologue is not supported on TransposedA"
+        );
     }
     let scatter = epilogue.and_then(|e| e.scatter.as_ref());
     let (epi_decl, epi_body) = epilogue.map(matmul_epilogue_to_wgsl).unwrap_or_default();
     let epi_uses_erf = epilogue.is_some_and(|e| e.dag.uses_erf());
-    let a_storage = if prologue.is_some() {
+    let a_storage = if prologue.is_some() || transposed_a {
         "array<f32>"
     } else {
         "array<vec4<f32>>"
@@ -2419,6 +2444,11 @@ pub(crate) fn generate_register_matmul(
              }}"
         );
     }
+    let bbase_expr = if transposed_b {
+        format!("wid.z * {}u + col * {}u", n * k4, 4 * k4)
+    } else {
+        format!("wid.z * {}u + col", k * n4)
+    };
     let _ = writeln!(
         s,
         "\n@compute @workgroup_size({threads})\n\
@@ -2426,17 +2456,20 @@ pub(crate) fn generate_register_matmul(
              let g = wid.x * {threads}u + lid.x;\n    \
              let col = g % {n4}u;\n    \
              let r0 = (g / {n4}u) * {rows}u;\n    \
-             let bbase = wid.z * {}u + col;\n    \
+             let bbase = {bbase_expr};\n    \
              let cbase = wid.z * {}u + col;",
-        k * n4,
         m * n4,
     );
     if prologue.is_none() {
-        let _ = writeln!(s, "    let abase = wid.z * {a_stride}u;");
+        if transposed_a {
+            let _ = writeln!(s, "    let abase = wid.z * {}u;", k * m);
+        } else {
+            let _ = writeln!(s, "    let abase = wid.z * {a_stride}u;");
+        }
     }
     // Threads past the last row block, and rows past `m`, read the last row.
     for i in 0..rows {
-        if prologue.is_some() {
+        if prologue.is_some() || transposed_a {
             let _ = writeln!(s, "    let ar{i} = min(r0 + {i}u, {}u);", m - 1);
         } else {
             let _ = writeln!(
@@ -2447,30 +2480,56 @@ pub(crate) fn generate_register_matmul(
         }
         let _ = writeln!(s, "    var acc{i} = vec4<f32>();");
     }
-    let _ = writeln!(
-        s,
-        "    for (var t = 0u; t < {k4}u; t++) {{\n        \
-             let b = bbase + t * {};",
-        4 * n4
-    );
-    for q in 0..4 {
-        let _ = writeln!(s, "        let b{q} = {b}[b + {}u];", q * n4);
+    if transposed_b {
+        let _ = writeln!(
+            s,
+            "    for (var t = 0u; t < {k4}u; t++) {{\n        \
+                 let b = bbase + t;"
+        );
+        for q in 0..4 {
+            let _ = writeln!(s, "        let b{q} = {b}[b + {}u];", q * k4);
+        }
+    } else {
+        let _ = writeln!(
+            s,
+            "    for (var t = 0u; t < {k4}u; t++) {{\n        \
+                 let b = bbase + t * {}u;",
+            4 * n4
+        );
+        for q in 0..4 {
+            let _ = writeln!(s, "        let b{q} = {b}[b + {}u];", q * n4);
+        }
     }
     if prologue.is_some() {
         s.push_str("        let k0 = t * 4u;\n");
+    } else if transposed_a {
+        let _ = writeln!(s, "        let a_row0 = abase + t * {}u;", 4 * m);
     }
     for i in 0..rows {
         if prologue.is_some() {
             let _ = writeln!(
                 s,
-                "        let x{i} = vec4<f32>(load_a(ar{i}, k0), load_a(ar{i}, k0 + 1u), load_a(ar{i}, k0 + 2u), load_a(ar{i}, k0 + 3u));\n        \
-                 acc{i} += x{i}.x * b0 + x{i}.y * b1 + x{i}.z * b2 + x{i}.w * b3;"
+                "        let x{i} = vec4<f32>(load_a(ar{i}, k0), load_a(ar{i}, k0 + 1u), load_a(ar{i}, k0 + 2u), load_a(ar{i}, k0 + 3u));"
+            );
+        } else if transposed_a {
+            let _ = writeln!(
+                s,
+                "        let x{i} = vec4<f32>({a}[a_row0 + ar{i}], {a}[a_row0 + {m}u + ar{i}], {a}[a_row0 + {}u + ar{i}], {a}[a_row0 + {}u + ar{i}]);",
+                2 * m,
+                3 * m
+            );
+        } else {
+            let _ = writeln!(s, "        let x{i} = {a}[a{i} + t];");
+        }
+        if transposed_b {
+            let _ = writeln!(
+                s,
+                "        acc{i} += vec4<f32>(dot(x{i}, b0), dot(x{i}, b1), dot(x{i}, b2), dot(x{i}, b3));"
             );
         } else {
             let _ = writeln!(
                 s,
-                "        let x{i} = {a}[a{i} + t];\n        \
-                 acc{i} += x{i}.x * b0 + x{i}.y * b1 + x{i}.z * b2 + x{i}.w * b3;"
+                "        acc{i} += x{i}.x * b0 + x{i}.y * b1 + x{i}.z * b2 + x{i}.w * b3;"
             );
         }
     }
@@ -6900,6 +6959,7 @@ mod tests {
                     rows: 4,
                     threads: 64,
                 },
+                crate::kernels::matmul::Layout::Plain,
                 ProductBindings::Conv,
                 None,
                 Some(&epi),
@@ -8272,9 +8332,49 @@ mod tests {
             threads: 64,
         };
         for bindings in [ProductBindings::Matmul, ProductBindings::Conv] {
-            let mut m = generate_register_matmul([64, 64, 64], tile, bindings, None, Some(&epi));
+            let mut m = generate_register_matmul(
+                [64, 64, 64],
+                tile,
+                crate::kernels::matmul::Layout::Plain,
+                bindings,
+                None,
+                Some(&epi),
+            );
             validate_shader_for_test(&mut m.module, naga::valid::Capabilities::empty(), (1, 5))
                 .unwrap_or_else(|e| panic!("register matmul {bindings:?}: {e}"));
+        }
+        for layout in [
+            crate::kernels::matmul::Layout::TransposedA,
+            crate::kernels::matmul::Layout::TransposedB,
+        ] {
+            let mut plain_m = generate_register_matmul(
+                [64, 64, 64],
+                tile,
+                layout,
+                ProductBindings::Matmul,
+                None,
+                None,
+            );
+            validate_shader_for_test(
+                &mut plain_m.module,
+                naga::valid::Capabilities::empty(),
+                (1, 5),
+            )
+            .unwrap_or_else(|e| panic!("register matmul {layout:?} plain: {e}"));
+            let mut epi_m = generate_register_matmul(
+                [64, 64, 64],
+                tile,
+                layout,
+                ProductBindings::Matmul,
+                None,
+                Some(&epi),
+            );
+            validate_shader_for_test(
+                &mut epi_m.module,
+                naga::valid::Capabilities::empty(),
+                (1, 5),
+            )
+            .unwrap_or_else(|e| panic!("register matmul {layout:?} epilogue: {e}"));
         }
         let params = [1, 32, 16, 16, 64, 3, 3, 1, 1, 16, 16, 1];
         let block = crate::kernels::conv::RegisterBlock {
@@ -8653,17 +8753,35 @@ mod tests {
             neighbour: None,
             scatter: Some(IndexMap::transpose_2d()),
         };
-        for (label, pro) in [("embed+erf", &embed_erf_pro), ("swiglu", &swiglu_pro)] {
-            let mut m = generate_register_matmul(
-                [64, 64, 64],
-                tile,
-                ProductBindings::Matmul,
-                Some(pro),
-                Some(&scatter_epi),
-            );
-            validate_shader_for_test(&mut m.module, Capabilities::empty(), (1, 5))
-                .unwrap_or_else(|e| panic!("register matmul {label} prologue+epilogue: {e}"));
+        for layout in [
+            crate::kernels::matmul::Layout::Plain,
+            crate::kernels::matmul::Layout::TransposedB,
+        ] {
+            for (label, pro) in [("embed+erf", &embed_erf_pro), ("swiglu", &swiglu_pro)] {
+                let mut m = generate_register_matmul(
+                    [64, 64, 64],
+                    tile,
+                    layout,
+                    ProductBindings::Matmul,
+                    Some(pro),
+                    Some(&scatter_epi),
+                );
+                validate_shader_for_test(&mut m.module, Capabilities::empty(), (1, 5))
+                    .unwrap_or_else(|e| {
+                        panic!("register matmul {layout:?} {label} prologue+epilogue: {e}")
+                    });
+            }
         }
+        let mut at_scatter = generate_register_matmul(
+            [64, 64, 64],
+            tile,
+            crate::kernels::matmul::Layout::TransposedA,
+            ProductBindings::Matmul,
+            None,
+            Some(&scatter_epi),
+        );
+        validate_shader_for_test(&mut at_scatter.module, Capabilities::empty(), (1, 5))
+            .expect("register matmul TransposedA scatter epilogue");
 
         // 2. Split-K SumRows with multi-input DAG + None, Transpose2D, Permute, and CacheWriteRow scatters.
         for (label, scatter) in [

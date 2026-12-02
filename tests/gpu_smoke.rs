@@ -4336,3 +4336,140 @@ fn register_matmul_prologue_split_k_epilogue_and_joint_selection_match_unfused()
         );
     }
 }
+
+#[test]
+fn register_matmul_transposed_layouts_match_reference() {
+    use meganeura::CoopPolicy;
+    use meganeura::compile::{Kernel, ShaderEntry};
+    use meganeura::kernels::matmul::Path;
+
+    // 1. Pattern-1 transpose flips: matmul(transpose(a), b) -> MatMulAT and
+    //    matmul(a, transpose(b)) -> MatMulBT, both with Bias + ReLU + Transpose2D
+    //    epilogue, must retain Kernel::RegisterMatmul on non-coop/preferred targets.
+    let (m, n, k) = (64usize, 64usize, 64usize);
+    let a_data: Vec<f32> = (0..m * k)
+        .map(|i| ((i as f32) * 0.017).sin() * 0.5)
+        .collect();
+    let b_data: Vec<f32> = (0..k * n)
+        .map(|i| ((i as f32) * 0.023).cos() * 0.4)
+        .collect();
+    let bias_data: Vec<f32> = (0..n).map(|i| (i as f32) * 0.01 - 0.3).collect();
+
+    for (label, transposed_a) in [("MatMulAT", true), ("MatMulBT", false)] {
+        let mut g = Graph::new();
+        let a_shape = if transposed_a { [k, m] } else { [m, k] };
+        let b_shape = if transposed_a { [k, n] } else { [n, k] };
+        let a = g.input("a", &a_shape);
+        let b = g.parameter("b", &b_shape);
+        let bias = g.parameter("bias", &[n]);
+        let prod = if transposed_a {
+            let at = g.transpose(a);
+            g.matmul(at, b)
+        } else {
+            let bt = g.transpose(b);
+            g.matmul(a, bt)
+        };
+        let biased = g.bias_add(prod, bias);
+        let act = g.relu(biased);
+        let out = g.transpose(act);
+        g.set_outputs(vec![out]);
+
+        let run = |prefer_register: bool| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.runtime.coop = CoopPolicy::Disabled;
+            cfg.options.fuse_dispatches = prefer_register;
+            if prefer_register {
+                cfg.options.knobs.prefer_matmul = Some(Path::Register);
+            }
+            let mut session = meganeura::build(&g, cfg).0;
+            if prefer_register {
+                assert_eq!(
+                    session.plan().dispatches.len(),
+                    1,
+                    "{label}: expected 1 fused RegisterMatmul dispatch"
+                );
+                let d = &session.plan().dispatches[0];
+                let expected_shader = if transposed_a {
+                    ShaderEntry::MatMulAT
+                } else {
+                    ShaderEntry::MatMulBT
+                };
+                assert_eq!(d.shader, expected_shader);
+                assert!(
+                    matches!(d.kernel, Kernel::RegisterMatmul(_)),
+                    "{label}: expected RegisterMatmul, got {:?}",
+                    d.kernel
+                );
+                assert!(d.matmul_epilogue.is_some());
+            }
+            session.set_input("a", &a_data);
+            session.set_parameter("b", &b_data);
+            session.set_parameter("bias", &bias_data);
+            session.step();
+            session.wait();
+            session.read_output(m * n)
+        };
+
+        let reference = run(false);
+        let actual = run(true);
+        let max_err = reference
+            .iter()
+            .zip(&actual)
+            .map(|(u, v)| (u - v).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= 1e-4,
+            "RegisterMatmul {label} + Bias+ReLU+Transpose2D max_err={max_err}"
+        );
+    }
+
+    // 2. MatMulBT with BOTH PairedSlice SwiGLU load prologue AND Bias+ReLU epilogue.
+    {
+        let mut g = Graph::new();
+        let x = g.input("x", &[m, 2 * k]);
+        let gate = g.swiglu_concat(x);
+        let w = g.parameter("w", &[n, k]);
+        let bias = g.parameter("bias", &[n]);
+        let mm = g.matmul_bt(gate, w);
+        let biased = g.bias_add(mm, bias);
+        let out = g.relu(biased);
+        g.set_outputs(vec![out]);
+
+        let x_data: Vec<f32> = (0..m * 2 * k)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.4)
+            .collect();
+        let run = |prefer_register: bool| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.runtime.coop = CoopPolicy::Disabled;
+            cfg.options.fuse_dispatches = prefer_register;
+            if prefer_register {
+                cfg.options.knobs.prefer_matmul = Some(Path::Register);
+            }
+            let mut session = meganeura::build(&g, cfg).0;
+            if prefer_register {
+                assert_eq!(session.plan().dispatches.len(), 1);
+                let d = &session.plan().dispatches[0];
+                assert_eq!(d.shader, ShaderEntry::MatMulBT);
+                assert!(matches!(d.kernel, Kernel::RegisterMatmul(_)));
+                assert!(d.matmul_prologue.is_some() && d.matmul_epilogue.is_some());
+            }
+            session.set_input("x", &x_data);
+            session.set_parameter("w", &b_data);
+            session.set_parameter("bias", &bias_data);
+            session.step();
+            session.wait();
+            session.read_output(m * n)
+        };
+        let reference = run(false);
+        let actual = run(true);
+        let max_err = reference
+            .iter()
+            .zip(&actual)
+            .map(|(u, v)| (u - v).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= 1e-4,
+            "RegisterMatmul MatMulBT SwiGLU prologue + Bias+ReLU max_err={max_err}"
+        );
+    }
+}

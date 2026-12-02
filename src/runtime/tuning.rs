@@ -489,6 +489,7 @@ pub(super) fn tile_module(
         return crate::codegen::generate_register_matmul(
             [m, n, k],
             tile,
+            crate::kernels::matmul::Layout::Plain,
             crate::codegen::ProductBindings::Matmul,
             selected.matmul_prologue.as_ref(),
             selected.matmul_epilogue.as_ref(),
