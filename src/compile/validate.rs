@@ -48,6 +48,7 @@ impl Dispatch {
             // 1 shared A + N weights + N outputs + shared prologue + per-slice
             // epilogue inputs + shared epilogue position buffers.
             let count = self.horizontal_batch as usize;
+            let epi_slices = self.effective_horizontal_epilogue_slices() as usize;
             let pro = self
                 .matmul_prologue
                 .as_ref()
@@ -59,7 +60,7 @@ impl Dispatch {
                         + usize::from(e.scatter_pos_buf().is_some()),
                 )
             });
-            return 1 + 2 * count + pro + count * epi_inputs + epi_pos;
+            return 1 + 2 * count + pro + epi_slices * epi_inputs + epi_pos;
         }
         if self.pointwise().is_some() || self.reduction().is_some() {
             return self.input_buffers.len() + 1;
@@ -501,10 +502,23 @@ fn validate_attachments(index: usize, d: &Dispatch) -> Result<(), String> {
                 d.shader
             ));
         }
+        let epi_slices = d.effective_horizontal_epilogue_slices();
+        if d.matmul_epilogue.is_none() && d.horizontal_epilogue_slices != 0 {
+            return Err(format!(
+                "dispatch {index} ({:?}): horizontal_epilogue_slices {} set without matmul_epilogue",
+                d.shader, d.horizontal_epilogue_slices
+            ));
+        }
+        if epi_slices > d.horizontal_batch {
+            return Err(format!(
+                "dispatch {index} ({:?}): horizontal_epilogue_slices {epi_slices} exceeds horizontal_batch {}",
+                d.shader, d.horizontal_batch
+            ));
+        }
         let expected_extra = d
             .matmul_epilogue
             .as_ref()
-            .map_or(0, |e| (d.horizontal_batch as usize - 1) * e.inputs.len());
+            .map_or(0, |e| (epi_slices as usize - 1) * e.inputs.len());
         if d.horizontal_epilogue_inputs.len() != expected_extra {
             return Err(format!(
                 "dispatch {index} ({:?}): horizontal_epilogue_inputs len {} != expected {expected_extra}",

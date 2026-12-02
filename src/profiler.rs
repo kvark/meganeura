@@ -617,35 +617,52 @@ fn capture_windows(
             wall_ms += wall_start.elapsed().as_secs_f64() * 1000.0;
 
             let timed = session.profiled_dispatch_timings();
-            if timed.len() != window.len() {
+            let dispatches = &session.plan().dispatches;
+            let expected_active: Vec<usize> = window
+                .clone()
+                .filter(|&idx| !dispatches[idx].parameter_invariant)
+                .collect();
+            let attributed: Vec<usize> = timed.iter().map(|entry| entry.0).collect();
+            let all_present = attributed.iter().copied().eq(window.clone());
+            let invariants_only_omitted = attributed
+                .iter()
+                .copied()
+                .eq(expected_active.iter().copied());
+            if !all_present && !invariants_only_omitted {
                 if session.gpu_timings().is_empty() {
                     return Err(ProfileError::MissingGpuTimings { sample });
                 }
-                return Err(ProfileError::TimingCount {
-                    sample,
-                    expected: window.len(),
-                    actual: timed.len(),
-                });
-            }
-
-            // The session reports one entry per dispatch in the window, in
-            // order. Checking it here keeps a stitching bug from surfacing
-            // later as an out-of-bounds index in the aggregation, where the
-            // cause would be a good deal harder to see.
-            let attributed: Vec<usize> = timed.iter().map(|entry| entry.0).collect();
-            if !attributed.iter().copied().eq(window.clone()) {
+                if timed.len() != window.len() && timed.len() != expected_active.len() {
+                    return Err(ProfileError::TimingCount {
+                        sample,
+                        expected: window.len(),
+                        actual: timed.len(),
+                    });
+                }
                 return Err(ProfileError::Attribution {
                     sample,
                     detail: format!("window {window:?} came back as {attributed:?}"),
                 });
             }
 
-            for (index, name, duration) in timed {
-                let duration_ms = duration.as_secs_f64() * 1000.0;
-                total_ms += duration_ms;
-                timing_samples[index].push(duration_ms);
-                if sample == 0 {
-                    timestamp_labels[index] = name;
+            let mut timed_iter = timed.into_iter().peekable();
+            for index in window.clone() {
+                if timed_iter.peek().is_some_and(|entry| entry.0 == index) {
+                    let (_, name, duration) = timed_iter.next().unwrap();
+                    let duration_ms = duration.as_secs_f64() * 1000.0;
+                    total_ms += duration_ms;
+                    timing_samples[index].push(duration_ms);
+                    if sample == 0 {
+                        timestamp_labels[index] = name;
+                    }
+                } else {
+                    // Steady-state replays skip `parameter_invariant` dispatches;
+                    // record 0 ms so every dispatch has `options.samples` entries
+                    // and the GPU total reflects actual steady-state work.
+                    timing_samples[index].push(0.0);
+                    if sample == 0 && timestamp_labels[index].is_empty() {
+                        timestamp_labels[index] = dispatches[index].label.clone();
+                    }
                 }
             }
         }

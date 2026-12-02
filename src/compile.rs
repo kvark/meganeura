@@ -1145,6 +1145,12 @@ fn warn_on_hazards(dispatches: &[Dispatch], groups: &[std::ops::Range<usize>]) {
 
 /// Pack independent same-A matmuls that share a barrier group into one
 /// dispatch (`workgroups[2] = N`, `horizontal_batch = N`).
+///
+/// Slices may either all carry the same [`StoreSlot`] epilogue, all be bare, or
+/// mix slices with one shared epilogue and bare slices (for example GQA/MHA
+/// `K+RoPE` paired with bare `V`). Epilogue-bearing slices are placed first
+/// (`0..horizontal_epilogue_slices`) so slice 0 owns `matmul_epilogue.inputs`
+/// and slices `1..horizontal_epilogue_slices` own `horizontal_epilogue_inputs`.
 pub fn fuse_horizontal_matmuls(
     dispatches: &mut Vec<Dispatch>,
     groups: &mut Vec<std::ops::Range<usize>>,
@@ -1161,18 +1167,41 @@ pub fn fuse_horizontal_matmuls(
                 continue;
             }
             let mut batch = vec![members[i]];
-            for j in (i + 1)..members.len() {
-                if used[j] {
-                    continue;
-                }
-                let next_count = batch.len() + 1;
-                if next_count <= 3
-                    && can_horizontal_fuse(&old[members[i]], &old[members[j]])
-                    && horizontal_binding_count(&old[members[i]], next_count)
-                        <= validate::MAX_STORAGE_BINDINGS
-                {
-                    batch.push(members[j]);
-                    used[j] = true;
+            let mut batch_epi: Option<&Dispatch> = old[members[i]]
+                .matmul_epilogue
+                .is_some()
+                .then_some(&old[members[i]]);
+            let mut epi_slices = usize::from(batch_epi.is_some());
+            // Pass 1: pair matching-epilogue peers first (e.g. Whisper Q+Bias
+            // with V+Bias, or MHA Q+RoPE with K+RoPE) before pulling in bare
+            // peers in pass 2.
+            for mixed in [false, true] {
+                for j in (i + 1)..members.len() {
+                    if used[j] || batch.len() >= 3 {
+                        continue;
+                    }
+                    let cand = &old[members[j]];
+                    let anchor = batch_epi.unwrap_or(&old[members[i]]);
+                    let same_epi_presence =
+                        anchor.matmul_epilogue.is_some() == cand.matmul_epilogue.is_some();
+                    if same_epi_presence == mixed {
+                        continue;
+                    }
+                    let next_count = batch.len() + 1;
+                    let next_epi_slices = epi_slices + usize::from(cand.matmul_epilogue.is_some());
+                    let epi_owner = batch_epi.or(cand.matmul_epilogue.is_some().then_some(cand));
+                    let binding_anchor = epi_owner.unwrap_or(anchor);
+                    if can_horizontal_fuse(anchor, cand)
+                        && horizontal_binding_count(binding_anchor, next_count, next_epi_slices)
+                            <= validate::MAX_STORAGE_BINDINGS
+                    {
+                        batch.push(members[j]);
+                        used[j] = true;
+                        epi_slices = next_epi_slices;
+                        if batch_epi.is_none() && cand.matmul_epilogue.is_some() {
+                            batch_epi = Some(cand);
+                        }
+                    }
                 }
             }
             used[i] = true;
@@ -1188,7 +1217,7 @@ pub fn fuse_horizontal_matmuls(
     *groups = new_groups;
 }
 
-fn horizontal_binding_count(d: &Dispatch, count: usize) -> usize {
+fn horizontal_binding_count(d: &Dispatch, count: usize, epi_slices: usize) -> usize {
     let pro_bufs = d
         .matmul_prologue
         .as_ref()
@@ -1200,7 +1229,54 @@ fn horizontal_binding_count(d: &Dispatch, count: usize) -> usize {
                 + usize::from(e.scatter_pos_buf().is_some()),
         )
     });
-    1 + 2 * count + pro_bufs + count * epi_inputs + epi_pos
+    1 + 2 * count + pro_bufs + epi_slices * epi_inputs + epi_pos
+}
+
+fn horizontal_workgroups_compatible(a: &Dispatch, b: &Dispatch) -> bool {
+    if a.workgroups == b.workgroups {
+        return true;
+    }
+    // Cooperative 16x16 / 8x16x16 widens its column tile from 32 to 64 when
+    // carrying a 64-dim RoPE epilogue (`matmul_output_tile_cols`). A bare
+    // companion with matching dimensions runs on the widened 64-col horizontal
+    // module once merged.
+    if a.kernel != Kernel::Cooperative
+        || a.workgroups[1] != b.workgroups[1]
+        || a.workgroups[2] != 1
+        || b.workgroups[2] != 1
+    {
+        return false;
+    }
+    let Some((_, n, _)) = a.mnk() else {
+        return false;
+    };
+    let (epi_d, bare_d) = match (a.matmul_epilogue.as_ref(), b.matmul_epilogue.as_ref()) {
+        (Some(_), None) => (a, b),
+        (None, Some(_)) => (b, a),
+        _ => return false,
+    };
+    let wide_rope = epi_d
+        .matmul_epilogue
+        .as_ref()
+        .and_then(|e| e.neighbour.as_ref())
+        .is_some_and(|nb| nb.head_dim() == 64);
+    wide_rope && epi_d.workgroups[0] == n.div_ceil(64) && bare_d.workgroups[0] == n.div_ceil(32)
+}
+
+fn horizontal_epilogues_compatible(a: &Dispatch, b: &Dispatch) -> bool {
+    match (a.matmul_epilogue.as_ref(), b.matmul_epilogue.as_ref()) {
+        (None, None) => true,
+        (Some(ea), None) => ea.paired.is_none() && !a.writes_cache_row(),
+        (None, Some(eb)) => eb.paired.is_none() && !b.writes_cache_row(),
+        (Some(ea), Some(eb)) => {
+            ea.key() == eb.key()
+                && ea.neighbour_pos_buf() == eb.neighbour_pos_buf()
+                && ea.scatter_pos_buf() == eb.scatter_pos_buf()
+                && ea.paired.is_none()
+                && !a.writes_cache_row()
+                && !b.writes_cache_row()
+        }
+    }
 }
 
 fn can_horizontal_fuse(a: &Dispatch, b: &Dispatch) -> bool {
@@ -1208,8 +1284,8 @@ fn can_horizontal_fuse(a: &Dispatch, b: &Dispatch) -> bool {
         a.shader,
         ShaderEntry::MatMul | ShaderEntry::MatMulAT | ShaderEntry::MatMulBT
     ) && a.shader == b.shader
-        && a.workgroups == b.workgroups
         && a.workgroups[2] == 1
+        && b.workgroups[2] == 1
         && a.params == b.params
         && a.kernel == b.kernel
         && matches!(
@@ -1219,24 +1295,8 @@ fn can_horizontal_fuse(a: &Dispatch, b: &Dispatch) -> bool {
         && !a.weight_format.uses_reduced_storage()
         && a.weight_format == b.weight_format
         && a.matmul_prologue == b.matmul_prologue
-        && a.matmul_epilogue.as_ref().map(StoreSlot::key)
-            == b.matmul_epilogue.as_ref().map(StoreSlot::key)
-        && a.matmul_epilogue
-            .as_ref()
-            .and_then(StoreSlot::neighbour_pos_buf)
-            == b.matmul_epilogue
-                .as_ref()
-                .and_then(StoreSlot::neighbour_pos_buf)
-        && a.matmul_epilogue
-            .as_ref()
-            .and_then(StoreSlot::scatter_pos_buf)
-            == b.matmul_epilogue
-                .as_ref()
-                .and_then(StoreSlot::scatter_pos_buf)
-        && a.matmul_epilogue
-            .as_ref()
-            .is_none_or(|e| e.paired.is_none())
-        && !a.writes_cache_row()
+        && horizontal_epilogues_compatible(a, b)
+        && horizontal_workgroups_compatible(a, b)
         && a.gemv_rmsnorm.is_none()
         && b.gemv_rmsnorm.is_none()
         && a.input_buffers.len() == 2
@@ -1245,14 +1305,31 @@ fn can_horizontal_fuse(a: &Dispatch, b: &Dispatch) -> bool {
 }
 
 fn merge_horizontal(dispatches: &[Dispatch], batch: &[usize]) -> Dispatch {
-    let mut merged = dispatches[batch[0]].clone();
-    let n = batch.len() as u32;
+    // Place epilogue-bearing slices first so slice 0 always owns
+    // `matmul_epilogue` (and any widened cooperative grid) while slices
+    // `1..epilogue_slices` own `horizontal_epilogue_inputs`.
+    let mut ordered = Vec::with_capacity(batch.len());
+    let mut epi_slices = 0u32;
+    for &idx in batch {
+        if dispatches[idx].matmul_epilogue.is_some() {
+            ordered.push(idx);
+            epi_slices += 1;
+        }
+    }
+    for &idx in batch {
+        if dispatches[idx].matmul_epilogue.is_none() {
+            ordered.push(idx);
+        }
+    }
+    let mut merged = dispatches[ordered[0]].clone();
+    let n = ordered.len() as u32;
     merged.horizontal_batch = n;
+    merged.horizontal_epilogue_slices = epi_slices;
     merged.workgroups[2] = n;
     merged.input_buffers = vec![merged.input_buffers[0]];
     merged.extra_outputs.clear();
     merged.horizontal_epilogue_inputs.clear();
-    for (k, &idx) in batch.iter().enumerate() {
+    for (k, &idx) in ordered.iter().enumerate() {
         let d = &dispatches[idx];
         merged.requires_full_precision |= d.requires_full_precision;
         merged.is_derivative |= d.is_derivative;
@@ -1270,6 +1347,10 @@ fn merge_horizontal(dispatches: &[Dispatch], batch: &[usize]) -> Dispatch {
     }
     merged.label = format!("{}x{}", merged.label, n);
     merged
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 /// A single GPU dispatch in the execution plan.
@@ -1331,10 +1412,17 @@ pub struct Dispatch {
     /// one dispatch + barrier per fused op.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matmul_epilogue: Option<MatMulEpilogue>,
-    /// Per-slice epilogue input buffers for horizontal batches (`slices 1..N`),
+    /// Per-slice epilogue input buffers for horizontal batches (`slices 1..epilogue_slices`),
     /// flattened in slice-major order matching `matmul_epilogue.inputs`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub horizontal_epilogue_inputs: Vec<BufferRef>,
+    /// Number of leading horizontal slices (`0..horizontal_epilogue_slices`) that
+    /// apply `matmul_epilogue` when `horizontal_batch >= 2`. `0` defaults to all
+    /// `horizontal_batch` slices when `matmul_epilogue.is_some()` (and `0` when
+    /// `None`). Trailing slices `horizontal_epilogue_slices..horizontal_batch`
+    /// store the bare matmul result directly.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub horizontal_epilogue_slices: u32,
     /// RmsNorm folded into this GEMV's A operand. See [`GemvRmsNorm`].
     #[serde(default)]
     pub gemv_rmsnorm: Option<GemvRmsNorm>,
@@ -1505,6 +1593,20 @@ impl Dispatch {
             | ShaderEntry::BatchMatMulAT
             | ShaderEntry::BatchMatMulBT => Some((a, b, c)),
             _ => None,
+        }
+    }
+
+    /// Number of leading horizontal slices (`0..result`) that apply
+    /// `matmul_epilogue`. Returns `0` when `matmul_epilogue` is `None`;
+    /// otherwise defaults to `horizontal_batch.max(1)` when
+    /// `horizontal_epilogue_slices == 0`.
+    pub fn effective_horizontal_epilogue_slices(&self) -> u32 {
+        if self.matmul_epilogue.is_none() {
+            0
+        } else if self.horizontal_epilogue_slices == 0 {
+            self.horizontal_batch.max(1)
+        } else {
+            self.horizontal_epilogue_slices
         }
     }
 
@@ -1777,7 +1879,7 @@ impl ExecutionPlan {
             .iter()
             .map(|d| {
                 format!(
-                    "{:?} {:?} {:?} {:?} in={} extra={} epilogue={:?} prologue={:?} norm={:?} weights={:?} batch={} precision={:?}",
+                    "{:?} {:?} {:?} {:?} in={} extra={} epilogue={:?} prologue={:?} norm={:?} weights={:?} batch={:?} precision={:?}",
                     d.shader,
                     d.kernel,
                     d.params,
@@ -1788,7 +1890,7 @@ impl ExecutionPlan {
                     d.matmul_prologue.as_ref().map(LoadSlot::key),
                     d.gemv_rmsnorm.as_ref().map(|n| n.eps_bits),
                     d.weight_format,
-                    d.horizontal_batch,
+                    (d.horizontal_batch, d.effective_horizontal_epilogue_slices()),
                     (d.requires_full_precision, d.is_derivative),
                 )
             })
@@ -1896,6 +1998,7 @@ impl ExecutionPlan {
                 structural_key(&d.weight_format),
                 (
                     d.horizontal_batch,
+                    d.effective_horizontal_epilogue_slices(),
                     d.requires_full_precision,
                     d.is_derivative,
                 ),
@@ -6633,6 +6736,183 @@ mod tests {
                 "{label} should leave horizontal_batch unset"
             );
         }
+    }
+
+    #[test]
+    fn horizontal_fuse_packs_mixed_epilogue_and_bare_siblings() {
+        let rope64 = StoreSlot {
+            dag: PointwiseDAG {
+                n_inputs: 1,
+                ops: vec![Pw::LoadInput(0)],
+                output: 0,
+            },
+            inputs: vec![],
+            neighbour: Some(NeighbourStage::RoPE {
+                head_dim: 64,
+                theta_bits: 10000.0f32.to_bits(),
+                position: RoPEPosition::Static { pos_offset: 0 },
+                inverse: false,
+            }),
+            scatter: None,
+            paired: None,
+        };
+        let bias = |buf: u32| StoreSlot {
+            dag: PointwiseDAG {
+                n_inputs: 2,
+                ops: vec![Pw::LoadInput(0), Pw::LoadInput(1), Pw::Add(0, 1)],
+                output: 2,
+            },
+            inputs: vec![SlotInput {
+                buf: BufferRef(buf),
+                map: IndexMap::axis(Coord::Col),
+            }],
+            neighbour: None,
+            scatter: None,
+            paired: None,
+        };
+
+        // 1. GQA cooperative K(RoPE 64, 64-col tile) + V(bare, 32-col tile) packs
+        //    in either input order and inherits the widened 64-col grid.
+        for v_first in [false, true] {
+            let mut k = Dispatch {
+                shader: ShaderEntry::MatMul,
+                kernel: Kernel::Cooperative,
+                workgroups: [3, 4, 1], // ceil(192/64)=3, ceil(128/32)=4
+                input_buffers: vec![BufferRef(0), BufferRef(1)],
+                output_buffer: BufferRef(2),
+                params: vec![128, 576, 192, 0],
+                matmul_epilogue: Some(rope64.clone()),
+                ..Default::default()
+            };
+            let v = Dispatch {
+                shader: ShaderEntry::MatMul,
+                kernel: Kernel::Cooperative,
+                workgroups: [6, 4, 1], // ceil(192/32)=6, ceil(128/32)=4
+                input_buffers: vec![BufferRef(0), BufferRef(3)],
+                output_buffer: BufferRef(4),
+                params: vec![128, 576, 192, 0],
+                ..Default::default()
+            };
+            k.label = "K".into();
+            let mut dispatches = if v_first { vec![v, k] } else { vec![k, v] };
+            let mut groups: Vec<_> = std::iter::once(0..2).collect();
+            fuse_horizontal_matmuls(&mut dispatches, &mut groups);
+            assert_eq!(dispatches.len(), 1, "v_first={v_first}");
+            let p = &dispatches[0];
+            assert_eq!(p.horizontal_batch, 2);
+            assert_eq!(p.horizontal_epilogue_slices, 1);
+            assert_eq!(p.workgroups, [3, 4, 2]);
+            assert_eq!(p.output_buffer, BufferRef(2));
+            assert_eq!(p.extra_outputs, vec![BufferRef(4)]);
+            assert!(p.matmul_epilogue.is_some());
+            assert!(p.horizontal_epilogue_inputs.is_empty());
+        }
+
+        // 2. MHA Q(RoPE) + K(RoPE) + V(bare) packs 3-way with 2 epilogue slices.
+        let mut mha = vec![
+            Dispatch {
+                shader: ShaderEntry::MatMul,
+                kernel: Kernel::Cooperative,
+                workgroups: [6, 4, 1],
+                input_buffers: vec![BufferRef(0), BufferRef(1)],
+                output_buffer: BufferRef(2),
+                params: vec![128, 384, 384, 0],
+                matmul_epilogue: Some(rope64.clone()),
+                ..Default::default()
+            },
+            Dispatch {
+                shader: ShaderEntry::MatMul,
+                kernel: Kernel::Cooperative,
+                workgroups: [6, 4, 1],
+                input_buffers: vec![BufferRef(0), BufferRef(3)],
+                output_buffer: BufferRef(4),
+                params: vec![128, 384, 384, 0],
+                matmul_epilogue: Some(rope64.clone()),
+                ..Default::default()
+            },
+            Dispatch {
+                shader: ShaderEntry::MatMul,
+                kernel: Kernel::Cooperative,
+                workgroups: [12, 4, 1],
+                input_buffers: vec![BufferRef(0), BufferRef(5)],
+                output_buffer: BufferRef(6),
+                params: vec![128, 384, 384, 0],
+                ..Default::default()
+            },
+        ];
+        let mut groups: Vec<_> = std::iter::once(0..3).collect();
+        fuse_horizontal_matmuls(&mut mha, &mut groups);
+        assert_eq!(mha.len(), 1);
+        assert_eq!(mha[0].horizontal_batch, 3);
+        assert_eq!(mha[0].horizontal_epilogue_slices, 2);
+        assert_eq!(mha[0].workgroups, [6, 4, 3]);
+
+        // 3. Whisper Q(Bias) + K(bare) + V(Bias): pairs homogeneous Q+V (7 <= 8
+        //    bindings) and leaves K bare instead of exceeding MAX_STORAGE_BINDINGS.
+        let mut whisper = vec![
+            Dispatch {
+                shader: ShaderEntry::MatMul,
+                kernel: Kernel::Cooperative,
+                workgroups: [12, 47, 1],
+                input_buffers: vec![BufferRef(0), BufferRef(1)],
+                output_buffer: BufferRef(2),
+                params: vec![1500, 384, 384, 0],
+                matmul_epilogue: Some(bias(10)),
+                ..Default::default()
+            },
+            Dispatch {
+                shader: ShaderEntry::MatMul,
+                kernel: Kernel::Cooperative,
+                workgroups: [12, 47, 1],
+                input_buffers: vec![BufferRef(0), BufferRef(3)],
+                output_buffer: BufferRef(4),
+                params: vec![1500, 384, 384, 0],
+                ..Default::default()
+            },
+            Dispatch {
+                shader: ShaderEntry::MatMul,
+                kernel: Kernel::Cooperative,
+                workgroups: [12, 47, 1],
+                input_buffers: vec![BufferRef(0), BufferRef(5)],
+                output_buffer: BufferRef(6),
+                params: vec![1500, 384, 384, 0],
+                matmul_epilogue: Some(bias(11)),
+                ..Default::default()
+            },
+        ];
+        let mut groups: Vec<_> = std::iter::once(0..3).collect();
+        fuse_horizontal_matmuls(&mut whisper, &mut groups);
+        assert_eq!(whisper.len(), 2);
+        assert_eq!(whisper[0].horizontal_batch, 2);
+        assert_eq!(whisper[0].horizontal_epilogue_slices, 2);
+        assert_eq!(whisper[0].horizontal_epilogue_inputs, vec![BufferRef(11)]);
+        assert_eq!(whisper[1].horizontal_batch, 0);
+        assert!(whisper[1].matmul_epilogue.is_none());
+
+        // 4. Two distinct non-empty epilogues (Bias vs RoPE) never mix.
+        let mut diff = vec![
+            Dispatch {
+                shader: ShaderEntry::MatMul,
+                workgroups: [2, 2, 1],
+                input_buffers: vec![BufferRef(0), BufferRef(1)],
+                output_buffer: BufferRef(2),
+                params: vec![128, 128, 128, 0],
+                matmul_epilogue: Some(bias(10)),
+                ..Default::default()
+            },
+            Dispatch {
+                shader: ShaderEntry::MatMul,
+                workgroups: [2, 2, 1],
+                input_buffers: vec![BufferRef(0), BufferRef(3)],
+                output_buffer: BufferRef(4),
+                params: vec![128, 128, 128, 0],
+                matmul_epilogue: Some(rope64),
+                ..Default::default()
+            },
+        ];
+        let mut groups: Vec<_> = std::iter::once(0..2).collect();
+        fuse_horizontal_matmuls(&mut diff, &mut groups);
+        assert_eq!(diff.len(), 2);
     }
 
     #[test]

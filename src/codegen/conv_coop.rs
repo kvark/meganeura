@@ -302,6 +302,7 @@ pub fn generate_conv2d_coop_module(
             fixed_splits: None,
             unaligned_loads: false,
             copies: 1,
+            epilogue_slices: 0,
             row_bounds: true,
             column_bounds: true,
             gather,

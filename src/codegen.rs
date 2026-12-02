@@ -680,15 +680,16 @@ pub fn matmul_epilogue_to_wgsl(epi: &crate::compile::MatMulEpilogue) -> (String,
 
 pub(crate) fn matmul_epilogue_decls_horizontal(
     epi: &crate::compile::MatMulEpilogue,
-    copies: u32,
+    horizontal: bool,
+    epilogue_slices: u32,
 ) -> String {
     let mut decls = Vec::new();
-    if copies <= 1 {
+    if !horizontal {
         for i in 0..epi.inputs.len() {
             decls.push(format!("var<storage> epi_buf_{i}: array<f32>;"));
         }
     } else {
-        for copy in 0..copies {
+        for copy in 0..epilogue_slices {
             for i in 0..epi.inputs.len() {
                 decls.push(format!("var<storage> epi_buf_{i}_s{copy}: array<f32>;"));
             }
@@ -747,12 +748,103 @@ fn emit_store_dag_body(
     format!("{}\n                {}", body.trim_end(), assign)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoistScope {
+    /// Independent of both row and col (e.g. scalar or batch-only constant).
+    Uniform,
+    /// Depends on row/batch_row only (e.g. per-channel conv bias).
+    PerRow,
+    /// Depends on col only (e.g. per-column matmul bias).
+    PerCol,
+    /// Depends on both row and col (e.g. residual/flat/scattered) or has indirection.
+    PerElement,
+}
+
+fn classify_store_input_hoist<B>(map: &crate::compile::IndexMap<B>) -> HoistScope {
+    use crate::compile::Coord;
+    if map.indirection.is_some() {
+        return HoistScope::PerElement;
+    }
+    let mut uses_row = false;
+    let mut uses_col = false;
+    for t in &map.terms {
+        match t.coord {
+            Coord::Row | Coord::BatchRow => uses_row = true,
+            Coord::Col => uses_col = true,
+            Coord::Flat | Coord::ScatteredFlat | Coord::K | Coord::InH | Coord::InW => {
+                return HoistScope::PerElement;
+            }
+            Coord::Batch | Coord::PlaneBase => {}
+        }
+    }
+    match (uses_row, uses_col) {
+        (false, false) => HoistScope::Uniform,
+        (true, false) => HoistScope::PerRow,
+        (false, true) => HoistScope::PerCol,
+        (true, true) => HoistScope::PerElement,
+    }
+}
+
+fn emit_store_dag_body_hoisted(
+    dag: &crate::schedule::PointwiseDAG,
+    inputs: &[crate::compile::SlotInput],
+    env: &crate::compile::slot::CoordEnv<'_>,
+    scopes: &[HoistScope],
+) -> String {
+    let body = dag.emit_body(|idx| {
+        if idx == 0 {
+            "val".to_string()
+        } else {
+            let input_idx = (idx - 1) as usize;
+            if scopes[input_idx] != HoistScope::PerElement {
+                format!("h_{input_idx}")
+            } else {
+                let inp = &inputs[input_idx];
+                format!("epi_buf_{input_idx}[{}]", inp.map.emit_wgsl(env))
+            }
+        }
+    });
+    let assign = format!("val = v{};", dag.output);
+    format!("{}\n                {}", body.trim_end(), assign)
+}
+
+fn hoisted_epilogue_params(scopes: &[HoistScope]) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for (idx, &scope) in scopes.iter().enumerate() {
+        if scope != HoistScope::PerElement {
+            let _ = write!(out, ", h_{idx}: f32");
+        }
+    }
+    out
+}
+
+fn hoisted_epilogue_args(scopes: &[HoistScope], col_slot: usize) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for (idx, &scope) in scopes.iter().enumerate() {
+        match scope {
+            HoistScope::Uniform => {
+                let _ = write!(out, ", epi_u_{idx}");
+            }
+            HoistScope::PerRow => {
+                let _ = write!(out, ", epi_r_{idx}");
+            }
+            HoistScope::PerCol => {
+                let _ = write!(out, ", epi_c_{idx}_{col_slot}");
+            }
+            HoistScope::PerElement => {}
+        }
+    }
+    out
+}
+
 pub(crate) fn matmul_epilogue_to_wgsl_with_env(
     epi: &crate::compile::MatMulEpilogue,
     env: &crate::compile::slot::CoordEnv<'_>,
 ) -> (String, String) {
     (
-        matmul_epilogue_decls_horizontal(epi, 1),
+        matmul_epilogue_decls_horizontal(epi, false, 1),
         matmul_epilogue_body_with_suffix(epi, env, ""),
     )
 }
@@ -760,11 +852,12 @@ pub(crate) fn matmul_epilogue_to_wgsl_with_env(
 fn matmul_epilogue_to_wgsl_horizontal(
     epi: &crate::compile::MatMulEpilogue,
     env: &crate::compile::slot::CoordEnv<'_>,
-    copies: u32,
+    horizontal: bool,
+    epilogue_slices: u32,
 ) -> (String, String) {
-    let suffix = if copies <= 1 { "" } else { "$EPI_SLICE" };
+    let suffix = if !horizontal { "" } else { "$EPI_SLICE" };
     (
-        matmul_epilogue_decls_horizontal(epi, copies),
+        matmul_epilogue_decls_horizontal(epi, horizontal, epilogue_slices),
         matmul_epilogue_body_with_suffix(epi, env, suffix),
     )
 }
@@ -1092,7 +1185,8 @@ pub fn generate_matmul_with_modifiers(
     epilogue: Option<&crate::compile::MatMulEpilogue>,
     options: MatMulOptions,
 ) -> ShaderModule {
-    generate_partitioned_matmul(group, prologue, epilogue, options, 1, 1)
+    let epilogue_slices = u32::from(epilogue.is_some());
+    generate_partitioned_matmul(group, prologue, epilogue, options, 1, 1, epilogue_slices)
 }
 
 pub(crate) fn generate_split_matmul(
@@ -1123,6 +1217,7 @@ pub(crate) fn generate_split_matmul(
         },
         splits,
         1,
+        0,
     )
 }
 
@@ -1133,6 +1228,7 @@ fn generate_partitioned_matmul(
     options: MatMulOptions,
     splits: u32,
     copies: u32,
+    epilogue_slices: u32,
 ) -> ShaderModule {
     if matches!(group, ShaderGroup::MatMulBT | ShaderGroup::MatMulBTAdd)
         && options.format.is_quantized()
@@ -1148,12 +1244,20 @@ fn generate_partitioned_matmul(
             "input gather requires non-transposed A"
         );
     }
+    let epi_slices = if epilogue.is_none() {
+        0
+    } else if epilogue_slices == 0 {
+        copies
+    } else {
+        epilogue_slices
+    };
     let (epi_decl, epi_body) = epilogue
         .map(|e| {
             matmul_epilogue_to_wgsl_horizontal(
                 e,
                 &crate::compile::slot::CoordEnv::STORE_DEFAULT,
-                copies,
+                copies > 1,
+                epi_slices,
             )
         })
         .unwrap_or_default();
@@ -1246,6 +1350,7 @@ fn generate_partitioned_matmul(
         options,
         splits,
         copies,
+        epi_slices,
     )
 }
 
@@ -1820,6 +1925,7 @@ pub(crate) fn generate_module_coop_typed_with_subgroup(
             None,
             None,
             1,
+            0,
             WeightFormat::F32,
             Some((types, layout)),
             subgroup,
@@ -2005,7 +2111,7 @@ pub fn generate_module_coop_weighted(
     let (fused_add, variant) =
         coop_shape(group).unwrap_or_else(|| panic!("no cooperative form for {group:?}"));
     gen_matmul_coop_stored(
-        fused_add, variant, config, None, None, 1, format, None, subgroup,
+        fused_add, variant, config, None, None, 1, 0, format, None, subgroup,
     )
 }
 
@@ -2020,9 +2126,10 @@ pub fn generate_horizontal_matmul(
     coop: Option<&CoopConfig>,
     subgroup: u32,
 ) -> ShaderModule {
-    generate_horizontal_matmul_with_modifiers(group, count, coop, false, None, None, subgroup)
+    generate_horizontal_matmul_with_modifiers(group, count, coop, false, None, None, 0, subgroup)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn generate_horizontal_matmul_with_modifiers(
     group: ShaderGroup,
     count: u32,
@@ -2030,9 +2137,17 @@ pub(crate) fn generate_horizontal_matmul_with_modifiers(
     small_tile: bool,
     prologue: Option<&crate::compile::MatMulPrologue>,
     epilogue: Option<&crate::compile::MatMulEpilogue>,
+    epilogue_slices: u32,
     subgroup: u32,
 ) -> ShaderModule {
     assert!((2..=3).contains(&count));
+    let epi_slices = if epilogue.is_none() {
+        0
+    } else if epilogue_slices == 0 {
+        count
+    } else {
+        epilogue_slices
+    };
     match coop {
         Some(config) => {
             let (fused_add, variant) =
@@ -2044,6 +2159,7 @@ pub(crate) fn generate_horizontal_matmul_with_modifiers(
                 prologue,
                 epilogue,
                 count,
+                epi_slices,
                 WeightFormat::F32,
                 None,
                 subgroup,
@@ -2058,17 +2174,19 @@ pub(crate) fn generate_horizontal_matmul_with_modifiers(
             } else {
                 MatMulOptions::default()
             };
-            generate_partitioned_matmul(group, prologue, epilogue, options, 1, count)
+            generate_partitioned_matmul(group, prologue, epilogue, options, 1, count, epi_slices)
         }
     }
 }
 
 /// Compose declarations and kernel functions through named slots, before parsing.
-fn matmul_module(
+fn matmul_module_mixed(
     source: &str,
+    bare_source: Option<&str>,
     b_storage: &str,
     coop_threads: Option<u32>,
     count: u32,
+    epilogue_slices: u32,
 ) -> ShaderModule {
     let interface = include_str!("shaders/matmul_entry.wgsl");
     let workgroup_size = coop_threads.map_or_else(|| "16, 16".to_owned(), |n| n.to_string());
@@ -2128,8 +2246,13 @@ fn matmul_module(
         } else {
             format!("_s{i}")
         };
+        let slice_src = if i < epilogue_slices {
+            source
+        } else {
+            bare_source.unwrap_or(source)
+        };
         kernels.push_str(&preprocess(
-            template_section(source, "kernel"),
+            template_section(slice_src, "kernel"),
             &[
                 ("$ENTRY_SIGNATURE", &entry(&name, count == 1)),
                 ("$B_BUFFER", &b),
@@ -2481,13 +2604,34 @@ pub(crate) fn generate_register_matmul(
         );
     }
     let scatter = epilogue.and_then(|e| e.scatter.as_ref());
-    let (epi_decl, epi_body) = epilogue.map(matmul_epilogue_to_wgsl).unwrap_or_default();
+    let m_dim_str = format!("{m}u");
+    let n_dim_str = format!("{n}u");
+    let k_dim_str = format!("{k}u");
+    let epi_env = crate::compile::slot::CoordEnv {
+        m: &m_dim_str,
+        n: &n_dim_str,
+        k_dim: &k_dim_str,
+        ..crate::compile::slot::CoordEnv::STORE_DEFAULT
+    };
+    let epi_scopes: Vec<HoistScope> = epilogue.map_or_else(Vec::new, |e| {
+        e.inputs
+            .iter()
+            .map(|inp| classify_store_input_hoist(&inp.map))
+            .collect()
+    });
+    let epi_hoist_params = hoisted_epilogue_params(&epi_scopes);
+    let epi_decl = epilogue
+        .map(|e| matmul_epilogue_decls_horizontal(e, false, 1))
+        .unwrap_or_default();
+    let epi_body = epilogue
+        .map(|e| emit_store_dag_body_hoisted(&e.dag, &e.inputs, &epi_env, &epi_scopes))
+        .unwrap_or_default();
     let epi_paired = epilogue.and_then(|e| {
-        matmul_epilogue_paired_body_with_suffix(
-            e,
-            &crate::compile::slot::CoordEnv::STORE_DEFAULT,
-            "",
-        )
+        let paired = e.paired.as_ref()?;
+        Some((
+            emit_store_dag_body_hoisted(&paired.dag, &e.inputs, &epi_env, &epi_scopes),
+            paired.offset,
+        ))
     });
     let epi_uses_erf = epilogue
         .is_some_and(|e| e.dag.uses_erf() || e.paired.as_ref().is_some_and(|p| p.dag.uses_erf()));
@@ -2588,7 +2732,7 @@ pub(crate) fn generate_register_matmul(
     if epilogue.is_some() {
         let _ = writeln!(
             s,
-            "fn apply_epilogue(val_in: f32, row: u32, col: u32, batch_row: u32, idx: u32, out_idx: u32) -> f32 {{\n    \
+            "fn apply_epilogue(val_in: f32, row: u32, col: u32, batch_row: u32, idx: u32, out_idx: u32{epi_hoist_params}) -> f32 {{\n    \
                  var val = val_in;\n    \
                  {epi_body}\n    \
                  return val;\n\
@@ -2597,7 +2741,7 @@ pub(crate) fn generate_register_matmul(
         if let Some((ref paired_body, _)) = epi_paired {
             let _ = writeln!(
                 s,
-                "fn apply_epilogue_paired(val_in: f32, row: u32, col: u32, batch_row: u32, idx: u32, out_idx: u32) -> f32 {{\n    \
+                "fn apply_epilogue_paired(val_in: f32, row: u32, col: u32, batch_row: u32, idx: u32, out_idx: u32{epi_hoist_params}) -> f32 {{\n    \
                      var val = val_in;\n    \
                      {paired_body}\n    \
                      return val;\n\
@@ -2695,59 +2839,129 @@ pub(crate) fn generate_register_matmul(
         }
     }
     s.push_str("    }\n");
-    if scatter.is_some() {
-        let c_base_expr = format!("wid.z * {}u", m * n);
-        let m_expr = format!("{m}u");
-        let scatter_expr =
-            output_scatter_expr(scatter, "eidx", &c_base_expr, "erow", "ecol", &m_expr);
-        for i in 0..rows {
-            let _ = writeln!(
-                s,
-                "    if r0 + {i}u < {m}u {{\n        \
-                     let erow = r0 + {i}u;\n        \
-                     let ebr = wid.z * {m}u + erow;\n        \
-                     let ecol0 = col * 4u;\n        \
-                     let eidx0 = wid.z * {}u + erow * {n}u + ecol0;",
-                m * n,
-            );
-            for (lane, comp) in ["x", "y", "z", "w"].iter().enumerate() {
-                let paired_store = if let Some((_, offset)) = epi_paired {
-                    format!(
-                        "\n            {c}[out_idx + {offset}u] = apply_epilogue_paired(acc{i}.{comp}, erow, ecol, ebr, eidx, out_idx);"
-                    )
+    if let Some(epi) = epilogue {
+        let has_pre_hoist = epi_scopes
+            .iter()
+            .any(|s| matches!(s, HoistScope::Uniform | HoistScope::PerCol));
+        if has_pre_hoist {
+            let _ = writeln!(s, "    if r0 < {m}u {{\n        let ecol0 = col * 4u;");
+            for (idx, &scope) in epi_scopes.iter().enumerate() {
+                match scope {
+                    HoistScope::Uniform => {
+                        let expr = epi.inputs[idx].map.emit_wgsl(&epi_env);
+                        let _ = writeln!(s, "        let epi_u_{idx} = epi_buf_{idx}[{expr}];");
+                    }
+                    HoistScope::PerCol => {
+                        for lane in 0..4usize {
+                            let col_expr = if lane == 0 {
+                                "ecol0".to_string()
+                            } else {
+                                format!("(ecol0 + {lane}u)")
+                            };
+                            let col_env = crate::compile::slot::CoordEnv {
+                                col: &col_expr,
+                                ..epi_env
+                            };
+                            let expr = epi.inputs[idx].map.emit_wgsl(&col_env);
+                            let _ = writeln!(
+                                s,
+                                "        let epi_c_{idx}_{lane} = epi_buf_{idx}[{expr}];"
+                            );
+                        }
+                    }
+                    HoistScope::PerRow | HoistScope::PerElement => {}
+                }
+            }
+        }
+        let row_env = crate::compile::slot::CoordEnv {
+            row: "erow",
+            batch_row: "ebr",
+            ..epi_env
+        };
+        let emit_row_hoists = |s: &mut String| {
+            for (idx, &scope) in epi_scopes.iter().enumerate() {
+                if scope == HoistScope::PerRow {
+                    let expr = epi.inputs[idx].map.emit_wgsl(&row_env);
+                    let _ = writeln!(s, "        let epi_r_{idx} = epi_buf_{idx}[{expr}];");
+                }
+            }
+        };
+        let lane_args: [String; 4] = std::array::from_fn(|l| hoisted_epilogue_args(&epi_scopes, l));
+        if scatter.is_some() {
+            let c_base_expr = format!("wid.z * {}u", m * n);
+            let m_expr = format!("{m}u");
+            let scatter_expr =
+                output_scatter_expr(scatter, "eidx", &c_base_expr, "erow", "ecol", &m_expr);
+            for i in 0..rows {
+                let ecol0_decl = if has_pre_hoist {
+                    ""
                 } else {
-                    String::new()
+                    "\n        let ecol0 = col * 4u;"
                 };
                 let _ = writeln!(
                     s,
-                    "        {{\n            \
-                         let ecol = ecol0 + {lane}u;\n            \
-                         let eidx = eidx0 + {lane}u;\n            \
-                         let out_idx = {scatter_expr};\n            \
-                         {c}[out_idx] = apply_epilogue(acc{i}.{comp}, erow, ecol, ebr, eidx, out_idx);{paired_store}\n        \
-                     }}"
+                    "    if r0 + {i}u < {m}u {{\n        \
+                         let erow = r0 + {i}u;\n        \
+                         let ebr = wid.z * {m}u + erow;{ecol0_decl}\n        \
+                         let eidx0 = wid.z * {}u + erow * {n}u + ecol0;",
+                    m * n,
                 );
+                emit_row_hoists(&mut s);
+                for (lane, comp) in ["x", "y", "z", "w"].iter().enumerate() {
+                    let hargs = &lane_args[lane];
+                    let paired_store = if let Some((_, offset)) = epi_paired {
+                        format!(
+                            "\n            {c}[out_idx + {offset}u] = apply_epilogue_paired(acc{i}.{comp}, erow, ecol, ebr, eidx, out_idx{hargs});"
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let _ = writeln!(
+                        s,
+                        "        {{\n            \
+                             let ecol = ecol0 + {lane}u;\n            \
+                             let eidx = eidx0 + {lane}u;\n            \
+                             let out_idx = {scatter_expr};\n            \
+                             {c}[out_idx] = apply_epilogue(acc{i}.{comp}, erow, ecol, ebr, eidx, out_idx{hargs});{paired_store}\n        \
+                         }}"
+                    );
+                }
+                s.push_str("    }\n");
             }
-            s.push_str("    }\n");
-        }
-    } else if epilogue.is_some() {
-        for i in 0..rows {
-            let _ = writeln!(
-                s,
-                "    if r0 + {i}u < {m}u {{\n        \
-                     let erow = r0 + {i}u;\n        \
-                     let ebr = wid.z * {m}u + erow;\n        \
-                     let ecol0 = col * 4u;\n        \
-                     let eidx0 = wid.z * {}u + erow * {n}u + ecol0;\n        \
-                     {c}[cbase + erow * {n4}u] = vec4<f32>(\n            \
-                         apply_epilogue(acc{i}.x, erow, ecol0, ebr, eidx0, eidx0),\n            \
-                         apply_epilogue(acc{i}.y, erow, ecol0 + 1u, ebr, eidx0 + 1u, eidx0 + 1u),\n            \
-                         apply_epilogue(acc{i}.z, erow, ecol0 + 2u, ebr, eidx0 + 2u, eidx0 + 2u),\n            \
-                         apply_epilogue(acc{i}.w, erow, ecol0 + 3u, ebr, eidx0 + 3u, eidx0 + 3u),\n        \
+        } else {
+            for i in 0..rows {
+                let ecol0_decl = if has_pre_hoist {
+                    ""
+                } else {
+                    "\n        let ecol0 = col * 4u;"
+                };
+                let _ = writeln!(
+                    s,
+                    "    if r0 + {i}u < {m}u {{\n        \
+                         let erow = r0 + {i}u;\n        \
+                         let ebr = wid.z * {m}u + erow;{ecol0_decl}\n        \
+                         let eidx0 = wid.z * {}u + erow * {n}u + ecol0;",
+                    m * n,
+                );
+                emit_row_hoists(&mut s);
+                let _ = writeln!(
+                    s,
+                    "        {c}[cbase + erow * {n4}u] = vec4<f32>(\n            \
+                         apply_epilogue(acc{i}.x, erow, ecol0, ebr, eidx0, eidx0{h0}),\n            \
+                         apply_epilogue(acc{i}.y, erow, ecol0 + 1u, ebr, eidx0 + 1u, eidx0 + 1u{h1}),\n            \
+                         apply_epilogue(acc{i}.z, erow, ecol0 + 2u, ebr, eidx0 + 2u, eidx0 + 2u{h2}),\n            \
+                         apply_epilogue(acc{i}.w, erow, ecol0 + 3u, ebr, eidx0 + 3u, eidx0 + 3u{h3}),\n        \
                      );\n    \
                  }}",
-                m * n,
-            );
+                    h0 = lane_args[0],
+                    h1 = lane_args[1],
+                    h2 = lane_args[2],
+                    h3 = lane_args[3],
+                );
+            }
+        }
+        if has_pre_hoist {
+            s.push_str("    }\n");
         }
     } else {
         for i in 0..rows {
@@ -2799,7 +3013,28 @@ pub(crate) fn generate_register_conv(
     let window = kh * kw;
     let reduction = ci * window;
     let scatter = epilogue.and_then(|e| e.scatter.as_ref());
-    let (epi_decl, epi_body) = epilogue.map(matmul_epilogue_to_wgsl).unwrap_or_default();
+    let co_dim_str = format!("{co}u");
+    let sp_dim_str = format!("{spatial}u");
+    let red_dim_str = format!("{reduction}u");
+    let epi_env = crate::compile::slot::CoordEnv {
+        m: &co_dim_str,
+        n: &sp_dim_str,
+        k_dim: &red_dim_str,
+        ..crate::compile::slot::CoordEnv::STORE_DEFAULT
+    };
+    let epi_scopes: Vec<HoistScope> = epilogue.map_or_else(Vec::new, |e| {
+        e.inputs
+            .iter()
+            .map(|inp| classify_store_input_hoist(&inp.map))
+            .collect()
+    });
+    let epi_hoist_params = hoisted_epilogue_params(&epi_scopes);
+    let epi_decl = epilogue
+        .map(|e| matmul_epilogue_decls_horizontal(e, false, 1))
+        .unwrap_or_default();
+    let epi_body = epilogue
+        .map(|e| emit_store_dag_body_hoisted(&e.dag, &e.inputs, &epi_env, &epi_scopes))
+        .unwrap_or_default();
     let mut s = String::new();
     let _ = writeln!(
         s,
@@ -2813,7 +3048,7 @@ pub(crate) fn generate_register_conv(
     if epilogue.is_some() {
         let _ = writeln!(
             s,
-            "fn apply_epilogue(val_in: f32, row: u32, col: u32, batch_row: u32, idx: u32, out_idx: u32) -> f32 {{\n    \
+            "fn apply_epilogue(val_in: f32, row: u32, col: u32, batch_row: u32, idx: u32, out_idx: u32{epi_hoist_params}) -> f32 {{\n    \
                  var val = val_in;\n    \
                  {epi_body}\n    \
                  return val;\n\
@@ -2900,23 +3135,98 @@ pub(crate) fn generate_register_conv(
         }
     }
     s.push_str("    }\n    }\n    }\n");
-    if epilogue.is_some() {
+    if let Some(epi) = epilogue {
+        let spatial_aligned = spatial.is_multiple_of(pixels);
         let co_expr = format!("{co}u");
         let scatter_expr = output_scatter_expr(scatter, "eidx", "output", "erow", "ecol", &co_expr);
+        // When `spatial` is a multiple of `pixels`, `first` is a multiple of
+        // `pixels` too, so either all `pixels` lanes are in-bounds or none are.
+        if spatial_aligned {
+            let _ = writeln!(s, "    if first < {spatial}u {{");
+        }
+        // Hoist uniform and per-pixel inputs once before the channel loop so
+        // they do not repeat once per accumulator (which caused Intel's shader
+        // compiler to serialize K-loop scoreboard tokens on register convs).
+        for (idx, &scope) in epi_scopes.iter().enumerate() {
+            match scope {
+                HoistScope::Uniform => {
+                    let expr = epi.inputs[idx].map.emit_wgsl(&epi_env);
+                    if spatial_aligned {
+                        let _ = writeln!(s, "        let epi_u_{idx} = epi_buf_{idx}[{expr}];");
+                    } else {
+                        let _ = writeln!(
+                            s,
+                            "    var epi_u_{idx} = 0.0;\n    if first < {spatial}u {{ epi_u_{idx} = epi_buf_{idx}[{expr}]; }}"
+                        );
+                    }
+                }
+                HoistScope::PerCol => {
+                    for j in 0..pixels {
+                        let col_expr = format!("(first + {j}u)");
+                        let col_env = crate::compile::slot::CoordEnv {
+                            col: &col_expr,
+                            ..epi_env
+                        };
+                        let expr = epi.inputs[idx].map.emit_wgsl(&col_env);
+                        if spatial_aligned {
+                            let _ =
+                                writeln!(s, "        let epi_c_{idx}_{j} = epi_buf_{idx}[{expr}];");
+                        } else {
+                            let _ = writeln!(
+                                s,
+                                "    var epi_c_{idx}_{j} = 0.0;\n    if first + {j}u < {spatial}u {{ epi_c_{idx}_{j} = epi_buf_{idx}[{expr}]; }}"
+                            );
+                        }
+                    }
+                }
+                HoistScope::PerRow | HoistScope::PerElement => {}
+            }
+        }
+        let row_env = crate::compile::slot::CoordEnv {
+            row: "erow",
+            batch_row: "ebr",
+            ..epi_env
+        };
+        let pixel_args: Vec<String> = (0..pixels as usize)
+            .map(|j| hoisted_epilogue_args(&epi_scopes, j))
+            .collect();
         for i in 0..channels {
+            if partial {
+                let _ = writeln!(s, "    if co0 + {i}u < {co}u {{");
+            } else {
+                s.push_str("    {\n");
+            }
+            let _ = writeln!(
+                s,
+                "        let erow = co0 + {i}u;\n        \
+                         let ebr = wid.z * {co}u + erow;"
+            );
+            for (idx, &scope) in epi_scopes.iter().enumerate() {
+                if scope == HoistScope::PerRow {
+                    let expr = epi.inputs[idx].map.emit_wgsl(&row_env);
+                    let _ = writeln!(s, "        let epi_r_{idx} = epi_buf_{idx}[{expr}];");
+                }
+            }
             for j in 0..pixels {
+                let hargs = &pixel_args[j as usize];
+                if !spatial_aligned {
+                    let _ = writeln!(s, "        if first + {j}u < {spatial}u {{");
+                } else {
+                    s.push_str("        {\n");
+                }
                 let _ = writeln!(
                     s,
-                    "    if co0 + {i}u < {co}u && first + {j}u < {spatial}u {{\n        \
-                         let erow = co0 + {i}u;\n        \
-                         let ecol = first + {j}u;\n        \
-                         let ebr = wid.z * {co}u + erow;\n        \
-                         let eidx = output + erow * {spatial}u + ecol;\n        \
-                         let out_idx = {scatter_expr};\n        \
-                         dst[out_idx] = apply_epilogue(acc{i}_{j}, erow, ecol, ebr, eidx, out_idx);\n    \
-                     }}"
+                    "            let ecol = first + {j}u;\n            \
+                                 let eidx = output + erow * {spatial}u + ecol;\n            \
+                                 let out_idx = {scatter_expr};\n            \
+                                 dst[out_idx] = apply_epilogue(acc{i}_{j}, erow, ecol, ebr, eidx, out_idx{hargs});\n        \
+                             }}"
                 );
             }
+            s.push_str("    }\n");
+        }
+        if spatial_aligned {
+            s.push_str("    }\n");
         }
     } else {
         for i in 0..channels {
@@ -3305,6 +3615,7 @@ fn matmul_vars_tiled(
     options: MatMulOptions,
     splits: u32,
     copies: u32,
+    epilogue_slices: u32,
 ) -> ShaderModule {
     let MatMulIndexing {
         a_idx,
@@ -3709,50 +4020,77 @@ fn matmul_vars_tiled(
     } else {
         format!("tx * {tn}u + j")
     };
-    let src = preprocess(
-        src,
-        &[
-            ("$STORE_SECTION", &store_section),
-            ("$COMPUTE_BODY", &k_math),
-            (
-                "$K_UNROLL_U",
-                &format!("{}u", if knobs.unroll_k { k_tile } else { 1 }),
-            ),
-            ("$A_STAGE_BODY", &a_stage_body),
-            ("$B_STAGE_BODY", &b_stage_body),
-            ("$ENABLE_F16", enable_f16),
-            ("$B_LOAD_EXPR", &b_load_expr),
-            ("$B_DEQUANT_FN", &b_dequant_fn),
-            ("$A_INDEX", a_idx),
-            ("$B_INDEX", b_idx),
-            ("$TILE_ROW", tile_row),
-            ("$C_INDEX", c_idx),
-            ("$SPLITS_U", &format!("{splits}u")),
-            ("$A_ROW", a_row),
-            ("$A_COL", a_col),
-            ("$B_ROW", b_row),
-            ("$B_COL", b_col),
-            ("$FUSED_ADD_DECL", &full_decl),
-            ("$PROLOGUE_DECL", prologue_decl),
-            ("$PROLOGUE_CACHE_DECL", &pairwise_cache_decl),
-            ("$PROLOGUE_CACHE_INIT", prologue_cache_init),
-            ("$OUTPUT_COLUMN", &output_column),
-            ("$BM_U", &format!("{bm}u")),
-            ("$BN_U", &format!("{bn}u")),
-            ("$TM_U", &format!("{tm}u")),
-            ("$TN_U", &format!("{tn}u")),
-            ("$B_STRIDE_U", &format!("{}u", bn + 1)),
-            ("$A_STRIDE_U", &format!("{}u", k_tile + 1)),
-            ("$K_TILE_U", &format!("{k_tile}u")),
-            ("$A_STAGE_EPT_U", &format!("{}u", bm * k_tile / 256)),
-            ("$B_STAGE_EPT_U", &format!("{}u", bn * k_tile / 256)),
-            ("$SHARED_A_DECL", &shared_a_decl),
-            ("$SHARED_B_DECL", &shared_b_decl),
-            ("$ACC_DECL", &acc_decl),
-            ("$ACC_ARRAY", &acc_array),
-        ],
-    );
-    matmul_module(&src, b_storage, None, copies)
+    let render_with_store = |store_sec: &str| {
+        preprocess(
+            src,
+            &[
+                ("$STORE_SECTION", store_sec),
+                ("$COMPUTE_BODY", &k_math),
+                (
+                    "$K_UNROLL_U",
+                    &format!("{}u", if knobs.unroll_k { k_tile } else { 1 }),
+                ),
+                ("$A_STAGE_BODY", &a_stage_body),
+                ("$B_STAGE_BODY", &b_stage_body),
+                ("$ENABLE_F16", enable_f16),
+                ("$B_LOAD_EXPR", &b_load_expr),
+                ("$B_DEQUANT_FN", &b_dequant_fn),
+                ("$A_INDEX", a_idx),
+                ("$B_INDEX", b_idx),
+                ("$TILE_ROW", tile_row),
+                ("$C_INDEX", c_idx),
+                ("$SPLITS_U", &format!("{splits}u")),
+                ("$A_ROW", a_row),
+                ("$A_COL", a_col),
+                ("$B_ROW", b_row),
+                ("$B_COL", b_col),
+                ("$FUSED_ADD_DECL", &full_decl),
+                ("$PROLOGUE_DECL", prologue_decl),
+                ("$PROLOGUE_CACHE_DECL", &pairwise_cache_decl),
+                ("$PROLOGUE_CACHE_INIT", prologue_cache_init),
+                ("$OUTPUT_COLUMN", &output_column),
+                ("$BM_U", &format!("{bm}u")),
+                ("$BN_U", &format!("{bn}u")),
+                ("$TM_U", &format!("{tm}u")),
+                ("$TN_U", &format!("{tn}u")),
+                ("$B_STRIDE_U", &format!("{}u", bn + 1)),
+                ("$A_STRIDE_U", &format!("{}u", k_tile + 1)),
+                ("$K_TILE_U", &format!("{k_tile}u")),
+                ("$A_STAGE_EPT_U", &format!("{}u", bm * k_tile / 256)),
+                ("$B_STAGE_EPT_U", &format!("{}u", bn * k_tile / 256)),
+                ("$SHARED_A_DECL", &shared_a_decl),
+                ("$SHARED_B_DECL", &shared_b_decl),
+                ("$ACC_DECL", &acc_decl),
+                ("$ACC_ARRAY", &acc_array),
+            ],
+        )
+    };
+    let rendered = render_with_store(&store_section);
+    let bare_rendered =
+        (copies > 1 && epilogue_slices > 0 && epilogue_slices < copies).then(|| {
+            let bare_store = format!(
+                "let s = $ACC_ARRAY;\n\
+             for (var i = 0u; i < $TM_U; i++) {{\n\
+                 for (var j = 0u; j < $TN_U; j++) {{\n\
+                     let row = tile_row + ty * $TM_U + i;\n\
+                     let col = tile_col + $OUTPUT_COLUMN;\n\
+                     if row < params.m && col < params.n {{\n\
+                         let idx = ($C_INDEX) + split_id * params.m * params.n;\n\
+                         $C_BUFFER[idx] = s[i * $TN_U + j]{fused_expr};\n\
+                     }}\n\
+                 }}\n\
+             }}"
+            );
+            render_with_store(&bare_store)
+        });
+    matmul_module_mixed(
+        &rendered,
+        bare_rendered.as_deref(),
+        b_storage,
+        None,
+        copies,
+        epilogue_slices,
+    )
 }
 
 /// f16 → f32 for the packed-weight kernels' block scales.
@@ -3956,6 +4294,7 @@ pub(crate) fn gen_block_matmul(group: ShaderGroup, options: MatMulOptions) -> Sh
         options,
         1,
         1,
+        0,
     )
 }
 
@@ -4729,8 +5068,18 @@ pub fn gen_matmul_coop_with_modifiers(
     format: WeightFormat,
     subgroup: u32,
 ) -> ShaderModule {
+    let epilogue_slices = u32::from(epilogue.is_some());
     gen_matmul_coop_stored(
-        fused_add, variant, config, prologue, epilogue, 1, format, None, subgroup,
+        fused_add,
+        variant,
+        config,
+        prologue,
+        epilogue,
+        1,
+        epilogue_slices,
+        format,
+        None,
+        subgroup,
     )
 }
 
@@ -4778,6 +5127,7 @@ pub fn generate_coop_matmul_with_dag_epilogue(
         None,
         Some(epilogue),
         1,
+        1,
         format,
         None,
         subgroup,
@@ -4794,6 +5144,7 @@ fn gen_matmul_coop_wgsl_full(
     copies: u32,
     b_format: WeightFormat,
 ) -> ShaderModule {
+    let epilogue_slices = if epilogue.is_some() { copies } else { 0 };
     gen_matmul_coop_stored(
         fused_add,
         variant,
@@ -4801,6 +5152,7 @@ fn gen_matmul_coop_wgsl_full(
         prologue,
         epilogue,
         copies,
+        epilogue_slices,
         b_format,
         None,
         workgroup::SUBGROUP_WIDTH,
@@ -4817,6 +5169,7 @@ fn gen_matmul_coop_stored(
     prologue: Option<&crate::compile::MatMulPrologue>,
     epilogue: Option<&crate::compile::MatMulEpilogue>,
     copies: u32,
+    epilogue_slices: u32,
     b_format: WeightFormat,
     typed: Option<(MatrixTypes, TypedMatmulLayout)>,
     subgroup: u32,
@@ -4844,7 +5197,14 @@ fn gen_matmul_coop_stored(
         "f16 weights need plain f16-input cooperative tiles"
     );
     if config.tile_size == 8 && !config.use_f16_input {
-        return gen_matmul_coop_f32_8x8(fused_add, variant, prologue, epilogue, copies);
+        return gen_matmul_coop_f32_8x8(
+            fused_add,
+            variant,
+            prologue,
+            epilogue,
+            copies,
+            epilogue_slices,
+        );
     }
     let output_tile = config.output_tile();
     let subgroup = workgroup::checked_subgroup_kernel_width(subgroup);
@@ -4942,6 +5302,7 @@ let k = params.k;"
             fixed_splits: if typed.is_some() { None } else { Some(1) },
             unaligned_loads: true,
             copies,
+            epilogue_slices,
             row_bounds: true,
             column_bounds: true,
             gather: [
@@ -4965,6 +5326,7 @@ fn gen_matmul_coop_f32_8x8(
     prologue: Option<&crate::compile::MatMulPrologue>,
     epilogue: Option<&crate::compile::MatMulEpilogue>,
     copies: u32,
+    epilogue_slices: u32,
 ) -> ShaderModule {
     let a_gather = prologue.and_then(|p| p.gather.as_ref());
     if a_gather.is_some() {
@@ -4997,12 +5359,20 @@ fn gen_matmul_coop_f32_8x8(
             )
         })
         .unwrap_or_default();
+    let epi_slices = if epilogue.is_none() {
+        0
+    } else if epilogue_slices == 0 {
+        copies
+    } else {
+        epilogue_slices
+    };
     let (epilogue_decl, epilogue_body) = epilogue
         .map(|e| {
             matmul_epilogue_to_wgsl_horizontal(
                 e,
                 &crate::compile::slot::CoordEnv::STORE_DEFAULT,
-                copies,
+                copies > 1,
+                epi_slices,
             )
         })
         .unwrap_or_default();
@@ -5116,6 +5486,7 @@ fn gen_matmul_coop_f32_8x8(
     let b_stage = stage(false, variant == MatMulCoopVariant::BT);
     let mut acc_init = String::new();
     let mut result_store = String::new();
+    let mut bare_result_store = String::new();
     for (name, row, col) in [("00", 0, 0), ("01", 0, 8), ("10", 8, 0), ("11", 8, 8)] {
         let offset = format!("(tile_row + sg_row + {row}u) * n + tile_col + sg_col + {col}u");
         // Hoist pointer indices before the cooperative store statement.
@@ -5130,6 +5501,11 @@ fn gen_matmul_coop_f32_8x8(
             "coop_mat8x8<f32,C>()".to_owned()
         };
         acc_init.push_str(&format!("var acc{name} = {init};\n"));
+        let bare_stmt = format!(
+            "if tile_sg < 4u && tile_row + sg_row + {row}u < m && tile_col + sg_col + {col}u < n {{\n\
+             coopStoreT(acc{name}, &$C_BUFFER[c{name}], n);\n}}\n"
+        );
+        bare_result_store.push_str(&bare_stmt);
         if epilogue.is_some() {
             acc_init.push_str(&format!(
                 "let s{name} = (sg_row + {row}u) * 32u + sg_col + {col}u;\n"
@@ -5138,10 +5514,7 @@ fn gen_matmul_coop_f32_8x8(
                 "if tile_sg < 4u {{ coopStoreT(acc{name}, &shared_c[s{name}], 32u); }}\n"
             ));
         } else {
-            result_store.push_str(&format!(
-                "if tile_sg < 4u && tile_row + sg_row + {row}u < m && tile_col + sg_col + {col}u < n {{\n\
-                 coopStoreT(acc{name}, &$C_BUFFER[c{name}], n);\n}}\n"
-            ));
+            result_store.push_str(&bare_stmt);
         }
     }
     if let Some(epi) = epilogue {
@@ -5257,55 +5630,67 @@ fn gen_matmul_coop_f32_8x8(
             ));
         }
     }
-    let src = preprocess(
-        include_str!("shaders/matmul_coop_f32_8x8.wgsl"),
-        &[
-            ("$PROLOGUE_DECL", &prologue_decl),
-            ("$PROLOGUE_CACHE_DECL", &cache_decl),
-            ("$PROLOGUE_CACHE_INIT", &cache_init),
-            ("$EPILOGUE_DECL", &epilogue_decl),
-            ("$A_STAGE", &a_stage),
-            ("$B_STAGE", &b_stage),
-            ("$ACC_INIT", &acc_init),
-            (
-                "$ADDEND_STAGE",
-                if fused_add {
-                    "for (var flat = lid.x; flat < 1024u; flat += 128u) {\n\
-                        let row = tile_row + flat / 32u;\n\
-                        let col = tile_col + flat % 32u;\n\
-                        var value = 0.0;\n\
-                        if row < m && col < n { value = src[row * n + col]; }\n\
-                        shared_a[flat] = value;\n\
-                    }\n\
-                    workgroupBarrier();"
-                } else {
-                    ""
-                },
-            ),
-            (
-                "$ACC_READY",
-                if fused_add { "workgroupBarrier();" } else { "" },
-            ),
-            ("$RESULT_STORE", &result_store),
-            (
-                "$FUSED_ADD_DECL",
-                if fused_add {
-                    "var<storage> src: array<f32>;"
-                } else {
-                    ""
-                },
-            ),
-            (
-                "$RESULT_SHARED_DECL",
-                if epilogue.is_some() {
-                    "var<workgroup> shared_c: array<f32, 1024>;"
-                } else {
-                    ""
-                },
-            ),
-        ],
-    );
-    matmul_module(&src, "array<f32>", Some(128), copies)
+    let render_coop8 = |store: &str| {
+        preprocess(
+            include_str!("shaders/matmul_coop_f32_8x8.wgsl"),
+            &[
+                ("$PROLOGUE_DECL", &prologue_decl),
+                ("$PROLOGUE_CACHE_DECL", &cache_decl),
+                ("$PROLOGUE_CACHE_INIT", &cache_init),
+                ("$EPILOGUE_DECL", &epilogue_decl),
+                ("$A_STAGE", &a_stage),
+                ("$B_STAGE", &b_stage),
+                ("$ACC_INIT", &acc_init),
+                (
+                    "$ADDEND_STAGE",
+                    if fused_add {
+                        "for (var flat = lid.x; flat < 1024u; flat += 128u) {\n\
+                            let row = tile_row + flat / 32u;\n\
+                            let col = tile_col + flat % 32u;\n\
+                            var value = 0.0;\n\
+                            if row < m && col < n { value = src[row * n + col]; }\n\
+                            shared_a[flat] = value;\n\
+                        }\n\
+                        workgroupBarrier();"
+                    } else {
+                        ""
+                    },
+                ),
+                (
+                    "$ACC_READY",
+                    if fused_add { "workgroupBarrier();" } else { "" },
+                ),
+                ("$RESULT_STORE", store),
+                (
+                    "$FUSED_ADD_DECL",
+                    if fused_add {
+                        "var<storage> src: array<f32>;"
+                    } else {
+                        ""
+                    },
+                ),
+                (
+                    "$RESULT_SHARED_DECL",
+                    if epilogue.is_some() {
+                        "var<workgroup> shared_c: array<f32, 1024>;"
+                    } else {
+                        ""
+                    },
+                ),
+            ],
+        )
+    };
+    let src = render_coop8(&result_store);
+    let bare_src = (copies > 1 && epilogue.is_some() && epi_slices < copies)
+        .then(|| render_coop8(&bare_result_store));
+    matmul_module_mixed(
+        &src,
+        bare_src.as_deref(),
+        "array<f32>",
+        Some(128),
+        copies,
+        epi_slices,
+    )
 }
 
 /// Variant selector for gen_matmul_coop_inner.
@@ -9112,6 +9497,7 @@ mod tests {
                 small_tile,
                 None,
                 Some(&bias_relu),
+                2,
                 workgroup::SUBGROUP_WIDTH,
             );
             assert!(
@@ -9122,6 +9508,25 @@ mod tests {
                 .validate(&m_epi.module)
                 .unwrap_or_else(|e| panic!("{label} horiz2 bias+relu: {e}"));
 
+            // 2-way mixed: slice 0 Bias+ReLU, slice 1 bare.
+            let m_mixed = generate_horizontal_matmul_with_modifiers(
+                ShaderGroup::MatMul,
+                2,
+                coop,
+                small_tile,
+                None,
+                Some(&bias_relu),
+                1,
+                workgroup::SUBGROUP_WIDTH,
+            );
+            assert!(
+                m_mixed.source.contains("epi_buf_0_s0") && !m_mixed.source.contains("epi_buf_0_s1"),
+                "{label}: expected only slice 0 epilogue buffer declaration in mixed batch"
+            );
+            Validator::new(flags, caps)
+                .validate(&m_mixed.module)
+                .unwrap_or_else(|e| panic!("{label} horiz2 mixed bias+bare: {e}"));
+
             // 2-way with shared RmsNorm prologue.
             let m_pro = generate_horizontal_matmul_with_modifiers(
                 ShaderGroup::MatMul,
@@ -9130,6 +9535,7 @@ mod tests {
                 small_tile,
                 Some(&rmsnorm_pro),
                 None,
+                0,
                 workgroup::SUBGROUP_WIDTH,
             );
             Validator::new(flags, caps)
@@ -9144,12 +9550,210 @@ mod tests {
                 small_tile,
                 None,
                 Some(&unary_scatter),
+                3,
                 workgroup::SUBGROUP_WIDTH,
             );
             Validator::new(flags, caps)
                 .validate(&m_scat.module)
                 .unwrap_or_else(|e| panic!("{label} horiz3 relu+transpose: {e}"));
+
+            // Mixed RoPE + bare horizontal batches (GQA 2-way K+V and MHA 3-way Q+K+V).
+            if !small_tile {
+                let head_dim = if label == "coop8_f32" { 32 } else { 64 };
+                let rope_epi = StoreSlot {
+                    dag: PointwiseDAG {
+                        n_inputs: 1,
+                        ops: vec![Pw::LoadInput(0)],
+                        output: 0,
+                    },
+                    inputs: vec![],
+                    neighbour: Some(crate::compile::NeighbourStage::RoPE {
+                        head_dim,
+                        theta_bits: 10000.0f32.to_bits(),
+                        position: crate::compile::RoPEPosition::Static { pos_offset: 0 },
+                        inverse: false,
+                    }),
+                    scatter: None,
+                    paired: None,
+                };
+                for (count, epi_slices) in [(2, 1), (3, 2)] {
+                    let m_rope = generate_horizontal_matmul_with_modifiers(
+                        ShaderGroup::MatMul,
+                        count,
+                        coop,
+                        false,
+                        None,
+                        Some(&rope_epi),
+                        epi_slices,
+                        workgroup::SUBGROUP_WIDTH,
+                    );
+                    Validator::new(flags, caps)
+                        .validate(&m_rope.module)
+                        .unwrap_or_else(|e| {
+                            panic!("{label} horiz{count} mixed rope({epi_slices}): {e}")
+                        });
+                }
+            }
         }
+    }
+
+    #[test]
+    fn register_conv_and_matmul_hoist_invariant_epilogue_loads() {
+        use crate::compile::{BufferRef, Coord, IndexMap, SlotInput, StoreSlot};
+        use crate::kernels::conv::RegisterBlock;
+        use crate::kernels::matmul::{Layout, RegisterTile};
+        use crate::schedule::{PointwiseDAG, Pw};
+        use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+        let flags = ValidationFlags::all() ^ ValidationFlags::BINDINGS;
+        let caps = Capabilities::empty();
+
+        // Bias (Row) + Residual (Flat) + ReLU epilogue for register conv.
+        let conv_epi = StoreSlot {
+            dag: PointwiseDAG {
+                n_inputs: 3,
+                ops: vec![
+                    Pw::LoadInput(0),
+                    Pw::LoadInput(1),
+                    Pw::Add(0, 1),
+                    Pw::LoadInput(2),
+                    Pw::Add(2, 3),
+                    Pw::Const(0.0f32.to_bits()),
+                    Pw::Max(4, 5),
+                ],
+                output: 6,
+            },
+            inputs: vec![
+                SlotInput {
+                    buf: BufferRef(10),
+                    map: IndexMap::axis(Coord::Row),
+                },
+                SlotInput {
+                    buf: BufferRef(11),
+                    map: IndexMap::axis(Coord::Flat),
+                },
+            ],
+            neighbour: None,
+            scatter: None,
+            paired: None,
+        };
+
+        for (block, co, oh, ow, expected_bias_loads) in [
+            (
+                RegisterBlock {
+                    channels: 16,
+                    pixels: 4,
+                    threads: 32,
+                },
+                128,
+                28,
+                28,
+                16,
+            ),
+            (
+                RegisterBlock {
+                    channels: 8,
+                    pixels: 8,
+                    threads: 32,
+                },
+                128,
+                28,
+                28,
+                8,
+            ),
+            (
+                RegisterBlock {
+                    channels: 8,
+                    pixels: 4,
+                    threads: 32,
+                },
+                35,
+                7,
+                7,
+                8,
+            ),
+        ] {
+            let params = [4, 64, oh, ow, co, 1, 1, 1, 0, oh, ow, 0];
+            let m = generate_register_conv(&params, block, Some(&conv_epi));
+            let bias_loads = m.source.matches("epi_buf_0[").count();
+            assert_eq!(
+                bias_loads, expected_bias_loads,
+                "block={block:?} co={co} {oh}x{ow}: expected {expected_bias_loads} hoisted bias loads, got {bias_loads}"
+            );
+            assert_eq!(
+                m.source.matches("epi_buf_1[").count(),
+                1,
+                "per-element residual should remain inside apply_epilogue"
+            );
+            Validator::new(flags, caps)
+                .validate(&m.module)
+                .unwrap_or_else(|e| panic!("register conv hoisted epilogue {block:?}: {e}"));
+        }
+
+        // Register matmul (rows=8) with per-column bias: 4 loads instead of 32.
+        let mm_bias = StoreSlot {
+            dag: PointwiseDAG {
+                n_inputs: 2,
+                ops: vec![Pw::LoadInput(0), Pw::LoadInput(1), Pw::Add(0, 1)],
+                output: 2,
+            },
+            inputs: vec![SlotInput {
+                buf: BufferRef(10),
+                map: IndexMap::axis(Coord::Col),
+            }],
+            neighbour: None,
+            scatter: None,
+            paired: None,
+        };
+        let tile = RegisterTile {
+            rows: 8,
+            threads: 64,
+        };
+        let mm = generate_register_matmul(
+            [64, 64, 64],
+            tile,
+            Layout::Plain,
+            ProductBindings::Matmul,
+            None,
+            Some(&mm_bias),
+        );
+        assert_eq!(
+            mm.source.matches("epi_buf_0[").count(),
+            4,
+            "register matmul should hoist per-column bias to 4 vec4-lane loads"
+        );
+        Validator::new(flags, caps)
+            .validate(&mm.module)
+            .unwrap_or_else(|e| panic!("register matmul hoisted col bias: {e}"));
+
+        // 1x1 conv via register matmul (`ProductBindings::Conv`) with per-row bias:
+        // 8 loads (one per row) instead of 32 (4 per row).
+        let conv1x1_bias = StoreSlot {
+            dag: mm_bias.dag.clone(),
+            inputs: vec![SlotInput {
+                buf: BufferRef(10),
+                map: IndexMap::axis(Coord::Row),
+            }],
+            neighbour: None,
+            scatter: None,
+            paired: None,
+        };
+        let c1 = generate_register_matmul(
+            [64, 64, 64],
+            tile,
+            Layout::Plain,
+            ProductBindings::Conv,
+            None,
+            Some(&conv1x1_bias),
+        );
+        assert_eq!(
+            c1.source.matches("epi_buf_0[").count(),
+            8,
+            "register 1x1 conv should hoist per-row bias to 8 row loads"
+        );
+        Validator::new(flags, caps)
+            .validate(&c1.module)
+            .unwrap_or_else(|e| panic!("register 1x1 conv hoisted row bias: {e}"));
     }
 
     #[test]

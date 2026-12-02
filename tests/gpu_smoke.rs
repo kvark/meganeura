@@ -5088,3 +5088,243 @@ fn unnamed_custom_index_map_and_typed_conv_epilogue_match_reference() {
         let _ = Kernel::Default;
     }
 }
+
+#[test]
+fn hoisted_register_epilogues_and_mixed_horizontal_match_reference() {
+    use meganeura::CoopPolicy;
+    use meganeura::profiler::{CaptureOptions, capture_session_profile};
+
+    // 1. Hoisted register conv epilogue (per-channel bias + residual + ReLU) on
+    //    both aligned (64ch, 16x16) and unaligned (35ch, 7x7) shapes under non-coop.
+    for (co, hw) in [(64usize, 16usize), (35usize, 7usize)] {
+        let (batch, ci) = (2usize, 32usize);
+        let mut g = Graph::new();
+        let x = g.input("x", &[batch * ci * hw * hw]);
+        let w = g.parameter("w", &[co * ci]);
+        let b = g.parameter("b", &[co]);
+        let res = g.input("res", &[batch * co * hw * hw]);
+        let c = g.conv2d(
+            x,
+            w,
+            batch as u32,
+            ci as u32,
+            hw as u32,
+            hw as u32,
+            co as u32,
+            1,
+            1,
+            1,
+            0,
+        );
+        let cb = g.add_per_channel(c, b, co as u32, (hw * hw) as u32);
+        let cr = g.add(cb, res);
+        let y = g.relu(cr);
+        g.set_outputs(vec![y]);
+
+        let x_data: Vec<f32> = (0..batch * ci * hw * hw)
+            .map(|i| ((i as f32) * 0.017).sin() * 0.4)
+            .collect();
+        let w_data: Vec<f32> = (0..co * ci)
+            .map(|i| ((i as f32) * 0.031).cos() * 0.2)
+            .collect();
+        let b_data: Vec<f32> = (0..co).map(|i| (i as f32) * 0.02 - 0.3).collect();
+        let res_data: Vec<f32> = (0..batch * co * hw * hw)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.25)
+            .collect();
+
+        let run = |fuse: bool| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.options.fuse_dispatches = fuse;
+            cfg.runtime.coop = CoopPolicy::Disabled;
+            let mut session = meganeura::build(&g, cfg).0;
+            session.set_input("x", &x_data);
+            session.set_input("res", &res_data);
+            session.set_parameter("w", &w_data);
+            session.set_parameter("b", &b_data);
+            session.step();
+            session.wait();
+            session.read_output(batch * co * hw * hw)
+        };
+        let expected = run(false);
+        let actual = run(true);
+        let max_err = expected
+            .iter()
+            .zip(&actual)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= 2e-4,
+            "hoisted register conv co={co} hw={hw} mismatch: max_err={max_err}"
+        );
+    }
+
+    // 2. Mixed horizontal packing: GQA K=RoPE(X @ Wk) + V=(X @ Wv) packs into
+    //    one horizontal-2 dispatch with `horizontal_epilogue_slices == 1` on both
+    //    Scalar (CoopPolicy::Disabled) and Cooperative (CoopPolicy::AllowF16) paths.
+    //    Use head_dim=16 so even 8x8 f16 cooperative tiles (16-col) keep RoPE fused;
+    //    also verify head_dim=64 on Scalar (and 16x16 coop GPUs when available).
+    {
+        let (m, k, n) = (384usize, 128usize, 192usize);
+        let mut g = Graph::new();
+        let x = g.input("x", &[m, k]);
+        let wk = g.parameter("wk", &[k, n]);
+        let wv = g.parameter("wv", &[k, n]);
+        let pk = g.matmul(x, wk);
+        let k_rot = g.rope(pk, 10000.0, 16);
+        let pv = g.matmul(x, wv);
+        g.set_outputs(vec![k_rot, pv]);
+
+        let x_data: Vec<f32> = (0..m * k)
+            .map(|i| ((i as f32) * 0.011).sin() * 0.3)
+            .collect();
+        let wk_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i as f32) * 0.019).cos() * 0.15)
+            .collect();
+        let wv_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i as f32) * 0.023).sin() * 0.15)
+            .collect();
+
+        let run = |fuse: bool, coop: CoopPolicy| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.options.fuse_dispatches = fuse;
+            cfg.runtime.coop = coop;
+            let mut session = meganeura::build(&g, cfg).0;
+            if fuse {
+                let packed = session
+                    .plan()
+                    .dispatches
+                    .iter()
+                    .find(|d| d.horizontal_batch == 2)
+                    .unwrap_or_else(|| {
+                        let summary: Vec<_> = session
+                            .plan()
+                            .dispatches
+                            .iter()
+                            .map(|d| {
+                                (
+                                    d.shader.clone(),
+                                    d.kernel.clone(),
+                                    d.workgroups,
+                                    d.horizontal_batch,
+                                    d.matmul_epilogue.is_some(),
+                                )
+                            })
+                            .collect();
+                        panic!("expected K(RoPE)+V(bare) to pack horizontally; plan={summary:?}")
+                    });
+                assert_eq!(
+                    packed.horizontal_epilogue_slices,
+                    1,
+                    "plan={:?}",
+                    session
+                        .plan()
+                        .dispatches
+                        .iter()
+                        .map(|d| (
+                            &d.shader,
+                            &d.kernel,
+                            d.horizontal_batch,
+                            d.horizontal_epilogue_slices,
+                            d.matmul_epilogue.is_some()
+                        ))
+                        .collect::<Vec<_>>()
+                );
+            }
+            session.set_input("x", &x_data);
+            session.set_parameter("wk", &wk_data);
+            session.set_parameter("wv", &wv_data);
+            session.step();
+            session.wait();
+            let mut out_k = vec![0.0f32; m * n];
+            let mut out_v = vec![0.0f32; m * n];
+            session.read_output_by_index(0, &mut out_k);
+            session.read_output_by_index(1, &mut out_v);
+            (out_k, out_v)
+        };
+
+        let (ref_k, ref_v) = run(false, CoopPolicy::Disabled);
+        for coop in [CoopPolicy::Disabled, CoopPolicy::AllowF16] {
+            let (act_k, act_v) = run(true, coop);
+            let k_err = ref_k
+                .iter()
+                .zip(&act_k)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let v_err = ref_v
+                .iter()
+                .zip(&act_v)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let tol = if coop == CoopPolicy::Disabled {
+                2e-4
+            } else {
+                2e-2
+            };
+            assert!(
+                k_err <= tol && v_err <= tol,
+                "mixed horizontal K(RoPE)+V(bare) coop={coop:?} mismatch: k_err={k_err} v_err={v_err}"
+            );
+        }
+    }
+
+    // 3. Steady-state profiling succeeds when parameter_invariant dispatches are
+    //    skipped (e.g. 3x3 stride-1 Winograd weight transform, as in ResNet-50).
+    {
+        let (batch, c, hw) = (1usize, 64usize, 28usize);
+        let mut g = Graph::new();
+        let x = g.input("x", &[batch * c * hw * hw]);
+        let w = g.parameter("w", &[c * c * 9]);
+        let y = g.conv2d(
+            x,
+            w,
+            batch as u32,
+            c as u32,
+            hw as u32,
+            hw as u32,
+            c as u32,
+            3,
+            3,
+            1,
+            1,
+        );
+        g.set_outputs(vec![y]);
+
+        let mut cfg = crate::support::gpu::inference_config();
+        cfg.gpu = Some(std::sync::Arc::new(
+            meganeura::init_gpu_context_with(meganeura::GpuOptions {
+                timing: true,
+                ..meganeura::GpuOptions::from_env()
+            })
+            .expect("timed GPU context"),
+        ));
+        cfg.runtime.gpu_timing = true;
+        cfg.runtime.coop = CoopPolicy::Disabled;
+        let mut session = meganeura::build(&g, cfg).0;
+        assert!(
+            session
+                .plan()
+                .dispatches
+                .iter()
+                .any(|d| d.parameter_invariant),
+            "expected at least one parameter_invariant dispatch (Winograd weight transform)"
+        );
+        let x_data = vec![0.25f32; batch * c * hw * hw];
+        let w_data = vec![0.05f32; c * c * 9];
+        session.set_parameter("w", &w_data);
+        session.set_input("x", &x_data);
+        // Warm up so steady-state replays skip parameter_invariant dispatches.
+        session.step();
+        session.wait();
+
+        let profile = capture_session_profile(
+            &mut session,
+            |s| s.set_input("x", &x_data),
+            CaptureOptions {
+                samples: 3,
+                ..CaptureOptions::default()
+            },
+        )
+        .expect("profiling should tolerate skipped parameter_invariant dispatches");
+        assert_eq!(profile.dispatches.len(), session.plan().dispatches.len());
+    }
+}

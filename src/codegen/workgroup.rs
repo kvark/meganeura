@@ -712,6 +712,7 @@ fn generate_subgroup_matmul(
             fixed_splits: None,
             unaligned_loads: false,
             copies: 1,
+            epilogue_slices: 0,
             row_bounds,
             column_bounds: false,
             gather: [
@@ -782,6 +783,7 @@ pub(crate) fn generate_subgroup_pointwise_conv(
             fixed_splits: None,
             unaligned_loads: false,
             copies: 1,
+            epilogue_slices: 0,
             row_bounds: !m.is_multiple_of(shape.rows),
             column_bounds: !spatial.is_multiple_of(shape.columns),
             gather: [None, None],
@@ -836,6 +838,7 @@ pub(crate) fn generate_subgroup_pointwise_weight_grad(
             fixed_splits: None,
             unaligned_loads: false,
             copies: 1,
+            epilogue_slices: 0,
             row_bounds: !m.is_multiple_of(shape.rows),
             column_bounds: !n.is_multiple_of(shape.columns),
             gather: [None, None],
@@ -1006,6 +1009,7 @@ fn gather_x4(_chunk: u32, column: u32, kk0: u32, end: u32) -> vec4<f32> {{
             fixed_splits: None,
             unaligned_loads: false,
             copies: 1,
+            epilogue_slices: 0,
             row_bounds: !m.is_multiple_of(shape.rows),
             column_bounds: !n.is_multiple_of(shape.columns),
             gather: [
@@ -1134,6 +1138,7 @@ fn gather_x4(image: u32, pos: u32, tap0: u32, end: u32) -> vec4<f32> {{
             fixed_splits: None,
             unaligned_loads: false,
             copies: 1,
+            epilogue_slices: 0,
             row_bounds: !m.is_multiple_of(shape.rows),
             column_bounds: !n.is_multiple_of(shape.columns),
             gather: [
@@ -1222,6 +1227,7 @@ fn gather_dy4(image: u32, pos: u32, co0: u32, end: u32) -> vec4<f32> {{
             fixed_splits: None,
             unaligned_loads: false,
             copies: 1,
+            epilogue_slices: 0,
             row_bounds: !m.is_multiple_of(shape.rows),
             column_bounds: !n.is_multiple_of(shape.columns),
             gather: [
@@ -1541,6 +1547,7 @@ let k = {co_n}u * taps;",
             fixed_splits: None,
             unaligned_loads: false,
             copies: 1,
+            epilogue_slices: 0,
             row_bounds: !m.is_multiple_of(shape.rows),
             // Phase sizes differ; every column tile checks its phase's.
             column_bounds: true,
@@ -1653,6 +1660,7 @@ pub(crate) fn generate_subgroup_winograd(
             fixed_splits: None,
             unaligned_loads: false,
             copies: 1,
+            epilogue_slices: 0,
             // Channels fill whole row tiles; the transform's tile count may end
             // inside a column tile, in whole vectors.
             row_bounds: false,
@@ -1825,6 +1833,9 @@ pub(super) struct SubgroupLayout<'a> {
     /// Horizontal batch copies (`1` for ordinary products; `2..=3` to dispatch
     /// `matrix_b{i}` / `matrix_c{i}` by `workgroup_id.z`).
     pub(super) copies: u32,
+    /// Number of leading horizontal slices (`0..epilogue_slices`) that apply
+    /// `epilogue`. `0` defaults to all `copies` when `epilogue.is_some()`.
+    pub(super) epilogue_slices: u32,
     pub(super) row_bounds: bool,
     pub(super) column_bounds: bool,
     /// Gathers for A and B in place of their vector loads: operands with no
@@ -1918,8 +1929,16 @@ pub(super) fn subgroup_kernel(
         } else {
             (String::new(), String::new(), String::new(), String::new())
         };
+    let copies = layout.copies.max(1);
+    let epilogue_slices = if layout.epilogue.is_none() {
+        0
+    } else if layout.epilogue_slices == 0 {
+        copies
+    } else {
+        layout.epilogue_slices
+    };
     let epi_decl = match layout.epilogue {
-        Some(epi) => super::matmul_epilogue_decls_horizontal(epi, layout.copies),
+        Some(epi) => super::matmul_epilogue_decls_horizontal(epi, copies > 1, epilogue_slices),
         None => String::new(),
     };
     let a_t = variant == MatMulCoopVariant::AT;
@@ -1949,7 +1968,6 @@ pub(super) fn subgroup_kernel(
         if b_t { "k" } else { "n" },
         "n",
     );
-    let copies = layout.copies.max(1);
     let split_k = layout.images.is_none() && copies == 1 && layout.fixed_splits != Some(1);
     let (a_off, b_off, c_off) = match layout.images {
         Some(ref images) => (images.a.clone(), images.b.clone(), images.c.clone()),
@@ -2040,12 +2058,18 @@ let end = min(k, first + (base + select(0u, 1u, group.z < extra)) * {ks}u);"
         k_dim: "k",
         ..crate::compile::slot::CoordEnv::STORE_DEFAULT
     };
-    let emit_body = |b_buf: &str, c_buf: &str, slice_suffix: &str| -> String {
-        let epi_body = match layout.epilogue {
+    let emit_body = |b_buf: &str, c_buf: &str, slice_suffix: &str, has_epilogue: bool| -> String {
+        let slice_epi = if has_epilogue { layout.epilogue } else { None };
+        let slice_pairwise = slice_epi.and_then(|e| e.neighbour.as_ref());
+        let slice_scratch = bounded
+            || types.output != DType::F32
+            || layout.scatter.is_some()
+            || slice_epi.is_some();
+        let epi_body = match slice_epi {
             Some(epi) => super::matmul_epilogue_body_with_suffix(epi, &store_env, slice_suffix),
             None => String::new(),
         };
-        let epi_paired = layout.epilogue.and_then(|epi| {
+        let epi_paired = slice_epi.and_then(|epi| {
             super::matmul_epilogue_paired_body_with_suffix(epi, &store_env, slice_suffix)
         });
         let mut body = String::new();
@@ -2423,9 +2447,9 @@ let wcol = (sg % {wc}u) * {}u;",
             }
         }
         let mut staged = String::new();
-        if scratch {
-            if let Some(stage) = epi_pairwise {
-                let epi = layout.epilogue.expect("pairwise requires epilogue");
+        if slice_scratch {
+            if let Some(stage) = slice_pairwise {
+                let epi = slice_epi.expect("pairwise requires epilogue");
                 let (head_dim, theta_expr, pos_expr, inverse) =
                     super::pairwise_rope_exprs(stage, "r");
                 let sin_expr = if inverse { "-sin(angle)" } else { "sin(angle)" };
@@ -2531,7 +2555,7 @@ let wcol = (sg % {wc}u) * {}u;",
                     );
                 }
             } else {
-                let epi_scatter = layout.epilogue.and_then(|e| e.scatter.as_ref());
+                let epi_scatter = slice_epi.and_then(|e| e.scatter.as_ref());
                 let transpose_scratch = layout.scatter.is_none()
                     && epi_scatter
                         .is_some_and(crate::compile::IndexMap::is_row_contiguous_transpose);
@@ -2561,7 +2585,7 @@ let wcol = (sg % {wc}u) * {}u;",
                             Some(src) => format!("{stored} + {src}[r * ldc + c]"),
                             None => stored,
                         };
-                        let apply = if layout.epilogue.is_some() {
+                        let apply = if slice_epi.is_some() {
                             let final_val = match types.output {
                                 DType::F32 => "val".to_owned(),
                                 DType::BF16 => "round_bf16(val)".to_owned(),
@@ -2624,12 +2648,9 @@ workgroupBarrier();"
                 }
             }
         }
-        if !scratch {
+        if !slice_scratch {
             body += &direct;
-        } else if types.output == DType::F32
-            && layout.scatter.is_none()
-            && layout.epilogue.is_none()
-        {
+        } else if types.output == DType::F32 && layout.scatter.is_none() && slice_epi.is_none() {
             // Only the last row and column of workgroups are ragged; the branch
             // is uniform. `&&` would lower through a local variable, which
             // naga's uniformity analysis treats as varying.
@@ -2651,7 +2672,7 @@ workgroupBarrier();"
         body
     };
     if copies == 1 {
-        let body = emit_body(layout.b, layout.c, "");
+        let body = emit_body(layout.b, layout.c, "", layout.epilogue.is_some());
         let _ = writeln!(
             s,
             "@compute @workgroup_size({threads})
@@ -2664,7 +2685,7 @@ fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(num_workgroups) groups
             let b_buf = format!("{}{copy}", layout.b);
             let c_buf = format!("{}{copy}", layout.c);
             let slice_suffix = format!("_s{copy}");
-            let body = emit_body(&b_buf, &c_buf, &slice_suffix);
+            let body = emit_body(&b_buf, &c_buf, &slice_suffix, copy < epilogue_slices);
             let _ = writeln!(
                 s,
                 "fn horiz_{copy}(group: vec3<u32>, groups: vec3<u32>, lid: u32, sg: u32, lane: u32) {{

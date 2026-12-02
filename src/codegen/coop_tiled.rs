@@ -109,6 +109,7 @@ pub fn generate_tiled_coop_matmul(
             fixed_splits: Some(splits),
             unaligned_loads: false,
             copies: 1,
+            epilogue_slices: 0,
             row_bounds: false,
             column_bounds: false,
             gather: [None, None],

@@ -962,6 +962,7 @@ enum Variant {
         kind: HorizMatMulKind,
         prologue: Option<crate::compile::LoadSlot<()>>,
         epilogue: Option<crate::compile::StoreSlot<()>>,
+        epilogue_slices: u32,
     },
     SmallTile(ShaderEntry),
     /// The unmodified pipeline.
@@ -1049,13 +1050,18 @@ impl Variant {
                 kind,
                 ref prologue,
                 ref epilogue,
+                epilogue_slices,
             } => {
                 let mut label = format!("{entry:?}:horizontal-{count}-{kind:?}");
                 if prologue.is_some() {
                     label.push_str(":prologue");
                 }
                 if epilogue.is_some() {
-                    label.push_str(":epilogue");
+                    if epilogue_slices < count {
+                        label.push_str(&format!(":epilogue-{epilogue_slices}"));
+                    } else {
+                        label.push_str(":epilogue");
+                    }
                 }
                 label
             }
@@ -2320,6 +2326,7 @@ impl Pipelines {
                 kind,
                 ref prologue,
                 ref epilogue,
+                epilogue_slices,
                 ..
             } => {
                 let (coop, small_tile) = match kind {
@@ -2331,6 +2338,7 @@ impl Pipelines {
                     count,
                     prologue.as_ref(),
                     epilogue.as_ref(),
+                    epilogue_slices,
                 );
                 entry_point = "main";
                 let pro = prologue
@@ -2346,6 +2354,7 @@ impl Pipelines {
                     small_tile,
                     pro.as_ref(),
                     epi.as_ref(),
+                    epilogue_slices,
                     gpu.capabilities().subgroup_size,
                 )
             }
@@ -2458,6 +2467,7 @@ impl Pipelines {
                 kind: horiz_kind(dispatch),
                 prologue: dispatch.matmul_prologue.as_ref().map(|p| p.key()),
                 epilogue: dispatch.matmul_epilogue.as_ref().map(|e| e.key()),
+                epilogue_slices: dispatch.effective_horizontal_epilogue_slices(),
             };
         }
         if let Some(kernel) = dispatch.reduction() {
@@ -2591,6 +2601,7 @@ fn horizontal_matmul_layout_with_modifiers(
     count: u32,
     prologue: Option<&crate::compile::LoadSlot<()>>,
     epilogue: Option<&crate::compile::StoreSlot<()>>,
+    epilogue_slices: u32,
 ) -> blade_graphics::ShaderDataLayout {
     const HORIZ_EPI_NAMES: [[&str; 3]; 3] = [
         ["epi_buf_0_s0", "epi_buf_1_s0", "epi_buf_2_s0"],
@@ -2638,7 +2649,7 @@ fn horizontal_matmul_layout_with_modifiers(
         }
     }
     if let Some(epi) = epilogue {
-        for copy in 0..count as usize {
+        for copy in 0..epilogue_slices as usize {
             for j in 0..epi.inputs.len() {
                 bindings.push((
                     HORIZ_EPI_NAMES[copy][j],
@@ -5943,6 +5954,7 @@ mod variant_tests {
                 kind: HorizMatMulKind::Scalar,
                 prologue: None,
                 epilogue: None,
+                epilogue_slices: 0,
             }
         );
         assert_eq!(
@@ -5953,6 +5965,7 @@ mod variant_tests {
                 kind: HorizMatMulKind::Coop,
                 prologue: None,
                 epilogue: None,
+                epilogue_slices: 0,
             }
         );
     }
