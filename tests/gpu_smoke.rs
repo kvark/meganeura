@@ -3397,11 +3397,15 @@ fn pairwise_rope_epilogues_match_unfused() {
 #[test]
 fn reduction_split_norm_prologues_match_unfused() {
     use meganeura::CoopPolicy;
-    use meganeura::compile::ShaderEntry;
+    use meganeura::codegen::{MatrixTypes, WorkgroupMatmulShape};
+    use meganeura::compile::{Kernel, ShaderEntry};
 
     // 1. Multi-consumer RmsNorm -> [Q+RoPE, K+RoPE, V] in AllowF16.
+    //    Use 512×256 so cooperative tiles exceed occupancy thresholds on every
+    //    cooperative-matrix GPU (16×16, 8×16×16, and 8×8 F32), guaranteeing
+    //    real RmsNormRsqrt + prologue fusion rather than unfused vs unfused.
     {
-        let (s, d, hd) = (64usize, 64usize, 64usize);
+        let (s, d, hd) = (512usize, 256usize, 64usize);
         let mut g = Graph::new();
         let x = g.input("x", &[s, d]);
         let wn = g.parameter("wn", &[d]);
@@ -3423,19 +3427,20 @@ fn reduction_split_norm_prologues_match_unfused() {
             .map(|i| 0.8 + ((i as f32) * 0.05).cos() * 0.2)
             .collect();
         let wq_data: Vec<f32> = (0..d * d)
-            .map(|i| ((i as f32) * 0.011).cos() * 0.15)
+            .map(|i| ((i as f32) * 0.011).cos() * 0.08)
             .collect();
         let wk_data: Vec<f32> = (0..d * d)
-            .map(|i| ((i as f32) * 0.013).sin() * 0.15)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.08)
             .collect();
         let wv_data: Vec<f32> = (0..d * d)
-            .map(|i| ((i as f32) * 0.019).cos() * 0.15)
+            .map(|i| ((i as f32) * 0.019).cos() * 0.08)
             .collect();
 
-        let run = |fuse: bool, coop: CoopPolicy| {
+        let run = |fuse: bool, coop: CoopPolicy, wg_shape: Option<WorkgroupMatmulShape>| {
             let mut cfg = crate::support::gpu::inference_config();
             cfg.options.fuse_dispatches = fuse;
             cfg.runtime.coop = coop;
+            cfg.runtime.workgroup_matmul = wg_shape;
             let mut session = meganeura::build(&g, cfg).0;
             session.set_input("x", &x_data);
             session.set_parameter("wn", &wn_data);
@@ -3457,26 +3462,96 @@ fn reduction_split_norm_prologues_match_unfused() {
                 .dispatches
                 .iter()
                 .any(|dp| dp.shader == ShaderEntry::RmsNormRsqrt);
-            (outs, has_rsqrt)
+            let fused_prologues = session
+                .plan()
+                .dispatches
+                .iter()
+                .filter(|dp| dp.shader.is_matmul() && dp.matmul_prologue.is_some())
+                .count();
+            let coop_matmuls = session
+                .plan()
+                .dispatches
+                .iter()
+                .filter(|dp| dp.shader.is_matmul() && dp.use_coop())
+                .count();
+            let wg_matmuls = session
+                .plan()
+                .dispatches
+                .iter()
+                .filter(|dp| matches!(dp.kernel, Kernel::CooperativeWorkgroup { .. }))
+                .count();
+            let caps = session.context().capabilities();
+            (
+                outs,
+                has_rsqrt,
+                fused_prologues,
+                coop_matmuls,
+                wg_matmuls,
+                caps,
+            )
         };
 
-        let (ref_outs, _) = run(false, CoopPolicy::Disabled);
-        let (act_outs, has_rsqrt) = run(true, CoopPolicy::AllowF16);
-        // On cooperative-matrix hardware, RmsNorm splits into RmsNormRsqrt.
-        let _ = has_rsqrt;
+        let (ref_outs, ref_rsqrt, ref_pro, _, _, caps) = run(false, CoopPolicy::Disabled, None);
+        assert!(
+            !ref_rsqrt && ref_pro == 0,
+            "reference must keep RmsNorm materialized without prologues"
+        );
+        let (act_outs, has_rsqrt, fused_prologues, coop_matmuls, _, _) =
+            run(true, CoopPolicy::AllowF16, None);
+        if coop_matmuls > 0 {
+            assert!(
+                has_rsqrt && fused_prologues == 3,
+                "cooperative RmsNorm QKV must split into RmsNormRsqrt + 3 prologues \
+                 (has_rsqrt={has_rsqrt}, fused_prologues={fused_prologues}, coop_matmuls={coop_matmuls})"
+            );
+        }
         for (idx, (r, a)) in ref_outs.iter().zip(&act_outs).enumerate() {
             let err = r
                 .iter()
                 .zip(a)
                 .map(|(u, v)| (u - v).abs())
                 .fold(0.0f32, f32::max);
-            assert!(err <= 2e-2, "multi-consumer RmsNorm QKV[{idx}] err={err}");
+            assert!(err <= 3e-2, "multi-consumer RmsNorm QKV[{idx}] err={err}");
+        }
+
+        // Also exercise opt-in `CooperativeWorkgroup` with fused RmsNorm prologue + RoPE
+        // on GPUs whose subgroup cooperative matrix supports the shape (e.g. RTX 5070, B570).
+        if caps.subgroup_size > 0 {
+            let wg_shape = WorkgroupMatmulShape {
+                rows: 64,
+                columns: 64,
+                k_stage: 32,
+                threads: 4 * caps.subgroup_size,
+                stage_operands: false,
+                subgroup_rows: 2,
+                prefetch: false,
+            };
+            if wg_shape.supports(&caps, MatrixTypes::F32_AS_F16, s as u32, d as u32, d as u32) {
+                let (wg_outs, wg_rsqrt, wg_pro, _, wg_matmuls, _) =
+                    run(true, CoopPolicy::AllowF16, Some(wg_shape));
+                assert!(
+                    wg_matmuls == 3 && wg_rsqrt && wg_pro == 3,
+                    "CooperativeWorkgroup RmsNorm QKV+RoPE must fuse all 3 projections \
+                     (wg_matmuls={wg_matmuls}, wg_rsqrt={wg_rsqrt}, wg_pro={wg_pro})"
+                );
+                for (idx, (r, a)) in ref_outs.iter().zip(&wg_outs).enumerate() {
+                    let err = r
+                        .iter()
+                        .zip(a)
+                        .map(|(u, v)| (u - v).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        err <= 3e-2,
+                        "CooperativeWorkgroup RmsNorm QKV[{idx}] err={err}"
+                    );
+                }
+            }
         }
     }
 
     // 2. Multi-consumer LayerNorm -> [Q+Bias, K+Bias, V+Bias] in AllowF16.
     {
-        let (s, d) = (64usize, 64usize);
+        let (s, d) = (512usize, 256usize);
         let mut g = Graph::new();
         let x = g.input("x", &[s, d]);
         let wn = g.parameter("wn", &[d]);
@@ -3504,13 +3579,13 @@ fn reduction_split_norm_prologues_match_unfused() {
             .collect();
         let bn_data: Vec<f32> = (0..d).map(|i| ((i as f32) * 0.06).cos() * 0.15).collect();
         let wq_data: Vec<f32> = (0..d * d)
-            .map(|i| ((i as f32) * 0.011).sin() * 0.12)
+            .map(|i| ((i as f32) * 0.011).sin() * 0.08)
             .collect();
         let wk_data: Vec<f32> = (0..d * d)
-            .map(|i| ((i as f32) * 0.015).cos() * 0.12)
+            .map(|i| ((i as f32) * 0.015).cos() * 0.08)
             .collect();
         let wv_data: Vec<f32> = (0..d * d)
-            .map(|i| ((i as f32) * 0.021).sin() * 0.12)
+            .map(|i| ((i as f32) * 0.021).sin() * 0.08)
             .collect();
         let bq_data: Vec<f32> = (0..d).map(|i| ((i as f32) * 0.07).sin() * 0.1).collect();
         let bk_data: Vec<f32> = (0..d).map(|i| ((i as f32) * 0.09).cos() * 0.1).collect();
@@ -3540,18 +3615,59 @@ fn reduction_split_norm_prologues_match_unfused() {
             for (idx, out) in outs.iter_mut().enumerate() {
                 session.read_output_by_index(idx, out);
             }
-            outs
+            let has_stats = session
+                .plan()
+                .dispatches
+                .iter()
+                .any(|dp| dp.shader == ShaderEntry::LayerNormStats);
+            let fused_prologues = session
+                .plan()
+                .dispatches
+                .iter()
+                .filter(|dp| dp.shader.is_matmul() && dp.matmul_prologue.is_some())
+                .count();
+            let fused_epilogues = session
+                .plan()
+                .dispatches
+                .iter()
+                .filter(|dp| dp.shader.is_matmul() && dp.matmul_epilogue.is_some())
+                .count();
+            let coop_matmuls = session
+                .plan()
+                .dispatches
+                .iter()
+                .filter(|dp| dp.shader.is_matmul() && dp.use_coop())
+                .count();
+            (
+                outs,
+                has_stats,
+                fused_prologues,
+                fused_epilogues,
+                coop_matmuls,
+            )
         };
 
-        let ref_outs = run(false, CoopPolicy::Disabled);
-        let act_outs = run(true, CoopPolicy::AllowF16);
+        let (ref_outs, ref_stats, ref_pro, _, _) = run(false, CoopPolicy::Disabled);
+        assert!(
+            !ref_stats && ref_pro == 0,
+            "reference must keep LayerNorm materialized without prologues"
+        );
+        let (act_outs, has_stats, fused_prologues, fused_epilogues, coop_matmuls) =
+            run(true, CoopPolicy::AllowF16);
+        if coop_matmuls > 0 {
+            assert!(
+                has_stats && fused_prologues == 3 && fused_epilogues == 3,
+                "cooperative LayerNorm QKV+Bias must split into LayerNormStats + 3 prologues + 3 epilogues \
+                 (has_stats={has_stats}, fused_prologues={fused_prologues}, fused_epilogues={fused_epilogues}, coop_matmuls={coop_matmuls})"
+            );
+        }
         for (idx, (r, a)) in ref_outs.iter().zip(&act_outs).enumerate() {
             let err = r
                 .iter()
                 .zip(a)
                 .map(|(u, v)| (u - v).abs())
                 .fold(0.0f32, f32::max);
-            assert!(err <= 2e-2, "multi-consumer LayerNorm QKV[{idx}] err={err}");
+            assert!(err <= 3e-2, "multi-consumer LayerNorm QKV[{idx}] err={err}");
         }
     }
 

@@ -214,6 +214,7 @@ impl ExecutionPlan {
     /// buffers (with any graph inputs listed in `prep.inputs`) or earlier
     /// prefix dispatches, and every buffer in `prep.ready` must be available
     /// after the prefix.
+    #[cfg_attr(not(any(test, debug_assertions)), allow(dead_code))]
     pub(crate) fn validate_prepared(&self, prep: &stages::Preparation) -> Result<(), String> {
         self.validate()?;
         if prep.groups > self.groups.len() {
@@ -1097,6 +1098,54 @@ mod tests {
                 .as_ref()
                 .and_then(|e| e.scatter.as_ref())
                 .is_some_and(IndexMap::is_row_contiguous_transpose)
+        );
+    }
+
+    #[test]
+    fn rejects_gemv_int_dot_with_rope_epilogue() {
+        // Reproduces #412 inline finding: GEMV integer-dot quantized activations
+        // must be rejected when paired with a RoPE neighbour epilogue at both
+        // plan validation and gemv::module boundaries.
+        let mut g = Graph::new();
+        let x = g.input("x", &[1, 64]);
+        let w = g.parameter("w", &[64, 64]);
+        let pos = g.input_u32("pos", &[1]);
+        let proj = g.matmul(x, w);
+        let y = g.rope_dynamic_offset(proj, 10000.0, pos, 64);
+        g.set_outputs(vec![y]);
+        let mut plan = compile(&g);
+        plan.validate().expect("baseline GEMV+RoPE plan is valid");
+        let gemv_idx = plan
+            .dispatches
+            .iter()
+            .position(|d| {
+                d.shader == ShaderEntry::MatMulGemv
+                    && d.matmul_epilogue
+                        .as_ref()
+                        .is_some_and(|e| e.neighbour.is_some())
+            })
+            .expect("fused GEMV + RoPE dispatch");
+        plan.dispatches[gemv_idx].weight_format = WeightFormat::Q40;
+        plan.dispatches[gemv_idx].kernel = Kernel::Gemv {
+            shape: crate::codegen::GemvShape::initial(crate::codegen::ShaderGroup::MatMulGemv),
+            integer_dot: true,
+        };
+        let err = plan
+            .validate()
+            .expect_err("int_dot + RoPE GEMV must fail plan validation");
+        assert!(
+            err.contains("integer-dot") && err.contains("RoPE"),
+            "unexpected validation error: {err}"
+        );
+        let code = crate::kernels::gemv::Code::from_dispatch(&plan.dispatches[gemv_idx])
+            .expect("gemv::Code");
+        let mod_err = match crate::kernels::gemv::module(&code, true) {
+            Err(err) => err,
+            Ok(_) => panic!("int_dot + RoPE GEMV must fail codegen"),
+        };
+        assert!(
+            mod_err.contains("integer-dot") && mod_err.contains("RoPE"),
+            "unexpected module error: {mod_err}"
         );
     }
 }

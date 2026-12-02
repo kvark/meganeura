@@ -174,7 +174,7 @@ impl GemvShape {
 ///
 /// Derived from `blade_graphics::CooperativeMatrix` capabilities at runtime.
 /// Determines which shader variant is generated for coop matmul.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug)]
 pub struct CoopConfig {
     /// Cooperative matrix tile column/K dimension (`8` for Apple Silicon /
     /// lavapipe `8×8×8`, `16` for NVIDIA / RDNA3 `16×16×16` and Intel Xe2
@@ -185,6 +185,24 @@ pub struct CoopConfig {
     pub tile_rows: u32,
     /// Use f16 input with f32 accumulators when true, or all-f32 when false.
     pub use_f16_input: bool,
+}
+
+impl PartialEq for CoopConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.tile_size == other.tile_size
+            && self.tile_rows() == other.tile_rows()
+            && self.use_f16_input == other.use_f16_input
+    }
+}
+
+impl Eq for CoopConfig {}
+
+impl std::hash::Hash for CoopConfig {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.tile_size.hash(state);
+        self.tile_rows().hash(state);
+        self.use_f16_input.hash(state);
+    }
 }
 
 impl CoopConfig {
@@ -199,7 +217,17 @@ impl CoopConfig {
 
     /// Construct from a native hardware cooperative matrix shape `[m, n, k]`
     /// (with `n == k`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `shape[0] == 0`, `shape[1] == 0`, or `shape[1] != shape[2]`.
     pub const fn from_shape(shape: [u32; 3], use_f16_input: bool) -> Self {
+        assert!(shape[0] > 0, "cooperative tile rows must be non-zero");
+        assert!(shape[1] > 0, "cooperative tile size must be non-zero");
+        assert!(
+            shape[1] == shape[2],
+            "CoopConfig::from_shape requires square N == K hardware tile dimensions"
+        );
         Self {
             tile_size: shape[1],
             tile_rows: shape[0],
@@ -5134,6 +5162,36 @@ mod coop_caps_tests {
             assert_eq!(f16_only.f16_tile, caps.f16_tile);
             assert_eq!(f16_only.f16_attention_rows, caps.f16_attention_rows);
         }
+    }
+
+    #[test]
+    fn coop_config_canonicalizes_zero_tile_rows_for_eq_and_hash() {
+        use super::CoopConfig;
+        use std::hash::{Hash, Hasher};
+
+        let explicit = CoopConfig::square(16, true);
+        let legacy_zero = CoopConfig {
+            tile_size: 16,
+            tile_rows: 0,
+            use_f16_input: true,
+        };
+        assert_eq!(explicit, legacy_zero);
+        let hash_of = |c: CoopConfig| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            c.hash(&mut h);
+            h.finish()
+        };
+        assert_eq!(hash_of(explicit), hash_of(legacy_zero));
+        assert_eq!(
+            CoopConfig::from_shape([8, 16, 16], true).native_shape(),
+            [8, 16, 16]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "N == K")]
+    fn coop_config_from_shape_rejects_mismatched_n_and_k() {
+        let _ = super::CoopConfig::from_shape([16, 16, 32], true);
     }
 }
 

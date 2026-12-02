@@ -684,6 +684,17 @@ impl Code {
                 },
             },
         };
+        let entry = match dispatch.kernel {
+            Kernel::RegisterConv(_) | Kernel::RegisterMatmul(_)
+                if matches!(
+                    entry,
+                    ShaderEntry::Conv2dGemmSmall | ShaderEntry::Conv2dGemm16
+                ) =>
+            {
+                ShaderEntry::Conv2dGemm
+            }
+            _ => entry,
+        };
         Some(Self {
             entry,
             implementation,

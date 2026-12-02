@@ -652,11 +652,16 @@ fn collect_classes(
             excluded += 1;
             continue;
         };
-        let mut binding_refs: Vec<BufferRef> = dispatch.input_buffers.clone();
-        if let Some(ref rn) = dispatch.gemv_rmsnorm {
-            binding_refs.push(rn.weight);
+        let mut seen = std::collections::HashSet::new();
+        let mut binding_refs: Vec<BufferRef> = dispatch
+            .read_buffers()
+            .filter(|b| seen.insert(*b))
+            .collect();
+        for w in dispatch.write_buffers() {
+            if seen.insert(w) {
+                binding_refs.push(w);
+            }
         }
-        binding_refs.push(dispatch.output_buffer);
         let bindings: Vec<_> = binding_refs.iter().collect();
         let physical: Vec<_> = bindings.iter().map(|b| alias.map[b.0 as usize]).collect();
         // Do not transfer isolated timings to overlapping bindings, even if
