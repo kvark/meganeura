@@ -2029,11 +2029,15 @@ mod tests {
                         col_group: 64,
                     });
                 }
-                FusedKind::EmbeddingPrologue
-                | FusedKind::PairedSliceBias
-                | FusedKind::PermuteGatherScatter => {
+                FusedKind::EmbeddingPrologue | FusedKind::PermuteGatherScatter => {
                     problem.attachments.has_load = true;
                     problem.attachments.has_load_gather = true;
+                }
+                FusedKind::PairedSliceBias => {
+                    problem.attachments.has_load = true;
+                    problem.attachments.has_load_dag = true;
+                    problem.attachments.has_load_gather = true;
+                    problem.attachments.has_store = true;
                 }
                 FusedKind::RmsNormPrologue => {
                     // Late RmsNorm prologue fusion runs after path selection.

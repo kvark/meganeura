@@ -358,9 +358,12 @@ fn optimize_egglog(mut g: Graph, config: OptimizeConfig) -> (Graph, OptimizeRepo
         ..OptimizeReport::empty()
     };
 
-    let uses = GraphUseInfo::of(&g);
-    for seg in &segments {
+    let mut uses = GraphUseInfo::of(&g);
+    for (seg_idx, seg) in segments.iter().enumerate() {
         process_segment(&mut g, seg, &uses, &mut index, &mut report, config);
+        if seg_idx + 1 < segments.len() {
+            uses = GraphUseInfo::of(&g);
+        }
     }
 
     let dce_start = Instant::now();

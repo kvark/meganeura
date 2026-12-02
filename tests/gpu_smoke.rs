@@ -4426,19 +4426,22 @@ fn register_matmul_transposed_layouts_match_reference() {
         );
     }
 
-    // 2. MatMulBT with BOTH PairedSlice SwiGLU load prologue AND Bias+ReLU epilogue.
+    // 2. MatMulBT with BOTH Embedding gather load prologue AND Bias+ReLU epilogue.
     {
+        let vocab = 32usize;
         let mut g = Graph::new();
-        let x = g.input("x", &[m, 2 * k]);
-        let gate = g.swiglu_concat(x);
+        let idx = g.input_u32("idx", &[m]);
+        let table = g.parameter("table", &[vocab, k]);
+        let emb = g.embedding(idx, table);
         let w = g.parameter("w", &[n, k]);
         let bias = g.parameter("bias", &[n]);
-        let mm = g.matmul_bt(gate, w);
+        let mm = g.matmul_bt(emb, w);
         let biased = g.bias_add(mm, bias);
         let out = g.relu(biased);
         g.set_outputs(vec![out]);
 
-        let x_data: Vec<f32> = (0..m * 2 * k)
+        let idx_data: Vec<u32> = (0..m).map(|i| ((i * 7 + 3) % vocab) as u32).collect();
+        let table_data: Vec<f32> = (0..vocab * k)
             .map(|i| ((i as f32) * 0.013).sin() * 0.4)
             .collect();
         let run = |prefer_register: bool| {
@@ -4456,7 +4459,8 @@ fn register_matmul_transposed_layouts_match_reference() {
                 assert!(matches!(d.kernel, Kernel::RegisterMatmul(_)));
                 assert!(d.matmul_prologue.is_some() && d.matmul_epilogue.is_some());
             }
-            session.set_input("x", &x_data);
+            session.set_input_u32("idx", &idx_data);
+            session.set_parameter("table", &table_data);
             session.set_parameter("w", &b_data);
             session.set_parameter("bias", &bias_data);
             session.step();
@@ -4472,7 +4476,7 @@ fn register_matmul_transposed_layouts_match_reference() {
             .fold(0.0f32, f32::max);
         assert!(
             max_err <= 1e-4,
-            "RegisterMatmul MatMulBT SwiGLU prologue + Bias+ReLU max_err={max_err}"
+            "RegisterMatmul MatMulBT Embedding prologue + Bias+ReLU max_err={max_err}"
         );
     }
 }

@@ -2017,9 +2017,22 @@ impl ExecutionPlan {
     }
 
     fn finish(mut self, options: &CompileOptions) -> Self {
-        self.skip_late_fusion = !options.fuse_dispatches;
         own_gradients(&mut self);
         self.debug_validate("own_gradients");
+        // Only record `skip_late_fusion` when `fuse_dispatches == false` AND a
+        // late norm-fusion candidate actually exists in this plan, so plans
+        // without norms deduplicate identically in measured search.
+        self.skip_late_fusion = !options.fuse_dispatches
+            && self.dispatches.iter().any(|d| {
+                is_plain_rmsnorm(d)
+                    || matches!(
+                        d.shader,
+                        ShaderEntry::LayerNorm
+                            | ShaderEntry::GroupNorm
+                            | ShaderEntry::GroupNormSilu
+                            | ShaderEntry::GroupNormApply
+                    )
+            });
         if options.fuse_dispatches {
             fold_uniform_constants(&mut self);
             self.debug_validate("fold_uniform_constants");
