@@ -1400,6 +1400,12 @@ pub(crate) struct UnfusedPrologueStage {
     pub orig_requires_full_precision: bool,
     pub orig_is_derivative: bool,
     pub displaced: Dispatch,
+    /// The graph asked for this stage
+    /// ([`crate::graph::ContractionFusion::fuse_pointwise_prologue`]), so
+    /// kernel selection keeps it where the kernel can run it and leaves the
+    /// comparison with the materialized form to whoever asked.
+    #[serde(default)]
+    pub requested: bool,
 }
 
 /// Mutually exclusive implementations. Bindings and launch geometry live on
@@ -2033,8 +2039,8 @@ impl ExecutionPlan {
             self.debug_validate("fuse_prologues");
             // Clear compile-time fusion-policy flags that have already taken
             // effect (or had no effect) so structurally identical plans
-            // deduplicate in measured search. Retain `unfuse_prologue` only
-            // where late `fuse_rmsnorm_prologues` can still act on it.
+            // deduplicate in measured search. Retain the prologue flags only
+            // where late `fuse_rmsnorm_prologues` can still act on them.
             let norm_outputs: HashSet<BufferRef> = self
                 .dispatches
                 .iter()
@@ -2042,14 +2048,13 @@ impl ExecutionPlan {
                 .map(|d| d.output_buffer)
                 .collect();
             for d in &mut self.dispatches {
-                d.contraction_fusion.fuse_pointwise_prologue = false;
                 d.contraction_fusion.unfuse_epilogue = false;
-                let keeps_late_norm_guard = d.contraction_fusion.unfuse_prologue
-                    && d.matmul_prologue.is_none()
+                let reads_late_norm = d.matmul_prologue.is_none()
                     && d.input_buffers
                         .first()
                         .is_some_and(|b| norm_outputs.contains(b));
-                if !keeps_late_norm_guard {
+                if !reads_late_norm {
+                    d.contraction_fusion.fuse_pointwise_prologue = false;
                     d.contraction_fusion.unfuse_prologue = false;
                 }
             }
@@ -3348,8 +3353,24 @@ fn matmul_accepts_norm_prologue(
     {
         return false;
     }
+    // A stage with arithmetic of its own (LayerNorm's centre, scale and
+    // shift) runs once per column tile that reads the element, and its
+    // statistics pass stays either way. Into 1500x384x1536 it takes a
+    // cooperative product from 82.9 to 110.6 us on RTX 5070 and from 195.4 to
+    // 293.9 us on Arc B570. Fuse it where one tile spans the output, or
+    // where the graph asks for it.
+    let one_column_tile = |columns: u32| {
+        simple_multiplicative
+            || d.contraction_fusion.fuse_pointwise_prologue
+            || d.mnk().is_some_and(|(_, n, _)| n <= columns)
+    };
     let kernel_ok = match d.kernel {
-        Kernel::Cooperative => true,
+        // Cooperative grids put the column tiles on Y.
+        Kernel::Cooperative => {
+            simple_multiplicative
+                || d.contraction_fusion.fuse_pointwise_prologue
+                || d.workgroups[1] <= 1
+        }
         Kernel::RegisterMatmul(_) => {
             simple_multiplicative
                 && d.shader == ShaderEntry::MatMul
@@ -3365,6 +3386,7 @@ fn matmul_accepts_norm_prologue(
             d.weight_format == WeightFormat::F32
                 && shape.subgroup_rows > 0
                 && types.is_none_or(|t| t.a == crate::DType::F32)
+                && one_column_tile(shape.columns)
         }
         _ => false,
     };
@@ -5376,6 +5398,7 @@ fn fuse_prologues(plan: &mut ExecutionPlan) {
                     orig_requires_full_precision: c.requires_full_precision,
                     orig_is_derivative: c.is_derivative,
                     displaced,
+                    requested: c.contraction_fusion.fuse_pointwise_prologue,
                 });
                 c.input_buffers[0] = src;
                 match c.matmul_prologue {
@@ -5410,6 +5433,7 @@ fn fuse_prologues(plan: &mut ExecutionPlan) {
                     orig_requires_full_precision: c.requires_full_precision,
                     orig_is_derivative: c.is_derivative,
                     displaced,
+                    requested: c.contraction_fusion.fuse_pointwise_prologue,
                 });
                 c.input_buffers[0] = src;
                 c.matmul_prologue = Some(prologue);

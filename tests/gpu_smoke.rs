@@ -3593,11 +3593,19 @@ fn reduction_split_norm_prologues_match_unfused() {
         let bk_data: Vec<f32> = (0..d).map(|i| ((i as f32) * 0.09).cos() * 0.1).collect();
         let bv_data: Vec<f32> = (0..d).map(|i| ((i as f32) * 0.11).sin() * 0.1).collect();
 
-        let run = |fuse: bool, coop: CoopPolicy| {
+        // The same graph with the prologue asked for on each projection.
+        let mut asked = g.deep_clone();
+        for product in [q_mm, k_mm, v_mm] {
+            asked.nodes_mut()[product as usize]
+                .contraction_fusion
+                .fuse_pointwise_prologue = true;
+        }
+
+        let run = |g: &Graph, fuse: bool, coop: CoopPolicy| {
             let mut cfg = crate::support::gpu::inference_config();
             cfg.options.fuse_dispatches = fuse;
             cfg.runtime.coop = coop;
-            let mut session = meganeura::build(&g, cfg).0;
+            let mut session = meganeura::build(g, cfg).0;
             session.set_input("x", &x_data);
             session.set_parameter("wn", &wn_data);
             session.set_parameter("bn", &bn_data);
@@ -3628,12 +3636,15 @@ fn reduction_split_norm_prologues_match_unfused() {
                 .iter()
                 .filter(|dp| dp.shader.is_matmul() && dp.matmul_prologue.is_some())
                 .count();
-            let fused_epilogues = session
+            // Projections that keep no prologue may pack into one dispatch;
+            // count each slice.
+            let fused_epilogues: usize = session
                 .plan()
                 .dispatches
                 .iter()
                 .filter(|dp| dp.shader.is_matmul() && dp.matmul_epilogue.is_some())
-                .count();
+                .map(|dp| dp.horizontal_batch.max(1) as usize)
+                .sum();
             let coop_matmuls = session
                 .plan()
                 .dispatches
@@ -3649,27 +3660,38 @@ fn reduction_split_norm_prologues_match_unfused() {
             )
         };
 
-        let (ref_outs, ref_stats, ref_pro, _, _) = run(false, CoopPolicy::Disabled);
+        let (ref_outs, ref_stats, ref_pro, _, _) = run(&g, false, CoopPolicy::Disabled);
         assert!(
             !ref_stats && ref_pro == 0,
             "reference must keep LayerNorm materialized without prologues"
         );
-        let (act_outs, has_stats, fused_prologues, fused_epilogues, coop_matmuls) =
-            run(true, CoopPolicy::AllowF16);
-        if coop_matmuls > 0 {
-            assert!(
-                has_stats && fused_prologues == 3 && fused_epilogues == 3,
-                "cooperative LayerNorm QKV+Bias must split into LayerNormStats + 3 prologues + 3 epilogues \
-                 (has_stats={has_stats}, fused_prologues={fused_prologues}, fused_epilogues={fused_epilogues}, coop_matmuls={coop_matmuls})"
-            );
-        }
-        for (idx, (r, a)) in ref_outs.iter().zip(&act_outs).enumerate() {
-            let err = r
-                .iter()
-                .zip(a)
-                .map(|(u, v)| (u - v).abs())
-                .fold(0.0f32, f32::max);
-            assert!(err <= 3e-2, "multi-consumer LayerNorm QKV[{idx}] err={err}");
+        // A 256-column output spans several column tiles, and the
+        // normalization would run once in each. By default it stays one pass
+        // and only the biases fuse; asked for, it splits into statistics and
+        // three prologues.
+        for (label, graph, prologues) in [("default", &g, 0), ("asked", &asked, 3)] {
+            let (act_outs, has_stats, fused_prologues, fused_epilogues, coop_matmuls) =
+                run(graph, true, CoopPolicy::AllowF16);
+            if coop_matmuls > 0 {
+                assert!(
+                    has_stats == (prologues > 0)
+                        && fused_prologues == prologues
+                        && fused_epilogues == 3,
+                    "cooperative LayerNorm QKV+Bias ({label}): expected {prologues} prologues and 3 epilogues \
+                     (has_stats={has_stats}, fused_prologues={fused_prologues}, fused_epilogues={fused_epilogues}, coop_matmuls={coop_matmuls})"
+                );
+            }
+            for (idx, (r, a)) in ref_outs.iter().zip(&act_outs).enumerate() {
+                let err = r
+                    .iter()
+                    .zip(a)
+                    .map(|(u, v)| (u - v).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    err <= 3e-2,
+                    "multi-consumer LayerNorm QKV[{idx}] ({label}) err={err}"
+                );
+            }
         }
     }
 

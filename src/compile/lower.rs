@@ -424,7 +424,9 @@ fn resolve_fusion_with_kernel_selection(
         }
 
         let best: Option<(usize, usize)> = if let Some(base_problem) = matmul::Problem::of(d) {
-            let mut best_choice: Option<((u8, usize), (usize, usize))> = None;
+            // Kernel tier, then repeated load arithmetic, then stages popped.
+            type Score = (u8, bool, usize);
+            let mut best_choice: Option<(Score, (usize, usize))> = None;
             for kept_p in 0..=max_p {
                 let pro = prologue_at(d, kept_p);
                 for kept_e in 0..=max_e {
@@ -469,8 +471,43 @@ fn resolve_fusion_with_kernel_selection(
                         };
                         base + u8::from(target.prefer.is_some())
                     };
+                    // A pointwise load stage runs once per column tile that
+                    // reads the element, where the pass it replaces ran once.
+                    // On a kernel that occupies the device that is a loss
+                    // from the second tile on: a SwiGLU gate into
+                    // 512x1536x576 takes a cooperative product from 47.0 to
+                    // 66.9 us on RTX 5070 and from 92.6 to 142.1 us on Arc
+                    // B570, to save a pass of 7 and 15 us. A grid that leaves
+                    // the device idle absorbs the arithmetic on a wide GPU,
+                    // where the pass would add a barrier group instead
+                    // (SmolLM2-135M prefill on RTX 5070: 8.63 ms with the
+                    // gate fused into 18 workgroups, 8.98 ms with it apart),
+                    // so the stage stays there.
+                    let tile = if wg_ok {
+                        workgroup_ctx.map(|(shape, _)| [shape.rows, shape.columns])
+                    } else {
+                        <matmul::Path as crate::kernels::Family>::tile(
+                            path,
+                            &cand_problem,
+                            &dispatch_target,
+                        )
+                    };
+                    let [row_tiles, column_tiles] = tile.map_or([1, 1], |[rows, columns]| {
+                        [
+                            cand_problem.m.div_ceil(rows.max(1)),
+                            cand_problem.n.div_ceil(columns.max(1)),
+                        ]
+                    });
+                    let occupies_device = wg_ok
+                        || path == matmul::Path::Cooperative
+                        || u64::from(row_tiles) * u64::from(column_tiles)
+                            >= u64::from(crate::kernels::occupancy::SCALAR_OCCUPIED);
+                    let repeats_load_arithmetic = attachments.has_load_dag
+                        && column_tiles > 1
+                        && occupies_device
+                        && !d.unfused_prologue[..kept_p].iter().any(|s| s.requested);
                     let popped = (max_p - kept_p) + (max_e - kept_e);
-                    let score = (tier, popped);
+                    let score = (tier, repeats_load_arithmetic, popped);
                     if best_choice.is_none_or(|(best_score, _)| score < best_score) {
                         best_choice = Some((score, (kept_p, kept_e)));
                     }
@@ -1306,6 +1343,75 @@ mod tests {
                 .as_ref()
                 .is_some_and(|e| e.neighbour.is_some() && e.inputs.len() == 1)
         );
+    }
+
+    #[test]
+    fn pointwise_load_stage_fuses_where_it_runs_once_or_the_device_is_idle() {
+        let scalar_target = matmul::Target {
+            cooperative: None,
+            matrix_hardware: true,
+            allow_raw_f16: false,
+            prefer: None,
+        };
+        // SwiGLU gate into `m x 1536 x n`, optionally asked for by the graph.
+        let lowered = |m: usize, n: usize, asked: bool| {
+            let mut g = Graph::new();
+            let x = g.input("x", &[m, 3072]);
+            let w = g.parameter("w", &[1536, n]);
+            let gate = g.swiglu_concat(x);
+            let y = g.matmul(gate, w);
+            g.set_outputs(vec![y]);
+            g.nodes_mut()[y as usize]
+                .contraction_fusion
+                .fuse_pointwise_prologue = asked;
+            let mut plan = compile::compile(&g);
+            select_target_variants(&mut plan, &scalar_target, false, None);
+            plan.validate().expect("lowered plan is valid");
+            plan
+        };
+        let gates = |plan: &ExecutionPlan| {
+            plan.dispatches
+                .iter()
+                .filter(|d| d.shader == ShaderEntry::SwiGLUConcat)
+                .count()
+        };
+        let fused = |plan: &ExecutionPlan| {
+            plan.dispatches
+                .iter()
+                .any(|d| d.matmul_prologue.as_ref().is_some_and(|p| p.dag.is_some()))
+        };
+
+        // 72 tiles of 128x64 occupy the device, and the gate would run nine
+        // times per element: it stays a pass of its own.
+        let occupied = lowered(1024, 576, false);
+        assert_eq!(gates(&occupied), 1);
+        assert!(!fused(&occupied));
+
+        // The same product keeps the gate when the graph asks for it.
+        let asked = lowered(1024, 576, true);
+        assert_eq!(gates(&asked), 0);
+        assert!(fused(&asked));
+
+        // 18 tiles leave the device idle; the gate rides along.
+        let idle = lowered(128, 576, false);
+        assert_eq!(gates(&idle), 0);
+        assert!(fused(&idle));
+
+        // So does a grid that splits K for want of workgroups.
+        let split = lowered(128, 256, false);
+        assert_eq!(gates(&split), 0);
+        assert!(fused(&split));
+        assert!(
+            split
+                .dispatches
+                .iter()
+                .any(|d| matches!(d.kernel, Kernel::SplitMatmul { .. }))
+        );
+
+        // One 32-column tile reads each element once.
+        let narrow = lowered(256, 32, false);
+        assert_eq!(gates(&narrow), 0);
+        assert!(fused(&narrow));
     }
 
     #[test]
