@@ -4473,3 +4473,245 @@ fn register_matmul_transposed_layouts_match_reference() {
         );
     }
 }
+
+#[test]
+fn horizontal_packed_matmuls_preserve_prologues_and_per_slice_epilogues() {
+    use meganeura::CoopPolicy;
+    use meganeura::compile::ShaderEntry;
+
+    // 1. Whisper-style [Q+Bias, K, V+Bias]: Q+Bias and V+Bias share the same
+    //    StoreSlot<()> structure and pack horizontally into one 2-way dispatch
+    //    (7 storage bindings <= 8) while K runs separately.
+    {
+        let (m, n, k) = (128usize, 128usize, 128usize);
+        let mut g = Graph::new();
+        let x = g.input("x", &[m, k]);
+        let wq = g.parameter("wq", &[k, n]);
+        let bq = g.parameter("bq", &[n]);
+        let wk = g.parameter("wk", &[k, n]);
+        let wv = g.parameter("wv", &[k, n]);
+        let bv = g.parameter("bv", &[n]);
+        let q_mm = g.matmul(x, wq);
+        let q = g.bias_add(q_mm, bq);
+        let kk = g.matmul(x, wk);
+        let v_mm = g.matmul(x, wv);
+        let v = g.bias_add(v_mm, bv);
+        g.set_outputs(vec![q, kk, v]);
+
+        let x_data: Vec<f32> = (0..m * k)
+            .map(|i| ((i as f32) * 0.017).sin() * 0.5)
+            .collect();
+        let wq_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i as f32) * 0.011).cos() * 0.1)
+            .collect();
+        let wk_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.1)
+            .collect();
+        let wv_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i as f32) * 0.019).cos() * 0.1)
+            .collect();
+        let bq_data: Vec<f32> = (0..n).map(|i| (i as f32) * 0.01 - 0.5).collect();
+        let bv_data: Vec<f32> = (0..n).map(|i| 0.3 - (i as f32) * 0.008).collect();
+
+        let run = |fuse: bool, coop: CoopPolicy| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.options.fuse_dispatches = fuse;
+            cfg.runtime.coop = coop;
+            cfg.runtime.serial_dispatch = !fuse;
+            let mut session = meganeura::build(&g, cfg).0;
+            let packed = session
+                .plan()
+                .dispatches
+                .iter()
+                .filter(|d| d.horizontal_batch == 2 && d.matmul_epilogue.is_some())
+                .count();
+            session.set_input("x", &x_data);
+            session.set_parameter("wq", &wq_data);
+            session.set_parameter("bq", &bq_data);
+            session.set_parameter("wk", &wk_data);
+            session.set_parameter("wv", &wv_data);
+            session.set_parameter("bv", &bv_data);
+            session.step();
+            session.wait();
+            let mut outs = [
+                vec![0.0f32; m * n],
+                vec![0.0f32; m * n],
+                vec![0.0f32; m * n],
+            ];
+            for (idx, out) in outs.iter_mut().enumerate() {
+                session.read_output_by_index(idx, out);
+            }
+            (outs, packed, session.plan().dispatches.len())
+        };
+
+        let (reference, _, _) = run(false, CoopPolicy::Disabled);
+        for (label, coop, tol) in [
+            ("scalar", CoopPolicy::Disabled, 1e-4),
+            ("coop_allow_f16", CoopPolicy::AllowF16, 2e-2),
+        ] {
+            let (actual, packed, n_dispatches) = run(true, coop);
+            // Non-coop devices may choose RegisterMatmul for plain matmuls; on
+            // Default/SmallTile/Cooperative devices, Q+Bias and V+Bias pack to 2-way.
+            if n_dispatches == 2 {
+                assert_eq!(
+                    packed, 1,
+                    "{label}: expected 1 horizontal-2 bias-fused dispatch"
+                );
+            }
+            for (idx, (r, a)) in reference.iter().zip(&actual).enumerate() {
+                let err = r
+                    .iter()
+                    .zip(a)
+                    .map(|(u, v)| (u - v).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    err <= tol,
+                    "Whisper-style horizontal QKV ({label})[{idx}] err={err}"
+                );
+            }
+        }
+    }
+
+    // 2. 3-way horizontal [Q+ReLU, K+ReLU, V+ReLU] packs into 1 dispatch with
+    //    fused ReLU epilogue (7 storage bindings <= 8).
+    {
+        let (m, n, k) = (128usize, 128usize, 128usize);
+        let mut g = Graph::new();
+        let x = g.input("x", &[m, k]);
+        let w0 = g.parameter("w0", &[k, n]);
+        let w1 = g.parameter("w1", &[k, n]);
+        let w2 = g.parameter("w2", &[k, n]);
+        let m0 = g.matmul(x, w0);
+        let y0 = g.relu(m0);
+        let m1 = g.matmul(x, w1);
+        let y1 = g.relu(m1);
+        let m2 = g.matmul(x, w2);
+        let y2 = g.relu(m2);
+        g.set_outputs(vec![y0, y1, y2]);
+
+        let x_data: Vec<f32> = (0..m * k)
+            .map(|i| ((i as f32) * 0.021).sin() * 0.5)
+            .collect();
+        let w_data: [Vec<f32>; 3] = [
+            (0..k * n)
+                .map(|i| ((i as f32) * 0.011).cos() * 0.1)
+                .collect(),
+            (0..k * n)
+                .map(|i| ((i as f32) * 0.015).sin() * 0.1)
+                .collect(),
+            (0..k * n)
+                .map(|i| ((i as f32) * 0.019).cos() * 0.1)
+                .collect(),
+        ];
+        let run = |fuse: bool, coop: CoopPolicy| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.options.fuse_dispatches = fuse;
+            cfg.runtime.coop = coop;
+            cfg.runtime.serial_dispatch = !fuse;
+            let mut session = meganeura::build(&g, cfg).0;
+            session.set_input("x", &x_data);
+            session.set_parameter("w0", &w_data[0]);
+            session.set_parameter("w1", &w_data[1]);
+            session.set_parameter("w2", &w_data[2]);
+            session.step();
+            session.wait();
+            let mut outs = [
+                vec![0.0f32; m * n],
+                vec![0.0f32; m * n],
+                vec![0.0f32; m * n],
+            ];
+            for (idx, out) in outs.iter_mut().enumerate() {
+                session.read_output_by_index(idx, out);
+            }
+            (outs, session.plan().dispatches.clone())
+        };
+        let (reference, _) = run(false, CoopPolicy::Disabled);
+        let (actual, dispatches) = run(true, CoopPolicy::AllowF16);
+        if dispatches.iter().all(|d| d.use_coop()) {
+            assert_eq!(dispatches.len(), 1);
+            assert_eq!(dispatches[0].horizontal_batch, 3);
+            assert!(dispatches[0].matmul_epilogue.is_some());
+        }
+        for (idx, (r, a)) in reference.iter().zip(&actual).enumerate() {
+            let err = r
+                .iter()
+                .zip(a)
+                .map(|(u, v)| (u - v).abs())
+                .fold(0.0f32, f32::max);
+            assert!(err <= 2e-2, "3-way horizontal ReLU[{idx}] err={err}");
+        }
+    }
+
+    // 3. 2-way horizontal RmsNorm -> [Q, K] shares the RmsNorm prologue in one
+    //    cooperative dispatch (7 storage bindings <= 8).
+    {
+        let (m, n, k) = (256usize, 256usize, 256usize);
+        let mut g = Graph::new();
+        let x = g.input("x", &[m, k]);
+        let wn = g.parameter("wn", &[k]);
+        let norm = g.rms_norm(x, wn, 1e-5);
+        let wq = g.parameter("wq", &[k, n]);
+        let wk = g.parameter("wk", &[k, n]);
+        let q = g.matmul(norm, wq);
+        let kk = g.matmul(norm, wk);
+        g.set_outputs(vec![q, kk]);
+
+        let x_data: Vec<f32> = (0..m * k)
+            .map(|i| ((i as f32) * 0.017).sin() * 0.6)
+            .collect();
+        let wn_data: Vec<f32> = (0..k)
+            .map(|i| 0.8 + ((i as f32) * 0.04).cos() * 0.2)
+            .collect();
+        let wq_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i as f32) * 0.011).cos() * 0.08)
+            .collect();
+        let wk_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.08)
+            .collect();
+
+        let run = |fuse: bool, coop: CoopPolicy| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.options.fuse_dispatches = fuse;
+            cfg.runtime.coop = coop;
+            cfg.runtime.serial_dispatch = !fuse;
+            let mut session = meganeura::build(&g, cfg).0;
+            session.set_input("x", &x_data);
+            session.set_parameter("wn", &wn_data);
+            session.set_parameter("wq", &wq_data);
+            session.set_parameter("wk", &wk_data);
+            session.step();
+            session.wait();
+            let mut outs = [vec![0.0f32; m * n], vec![0.0f32; m * n]];
+            for (idx, out) in outs.iter_mut().enumerate() {
+                session.read_output_by_index(idx, out);
+            }
+            (outs, session.plan().dispatches.clone())
+        };
+        let (reference, _) = run(false, CoopPolicy::Disabled);
+        let (actual, dispatches) = run(true, CoopPolicy::AllowF16);
+        let has_rsqrt = dispatches
+            .iter()
+            .any(|d| d.shader == ShaderEntry::RmsNormRsqrt);
+        if has_rsqrt && dispatches.iter().any(|d| d.use_coop()) {
+            assert_eq!(
+                dispatches.len(),
+                2,
+                "expected RmsNormRsqrt + 1 horizontal-2 cooperative matmul, got {} dispatches",
+                dispatches.len()
+            );
+            assert_eq!(dispatches[1].horizontal_batch, 2);
+            assert!(dispatches[1].matmul_prologue.is_some());
+        }
+        for (idx, (r, a)) in reference.iter().zip(&actual).enumerate() {
+            let err = r
+                .iter()
+                .zip(a)
+                .map(|(u, v)| (u - v).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                err <= 3e-2,
+                "2-way horizontal RmsNorm prologue[{idx}] err={err}"
+            );
+        }
+    }
+}

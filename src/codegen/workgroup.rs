@@ -1900,9 +1900,9 @@ pub(super) fn subgroup_kernel(
         } else {
             (String::new(), String::new(), String::new(), String::new())
         };
-    let (epi_decl, epi_body) = match layout.epilogue {
-        Some(epi) => super::matmul_epilogue_to_wgsl(epi),
-        None => (String::new(), String::new()),
+    let epi_decl = match layout.epilogue {
+        Some(epi) => super::matmul_epilogue_decls_horizontal(epi, layout.copies),
+        None => String::new(),
     };
     let a_t = variant == MatMulCoopVariant::AT;
     let b_t = variant == MatMulCoopVariant::BT;
@@ -2016,7 +2016,15 @@ let first = (group.z * base + min(group.z, extra)) * {ks}u;
 let end = min(k, first + (base + select(0u, 1u, group.z < extra)) * {ks}u);"
         )
     };
-    let emit_body = |b_buf: &str, c_buf: &str| -> String {
+    let emit_body = |b_buf: &str, c_buf: &str, slice_suffix: &str| -> String {
+        let epi_body = match layout.epilogue {
+            Some(epi) => super::matmul_epilogue_body_with_suffix(
+                epi,
+                &crate::compile::slot::CoordEnv::STORE_DEFAULT,
+                slice_suffix,
+            ),
+            None => String::new(),
+        };
         let mut body = String::new();
         let _ = writeln!(
             body,
@@ -2604,7 +2612,7 @@ workgroupBarrier();"
         body
     };
     if copies == 1 {
-        let body = emit_body(layout.b, layout.c);
+        let body = emit_body(layout.b, layout.c, "");
         let _ = writeln!(
             s,
             "@compute @workgroup_size({threads})
@@ -2616,7 +2624,8 @@ fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(num_workgroups) groups
         for copy in 0..copies {
             let b_buf = format!("{}{copy}", layout.b);
             let c_buf = format!("{}{copy}", layout.c);
-            let body = emit_body(&b_buf, &c_buf);
+            let slice_suffix = format!("_s{copy}");
+            let body = emit_body(&b_buf, &c_buf, &slice_suffix);
             let _ = writeln!(
                 s,
                 "fn horiz_{copy}(group: vec3<u32>, groups: vec3<u32>, lid: u32, sg: u32, lane: u32) {{

@@ -953,9 +953,16 @@ enum Variant {
     BlockAttention(ShaderEntry, AttentionParams),
     /// Non-f32 weight storage on non-contraction entries (F16 Embedding).
     Weight(ShaderEntry, crate::compile::WeightFormat),
-    /// Same-A matmul pack (D1). The kind is part of the key so scalar and
-    /// cooperative packs of the same arity cannot share a pipeline.
-    Horizontal(ShaderEntry, u32, HorizMatMulKind),
+    /// Same-A matmul pack (D1). Carries arity, kernel kind, and canonical
+    /// shared-prologue / per-slice-epilogue slot keys so codegen depends only
+    /// on the pipeline key.
+    Horizontal {
+        entry: ShaderEntry,
+        count: u32,
+        kind: HorizMatMulKind,
+        prologue: Option<crate::compile::LoadSlot<()>>,
+        epilogue: Option<crate::compile::StoreSlot<()>>,
+    },
     SmallTile(ShaderEntry),
     /// The unmodified pipeline.
     Scalar(ShaderEntry),
@@ -964,12 +971,15 @@ enum Variant {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum HorizMatMulKind {
     Scalar,
+    SmallScalar,
     Coop,
 }
 
 fn horiz_kind(dispatch: &Dispatch) -> HorizMatMulKind {
     if dispatch.use_coop() {
         HorizMatMulKind::Coop
+    } else if dispatch.use_small_tiles() {
+        HorizMatMulKind::SmallScalar
     } else {
         HorizMatMulKind::Scalar
     }
@@ -986,12 +996,12 @@ impl Variant {
             Variant::Conv(ref code) => Some(code.entry.clone()),
             Variant::Winograd(ref code) => Some(code.entry()),
             Variant::SumRowsEpilogue(_) => Some(ShaderEntry::SumRows),
+            Variant::Horizontal { ref entry, .. } => Some(entry.clone()),
             Variant::StoredGate(ref e, _)
             | Variant::BlockAttention(ref e, _)
             | Variant::Attention(ref e, _, _, _)
             | Variant::RegisterBatchMatmul(ref e, _, _)
             | Variant::Weight(ref e, _)
-            | Variant::Horizontal(ref e, _, _)
             | Variant::SmallTile(ref e)
             | Variant::Scalar(ref e) => Some(e.clone()),
         }
@@ -1033,7 +1043,22 @@ impl Variant {
                 format!("{e:?}:head-dim-{head_dim}:ept-{ept:?}{tiles}")
             }
             Variant::Weight(ref e, format) => format!("{e:?}:weight-{format:?}"),
-            Variant::Horizontal(ref e, n, kind) => format!("{e:?}:horizontal-{n}-{kind:?}"),
+            Variant::Horizontal {
+                ref entry,
+                count,
+                kind,
+                ref prologue,
+                ref epilogue,
+            } => {
+                let mut label = format!("{entry:?}:horizontal-{count}-{kind:?}");
+                if prologue.is_some() {
+                    label.push_str(":prologue");
+                }
+                if epilogue.is_some() {
+                    label.push_str(":epilogue");
+                }
+                label
+            }
             Variant::SmallTile(ref e) => format!("{e:?}:small-tile"),
             Variant::Scalar(ref e) => format!("{e:?}:scalar"),
         }
@@ -2290,17 +2315,37 @@ impl Pipelines {
                 entry_point = crate::schedule::REDUCTION_ENTRY;
                 kernel.lower_with_options(dispatch.pointwise_storage, use_subgroups, vec4)
             }
-            Variant::Horizontal(_, count, kind) => {
-                let coop = match kind {
-                    HorizMatMulKind::Scalar => None,
-                    HorizMatMulKind::Coop => Some(cooperative()),
+            Variant::Horizontal {
+                count,
+                kind,
+                ref prologue,
+                ref epilogue,
+                ..
+            } => {
+                let (coop, small_tile) = match kind {
+                    HorizMatMulKind::Scalar => (None, false),
+                    HorizMatMulKind::SmallScalar => (None, true),
+                    HorizMatMulKind::Coop => (Some(cooperative()), false),
                 };
-                layout = horizontal_matmul_layout(count);
+                layout = horizontal_matmul_layout_with_modifiers(
+                    count,
+                    prologue.as_ref(),
+                    epilogue.as_ref(),
+                );
                 entry_point = "main";
-                crate::codegen::generate_horizontal_matmul(
+                let pro = prologue
+                    .as_ref()
+                    .map(crate::compile::LoadSlot::to_placeholder);
+                let epi = epilogue
+                    .as_ref()
+                    .map(crate::compile::StoreSlot::to_placeholder);
+                crate::codegen::generate_horizontal_matmul_with_modifiers(
                     group,
                     count,
                     coop.as_ref(),
+                    small_tile,
+                    pro.as_ref(),
+                    epi.as_ref(),
                     gpu.capabilities().subgroup_size,
                 )
             }
@@ -2407,7 +2452,13 @@ impl Pipelines {
             return Variant::RegisterBatchMatmul(entry, [m, n, k], tile);
         }
         if dispatch.horizontal_batch >= 2 {
-            return Variant::Horizontal(entry, dispatch.horizontal_batch, horiz_kind(dispatch));
+            return Variant::Horizontal {
+                entry,
+                count: dispatch.horizontal_batch,
+                kind: horiz_kind(dispatch),
+                prologue: dispatch.matmul_prologue.as_ref().map(|p| p.key()),
+                epilogue: dispatch.matmul_epilogue.as_ref().map(|e| e.key()),
+            };
         }
         if let Some(kernel) = dispatch.reduction() {
             let use_subgroups = kernel.can_use_subgroups(caps.subgroup_size);
@@ -2536,7 +2587,16 @@ impl Pipelines {
     }
 }
 
-fn horizontal_matmul_layout(count: u32) -> blade_graphics::ShaderDataLayout {
+fn horizontal_matmul_layout_with_modifiers(
+    count: u32,
+    prologue: Option<&crate::compile::LoadSlot<()>>,
+    epilogue: Option<&crate::compile::StoreSlot<()>>,
+) -> blade_graphics::ShaderDataLayout {
+    const HORIZ_EPI_NAMES: [[&str; 3]; 3] = [
+        ["epi_buf_0_s0", "epi_buf_1_s0", "epi_buf_2_s0"],
+        ["epi_buf_0_s1", "epi_buf_1_s1", "epi_buf_2_s1"],
+        ["epi_buf_0_s2", "epi_buf_1_s2", "epi_buf_2_s2"],
+    ];
     let mut bindings: Vec<(&'static str, blade_graphics::ShaderBinding)> =
         vec![("matrix_a", blade_graphics::ShaderBinding::Buffer)];
     for i in 0..count {
@@ -2558,6 +2618,44 @@ fn horizontal_matmul_layout(count: u32) -> blade_graphics::ShaderDataLayout {
             },
             blade_graphics::ShaderBinding::Buffer,
         ));
+    }
+    if let Some(pro) = prologue {
+        if pro
+            .gather
+            .as_ref()
+            .is_some_and(|g| g.map.indirect_buf().is_some())
+        {
+            bindings.push(("gather_idx_buf", blade_graphics::ShaderBinding::Buffer));
+        }
+        const PRO_NAMES: [&str; 4] = [
+            "prologue_buf_0",
+            "prologue_buf_1",
+            "prologue_buf_2",
+            "prologue_buf_3",
+        ];
+        for name in PRO_NAMES.iter().take(pro.inputs.len()) {
+            bindings.push((name, blade_graphics::ShaderBinding::Buffer));
+        }
+    }
+    if let Some(epi) = epilogue {
+        for copy in 0..count as usize {
+            for j in 0..epi.inputs.len() {
+                bindings.push((
+                    HORIZ_EPI_NAMES[copy][j],
+                    blade_graphics::ShaderBinding::Buffer,
+                ));
+            }
+        }
+        if epi.neighbour.as_ref().is_some_and(|n| n.has_pos_buf()) {
+            bindings.push(("pairwise_pos_buf", blade_graphics::ShaderBinding::Buffer));
+        }
+        if epi
+            .scatter
+            .as_ref()
+            .is_some_and(|s| s.indirect_buf().is_some())
+        {
+            bindings.push(("scatter_pos_buf", blade_graphics::ShaderBinding::Buffer));
+        }
     }
     bindings.push((
         "params",
@@ -5838,11 +5936,23 @@ mod variant_tests {
         });
         assert_eq!(
             scalar,
-            Variant::Horizontal(ShaderEntry::MatMul, 3, HorizMatMulKind::Scalar)
+            Variant::Horizontal {
+                entry: ShaderEntry::MatMul,
+                count: 3,
+                kind: HorizMatMulKind::Scalar,
+                prologue: None,
+                epilogue: None,
+            }
         );
         assert_eq!(
             coop,
-            Variant::Horizontal(ShaderEntry::MatMul, 3, HorizMatMulKind::Coop)
+            Variant::Horizontal {
+                entry: ShaderEntry::MatMul,
+                count: 3,
+                kind: HorizMatMulKind::Coop,
+                prologue: None,
+                epilogue: None,
+            }
         );
     }
 

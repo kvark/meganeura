@@ -1164,7 +1164,12 @@ pub fn fuse_horizontal_matmuls(
                 if used[j] {
                     continue;
                 }
-                if batch.len() < 3 && can_horizontal_fuse(&old[members[i]], &old[members[j]]) {
+                let next_count = batch.len() + 1;
+                if next_count <= 3
+                    && can_horizontal_fuse(&old[members[i]], &old[members[j]])
+                    && horizontal_binding_count(&old[members[i]], next_count)
+                        <= validate::MAX_STORAGE_BINDINGS
+                {
                     batch.push(members[j]);
                     used[j] = true;
                 }
@@ -1182,6 +1187,21 @@ pub fn fuse_horizontal_matmuls(
     *groups = new_groups;
 }
 
+fn horizontal_binding_count(d: &Dispatch, count: usize) -> usize {
+    let pro_bufs = d
+        .matmul_prologue
+        .as_ref()
+        .map_or(0, LoadSlot::storage_buffer_count);
+    let (epi_inputs, epi_pos) = d.matmul_epilogue.as_ref().map_or((0, 0), |e| {
+        (
+            e.inputs.len(),
+            usize::from(e.neighbour_pos_buf().is_some())
+                + usize::from(e.scatter_pos_buf().is_some()),
+        )
+    });
+    1 + 2 * count + pro_bufs + count * epi_inputs + epi_pos
+}
+
 fn can_horizontal_fuse(a: &Dispatch, b: &Dispatch) -> bool {
     matches!(
         a.shader,
@@ -1197,10 +1217,22 @@ fn can_horizontal_fuse(a: &Dispatch, b: &Dispatch) -> bool {
         )
         && !a.weight_format.uses_reduced_storage()
         && a.weight_format == b.weight_format
-        && a.matmul_prologue.is_none()
-        && b.matmul_prologue.is_none()
-        && a.matmul_epilogue.is_none()
-        && b.matmul_epilogue.is_none()
+        && a.matmul_prologue == b.matmul_prologue
+        && a.matmul_epilogue.as_ref().map(StoreSlot::key)
+            == b.matmul_epilogue.as_ref().map(StoreSlot::key)
+        && a.matmul_epilogue
+            .as_ref()
+            .and_then(StoreSlot::neighbour_pos_buf)
+            == b.matmul_epilogue
+                .as_ref()
+                .and_then(StoreSlot::neighbour_pos_buf)
+        && a.matmul_epilogue
+            .as_ref()
+            .and_then(StoreSlot::scatter_pos_buf)
+            == b.matmul_epilogue
+                .as_ref()
+                .and_then(StoreSlot::scatter_pos_buf)
+        && !a.writes_cache_row()
         && a.gemv_rmsnorm.is_none()
         && b.gemv_rmsnorm.is_none()
         && a.input_buffers.len() == 2
@@ -1215,6 +1247,7 @@ fn merge_horizontal(dispatches: &[Dispatch], batch: &[usize]) -> Dispatch {
     merged.workgroups[2] = n;
     merged.input_buffers = vec![merged.input_buffers[0]];
     merged.extra_outputs.clear();
+    merged.horizontal_epilogue_inputs.clear();
     for (k, &idx) in batch.iter().enumerate() {
         let d = &dispatches[idx];
         merged.requires_full_precision |= d.requires_full_precision;
@@ -1224,6 +1257,11 @@ fn merge_horizontal(dispatches: &[Dispatch], batch: &[usize]) -> Dispatch {
             merged.output_buffer = d.output_buffer;
         } else {
             merged.extra_outputs.push(d.output_buffer);
+            if let Some(ref epi) = d.matmul_epilogue {
+                merged
+                    .horizontal_epilogue_inputs
+                    .extend(epi.inputs.iter().map(|inp| inp.buf));
+            }
         }
     }
     merged.label = format!("{}x{}", merged.label, n);
@@ -1289,6 +1327,10 @@ pub struct Dispatch {
     /// one dispatch + barrier per fused op.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matmul_epilogue: Option<MatMulEpilogue>,
+    /// Per-slice epilogue input buffers for horizontal batches (`slices 1..N`),
+    /// flattened in slice-major order matching `matmul_epilogue.inputs`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub horizontal_epilogue_inputs: Vec<BufferRef>,
     /// RmsNorm folded into this GEMV's A operand. See [`GemvRmsNorm`].
     #[serde(default)]
     pub gemv_rmsnorm: Option<GemvRmsNorm>,
@@ -1473,6 +1515,7 @@ impl Dispatch {
                     .iter()
                     .flat_map(|epi| epi.inputs.iter().map(|inp| inp.buf)),
             )
+            .chain(self.horizontal_epilogue_inputs.iter().copied())
             .chain(
                 self.matmul_epilogue
                     .iter()

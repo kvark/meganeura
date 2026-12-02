@@ -677,13 +677,21 @@ pub fn matmul_epilogue_to_wgsl(epi: &crate::compile::MatMulEpilogue) -> (String,
     matmul_epilogue_to_wgsl_with_env(epi, &crate::compile::slot::CoordEnv::STORE_DEFAULT)
 }
 
-pub(crate) fn matmul_epilogue_to_wgsl_with_env(
+pub(crate) fn matmul_epilogue_decls_horizontal(
     epi: &crate::compile::MatMulEpilogue,
-    env: &crate::compile::slot::CoordEnv<'_>,
-) -> (String, String) {
+    copies: u32,
+) -> String {
     let mut decls = Vec::new();
-    for (i, _) in epi.inputs.iter().enumerate() {
-        decls.push(format!("var<storage> epi_buf_{}: array<f32>;", i));
+    if copies <= 1 {
+        for i in 0..epi.inputs.len() {
+            decls.push(format!("var<storage> epi_buf_{i}: array<f32>;"));
+        }
+    } else {
+        for copy in 0..copies {
+            for i in 0..epi.inputs.len() {
+                decls.push(format!("var<storage> epi_buf_{i}_s{copy}: array<f32>;"));
+            }
+        }
     }
     if epi.neighbour_pos_buf().is_some() {
         decls.push("var<storage> pairwise_pos_buf: array<u32>;".to_string());
@@ -691,22 +699,52 @@ pub(crate) fn matmul_epilogue_to_wgsl_with_env(
     if epi.dag.uses_erf() {
         decls.push(crate::schedule::ERF_WGSL.trim_end().to_string());
     }
+    decls.join("\n")
+}
 
+pub(crate) fn matmul_epilogue_body_with_suffix(
+    epi: &crate::compile::MatMulEpilogue,
+    env: &crate::compile::slot::CoordEnv<'_>,
+    slice_suffix: &str,
+) -> String {
     let body = epi.dag.emit_body(|idx| {
         if idx == 0 {
             "val".to_string()
         } else {
             let inp = &epi.inputs[(idx - 1) as usize];
-            format!("epi_buf_{}[{}]", idx - 1, inp.map.emit_wgsl(env))
+            format!(
+                "epi_buf_{}{slice_suffix}[{}]",
+                idx - 1,
+                inp.map.emit_wgsl(env)
+            )
         }
     });
-
     // The DAG body emits `let v0 = ...; let v1 = ...; ...`. We need to
     // assign the final value back to `val`.
     let assign = format!("val = v{};", epi.dag.output);
-    let full_body = format!("{}\n                {}", body.trim_end(), assign);
+    format!("{}\n                {}", body.trim_end(), assign)
+}
 
-    (decls.join("\n"), full_body)
+pub(crate) fn matmul_epilogue_to_wgsl_with_env(
+    epi: &crate::compile::MatMulEpilogue,
+    env: &crate::compile::slot::CoordEnv<'_>,
+) -> (String, String) {
+    (
+        matmul_epilogue_decls_horizontal(epi, 1),
+        matmul_epilogue_body_with_suffix(epi, env, ""),
+    )
+}
+
+fn matmul_epilogue_to_wgsl_horizontal(
+    epi: &crate::compile::MatMulEpilogue,
+    env: &crate::compile::slot::CoordEnv<'_>,
+    copies: u32,
+) -> (String, String) {
+    let suffix = if copies <= 1 { "" } else { "$EPI_SLICE" };
+    (
+        matmul_epilogue_decls_horizontal(epi, copies),
+        matmul_epilogue_body_with_suffix(epi, env, suffix),
+    )
 }
 
 /// WGSL declarations and scalar element gather function `gather_a_elem(gr, tc)`
@@ -1088,7 +1126,15 @@ fn generate_partitioned_matmul(
             "input gather requires non-transposed A"
         );
     }
-    let (epi_decl, epi_body) = epilogue.map(matmul_epilogue_to_wgsl).unwrap_or_default();
+    let (epi_decl, epi_body) = epilogue
+        .map(|e| {
+            matmul_epilogue_to_wgsl_horizontal(
+                e,
+                &crate::compile::slot::CoordEnv::STORE_DEFAULT,
+                copies,
+            )
+        })
+        .unwrap_or_default();
     let epi_uses_erf = epilogue.is_some_and(|e| e.dag.uses_erf());
     let (pro_decl, pro_cache_decl, pro_cache_init, pro_body) = prologue
         .map(|p| {
@@ -1933,6 +1979,18 @@ pub fn generate_horizontal_matmul(
     coop: Option<&CoopConfig>,
     subgroup: u32,
 ) -> ShaderModule {
+    generate_horizontal_matmul_with_modifiers(group, count, coop, false, None, None, subgroup)
+}
+
+pub(crate) fn generate_horizontal_matmul_with_modifiers(
+    group: ShaderGroup,
+    count: u32,
+    coop: Option<&CoopConfig>,
+    small_tile: bool,
+    prologue: Option<&crate::compile::MatMulPrologue>,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
+    subgroup: u32,
+) -> ShaderModule {
     assert!((2..=3).contains(&count));
     match coop {
         Some(config) => {
@@ -1942,15 +2000,25 @@ pub fn generate_horizontal_matmul(
                 fused_add,
                 variant,
                 config,
-                None,
-                None,
+                prologue,
+                epilogue,
                 count,
                 WeightFormat::F32,
                 None,
                 subgroup,
             )
         }
-        None => generate_partitioned_matmul(group, None, None, MatMulOptions::default(), 1, count),
+        None => {
+            let options = if small_tile {
+                MatMulOptions {
+                    tile: MatMulTile::Small,
+                    ..MatMulOptions::default()
+                }
+            } else {
+                MatMulOptions::default()
+            };
+            generate_partitioned_matmul(group, prologue, epilogue, options, 1, count)
+        }
     }
 }
 
@@ -2014,12 +2082,18 @@ fn matmul_module(
         } else {
             format!("horiz_{i}")
         };
+        let epi_slice = if count == 1 {
+            String::new()
+        } else {
+            format!("_s{i}")
+        };
         kernels.push_str(&preprocess(
             template_section(source, "kernel"),
             &[
                 ("$ENTRY_SIGNATURE", &entry(&name, count == 1)),
                 ("$B_BUFFER", &b),
                 ("$C_BUFFER", &c),
+                ("$EPI_SLICE", &epi_slice),
             ],
         ));
         if count > 1 {
@@ -4812,7 +4886,15 @@ fn gen_matmul_coop_f32_8x8(
             )
         })
         .unwrap_or_default();
-    let (epilogue_decl, epilogue_body) = epilogue.map(matmul_epilogue_to_wgsl).unwrap_or_default();
+    let (epilogue_decl, epilogue_body) = epilogue
+        .map(|e| {
+            matmul_epilogue_to_wgsl_horizontal(
+                e,
+                &crate::compile::slot::CoordEnv::STORE_DEFAULT,
+                copies,
+            )
+        })
+        .unwrap_or_default();
     // Always load along the contiguous global axis. Transposed variants
     // scatter the four components into the shared tile after the load.
     // Keep scalar storage elements: a trailing partial vec4 must not extend
@@ -8803,6 +8885,116 @@ mod tests {
             let mut m = generate_sum_rows_with_epilogue(&epi);
             validate_shader_for_test(&mut m.module, Capabilities::empty(), (1, 5))
                 .unwrap_or_else(|e| panic!("SumRows epilogue ({label}): {e}"));
+        }
+    }
+
+    #[test]
+    fn horizontal_matmul_with_prologue_and_per_slice_epilogues_validate() {
+        use crate::compile::{BufferRef, IndexMap, LoadSlot, SlotInput, StoreSlot};
+        use crate::schedule::{PointwiseDAG, Pw};
+        use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+        let bias_relu = StoreSlot {
+            dag: PointwiseDAG {
+                n_inputs: 2,
+                ops: vec![
+                    Pw::LoadInput(0),
+                    Pw::LoadInput(1),
+                    Pw::Add(0, 1),
+                    Pw::Relu(2),
+                ],
+                output: 3,
+            },
+            inputs: vec![SlotInput {
+                buf: BufferRef(10),
+                map: IndexMap::per_col(),
+            }],
+            neighbour: None,
+            scatter: None,
+        };
+        let unary_scatter = StoreSlot {
+            dag: PointwiseDAG {
+                n_inputs: 1,
+                ops: vec![Pw::LoadInput(0), Pw::Relu(0)],
+                output: 1,
+            },
+            inputs: Vec::new(),
+            neighbour: None,
+            scatter: Some(IndexMap::transpose_2d()),
+        };
+        let rmsnorm_pro = LoadSlot {
+            inputs: vec![
+                SlotInput {
+                    buf: BufferRef(11),
+                    map: IndexMap::per_row(),
+                },
+                SlotInput {
+                    buf: BufferRef(12),
+                    map: IndexMap::per_k_col(),
+                },
+            ],
+            dag: None,
+            gather: None,
+        };
+
+        let flags = ValidationFlags::all() ^ ValidationFlags::BINDINGS;
+        let coop16 = CoopConfig::square(16, true);
+        let coop8 = CoopConfig::square(8, false);
+        let coop_caps = Capabilities::COOPERATIVE_MATRIX
+            | Capabilities::SUBGROUP
+            | Capabilities::SHADER_FLOAT16;
+
+        for (label, coop, small_tile, caps) in [
+            ("scalar64", None, false, Capabilities::empty()),
+            ("scalar32", None, true, Capabilities::empty()),
+            ("coop16_f16", Some(&coop16), false, coop_caps),
+            ("coop8_f32", Some(&coop8), false, coop_caps),
+        ] {
+            // 2-way with per-slice Bias+ReLU epilogue.
+            let m_epi = generate_horizontal_matmul_with_modifiers(
+                ShaderGroup::MatMul,
+                2,
+                coop,
+                small_tile,
+                None,
+                Some(&bias_relu),
+                workgroup::SUBGROUP_WIDTH,
+            );
+            assert!(
+                m_epi.source.contains("epi_buf_0_s0") && m_epi.source.contains("epi_buf_0_s1"),
+                "{label}: expected per-slice epilogue buffer declarations"
+            );
+            Validator::new(flags, caps)
+                .validate(&m_epi.module)
+                .unwrap_or_else(|e| panic!("{label} horiz2 bias+relu: {e}"));
+
+            // 2-way with shared RmsNorm prologue.
+            let m_pro = generate_horizontal_matmul_with_modifiers(
+                ShaderGroup::MatMul,
+                2,
+                coop,
+                small_tile,
+                Some(&rmsnorm_pro),
+                None,
+                workgroup::SUBGROUP_WIDTH,
+            );
+            Validator::new(flags, caps)
+                .validate(&m_pro.module)
+                .unwrap_or_else(|e| panic!("{label} horiz2 rmsnorm prologue: {e}"));
+
+            // 3-way with unary ReLU + Transpose2D scatter.
+            let m_scat = generate_horizontal_matmul_with_modifiers(
+                ShaderGroup::MatMul,
+                3,
+                coop,
+                small_tile,
+                None,
+                Some(&unary_scatter),
+                workgroup::SUBGROUP_WIDTH,
+            );
+            Validator::new(flags, caps)
+                .validate(&m_scat.module)
+                .unwrap_or_else(|e| panic!("{label} horiz3 relu+transpose: {e}"));
         }
     }
 }

@@ -54,6 +54,28 @@ impl Session {
             }
             pieces.push(buf(dispatch.output_buffer));
             pieces.extend(dispatch.extra_outputs.iter().map(|&r| buf(r)));
+            if let Some(ref pro) = dispatch.matmul_prologue {
+                if let Some(idx_buf) = pro.gather_indices_buf() {
+                    pieces.push(buf(idx_buf));
+                }
+                for inp in &pro.inputs {
+                    pieces.push(buf(inp.buf));
+                }
+            }
+            if let Some(ref epi) = dispatch.matmul_epilogue {
+                for inp in &epi.inputs {
+                    pieces.push(buf(inp.buf));
+                }
+                for &r in &dispatch.horizontal_epilogue_inputs {
+                    pieces.push(buf(r));
+                }
+                if let Some(pos_buf) = epi.neighbour_pos_buf() {
+                    pieces.push(buf(pos_buf));
+                }
+                if let Some(pos_buf) = epi.scatter_pos_buf() {
+                    pieces.push(buf(pos_buf));
+                }
+            }
             let (m, n, k) = mnk();
             pc.bind(
                 0,

@@ -45,8 +45,21 @@ impl Dispatch {
     /// `runtime::binding::bind_dispatch` and `runtime::layout_with_modifiers`.
     pub(crate) fn storage_binding_count(&self) -> usize {
         if self.horizontal_batch >= 2 {
-            // 1 shared A + N weights + N outputs.
-            return 1 + 2 * self.horizontal_batch as usize;
+            // 1 shared A + N weights + N outputs + shared prologue + per-slice
+            // epilogue inputs + shared epilogue position buffers.
+            let count = self.horizontal_batch as usize;
+            let pro = self
+                .matmul_prologue
+                .as_ref()
+                .map_or(0, MatMulPrologue::storage_buffer_count);
+            let (epi_inputs, epi_pos) = self.matmul_epilogue.as_ref().map_or((0, 0), |e| {
+                (
+                    e.inputs.len(),
+                    usize::from(e.neighbour_pos_buf().is_some())
+                        + usize::from(e.scatter_pos_buf().is_some()),
+                )
+            });
+            return 1 + 2 * count + pro + count * epi_inputs + epi_pos;
         }
         if self.pointwise().is_some() || self.reduction().is_some() {
             return self.input_buffers.len() + 1;
@@ -403,10 +416,30 @@ fn validate_attachments(index: usize, d: &Dispatch) -> Result<(), String> {
     let has_rms = d.gemv_rmsnorm.is_some();
 
     if d.horizontal_batch >= 2 {
-        if has_pro || has_epi || has_rms {
+        if has_rms {
             return Err(format!(
-                "dispatch {index} ({:?}): horizontal batch cannot carry prologue/epilogue/rmsnorm attachments",
+                "dispatch {index} ({:?}): horizontal batch cannot carry gemv_rmsnorm",
                 d.shader
+            ));
+        }
+        let expected_extra = d
+            .matmul_epilogue
+            .as_ref()
+            .map_or(0, |e| (d.horizontal_batch as usize - 1) * e.inputs.len());
+        if d.horizontal_epilogue_inputs.len() != expected_extra {
+            return Err(format!(
+                "dispatch {index} ({:?}): horizontal_epilogue_inputs len {} != expected {expected_extra}",
+                d.shader,
+                d.horizontal_epilogue_inputs.len()
+            ));
+        }
+        if !matches!(
+            d.kernel,
+            super::Kernel::Default | super::Kernel::SmallTile | super::Kernel::Cooperative
+        ) {
+            return Err(format!(
+                "dispatch {index} ({:?}): unsupported kernel {:?} for horizontal batch",
+                d.shader, d.kernel
             ));
         }
         return Ok(());
