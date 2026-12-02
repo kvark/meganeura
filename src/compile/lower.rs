@@ -320,6 +320,26 @@ fn workgroup_shape_admits(
     })
 }
 
+impl Dispatch {
+    /// Restore the consumers absorbed after the retained epilogue prefix.
+    /// The outermost consumer still supplies the contraction's current output.
+    pub(crate) fn pop_epilogues(&mut self, keep: usize) -> Vec<Dispatch> {
+        let outer_output = self.output_buffer;
+        let mut stages = Vec::new();
+        while self.unfused_epilogue.len() > keep {
+            let stage = self.unfused_epilogue.pop().unwrap();
+            self.matmul_epilogue = stage.prev_epilogue;
+            self.output_buffer = stage.orig_output_buffer;
+            stages.push(stage.displaced);
+        }
+        stages.reverse();
+        if let Some(last) = stages.last_mut() {
+            last.output_buffer = outer_output;
+        }
+        stages
+    }
+}
+
 /// Decide candidate load/store slot fusions jointly with target kernel
 /// selection before locking in paths.
 ///
@@ -525,19 +545,8 @@ fn resolve_fusion_with_kernel_selection(
 
         let (new_fp, new_deriv) = precision_at(&plan.dispatches[index], kept_p, kept_e);
         let d = &mut plan.dispatches[index];
-        let mut popped_epi = Vec::with_capacity(max_e - kept_e);
-        if kept_e < max_e {
-            let outer_out = d.output_buffer;
-            while d.unfused_epilogue.len() > kept_e {
-                let stage = d.unfused_epilogue.pop().expect("checked length");
-                d.matmul_epilogue = stage.prev_epilogue;
-                d.output_buffer = stage.orig_output_buffer;
-                popped_epi.push(stage.displaced);
-            }
-            popped_epi.reverse();
-            if let Some(last) = popped_epi.last_mut() {
-                last.output_buffer = outer_out;
-            }
+        let popped_epi = d.pop_epilogues(kept_e);
+        if !popped_epi.is_empty() {
             for restored in &popped_epi {
                 written_buffers.insert(restored.output_buffer);
             }

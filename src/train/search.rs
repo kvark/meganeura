@@ -891,6 +891,7 @@ fn implementations(
         max_partial_bytes,
         split_plans,
         queued_splits: false,
+        tried_conv_stores: Default::default(),
         replace_extracted_matrices: false,
         replace_extracted_attention: false,
         attention_subgroup_size: 0,
@@ -912,6 +913,7 @@ struct Implementations {
     max_partial_bytes: usize,
     split_plans: Vec<measure::Program>,
     queued_splits: bool,
+    tried_conv_stores: collections::HashSet<(usize, usize)>,
     replace_extracted_matrices: bool,
     replace_extracted_attention: bool,
     attention_subgroup_size: u32,
@@ -1359,6 +1361,33 @@ fn plan_gathered_k_split(
     let split_grid = [grid[0], grid[1], z];
     compile::workgroups_within_portable_limits(split_grid)
         .then_some((chunks, split_grid, total_cols, bytes))
+}
+
+/// Split recorded convolution store epilogues before choosing typed kernels.
+fn separate_conv_stores(plan: &mut ExecutionPlan) -> bool {
+    let mut changed = false;
+    for i in (0..plan.dispatches.len()).rev() {
+        let d = &mut plan.dispatches[i];
+        if (d.shader.is_conv2d_gemm()
+            || matches!(
+                d.shader,
+                compile::ShaderEntry::Conv2dGradInputGemm
+                    | compile::ShaderEntry::Conv2dGradInputGemmSmall
+                    | compile::ShaderEntry::Conv2dGradInputGemm16
+            ))
+            && d.matmul_epilogue.is_some()
+            && !d.schedule_locked
+            && d.extra_outputs.is_empty()
+            && d.unfused_epilogue
+                .first()
+                .is_some_and(|s| s.prev_epilogue.is_none())
+        {
+            let consumers = d.pop_epilogues(0);
+            plan.dispatches.splice(i + 1..i + 1, consumers);
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Checked typed products preserve the existing F32 or F16 weight bindings,
@@ -2213,6 +2242,9 @@ impl measure::Frontier for Implementations {
                     self.choices.iter().position(|&c| c == choice)
                 })
                 .collect();
+            let pending_combination = combined
+                .iter()
+                .any(|&i| self.order.available((incumbent.0, i)));
             for index in combined.into_iter().rev() {
                 if self.order.available((incumbent.0, index)) && !self.order.has_priority(index) {
                     self.order.priority_choices.push_front(index);
@@ -2261,7 +2293,19 @@ impl measure::Frontier for Implementations {
                     ..active
                 };
             }
-            let (seed_index, choice_index) = self.order.next(incumbent)?;
+            // Compare store placement on a winning convolution arithmetic choice.
+            // The compiled graph retains all its other fusions in both programs.
+            let separate_stores = !pending_combination
+                && active.fuse_dispatches
+                && active.conv_gradient_inputs.is_some()
+                && active.matrix_inputs.is_some()
+                && !active.vector_convolutions_only
+                && self.tried_conv_stores.insert(incumbent);
+            let (seed_index, choice_index) = if separate_stores {
+                incumbent
+            } else {
+                self.order.next(incumbent)?
+            };
             let seed = &self.seeds[seed_index];
             let AxisChoice {
                 attention: (splits, flash),
@@ -2397,6 +2441,9 @@ impl measure::Frontier for Implementations {
             {
                 continue;
             }
+            if separate_stores && !separate_conv_stores(&mut plan) {
+                continue;
+            }
             if let Some(multiply) = matrix_inputs {
                 let (shape, subgroup) = self.matrix_shapes[&multiply];
                 if fill_matrix_candidates_with_width(
@@ -2468,6 +2515,9 @@ impl measure::Frontier for Implementations {
                 "{}, dispatch_fusion={fuse_dispatches}, attention_splits={splits}, flash={flash:?}",
                 seed.description
             );
+            if separate_stores {
+                description.push_str(", separate_conv_stores=true");
+            }
             if block_attention {
                 description.push_str(", block_attention=true");
             }
@@ -2508,7 +2558,9 @@ impl measure::Frontier for Implementations {
                 description,
                 plan,
                 submission_chunks: None,
-                origin: Some(measure::Origin {
+                // A store-placement trial keeps the incumbent coordinate, just
+                // like a submission trial. Its qualification applies only to itself.
+                origin: (!separate_stores).then_some(measure::Origin {
                     form: seed_index,
                     choice: choice_index,
                 }),
@@ -5430,6 +5482,15 @@ mod tests {
             .count();
         assert!(fused_fwd_before >= 2, "expected fused forward convs");
         assert!(fused_dx_before >= 1, "expected fused grad-input convs");
+
+        let mut separate = plan.clone();
+        assert!(separate_conv_stores(&mut separate));
+        assert!(!separate_conv_stores(&mut separate));
+        assert_eq!(separate.output_buffers, plan.output_buffers);
+        assert!(
+            separate.dispatches.len() >= plan.dispatches.len() + fused_fwd_before + fused_dx_before
+        );
+        separate.validate().unwrap();
 
         // Subgroup-tiled candidates upgrade fused-epilogue forward & grad-input convs.
         let mut with_sg = plan.clone();
