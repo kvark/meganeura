@@ -46,7 +46,7 @@ $NORM_DECL
 var<storage> matrix_b: array<u32>;
 var<storage, read_write> matrix_c: array<vec4<f32>>;
 $ADDEND_DECL
-$GEMV_MODIFIER_DECL
+$GEMV_HOOKS
 var<uniform> params: Params;
 // Workgroup width; see `matmul_gemv.wgsl`.
 const LANES: u32 = $LANESu;
@@ -114,6 +114,6 @@ $NORM_PROLOGUE
 
 $REDUCTION
     if lane == 0u {
-        $GEMV_STORE_VEC4
+        store_c4(col4, $TOTAL$ADDEND);
     }
 }

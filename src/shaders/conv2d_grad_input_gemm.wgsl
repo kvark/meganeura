@@ -149,7 +149,8 @@ fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) li
                 let ih = ph + stride * out_r;
                 let iw = pw + stride * (hw - out_r * phase_w);
                 if ih < params.in_h && iw < params.in_w {
-                    $STORE_BODY
+                    let col = ih * params.in_w + iw;
+                    store_c(n, ci, col, m_total, output_stride, n * output_stride + ci * in_hw + col, s[i][j]);
                 }
             }
         }

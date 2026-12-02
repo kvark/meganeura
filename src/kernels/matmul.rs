@@ -536,6 +536,10 @@ pub(crate) enum CodeImpl {
     DefaultScalar,
     SmallScalar,
     Scalar(ScalarMatmulShape),
+    Register {
+        mnk: [u32; 3],
+        tile: RegisterTile,
+    },
     SplitScalar {
         shape: ScalarMatmulShape,
         splits: u32,
@@ -597,6 +601,51 @@ pub(crate) fn checked_matrix_unsupported(multiply: crate::DType) -> String {
     )
 }
 
+/// Resolve the native cooperative tile shape for `multiply`, or return the
+/// standard unsupported-device error message.
+pub(crate) fn checked_cooperative_shape_for(
+    caps: &blade_graphics::Capabilities,
+    multiply: crate::DType,
+) -> Result<[u32; 3], String> {
+    crate::codegen::checked_cooperative_shape(cooperative_shapes(
+        &caps.cooperative_matrix,
+        multiply,
+    ))
+    .ok_or_else(|| checked_matrix_unsupported(multiply))
+}
+
+/// Extend a contraction's base `ShaderDataLayout` with storage bindings for
+/// any attached [`PrologueCode`] and/or [`EpilogueCode`].
+pub(crate) fn layout_for_modifiers(
+    base: blade_graphics::ShaderDataLayout,
+    prologue: Option<&PrologueCode>,
+    epilogue: Option<&EpilogueCode>,
+) -> blade_graphics::ShaderDataLayout {
+    let n_prologue = prologue.map_or(0, |p| p.factor_kinds.len());
+    let has_gather_idx =
+        prologue.is_some_and(|p| matches!(p.gather, Some(InputGatherCode::Embedding { .. })));
+    let n_epilogue = epilogue.map_or(0, |e| e.input_kinds.len());
+    let has_pairwise_pos = epilogue.is_some_and(|e| {
+        e.pairwise
+            .as_ref()
+            .is_some_and(PairwiseStageCode::has_pos_buf)
+    });
+    let has_scatter_pos = epilogue
+        .is_some_and(|e| matches!(e.scatter, Some(OutputScatterCode::CacheWriteRow { .. })));
+    if n_prologue > 0 || has_gather_idx || n_epilogue > 0 || has_pairwise_pos || has_scatter_pos {
+        crate::runtime::layout_with_modifiers(
+            base,
+            n_prologue,
+            has_gather_idx,
+            n_epilogue,
+            has_pairwise_pos,
+            has_scatter_pos,
+        )
+    } else {
+        base
+    }
+}
+
 /// Shared workgroup-cooperative tile resolution used by [`module`].
 pub(crate) fn workgroup_shape_and_subgroup(
     shape: WorkgroupMatmulShape,
@@ -644,9 +693,11 @@ impl Code {
             .matmul_prologue
             .as_ref()
             .map(PrologueCode::from_compile);
-        let (implementation, weights, epilogue, prologue) = match dispatch.kernel {
-            // Its own pipeline, shared with batch-major products.
-            Kernel::RegisterMatmul(_) => return None,
+        let (implementation, weights) = match dispatch.kernel {
+            Kernel::RegisterMatmul(tile) => {
+                let mnk = dims.expect("dense register product dimensions");
+                (CodeImpl::Register { mnk, tile }, WeightFormat::F32)
+            }
             Kernel::CooperativeWorkgroup { shape, types, .. } => {
                 let types = types.unwrap_or(MatrixTypes::F32_AS_F16);
                 let row_bounds = dims.is_some_and(|[m, _, _]| shape.ragged_rows(m));
@@ -657,8 +708,6 @@ impl Code {
                         row_bounds,
                     },
                     WeightFormat::F32,
-                    epilogue,
-                    prologue,
                 )
             }
             Kernel::CooperativeTyped {
@@ -682,65 +731,25 @@ impl Code {
                     direct_inputs: raw_layout.direct_inputs && !stored,
                     ..raw_layout
                 };
-                debug_assert!(
-                    dispatch.matmul_epilogue.is_none(),
-                    "CooperativeTyped does not support fused epilogues"
-                );
                 (
                     CodeImpl::CooperativeTyped { types, staging },
                     WeightFormat::F32,
-                    None,
-                    None,
                 )
             }
-            Kernel::CooperativeTiled { shape, splits } => {
-                debug_assert!(
-                    dispatch.matmul_epilogue.is_none(),
-                    "CooperativeTiled does not support fused epilogues"
-                );
-                (
-                    CodeImpl::CooperativeTiled { shape, splits },
-                    WeightFormat::F32,
-                    None,
-                    prologue,
-                )
+            Kernel::CooperativeTiled { shape, splits } => (
+                CodeImpl::CooperativeTiled { shape, splits },
+                WeightFormat::F32,
+            ),
+            Kernel::SplitMatmul { shape, splits } => (
+                CodeImpl::SplitScalar { shape, splits },
+                dispatch.weight_format,
+            ),
+            Kernel::Cooperative if !dispatch.weight_format.is_quantized() => {
+                (CodeImpl::Cooperative, dispatch.weight_format)
             }
-            Kernel::SplitMatmul { shape, splits } => {
-                debug_assert!(
-                    dispatch.matmul_epilogue.is_none(),
-                    "SplitMatmul does not support fused epilogues"
-                );
-                (
-                    CodeImpl::SplitScalar { shape, splits },
-                    dispatch.weight_format,
-                    None,
-                    prologue,
-                )
-            }
-            Kernel::Cooperative if !dispatch.weight_format.is_quantized() => (
-                CodeImpl::Cooperative,
-                dispatch.weight_format,
-                epilogue,
-                prologue,
-            ),
-            Kernel::ScalarMatmul(shape) => (
-                CodeImpl::Scalar(shape),
-                dispatch.weight_format,
-                epilogue,
-                prologue,
-            ),
-            Kernel::SmallTile => (
-                CodeImpl::SmallScalar,
-                dispatch.weight_format,
-                epilogue,
-                prologue,
-            ),
-            _ => (
-                CodeImpl::DefaultScalar,
-                dispatch.weight_format,
-                epilogue,
-                prologue,
-            ),
+            Kernel::ScalarMatmul(shape) => (CodeImpl::Scalar(shape), dispatch.weight_format),
+            Kernel::SmallTile => (CodeImpl::SmallScalar, dispatch.weight_format),
+            _ => (CodeImpl::DefaultScalar, dispatch.weight_format),
         };
         Some(Self {
             layout,
@@ -837,6 +846,14 @@ impl Code {
                     format!("{e:?}:scalar-{:?}-{shape:?}", self.weights)
                 }
             }
+            CodeImpl::Register { mnk, tile } => {
+                let base = format!("{e:?}:register-r{}-t{}-{mnk:?}", tile.rows, tile.threads);
+                if has_mod {
+                    format!("{base}:epilogue:{}", hash_suffix())
+                } else {
+                    base
+                }
+            }
             CodeImpl::SmallScalar => {
                 if has_mod {
                     format!("{e:?}:scalar-fused:{}", hash_suffix())
@@ -859,13 +876,157 @@ impl Code {
     }
 }
 
-/// Check per-dispatch dimension legality that is not encoded in [`Code`]
-/// (because valid shapes share one pipeline across compatible dimensions).
+/// Validate that a dense-matmul [`Code`] carries only attachments its
+/// [`CodeImpl`] actually implements (enforced in both plan validation and
+/// pipeline codegen in all build profiles).
+pub(crate) fn validate_code(code: &Code) -> Result<(), String> {
+    let has_pro = code.prologue.is_some();
+    let has_epi = code.epilogue.is_some();
+    let pairwise_hd = code
+        .epilogue
+        .as_ref()
+        .and_then(|e| e.pairwise.as_ref())
+        .map(|p| match *p {
+            PairwiseStageCode::RoPE { head_dim, .. } => head_dim,
+        });
+    let pro_has_gather = code.prologue.as_ref().is_some_and(|p| p.gather.is_some());
+    let pro_simple_mul = code
+        .prologue
+        .as_ref()
+        .is_some_and(|p| p.dag.is_none() && p.gather.is_none());
+    let transposed_a = matches!(code.layout, Layout::TransposedA | Layout::TransposedAAdd);
+    match code.implementation {
+        CodeImpl::Register { .. } => {
+            if has_pro {
+                return Err(format!(
+                    "{:?}: RegisterMatmul does not support matmul_prologue",
+                    code.layout.entry_ref()
+                ));
+            }
+            if pairwise_hd.is_some() {
+                return Err(format!(
+                    "{:?}: RegisterMatmul does not support pairwise epilogues",
+                    code.layout.entry_ref()
+                ));
+            }
+        }
+        CodeImpl::CooperativeTyped { .. } => {
+            if has_pro || has_epi {
+                return Err(format!(
+                    "{:?}: CooperativeTyped does not support prologue/epilogue attachments",
+                    code.layout.entry_ref()
+                ));
+            }
+        }
+        CodeImpl::CooperativeTiled { .. } => {
+            if has_epi {
+                return Err(format!(
+                    "{:?}: CooperativeTiled does not support matmul_epilogue",
+                    code.layout.entry_ref()
+                ));
+            }
+            if has_pro && (!pro_simple_mul || code.layout.has_addend()) {
+                return Err(format!(
+                    "{:?}: CooperativeTiled only supports simple multiplicative prologues without addend",
+                    code.layout.entry_ref()
+                ));
+            }
+        }
+        CodeImpl::SplitScalar { .. } => {
+            if has_epi {
+                return Err(format!(
+                    "{:?}: SplitMatmul does not support matmul_epilogue",
+                    code.layout.entry_ref()
+                ));
+            }
+            if pro_has_gather && transposed_a {
+                return Err(format!(
+                    "{:?}: SplitMatmul gather prologue requires non-transposed A",
+                    code.layout.entry_ref()
+                ));
+            }
+        }
+        CodeImpl::CooperativeWorkgroup { shape, types, .. } => {
+            if has_pro && (shape.subgroup_rows == 0 || types.a != crate::DType::F32 || transposed_a)
+            {
+                return Err(format!(
+                    "{:?}: CooperativeWorkgroup shape {shape:?} does not support this matmul_prologue",
+                    code.layout.entry_ref()
+                ));
+            }
+            if has_epi && shape.subgroup_rows == 0 {
+                return Err(format!(
+                    "{:?}: CooperativeWorkgroup with subgroup_rows==0 does not support matmul_epilogue",
+                    code.layout.entry_ref()
+                ));
+            }
+            if let Some(hd) = pairwise_hd
+                && (shape.columns < hd || !shape.columns.is_multiple_of(hd))
+            {
+                return Err(format!(
+                    "{:?}: CooperativeWorkgroup columns {} incompatible with pairwise head_dim {hd}",
+                    code.layout.entry_ref(),
+                    shape.columns
+                ));
+            }
+        }
+        CodeImpl::Scalar(shape) => {
+            if let Some(hd) = pairwise_hd
+                && (shape.cols() < hd || !shape.cols().is_multiple_of(hd))
+            {
+                return Err(format!(
+                    "{:?}: ScalarMatmul tile cols {} incompatible with pairwise head_dim {hd}",
+                    code.layout.entry_ref(),
+                    shape.cols()
+                ));
+            }
+        }
+        CodeImpl::SmallScalar => {
+            if let Some(hd) = pairwise_hd
+                && (32 < hd || !32u32.is_multiple_of(hd))
+            {
+                return Err(format!(
+                    "{:?}: SmallTile (32 cols) incompatible with pairwise head_dim {hd}",
+                    code.layout.entry_ref()
+                ));
+            }
+        }
+        CodeImpl::DefaultScalar => {
+            if let Some(hd) = pairwise_hd
+                && (64 < hd || !64u32.is_multiple_of(hd))
+            {
+                return Err(format!(
+                    "{:?}: Default 64-col matmul incompatible with pairwise head_dim {hd}",
+                    code.layout.entry_ref()
+                ));
+            }
+        }
+        CodeImpl::Cooperative => {
+            if pro_has_gather && transposed_a {
+                return Err(format!(
+                    "{:?}: Cooperative gather prologue requires non-transposed A",
+                    code.layout.entry_ref()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Check per-dispatch dimension and attachment legality that is not encoded in
+/// [`Code`] (because valid shapes share one pipeline across compatible dimensions).
 pub(crate) fn validate_dispatch(
     dispatch: &Dispatch,
     code: &Code,
     caps: &blade_graphics::Capabilities,
 ) -> Result<(), String> {
+    if dispatch.gemv_rmsnorm.is_some() {
+        return Err(format!(
+            "{:?}: gemv_rmsnorm is only valid on GEMV dispatches",
+            dispatch.shader
+        ));
+    }
+    validate_code(code)?;
     match code.implementation {
         CodeImpl::CooperativeWorkgroup { shape, types, .. }
             if !dispatch.product().is_some_and(|p| {
@@ -895,42 +1056,12 @@ pub(crate) fn module(
     code: &Code,
     target: &CodeTarget<'_>,
 ) -> Result<(ShaderModule, blade_graphics::ShaderDataLayout, &'static str), String> {
+    validate_code(code)?;
     let group = code.layout.group();
     let entry = code.layout.entry_ref();
     let entry_point = entry.entry_point();
     let base = crate::runtime::shader_data_layout(entry);
-    let n_prologue = code.prologue.as_ref().map_or(0, |p| p.factor_kinds.len());
-    let has_gather_idx = code
-        .prologue
-        .as_ref()
-        .is_some_and(|p| matches!(p.gather, Some(InputGatherCode::Embedding { .. })));
-    let n_epilogue = code.epilogue.as_ref().map_or(0, |e| e.input_kinds.len());
-    let has_pairwise_pos = code.epilogue.as_ref().is_some_and(|e| {
-        e.pairwise
-            .as_ref()
-            .is_some_and(PairwiseStageCode::has_pos_buf)
-    });
-    let has_scatter_pos = code
-        .epilogue
-        .as_ref()
-        .is_some_and(|e| matches!(e.scatter, Some(OutputScatterCode::CacheWriteRow { .. })));
-    let layout = if n_prologue > 0
-        || has_gather_idx
-        || n_epilogue > 0
-        || has_pairwise_pos
-        || has_scatter_pos
-    {
-        crate::runtime::layout_with_modifiers(
-            base,
-            n_prologue,
-            has_gather_idx,
-            n_epilogue,
-            has_pairwise_pos,
-            has_scatter_pos,
-        )
-    } else {
-        base
-    };
+    let layout = layout_for_modifiers(base, code.prologue.as_ref(), code.epilogue.as_ref());
     let epi = code.epilogue.as_ref().map(EpilogueCode::to_compile);
     let pro = code.prologue.as_ref().map(PrologueCode::to_compile);
     let cooperative = || {
@@ -992,6 +1123,12 @@ pub(crate) fn module(
                 },
             )
         }
+        CodeImpl::Register { mnk, tile } => crate::codegen::generate_register_matmul(
+            mnk,
+            tile,
+            crate::codegen::ProductBindings::Matmul,
+            epi.as_ref(),
+        ),
         CodeImpl::SplitScalar { shape, splits } => crate::codegen::generate_split_matmul(
             group,
             shape,

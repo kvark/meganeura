@@ -107,7 +107,7 @@ fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) li
             let co = tile_row + ty * $TM_U + i;
             let hw = tile_col + $OUT_COL;
             if co < m_total && hw < n_total {
-                $STORE_BODY
+                store_c(n, co, hw, m_total, output_stride, n * output_stride + co * n_total + hw, s[i][j]);
             }
         }
     }

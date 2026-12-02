@@ -20,8 +20,10 @@
 pub(crate) mod attention;
 pub mod attention_grad;
 pub(crate) mod conv;
+pub(crate) mod gemv;
 pub mod matmul;
 pub(crate) mod occupancy;
+pub(crate) mod winograd;
 
 /// Why a variant declined a problem.
 pub(crate) type Rejection = &'static str;

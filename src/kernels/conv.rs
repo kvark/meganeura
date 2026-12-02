@@ -508,6 +508,412 @@ pub(crate) fn cooperative_geometry(
     }
 }
 
+/// Implementation-specific fields that determine an implicit-GEMM convolution's
+/// compiled WGSL pipeline.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CodeImpl {
+    /// Ordinary or parameter-specialized scalar implicit-GEMM convolution
+    /// (forward, input gradient, or weight gradient).
+    Scalar {
+        k_tile: u32,
+        interleave_columns: bool,
+        params: Option<Params>,
+    },
+    /// Direct register-blocked forward convolution (`Kernel::RegisterConv`).
+    Register {
+        params: Vec<u32>,
+        block: RegisterBlock,
+    },
+    /// 1×1 forward convolution lowered to register product (`Kernel::RegisterMatmul`).
+    RegisterProduct {
+        mnk: [u32; 3],
+        tile: crate::kernels::matmul::RegisterTile,
+    },
+    /// Generated cooperative-matrix convolution (`Conv2dGemmCoopGen` /
+    /// `Conv2dGradInputGemmCoopGen`).
+    Cooperative {
+        kernel_h: u32,
+        kernel_w: u32,
+        stride: u32,
+        direction: crate::codegen::Conv2dCoopDirection,
+    },
+    /// Typed cooperative convolution (checked forward, pointwise grad-input,
+    /// phased grad-input, or subgroup weight-grad).
+    CooperativeTyped {
+        types: crate::codegen::MatrixTypes,
+        params: Params,
+        split: bool,
+        transposed_weights: bool,
+    },
+    /// Explicit BF16 cooperative forward convolution (`ShaderEntry::Conv2dBF16`).
+    Bf16 { types: crate::codegen::MatrixTypes },
+}
+
+/// Everything that determines an implicit-GEMM convolution's compiled pipeline.
+///
+/// `Code` is both the pipeline-map key and the sole per-dispatch input to
+/// [`module`]. Code generation receives no `&Dispatch`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Code {
+    pub entry: ShaderEntry,
+    pub implementation: CodeImpl,
+    pub epilogue: Option<crate::kernels::matmul::EpilogueCode>,
+}
+
+impl Code {
+    /// Project an implicit-GEMM convolution `dispatch` onto its pipeline key,
+    /// or `None` for non-conv dispatches (such as depthwise or Winograd).
+    pub(crate) fn from_dispatch(dispatch: &Dispatch) -> Option<Self> {
+        let entry = dispatch.shader.clone();
+        let is_conv_entry = matches!(
+            entry,
+            ShaderEntry::Conv2dGemm
+                | ShaderEntry::Conv2dGemmSmall
+                | ShaderEntry::Conv2dGemm16
+                | ShaderEntry::Conv2dGemmCoopGen(..)
+                | ShaderEntry::Conv2dBF16 { .. }
+                | ShaderEntry::Conv2dGradInputGemm
+                | ShaderEntry::Conv2dGradInputGemmSmall
+                | ShaderEntry::Conv2dGradInputGemm16
+                | ShaderEntry::Conv2dGradInputGemmCoopGen(..)
+                | ShaderEntry::Conv2dGradWeightGemm
+                | ShaderEntry::Conv2dGradWeightGemmSmall
+                | ShaderEntry::Conv2dGradWeightGemm16
+                | ShaderEntry::Conv2dGradWeightGemmSplit
+                | ShaderEntry::Conv2dGradWeightGemmSplitSmall
+                | ShaderEntry::Conv2dGradWeightGemmSplit16
+        );
+        if !is_conv_entry {
+            return None;
+        }
+        let epilogue = dispatch
+            .matmul_epilogue
+            .as_ref()
+            .map(crate::kernels::matmul::EpilogueCode::from_compile);
+        let implementation = match dispatch.kernel {
+            Kernel::CooperativeTyped { types, splits, .. } => {
+                let split = matches!(
+                    entry,
+                    ShaderEntry::Conv2dGemmCoopGen(..)
+                        | ShaderEntry::Conv2dGradInputGemmCoopGen(1, 1, 1)
+                ) && splits > 1;
+                CodeImpl::CooperativeTyped {
+                    types,
+                    params: Params::from(dispatch),
+                    split,
+                    transposed_weights: dispatch.conv_transposed_weights,
+                }
+            }
+            Kernel::RegisterMatmul(tile) => {
+                let p = Params::from(dispatch);
+                CodeImpl::RegisterProduct {
+                    mnk: [p.out_channels, p.out_h * p.out_w, p.in_channels],
+                    tile,
+                }
+            }
+            Kernel::RegisterConv(block) => {
+                // Batch comes from the grid, so zero it to share pipelines across batches.
+                let mut params = dispatch.params.clone();
+                if let Some(batch) = params.first_mut() {
+                    *batch = 0;
+                }
+                CodeImpl::Register { params, block }
+            }
+            Kernel::SpecializedConv {
+                k_tile,
+                interleave_columns,
+            } => CodeImpl::Scalar {
+                k_tile,
+                interleave_columns,
+                params: Some(Params::from(dispatch)),
+            },
+            _ => match entry {
+                ShaderEntry::Conv2dBF16 { output_bf16, .. } => {
+                    let types = crate::codegen::MatrixTypes {
+                        output: if output_bf16 {
+                            crate::DType::BF16
+                        } else {
+                            crate::DType::F32
+                        },
+                        ..crate::codegen::MatrixTypes::BF16
+                    };
+                    CodeImpl::Bf16 { types }
+                }
+                ShaderEntry::Conv2dGemmCoopGen(kernel_h, kernel_w, stride) => {
+                    CodeImpl::Cooperative {
+                        kernel_h,
+                        kernel_w,
+                        stride,
+                        direction: crate::codegen::Conv2dCoopDirection::Forward,
+                    }
+                }
+                ShaderEntry::Conv2dGradInputGemmCoopGen(kernel_h, kernel_w, stride) => {
+                    CodeImpl::Cooperative {
+                        kernel_h,
+                        kernel_w,
+                        stride,
+                        direction: crate::codegen::Conv2dCoopDirection::GradInput,
+                    }
+                }
+                _ => CodeImpl::Scalar {
+                    k_tile: EXACT_K_TILE,
+                    interleave_columns: false,
+                    params: None,
+                },
+            },
+        };
+        Some(Self {
+            entry,
+            implementation,
+            epilogue,
+        })
+    }
+
+    pub(crate) fn label(&self) -> String {
+        use std::hash::{Hash, Hasher};
+        let e = &self.entry;
+        let base = match self.implementation {
+            CodeImpl::Scalar {
+                k_tile,
+                interleave_columns,
+                params: Some(ref p),
+            } => format!("{e:?}:fixed-native-div-k{k_tile}-interleave{interleave_columns}-{p:?}"),
+            CodeImpl::Scalar { params: None, .. } => format!("{e:?}:scalar"),
+            CodeImpl::Register { ref params, block } => format!(
+                "{e:?}:register-c{}-p{}-t{}-{params:?}",
+                block.channels, block.pixels, block.threads
+            ),
+            CodeImpl::RegisterProduct { mnk, tile } => {
+                format!("{e:?}:register-r{}-t{}-{mnk:?}", tile.rows, tile.threads)
+            }
+            CodeImpl::Cooperative { .. } => format!("{e:?}:cooperative"),
+            CodeImpl::CooperativeTyped {
+                types,
+                ref params,
+                split,
+                transposed_weights,
+            } => {
+                let split = if split { ":split-k" } else { "" };
+                let wt = if transposed_weights { ":wt" } else { "" };
+                format!("{e:?}:checked-{types:?}-fixed-{params:?}{split}{wt}")
+            }
+            CodeImpl::Bf16 { .. } => format!("{e:?}:scalar"),
+        };
+        if self.epilogue.is_some() {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            self.epilogue.hash(&mut h);
+            format!("{base}:epilogue:{:016x}", h.finish())
+        } else {
+            base
+        }
+    }
+}
+
+/// Validate that a convolution [`Code`] carries only supported attachments
+/// (enforced in both plan validation and pipeline codegen).
+pub(crate) fn validate_code(code: &Code) -> Result<(), String> {
+    let is_grad_weight = matches!(
+        code.entry,
+        ShaderEntry::Conv2dGradWeightGemm
+            | ShaderEntry::Conv2dGradWeightGemmSmall
+            | ShaderEntry::Conv2dGradWeightGemm16
+            | ShaderEntry::Conv2dGradWeightGemmSplit
+            | ShaderEntry::Conv2dGradWeightGemmSplitSmall
+            | ShaderEntry::Conv2dGradWeightGemmSplit16
+    );
+    if let Some(ref epi) = code.epilogue {
+        if epi.pairwise.is_some() {
+            return Err(format!(
+                "{:?}: convolution does not support pairwise epilogue",
+                code.entry
+            ));
+        }
+        if is_grad_weight {
+            return Err(format!(
+                "{:?}: grad-weight convolutions do not support fused epilogues",
+                code.entry
+            ));
+        }
+        if matches!(
+            code.implementation,
+            CodeImpl::CooperativeTyped { .. } | CodeImpl::Bf16 { .. }
+        ) {
+            return Err(format!(
+                "{:?}: typed/BF16 cooperative convolutions do not support fused epilogues",
+                code.entry
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate per-dispatch attachment legality for an implicit-GEMM convolution
+/// (enforced in both plan validation and pipeline codegen).
+pub(crate) fn validate_dispatch(dispatch: &Dispatch, code: &Code) -> Result<(), String> {
+    if dispatch.matmul_prologue.is_some() || dispatch.gemv_rmsnorm.is_some() {
+        return Err(format!(
+            "{:?}: convolution does not support prologue or gemv_rmsnorm",
+            dispatch.shader
+        ));
+    }
+    if code.epilogue.is_some() != dispatch.matmul_epilogue.is_some() {
+        return Err(format!(
+            "{:?}: conv::Code dropped matmul_epilogue",
+            dispatch.shader
+        ));
+    }
+    validate_code(code)
+}
+
+/// Sole codegen entry point for implicit-GEMM convolutions.
+///
+/// Takes only [`Code`] and [`crate::kernels::matmul::CodeTarget`] — never
+/// `&Dispatch`.
+pub(crate) fn module(
+    code: &Code,
+    target: &crate::kernels::matmul::CodeTarget<'_>,
+) -> Result<
+    (
+        crate::codegen::ShaderModule,
+        blade_graphics::ShaderDataLayout,
+        &'static str,
+    ),
+    String,
+> {
+    validate_code(code)?;
+    let group = code.entry.shader_group();
+    let entry_point = code.entry.entry_point();
+    let base = crate::runtime::shader_data_layout(&code.entry);
+    let layout = crate::kernels::matmul::layout_for_modifiers(base, None, code.epilogue.as_ref());
+    let epi = code
+        .epilogue
+        .as_ref()
+        .map(crate::kernels::matmul::EpilogueCode::to_compile);
+
+    let sm = match code.implementation {
+        CodeImpl::Scalar {
+            k_tile,
+            interleave_columns,
+            ref params,
+        } => {
+            if params.is_none() && k_tile == EXACT_K_TILE && !interleave_columns && epi.is_none() {
+                crate::codegen::generate_module(group, target.knobs)
+            } else {
+                let words = params
+                    .as_ref()
+                    .map(|p| bytemuck::cast_slice(std::slice::from_ref(p)));
+                crate::codegen::generate_conv_module_with_epilogue(
+                    group,
+                    k_tile,
+                    interleave_columns,
+                    words,
+                    epi.as_ref(),
+                )
+            }
+        }
+        CodeImpl::Register { ref params, block } => {
+            crate::codegen::generate_register_conv(params, block, epi.as_ref())
+        }
+        CodeImpl::RegisterProduct { mnk, tile } => crate::codegen::generate_register_matmul(
+            mnk,
+            tile,
+            crate::codegen::ProductBindings::Conv,
+            epi.as_ref(),
+        ),
+        CodeImpl::Cooperative {
+            kernel_h,
+            kernel_w,
+            stride,
+            direction,
+        } => {
+            let config = target
+                .cooperative
+                .expect("cooperative conv dispatch needs a qualified device configuration");
+            crate::codegen::generate_conv2d_coop_module(
+                kernel_h,
+                kernel_w,
+                stride,
+                direction,
+                &config,
+                target.capabilities.subgroup_size,
+                epi.as_ref(),
+            )
+        }
+        CodeImpl::CooperativeTyped {
+            types,
+            ref params,
+            split,
+            transposed_weights,
+        } => {
+            let native = crate::kernels::matmul::checked_cooperative_shape_for(
+                target.capabilities,
+                types.multiply,
+            )?;
+            let sg = target.capabilities.subgroup_size;
+            match code.entry {
+                ShaderEntry::Conv2dGradWeightGemm | ShaderEntry::Conv2dGradWeightGemmSplit => {
+                    crate::codegen::generate_subgroup_weight_grad(types, native, sg, params)
+                        .ok_or("subgroup-tiled weight gradients need supported cooperative matrices")?
+                }
+                ShaderEntry::Conv2dGradInputGemmCoopGen(_, _, stride) if stride > 1 => {
+                    crate::codegen::generate_subgroup_phased_grad_input(
+                        types,
+                        native,
+                        sg,
+                        params,
+                        transposed_weights,
+                    )
+                    .ok_or("phased input gradients need supported cooperative matrices and whole phases")?
+                }
+                ShaderEntry::Conv2dGemmCoopGen(kernel_h, kernel_w, stride) => {
+                    crate::codegen::generate_checked_conv(
+                        ShaderGroup::Conv2dChecked {
+                            kernel_h,
+                            kernel_w,
+                            stride,
+                        },
+                        types,
+                        native,
+                        params,
+                        sg,
+                        split,
+                    )
+                }
+                ShaderEntry::Conv2dGradInputGemmCoopGen(1, 1, 1) => {
+                    crate::codegen::generate_checked_conv(
+                        ShaderGroup::Conv2dPointwiseGradInput,
+                        types,
+                        native,
+                        params,
+                        sg,
+                        split,
+                    )
+                }
+                _ => {
+                    return Err(format!(
+                        "unsupported typed cooperative convolution entry {:?}",
+                        code.entry
+                    ));
+                }
+            }
+        }
+        CodeImpl::Bf16 { types } => {
+            let native = crate::kernels::matmul::checked_cooperative_shape_for(
+                target.capabilities,
+                types.multiply,
+            )?;
+            crate::codegen::generate_module_coop_typed_with_subgroup(
+                group,
+                types,
+                native,
+                Default::default(),
+                target.capabilities.subgroup_size,
+            )
+        }
+    };
+    Ok((sm, layout, entry_point))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

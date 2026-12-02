@@ -450,139 +450,53 @@ impl Pipelines {
     }
 }
 
+#[cfg(test)]
 pub(super) fn tile_module(
     dispatch: &Dispatch,
     tile: MatmulTile,
     knobs: crate::codegen::MatmulKnobs,
     caps: &bg::Capabilities,
 ) -> crate::codegen::ShaderModule {
+    let mut selected = dispatch.clone();
+    tile.configure(&mut selected);
+    let target = crate::kernels::matmul::CodeTarget {
+        capabilities: caps,
+        knobs,
+        cooperative: tile.coop_config(),
+    };
+    if let Some(code) = crate::kernels::matmul::Code::from_dispatch(&selected, caps) {
+        return crate::kernels::matmul::module(&code, &target)
+            .expect("legal dense product tile")
+            .0;
+    }
+    if let Some(code) = crate::kernels::gemv::Code::from_dispatch(&selected) {
+        return crate::kernels::gemv::module(&code, knobs.integer_dot)
+            .expect("legal GEMV tile")
+            .0;
+    }
+    if let Some(code) = crate::kernels::conv::Code::from_dispatch(&selected) {
+        return crate::kernels::conv::module(&code, &target)
+            .expect("legal convolution tile")
+            .0;
+    }
+    if let Some(code) = crate::kernels::winograd::Code::from_dispatch(&selected) {
+        return crate::kernels::winograd::module(&code, &target)
+            .expect("legal winograd tile")
+            .0;
+    }
     if let MatmulTile::Register(tile) = tile {
-        // A 1×1 convolution's product: Co rows over Ci, one column per pixel.
-        let (m, n, k) = dispatch.mnk().unwrap_or_else(|| {
-            let p = crate::kernels::conv::Params::from(dispatch);
-            (p.out_channels, p.out_h * p.out_w, p.in_channels)
-        });
-        let bindings = match dispatch.shader.shader_group() {
-            crate::codegen::ShaderGroup::MatMul | crate::codegen::ShaderGroup::BatchMatMul => {
-                crate::codegen::ProductBindings::Matmul
-            }
-            _ => crate::codegen::ProductBindings::Conv,
-        };
+        let (m, n, k) = selected.mnk().expect("batch register product dimensions");
         return crate::codegen::generate_register_matmul(
             [m, n, k],
             tile,
-            bindings,
-            dispatch.matmul_epilogue.as_ref(),
+            crate::codegen::ProductBindings::Matmul,
+            selected.matmul_epilogue.as_ref(),
         );
     }
-    if crate::kernels::matmul::Layout::from_entry(&dispatch.shader).is_some() {
-        let mut selected = dispatch.clone();
-        tile.configure(&mut selected);
-        let code = crate::kernels::matmul::Code::from_dispatch(&selected, caps)
-            .expect("dense product code");
-        return crate::kernels::matmul::module(
-            &code,
-            &crate::kernels::matmul::CodeTarget {
-                capabilities: caps,
-                knobs,
-                cooperative: tile.coop_config(),
-            },
-        )
-        .expect("legal dense product tile")
-        .0;
-    }
-    let entry = &dispatch.shader;
-    if let MatmulTile::RegisterConv(block) = tile {
-        return crate::codegen::generate_register_conv(
-            &dispatch.params,
-            block,
-            dispatch.matmul_epilogue.as_ref(),
-        );
-    }
-    if let MatmulTile::Scalar(shape) = tile {
-        let options = crate::codegen::MatMulOptions {
-            format: dispatch.weight_format,
-            tile: shape.geometry(),
-            knobs: crate::codegen::MatmulKnobs {
-                k_stage: shape.k_stage,
-                interleave_columns: shape.interleave_columns,
-                unroll_k: shape.unroll_k,
-                vector_fragments: shape.vector_fragments,
-                ..knobs
-            },
-        };
-        assert_eq!(
-            *entry,
-            ShaderEntry::WinogradBatchedMatMul,
-            "dense products route through kernels::matmul::module"
-        );
-        return crate::codegen::gen_block_matmul(entry.shader_group(), options);
-    }
-    if let MatmulTile::Gemv(shape) = tile {
-        // The int-dot kernel is a different computation, not a different
-        // route to the same one, so a shape candidate has to stay inside it.
-        // Generating the ordinary GEMV here would quietly swap the
-        // activation back to f32 and change what the plan computes.
-        let group = crate::tune::gemv_group(entry).expect("GEMV candidate on a GEMV entry");
-        let prologue = dispatch.matmul_prologue.as_ref();
-        let epilogue = dispatch.matmul_epilogue.as_ref();
-        if dispatch.gemv_int_dot() {
-            return crate::codegen::generate_module_gemv_int_dot_with_modifiers(
-                group,
-                dispatch.weight_format,
-                shape,
-                knobs.integer_dot,
-                dispatch.gemv_rmsnorm.is_some(),
-                prologue,
-                epilogue,
-            );
-        }
-        if dispatch.gemv_rmsnorm.is_some() {
-            return crate::codegen::generate_module_gemv_rmsnorm_with_modifiers(
-                group,
-                shape,
-                dispatch.weight_format,
-                prologue,
-                epilogue,
-            );
-        }
-        return crate::codegen::generate_module_gemv_with_modifiers(
-            group,
-            dispatch.weight_format,
-            shape,
-            prologue,
-            epilogue,
-        );
-    }
-    let selected_entry = tile.shader(entry);
-    if let MatmulTile::SpecializedConv {
-        k_tile,
-        interleave_columns,
-        ..
-    } = tile
-    {
-        let params = super::Conv2dParams::from(dispatch);
-        return crate::codegen::generate_conv_module(
-            selected_entry.shader_group(),
-            k_tile,
-            interleave_columns,
-            Some(bytemuck::cast_slice(std::slice::from_ref(&params))),
-        );
-    }
-    if selected_entry != *entry {
-        crate::codegen::generate_module(selected_entry.shader_group(), knobs)
-    } else {
-        match tile {
-            MatmulTile::Tile32 => {
-                crate::codegen::generate_module_small(entry.shader_group(), knobs)
-            }
-            // Tile16's shader entry already names the 16-wide conv group.
-            MatmulTile::Tile16 | MatmulTile::Tile64 => {
-                crate::codegen::generate_module(entry.shader_group(), knobs)
-            }
-            _ => unreachable!("dense products route through kernels::matmul::module"),
-        }
-    }
+    unreachable!(
+        "unexpected tuning candidate {tile:?} for {:?}",
+        selected.shader
+    )
 }
 
 pub(super) fn tile_variant(
@@ -3713,11 +3627,14 @@ mod tests {
         };
         assert!(matches!(
             Pipelines::key(&dispatch, &bg::Capabilities::default()),
-            Variant::GemvIntDot(..)
+            Variant::Gemv(ref code) if code.int_dot
         ));
         assert!(matches!(
             tile_variant(&dispatch, MatmulTile::Gemv(shape), &bg::Capabilities::default()),
-            Variant::GemvIntDot(_, format, selected) if format == crate::compile::WeightFormat::Q40 && selected == shape
+            Variant::Gemv(ref code)
+                if code.int_dot
+                    && code.weights == crate::compile::WeightFormat::Q40
+                    && code.shape == shape
         ));
         assert!(
             tile_module(
@@ -3736,7 +3653,8 @@ mod tests {
         };
         assert!(matches!(
             Pipelines::key(&ordinary, &bg::Capabilities::default()),
-            Variant::Weight(_, crate::compile::WeightFormat::Q40)
+            Variant::Gemv(ref code)
+                if !code.int_dot && code.weights == crate::compile::WeightFormat::Q40
         ));
         // Activation quantization splits the tuning class.
         let a = TuneClass::from_dispatch(&ordinary, None).expect("ordinary Q4_0 GEMV");
@@ -4546,10 +4464,15 @@ mod tests {
                     ..Default::default()
                 };
                 if convolution && !specialized {
-                    assert_eq!(
+                    assert!(matches!(
                         tile_variant(&dispatch, tile, &bg::Capabilities::default()),
-                        Variant::Scalar(tile.shader(&entry))
-                    );
+                        Variant::Conv(ref code)
+                            if code.entry == tile.shader(&entry)
+                                && matches!(
+                                    code.implementation,
+                                    crate::kernels::conv::CodeImpl::Scalar { params: None, .. }
+                                )
+                    ));
                 }
                 let mut module = tile_module(
                     &dispatch,

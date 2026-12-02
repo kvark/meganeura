@@ -6,8 +6,8 @@
 //! dropping an attachment) into an immediate failure.
 
 use super::{
-    BufferRef, Dispatch, ExecutionPlan, InputGather, Kernel, MAX_EPILOGUE_INPUTS,
-    MAX_PROLOGUE_INPUTS, MatMulEpilogue, MatMulPrologue, ShaderEntry, stages,
+    BufferRef, Dispatch, ExecutionPlan, Kernel, MAX_EPILOGUE_INPUTS, MAX_PROLOGUE_INPUTS,
+    MatMulEpilogue, MatMulPrologue, stages,
 };
 use crate::kernels::matmul::{self, Layout};
 use std::collections::{BTreeMap, HashSet};
@@ -400,15 +400,6 @@ fn validate_attachments(index: usize, d: &Dispatch) -> Result<(), String> {
     let has_pro = d.matmul_prologue.is_some();
     let has_epi = d.matmul_epilogue.is_some();
     let has_rms = d.gemv_rmsnorm.is_some();
-    let has_pairwise = d
-        .matmul_epilogue
-        .as_ref()
-        .is_some_and(|e| e.pairwise.is_some());
-    let pairwise_hd = d
-        .matmul_epilogue
-        .as_ref()
-        .and_then(|e| e.pairwise.as_ref())
-        .map(|p| p.head_dim());
 
     if d.horizontal_batch >= 2 {
         if has_pro || has_epi || has_rms {
@@ -422,141 +413,13 @@ fn validate_attachments(index: usize, d: &Dispatch) -> Result<(), String> {
 
     // 1. Dense matmuls: validate kernel capabilities and verify matmul::Code
     //    carries every attachment without silent drops.
-    if let Some(layout) = Layout::from_entry(&d.shader) {
+    if Layout::from_entry(&d.shader).is_some() {
         if has_rms {
             return Err(format!(
                 "dispatch {index} ({:?}): gemv_rmsnorm is only valid on GEMV dispatches",
                 d.shader
             ));
         }
-        match d.kernel {
-            Kernel::RegisterMatmul(_) => {
-                if has_pro {
-                    return Err(format!(
-                        "dispatch {index} ({:?}): RegisterMatmul drops matmul_prologue",
-                        d.shader
-                    ));
-                }
-                if has_pairwise {
-                    return Err(format!(
-                        "dispatch {index} ({:?}): RegisterMatmul does not support pairwise epilogues",
-                        d.shader
-                    ));
-                }
-                return Ok(());
-            }
-            Kernel::CooperativeTyped { .. } => {
-                if has_pro || has_epi {
-                    return Err(format!(
-                        "dispatch {index} ({:?}): CooperativeTyped drops prologue/epilogue attachments",
-                        d.shader
-                    ));
-                }
-            }
-            Kernel::CooperativeTiled { .. } => {
-                if has_epi {
-                    return Err(format!(
-                        "dispatch {index} ({:?}): CooperativeTiled drops matmul_epilogue",
-                        d.shader
-                    ));
-                }
-                if let Some(ref pro) = d.matmul_prologue
-                    && (!pro.is_simple_multiplicative() || layout.has_addend())
-                {
-                    return Err(format!(
-                        "dispatch {index} ({:?}): CooperativeTiled only supports simple multiplicative prologues without addend",
-                        d.shader
-                    ));
-                }
-            }
-            Kernel::SplitMatmul { .. } => {
-                if has_epi {
-                    return Err(format!(
-                        "dispatch {index} ({:?}): SplitMatmul drops matmul_epilogue",
-                        d.shader
-                    ));
-                }
-                if let Some(ref pro) = d.matmul_prologue
-                    && pro.gather.is_some()
-                    && matches!(layout, Layout::TransposedA | Layout::TransposedAAdd)
-                {
-                    return Err(format!(
-                        "dispatch {index} ({:?}): SplitMatmul gather prologue requires non-transposed A",
-                        d.shader
-                    ));
-                }
-            }
-            Kernel::CooperativeWorkgroup { shape, types, .. } => {
-                if has_pro
-                    && (shape.subgroup_rows == 0
-                        || types.is_some_and(|t| t.a != crate::DType::F32)
-                        || matches!(layout, Layout::TransposedA | Layout::TransposedAAdd))
-                {
-                    return Err(format!(
-                        "dispatch {index} ({:?}): CooperativeWorkgroup shape {shape:?} does not support this matmul_prologue",
-                        d.shader
-                    ));
-                }
-                if has_epi && shape.subgroup_rows == 0 {
-                    return Err(format!(
-                        "dispatch {index} ({:?}): CooperativeWorkgroup with subgroup_rows==0 drops matmul_epilogue",
-                        d.shader
-                    ));
-                }
-                if let Some(hd) = pairwise_hd
-                    && (shape.columns < hd || !shape.columns.is_multiple_of(hd))
-                {
-                    return Err(format!(
-                        "dispatch {index} ({:?}): CooperativeWorkgroup columns {} incompatible with pairwise head_dim {hd}",
-                        d.shader, shape.columns
-                    ));
-                }
-            }
-            Kernel::ScalarMatmul(shape) => {
-                if let Some(hd) = pairwise_hd
-                    && (shape.cols() < hd || !shape.cols().is_multiple_of(hd))
-                {
-                    return Err(format!(
-                        "dispatch {index} ({:?}): ScalarMatmul tile cols {} incompatible with pairwise head_dim {hd}",
-                        d.shader,
-                        shape.cols()
-                    ));
-                }
-            }
-            Kernel::SmallTile => {
-                if let Some(hd) = pairwise_hd
-                    && (32 < hd || !32u32.is_multiple_of(hd))
-                {
-                    return Err(format!(
-                        "dispatch {index} ({:?}): SmallTile (32 cols) incompatible with pairwise head_dim {hd}",
-                        d.shader
-                    ));
-                }
-            }
-            Kernel::Default => {
-                if let Some(hd) = pairwise_hd
-                    && (64 < hd || !64u32.is_multiple_of(hd))
-                {
-                    return Err(format!(
-                        "dispatch {index} ({:?}): Default 64-col matmul incompatible with pairwise head_dim {hd}",
-                        d.shader
-                    ));
-                }
-            }
-            Kernel::Cooperative => {
-                if let Some(ref pro) = d.matmul_prologue
-                    && pro.gather.is_some()
-                    && matches!(layout, Layout::TransposedA | Layout::TransposedAAdd)
-                {
-                    return Err(format!(
-                        "dispatch {index} ({:?}): Cooperative gather prologue requires non-transposed A",
-                        d.shader
-                    ));
-                }
-            }
-            _ => {}
-        }
-
         let code = matmul::Code::from_dispatch(d, &Default::default()).ok_or_else(|| {
             format!(
                 "dispatch {index} ({:?}, kernel {:?}): matmul::Code::from_dispatch returned None",
@@ -575,80 +438,40 @@ fn validate_attachments(index: usize, d: &Dispatch) -> Result<(), String> {
                 d.shader, d.kernel
             ));
         }
+        matmul::validate_code(&code).map_err(|err| format!("dispatch {index}: {err}"))?;
         return Ok(());
     }
 
-    // 2. GEMV entries.
-    if matches!(
-        d.shader,
-        ShaderEntry::MatMulGemv
-            | ShaderEntry::MatMulGemvBT
-            | ShaderEntry::MatMulGemvAdd
-            | ShaderEntry::MatMulGemvBTAdd
-    ) {
-        if has_rms && has_pro {
-            return Err(format!(
-                "dispatch {index} ({:?}): GEMV cannot combine gemv_rmsnorm with matmul_prologue",
-                d.shader
-            ));
-        }
-        if has_pairwise && has_pro {
-            return Err(format!(
-                "dispatch {index} ({:?}): GEMV pairwise epilogue cannot combine with matmul_prologue",
-                d.shader
-            ));
-        }
-        return Ok(());
-    }
-
-    // 3. Forward and grad-input convolutions.
-    if matches!(
-        d.shader,
-        ShaderEntry::Conv2dGemm
-            | ShaderEntry::Conv2dGemmSmall
-            | ShaderEntry::Conv2dGemm16
-            | ShaderEntry::Conv2dGemmCoopGen(..)
-            | ShaderEntry::Conv2dGradInputGemm
-            | ShaderEntry::Conv2dGradInputGemmSmall
-            | ShaderEntry::Conv2dGradInputGemm16
-            | ShaderEntry::Conv2dGradInputGemmCoopGen(..)
-    ) {
-        if has_pro || has_rms || has_pairwise {
-            return Err(format!(
-                "dispatch {index} ({:?}): convolution does not support prologue, gemv_rmsnorm, or pairwise epilogue",
-                d.shader
-            ));
-        }
-        return Ok(());
-    }
-
-    // 4. Winograd transforms.
-    if d.shader == ShaderEntry::WinogradInputTransform {
-        if has_epi || has_rms {
-            return Err(format!(
-                "dispatch {index} (WinogradInputTransform): does not support epilogue or gemv_rmsnorm"
-            ));
-        }
-        if let Some(ref pro) = d.matmul_prologue
-            && let Some(ref gather) = pro.gather
-            && !matches!(
-                gather,
-                InputGather::Upsample2x { .. } | InputGather::Permute { .. }
-            )
+    // 2. GEMV entries: verify gemv::Code carries every attachment and rejects
+    //    incompatible combinations (including int-dot + RoPE).
+    if let Some(code) = crate::kernels::gemv::Code::from_dispatch(d) {
+        if code.prologue.is_some() != has_pro
+            || code.epilogue.is_some() != has_epi
+            || code.rmsnorm != has_rms
         {
             return Err(format!(
-                "dispatch {index} (WinogradInputTransform): unsupported input gather {gather:?}"
-            ));
-        }
-        return Ok(());
-    }
-    if matches!(d.shader, ShaderEntry::WinogradOutputTransform { .. }) {
-        if has_pro || has_rms || has_pairwise {
-            return Err(format!(
-                "dispatch {index} ({:?}): does not support prologue, gemv_rmsnorm, or pairwise epilogue",
+                "dispatch {index} ({:?}): gemv::Code dropped an attachment",
                 d.shader
             ));
         }
+        crate::kernels::gemv::validate_code(&code)
+            .map_err(|err| format!("dispatch {index}: {err}"))?;
+        return Ok(());
+    }
+
+    // 3. Implicit-GEMM convolutions: verify conv::Code carries every attachment
+    //    and rejects unsupported grad-weight / typed / BF16 epilogues.
+    if let Some(code) = crate::kernels::conv::Code::from_dispatch(d) {
+        crate::kernels::conv::validate_dispatch(d, &code)
+            .map_err(|err| format!("dispatch {index}: {err}"))?;
+        return Ok(());
+    }
+
+    // 4. Winograd transforms and batched products: verify winograd::Code carries
+    //    every attachment and rejects unsupported combinations.
+    if let Some(code) = crate::kernels::winograd::Code::from_dispatch(d) {
+        crate::kernels::winograd::validate_dispatch(d, &code)
+            .map_err(|err| format!("dispatch {index}: {err}"))?;
         return Ok(());
     }
 
@@ -668,8 +491,9 @@ mod tests {
     use crate::Graph;
     use crate::codegen::{CooperativeMatmulShape, MatrixTypes, ScalarMatmulShape};
     use crate::compile::{
-        EpilogueLoadKind, GemvRmsNorm, MatMulEpilogue, MatMulPrologue, PairwiseStage,
-        PrologueLoadKind, RoPEPositionSource, compile, schedule_dispatches, stages,
+        EpilogueLoadKind, GemvRmsNorm, InputGather, MatMulEpilogue, MatMulPrologue, PairwiseStage,
+        PrologueLoadKind, RoPEPositionSource, ShaderEntry, WeightFormat, compile,
+        schedule_dispatches, stages,
     };
     use crate::schedule::{PointwiseDAG, Pw};
 
@@ -1038,7 +862,99 @@ mod tests {
         });
         assert!(p.validate().unwrap_err().contains("gemv_rmsnorm"));
 
-        // 9. Horizontal batch carrying epilogue.
+        // 9. GEMV integer-dot quantized activations with pairwise RoPE epilogue.
+        let mut p = base.clone();
+        p.dispatches[0].shader = ShaderEntry::MatMulGemv;
+        p.dispatches[0].weight_format = WeightFormat::Q40;
+        p.dispatches[0].kernel = Kernel::Gemv {
+            shape: crate::codegen::GemvShape::initial(crate::codegen::ShaderGroup::MatMulGemv),
+            integer_dot: true,
+        };
+        p.dispatches[0].matmul_epilogue = Some(MatMulEpilogue {
+            dag: PointwiseDAG {
+                n_inputs: 1,
+                ops: Vec::new(),
+                output: 0,
+            },
+            inputs: Vec::new(),
+            pairwise: Some(PairwiseStage::RoPE {
+                head_dim: 64,
+                theta_bits: 10000.0f32.to_bits(),
+                position: RoPEPositionSource::Static { pos_offset: 0 },
+            }),
+            scatter: None,
+        });
+        assert!(p.validate().unwrap_err().contains("integer-dot"));
+
+        // 10. Grad-weight, typed cooperative, and BF16 convolutions with epilogue.
+        for (shader, kernel) in [
+            (ShaderEntry::Conv2dGradWeightGemm, Kernel::Default),
+            (
+                ShaderEntry::Conv2dGemm,
+                Kernel::CooperativeTyped {
+                    types: MatrixTypes::F32_AS_F16,
+                    splits: 1,
+                    specialize: false,
+                },
+            ),
+            (
+                ShaderEntry::Conv2dBF16 {
+                    kernel_h: 1,
+                    kernel_w: 1,
+                    output_bf16: false,
+                    stride: 1,
+                },
+                Kernel::Default,
+            ),
+        ] {
+            let mut p = base.clone();
+            p.dispatches[0].shader = shader;
+            p.dispatches[0].kernel = kernel;
+            p.dispatches[0].params = vec![1, 16, 8, 8, 16, 1, 1, 1, 0, 8, 8, 1];
+            p.dispatches[0].matmul_epilogue = Some(identity_epilogue());
+            assert!(
+                p.validate().is_err(),
+                "expected conv attachment rejection for {:?}",
+                p.dispatches[0].shader
+            );
+            let code =
+                crate::kernels::conv::Code::from_dispatch(&p.dispatches[0]).expect("conv code");
+            assert!(
+                crate::kernels::conv::validate_code(&code).is_err(),
+                "expected conv::validate_code rejection for {:?}",
+                code.entry
+            );
+        }
+
+        // 11. Winograd scalar batched matmul exceeding shared memory limit.
+        let oversized = ScalarMatmulShape {
+            tile_size: 128,
+            tile_n: 128,
+            k_stage: 32,
+            interleave_columns: false,
+            unroll_k: false,
+            vector_fragments: false,
+        };
+        let wino_code = crate::kernels::winograd::Code::BatchedMatMulScalar {
+            weights: WeightFormat::F32,
+            shape: Some(oversized),
+        };
+        let small_caps = blade_graphics::Capabilities {
+            max_compute_shared_memory_size: 16 * 1024,
+            ..Default::default()
+        };
+        let wino_target = matmul::CodeTarget {
+            capabilities: &small_caps,
+            knobs: crate::codegen::MatmulKnobs::default(),
+            cooperative: None,
+        };
+        assert!(
+            crate::kernels::winograd::module(&wino_code, &wino_target)
+                .err()
+                .is_some_and(|e| e.contains("shared bytes"))
+        );
+
+        // 12. Horizontal batch carrying epilogue.
         let mut p = base;
         p.dispatches[0].horizontal_batch = 2;
         p.dispatches[0].matmul_epilogue = Some(identity_epilogue());

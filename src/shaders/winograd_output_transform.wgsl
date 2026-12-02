@@ -71,18 +71,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     if oh_base < params.out_h && ow_base < params.out_w {
         let index = out_base + oh_base * params.out_w + ow_base;
-        $STORE_00
+        store_pixel(n, co, oh_base, ow_base, index, y00);
     }
     if oh_base < params.out_h && (ow_base + 1u) < params.out_w {
         let index = out_base + oh_base * params.out_w + ow_base + 1u;
-        $STORE_01
+        store_pixel(n, co, oh_base, ow_base + 1u, index, y01);
     }
     if (oh_base + 1u) < params.out_h && ow_base < params.out_w {
         let index = out_base + (oh_base + 1u) * params.out_w + ow_base;
-        $STORE_10
+        store_pixel(n, co, oh_base + 1u, ow_base, index, y10);
     }
     if (oh_base + 1u) < params.out_h && (ow_base + 1u) < params.out_w {
         let index = out_base + (oh_base + 1u) * params.out_w + ow_base + 1u;
-        $STORE_11
+        store_pixel(n, co, oh_base + 1u, ow_base + 1u, index, y11);
     }
 }

@@ -2050,93 +2050,41 @@ let wcol = (sg % {wc}u) * {}u;",
             lines: u32,
             width: u32,
             pitch: u32,
-            index: &'static str,
-            guard: &'static str,
-            row_coord: &'static str,
-            row_limit: &'static str,
-            col_coord: &'static str,
-            col_limit: &'static str,
+            k_is_row: bool,
+            tile_origin: &'static str,
+            tile_limit: &'static str,
+            check_tile_bounds: bool,
             ld: &'static str,
             base: &'static str,
         }
         let plans = [
-            if a_t {
-                Plan {
-                    name: "a",
-                    buffer: layout.a,
-                    storage: types.a,
-                    lines: ks,
-                    width: bm,
-                    pitch: a_pitch,
-                    index: "(a_base + (T + L) * lda + row + C) / 4u",
-                    guard: "T + L < end && row + C < m",
-                    row_coord: "T + L",
-                    row_limit: "end",
-                    col_coord: "row + C",
-                    col_limit: "m",
-                    ld: "lda",
-                    base: "a_base",
-                }
-            } else {
-                Plan {
-                    name: "a",
-                    buffer: layout.a,
-                    storage: types.a,
-                    lines: bm,
-                    width: ks,
-                    pitch: a_pitch,
-                    index: "(a_base + (row + L) * lda + T + C) / 4u",
-                    guard: "row + L < m && T + C < end",
-                    row_coord: "row + L",
-                    row_limit: "m",
-                    col_coord: "T + C",
-                    col_limit: "end",
-                    ld: "lda",
-                    base: "a_base",
-                }
+            Plan {
+                name: "a",
+                buffer: layout.a,
+                storage: types.a,
+                lines: if a_t { ks } else { bm },
+                width: if a_t { bm } else { ks },
+                pitch: a_pitch,
+                k_is_row: a_t,
+                tile_origin: "row",
+                tile_limit: "m",
+                check_tile_bounds: true,
+                ld: "lda",
+                base: "a_base",
             },
-            if b_t {
-                Plan {
-                    name: "b",
-                    buffer: b_buf,
-                    storage: types.b,
-                    lines: bn,
-                    width: ks,
-                    pitch: b_pitch,
-                    index: "(b_base + (col + L) * ldb + T + C) / 4u",
-                    guard: if layout.column_bounds {
-                        "col + L < n && T + C < end"
-                    } else {
-                        "T + C < end"
-                    },
-                    row_coord: "col + L",
-                    row_limit: "n",
-                    col_coord: "T + C",
-                    col_limit: "end",
-                    ld: "ldb",
-                    base: "b_base",
-                }
-            } else {
-                Plan {
-                    name: "b",
-                    buffer: b_buf,
-                    storage: types.b,
-                    lines: ks,
-                    width: bn,
-                    pitch: b_pitch,
-                    index: "(b_base + (T + L) * ldb + col + C) / 4u",
-                    guard: if layout.column_bounds {
-                        "T + L < end && col + C < n"
-                    } else {
-                        "T + L < end"
-                    },
-                    row_coord: "T + L",
-                    row_limit: "end",
-                    col_coord: "col + C",
-                    col_limit: "n",
-                    ld: "ldb",
-                    base: "b_base",
-                }
+            Plan {
+                name: "b",
+                buffer: b_buf,
+                storage: types.b,
+                lines: if b_t { bn } else { ks },
+                width: if b_t { ks } else { bn },
+                pitch: b_pitch,
+                k_is_row: !b_t,
+                tile_origin: "col",
+                tile_limit: "n",
+                check_tile_bounds: layout.column_bounds,
+                ld: "ldb",
+                base: "b_base",
             },
         ];
         // With double-buffered prefetch, global loads for stage `t + ks` overlap
@@ -2168,102 +2116,126 @@ let wcol = (sg % {wc}u) * {}u;",
                     String::new()
                 };
                 let value = format!("v{}{e}", plan.name);
-                let prologue_stmt = if plan.name == "a" && !prologue_transform.is_empty() {
-                    let mut stmt = String::new();
-                    for (lane_idx, comp) in ["x", "y", "z", "w"].iter().enumerate() {
-                        let (gr, tc) = if a_t {
-                            (
-                                format!("row + {column} + {lane_idx}u"),
-                                format!("$k_stage + {line}"),
-                            )
+                let emit_prologue_stmt = {
+                    let prologue_transform = prologue_transform.clone();
+                    let value = value.clone();
+                    let line = line.clone();
+                    let column = column.clone();
+                    let plan_name = plan.name;
+                    move |k_stage: &str| -> String {
+                        if plan_name == "a" && !prologue_transform.is_empty() {
+                            let mut stmt = String::new();
+                            for (lane_idx, comp) in ["x", "y", "z", "w"].iter().enumerate() {
+                                let (gr, tc) = if a_t {
+                                    (
+                                        format!("row + {column} + {lane_idx}u"),
+                                        format!("{k_stage} + {line}"),
+                                    )
+                                } else {
+                                    (
+                                        format!("row + {line}"),
+                                        format!("{k_stage} + {column} + {lane_idx}u"),
+                                    )
+                                };
+                                let _ = write!(
+                                    stmt,
+                                    " {{ let gr = {gr}; let tc = {tc}; if gr < m && tc < end {{ var a_val = {value}.{comp}; {prologue_transform} {value}.{comp} = a_val; }} }}"
+                                );
+                            }
+                            stmt
                         } else {
-                            (
-                                format!("row + {line}"),
-                                format!("$k_stage + {column} + {lane_idx}u"),
-                            )
-                        };
-                        let _ = write!(
-                            stmt,
-                            " {{ let gr = {gr}; let tc = {tc}; if gr < m && tc < end {{ var a_val = {value}.{comp}; {prologue_transform} {value}.{comp} = a_val; }} }}"
-                        );
+                            String::new()
+                        }
                     }
-                    stmt
-                } else {
-                    String::new()
                 };
                 let gather = layout.gather[usize::from(plan.name == "b")];
-                let load_block = if gather.is_none() && layout.unaligned_loads {
-                    let rc = plan.row_coord.replace('L', &line).replace('C', &column);
-                    let cc = plan.col_coord.replace('L', &line).replace('C', &column);
-                    let rl = plan.row_limit;
-                    let cl = plan.col_limit;
-                    let ld = plan.ld;
-                    let base = plan.base;
-                    let buf = plan.buffer;
-                    format!(
-                        "if {in_tile}({rc}) < {rl} {{\n\
-                         if ({ld} & 3u) == 0u && ({cc}) + 4u <= {cl} {{\n\
-                         {value} = {buf}[({base} + ({rc}) * {ld} + ({cc})) >> 2u];\n\
-                         }} else {{\n\
-                         for (var u = 0u; u < 4u; u++) {{\n\
-                         if ({cc}) + u < {cl} {{\n\
-                         let flat = {base} + ({rc}) * {ld} + ({cc}) + u;\n\
-                         {value}[u] = {buf}[flat >> 2u][flat & 3u];\n\
-                         }}\n\
-                         }}\n\
-                         }}$prologue_stmt\n\
-                         }}"
-                    )
-                } else {
-                    let index = plan.index.replace('L', &line).replace('C', &column);
-                    let mut guard = plan.guard.replace('L', &line).replace('C', &column);
-                    let mut loaded = format!("{}[{index}]", plan.buffer);
-                    // `T` stands for the stage's first K index until a stage is chosen.
-                    if let Some(Gather { name: f, vector }) = gather {
-                        let r = match (plan.name, a_t, b_t) {
-                            ("a", false, _) => format!("row + {line}"),
-                            ("b", _, true) => format!("col + {line}"),
-                            _ => panic!("gathers take K-contiguous operands"),
-                        };
-                        let img = if layout.images.is_some() {
-                            "image"
+                let unaligned_loads = gather.is_none() && layout.unaligned_loads;
+                let k_is_row = plan.k_is_row;
+                let tile_origin = plan.tile_origin;
+                let tile_limit = plan.tile_limit;
+                let check_tile_bounds = plan.check_tile_bounds;
+                let ld = plan.ld;
+                let base = plan.base;
+                let buf = plan.buffer.to_owned();
+                let plan_name = plan.name;
+                let has_images = layout.images.is_some();
+                let emit_load = {
+                    let value = value.clone();
+                    let in_tile = in_tile.clone();
+                    let line = line.clone();
+                    let column = column.clone();
+                    let scalar = scalar.to_owned();
+                    move |k_stage: &str| -> String {
+                        let pro_stmt = emit_prologue_stmt(k_stage);
+                        let (rc, rl, cc, cl) = if k_is_row {
+                            (
+                                format!("{k_stage} + {line}"),
+                                "end",
+                                format!("{tile_origin} + {column}"),
+                                tile_limit,
+                            )
                         } else {
-                            "0u"
+                            (
+                                format!("{tile_origin} + {line}"),
+                                tile_limit,
+                                format!("{k_stage} + {column}"),
+                                "end",
+                            )
                         };
-                        loaded = if vector {
-                            format!("{f}4({img}, {r}, T + {column}, end)")
+                        if unaligned_loads {
+                            format!(
+                                "if {in_tile}({rc}) < {rl} {{\n\
+                                 if ({ld} & 3u) == 0u && ({cc}) + 4u <= {cl} {{\n\
+                                 {value} = {buf}[({base} + ({rc}) * {ld} + ({cc})) >> 2u];\n\
+                                 }} else {{\n\
+                                 for (var u = 0u; u < 4u; u++) {{\n\
+                                 if ({cc}) + u < {cl} {{\n\
+                                 let flat = {base} + ({rc}) * {ld} + ({cc}) + u;\n\
+                                 {value}[u] = {buf}[flat >> 2u][flat & 3u];\n\
+                                 }}\n\
+                                 }}\n\
+                                 }}{pro_stmt}\n\
+                                 }}"
+                            )
+                        } else if let Some(Gather { name: f, vector }) = gather {
+                            let r = match (plan_name, a_t, b_t) {
+                                ("a", false, _) => format!("row + {line}"),
+                                ("b", _, true) => format!("col + {line}"),
+                                _ => panic!("gathers take K-contiguous operands"),
+                            };
+                            let img = if has_images { "image" } else { "0u" };
+                            let loaded = if vector {
+                                format!("{f}4({img}, {r}, {k_stage} + {column}, end)")
+                            } else {
+                                let parts: Vec<String> = (0..4)
+                                    .map(|e| format!("select({scalar}(0.0), {f}({img}, {r}, {k_stage} + {column} + {e}u), {k_stage} + {column} + {e}u < end)"))
+                                    .collect();
+                                format!("vec4<{scalar}>({})", parts.join(", "))
+                            };
+                            format!("if {in_tile}true {{ {value} = {loaded};{pro_stmt} }}")
                         } else {
-                            let parts: Vec<String> = (0..4)
-                                .map(|e| format!("select({scalar}(0.0), {f}({img}, {r}, T + {column} + {e}u), T + {column} + {e}u < end)"))
-                                .collect();
-                            format!("vec4<{scalar}>({})", parts.join(", "))
-                        };
-                        guard = "true".into();
+                            let index = format!("({base} + ({rc}) * {ld} + {cc}) / 4u");
+                            let guard = if check_tile_bounds {
+                                format!("{rc} < {rl} && {cc} < {cl}")
+                            } else if k_is_row {
+                                format!("{rc} < {rl}")
+                            } else {
+                                format!("{cc} < {cl}")
+                            };
+                            format!("if {in_tile}{guard} {{ {value} = {buf}[{index}];{pro_stmt} }}")
+                        }
                     }
-                    format!("if {in_tile}{guard} {{ {value} = {loaded};$prologue_stmt }}")
                 };
                 let _ = writeln!(
                     stage,
                     "var {value} = vec4<{scalar}>(0.0);\n{}",
-                    load_block
-                        .replace('T', "t")
-                        .replace("$prologue_stmt", &prologue_stmt.replace("$k_stage", "t")),
+                    emit_load("t"),
                 );
                 let _ = writeln!(declare, "var {value} = vec4<{scalar}>(0.0);");
                 {
-                    let (value, scalar, load_block, prologue_stmt) = (
-                        value.clone(),
-                        scalar.to_owned(),
-                        load_block.clone(),
-                        prologue_stmt.clone(),
-                    );
+                    let (value, scalar) = (value.clone(), scalar.to_owned());
                     load_at.push(Box::new(move |k: &str| {
-                        format!(
-                            "{value} = vec4<{scalar}>(0.0);\n{}\n",
-                            load_block
-                                .replace('T', k)
-                                .replace("$prologue_stmt", &prologue_stmt.replace("$k_stage", k)),
-                        )
+                        format!("{value} = vec4<{scalar}>(0.0);\n{}\n", emit_load(k))
                     }));
                 }
                 let at = format!("{line} * {}u + {column}", plan.pitch);

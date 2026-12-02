@@ -348,8 +348,9 @@ pub(crate) fn generate_winograd_output_with_epilogue(
     add: bool,
     epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
+    let hooks = include_str!("shaders/hook_defaults.wgsl");
     let add_expr = if add { " + residual[index]" } else { "" };
-    let (epi_decl, store_00, store_01, store_10, store_11) = if let Some(epi) = epilogue {
+    let epi_decl = if let Some(epi) = epilogue {
         let (decls, body) = matmul_epilogue_to_wgsl(epi);
         let out_idx_expr = output_scatter_expr(
             epi.scatter.as_ref(),
@@ -359,38 +360,25 @@ pub(crate) fn generate_winograd_output_with_epilogue(
             "col",
             "params.out_channels",
         );
-        let helper = format!(
+        format!(
             "{decls}\n\
-             fn apply_epilogue(val_in: f32, idx: u32, row: u32, col: u32, batch_row: u32, out_idx: u32) -> f32 {{\n\
-                 var val = val_in;\n\
-                 {body}\n\
-                 return val;\n\
-             }}"
-        );
-        let mk = |y: &str, oh: &str, ow: &str| {
-            format!(
-                "let col = ({oh}) * params.out_w + ({ow});\n\
+             fn store_pixel(n: u32, co: u32, oh: u32, ow: u32, index: u32, val_in: f32) {{\n\
+                 let col = oh * params.out_w + ow;\n\
                  let idx = index;\n\
                  let row = co;\n\
+                 let batch_row = n * params.out_channels + co;\n\
                  let out_idx = {out_idx_expr};\n\
-                 dst[out_idx] = apply_epilogue({y}{add_expr}, idx, row, col, n * params.out_channels + co, out_idx);"
-            )
-        };
-        (
-            helper,
-            mk("y00", "oh_base", "ow_base"),
-            mk("y01", "oh_base", "ow_base + 1u"),
-            mk("y10", "oh_base + 1u", "ow_base"),
-            mk("y11", "oh_base + 1u", "ow_base + 1u"),
+                 var val = val_in{add_expr};\n\
+                 {body}\n\
+                 dst[out_idx] = val;\n\
+             }}"
         )
+    } else if add {
+        template_section(hooks, "winograd_store_add")
+            .trim()
+            .to_string()
     } else {
-        (
-            String::new(),
-            format!("dst[index] = y00{add_expr};"),
-            format!("dst[index] = y01{add_expr};"),
-            format!("dst[index] = y10{add_expr};"),
-            format!("dst[index] = y11{add_expr};"),
-        )
+        template_section(hooks, "winograd_store").trim().to_string()
     };
     ShaderModule::new(&preprocess(
         include_str!("shaders/winograd_output_transform.wgsl"),
@@ -404,10 +392,6 @@ pub(crate) fn generate_winograd_output_with_epilogue(
                 },
             ),
             ("$EPILOGUE_DECL", &epi_decl),
-            ("$STORE_00", &store_00),
-            ("$STORE_01", &store_01),
-            ("$STORE_10", &store_10),
-            ("$STORE_11", &store_11),
         ],
     ))
 }
@@ -447,20 +431,23 @@ pub(crate) fn output_scatter_expr(
     }
 }
 
-/// Template slot substitutions `($GEMV_MODIFIER_DECL, $GEMV_STORE_VEC4,
-/// $GEMV_BT_STORE, $GEMV_BT_ROW_STORE)` for GEMV templates with optional
-/// [`crate::compile::MatMulPrologue`] and [`crate::compile::MatMulEpilogue`].
+/// Emit typed WGSL load/store hook functions for K-split GEMV templates:
 ///
-/// For multi-row BT stores, `var val = total.$COMPONENT$ADDEND;` is evaluated
-/// before binding `col = c_idx`, so `$ADDEND` (`+ src[col + $ROWu]`) always
-/// indexes relative to the workgroup's base `col` rather than applying `$ROWu`
-/// twice.
-fn gemv_modifier_slots(
+/// - `fn load_a(tc: u32) -> f32` (used by forward/int-dot loops and norm prologues)
+/// - `fn load_a4(kk_v4: u32) -> vec4<f32>` (when `transposed` is true)
+/// - `fn store_c4(col4: u32, val_in: vec4<f32>)` (when `transposed` is false)
+/// - `fn store_c(col: u32, val_in: f32)` (when `transposed` is true)
+///
+/// Passing logical coordinates and accumulators explicitly avoids statement
+/// splicing and variable-shadowing bugs (such as `bt_rows > 1` addends).
+fn gemv_hook_decls(
+    transposed: bool,
     prologue: Option<&crate::compile::MatMulPrologue>,
     epilogue: Option<&crate::compile::MatMulEpilogue>,
-) -> (String, String, String, String) {
+) -> String {
     use crate::compile::{InputGather, OutputScatter, PrologueLoadKind};
 
+    let hooks = include_str!("shaders/hook_defaults.wgsl");
     let epi_uses_erf = epilogue.is_some_and(|e| !e.is_identity_dag() && e.dag.uses_erf());
     let mut decls = String::new();
 
@@ -533,21 +520,28 @@ fn gemv_modifier_slots(
             String::new()
         };
         decls.push_str(&format!(
-            "fn gemv_prologue_a(tc: u32) -> f32 {{\n\
+            "fn load_a(tc: u32) -> f32 {{\n\
                  {load_raw}\n\
                  {apply_body}\n\
                  return a_val;\n\
              }}\n"
         ));
+        if transposed {
+            decls.push_str(template_section(hooks, "gemv_load_a4_from_scalar"));
+        }
+    } else if transposed {
+        decls.push_str(template_section(hooks, "gemv_load_bt"));
+    } else {
+        decls.push_str(template_section(hooks, "gemv_load_fwd"));
     }
 
     let Some(epi) = epilogue else {
-        return (
-            decls,
-            "matrix_c[col4] = $TOTAL$ADDEND;".to_string(),
-            "matrix_c[col] = $TOTAL$ADDEND;".to_string(),
-            "matrix_c[col + $ROWu] = total.$COMPONENT$ADDEND;".to_string(),
-        );
+        if transposed {
+            decls.push_str(template_section(hooks, "gemv_store_bt").trim_end());
+        } else {
+            decls.push_str(template_section(hooks, "gemv_store_fwd").trim_end());
+        }
+        return decls;
     };
 
     let cache_rows = match epi.scatter {
@@ -567,55 +561,60 @@ fn gemv_modifier_slots(
         decls.push('\n');
     }
     if cache_rows.is_some() {
-        decls.push_str("var<storage> scatter_pos_buf: array<u32>;");
+        decls.push_str("var<storage> scatter_pos_buf: array<u32>;\n");
     }
 
-    let store_stmt = if let Some(rows) = cache_rows {
-        format!(
-            "let scatter_row = scatter_pos_buf[0]; if scatter_row < {rows}u {{ matrix_c[scatter_row * (params.n / 4u) + col4] = gemv_v; }}"
-        )
-    } else {
-        "matrix_c[col4] = gemv_v;".to_string()
-    };
-    let store_vec4 = if is_identity {
-        if let Some(rows) = cache_rows {
-            format!(
-                "let scatter_row = scatter_pos_buf[0]; if scatter_row < {rows}u {{ matrix_c[scatter_row * (params.n / 4u) + col4] = $TOTAL$ADDEND; }}"
-            )
+    if transposed {
+        if is_identity {
+            decls.push_str(template_section(hooks, "gemv_store_bt").trim_end());
         } else {
-            "matrix_c[col4] = $TOTAL$ADDEND;".to_string()
+            decls.push_str(&format!(
+                "fn store_c(col: u32, val_in: f32) {{\n\
+                     var val = val_in;\n\
+                     let row = 0u;\n\
+                     let batch_row = 0u;\n\
+                     let idx = col;\n\
+                     let out_idx = col;\n\
+                     {epi_body}\n\
+                     matrix_c[col] = val;\n\
+                 }}"
+            ));
         }
     } else {
-        format!(
-            "var gemv_v = $TOTAL$ADDEND;\n\
-             for (var epi_lane = 0u; epi_lane < 4u; epi_lane++) {{\n\
-                 let row = 0u;\n\
-                 let batch_row = 0u;\n\
-                 let col = col4 * 4u + epi_lane;\n\
-                 let idx = col;\n\
-                 let out_idx = col;\n\
-                 var val = gemv_v[epi_lane];\n\
-                 {epi_body}\n\
-                 gemv_v[epi_lane] = val;\n\
-             }}\n\
-             {store_stmt}"
-        )
-    };
-    let bt_store = if is_identity {
-        "matrix_c[col] = $TOTAL$ADDEND;".to_string()
-    } else {
-        format!(
-            "{{ var val = $TOTAL$ADDEND; let row = 0u; let batch_row = 0u; let idx = col; let out_idx = col; {epi_body} matrix_c[col] = val; }}"
-        )
-    };
-    let bt_row_store = if is_identity {
-        "matrix_c[col + $ROWu] = total.$COMPONENT$ADDEND;".to_string()
-    } else {
-        format!(
-            "var val = total.$COMPONENT$ADDEND; let c_idx = col + $ROWu; let row = 0u; let batch_row = 0u; let col = c_idx; let idx = c_idx; let out_idx = c_idx; {epi_body} matrix_c[c_idx] = val;"
-        )
-    };
-    (decls, store_vec4, bt_store, bt_row_store)
+        let store_stmt = if let Some(rows) = cache_rows {
+            format!(
+                "let scatter_row = scatter_pos_buf[0]; if scatter_row < {rows}u {{ matrix_c[scatter_row * (params.n / 4u) + col4] = gemv_v; }}"
+            )
+        } else {
+            "matrix_c[col4] = gemv_v;".to_string()
+        };
+        if is_identity {
+            decls.push_str(&format!(
+                "fn store_c4(col4: u32, val_in: vec4<f32>) {{\n\
+                     let gemv_v = val_in;\n\
+                     {store_stmt}\n\
+                 }}"
+            ));
+        } else {
+            decls.push_str(&format!(
+                "fn store_c4(col4: u32, val_in: vec4<f32>) {{\n\
+                     var gemv_v = val_in;\n\
+                     for (var epi_lane = 0u; epi_lane < 4u; epi_lane++) {{\n\
+                         let row = 0u;\n\
+                         let batch_row = 0u;\n\
+                         let col = col4 * 4u + epi_lane;\n\
+                         let idx = col;\n\
+                         let out_idx = col;\n\
+                         var val = gemv_v[epi_lane];\n\
+                         {epi_body}\n\
+                         gemv_v[epi_lane] = val;\n\
+                     }}\n\
+                     {store_stmt}\n\
+                 }}"
+            ));
+        }
+    }
+    decls
 }
 
 /// Emit the WGSL `fn scatter_index(idx_in: u32) -> u32` helper for a general
@@ -2725,6 +2724,36 @@ pub(crate) fn generate_conv_module_with_epilogue(
     conv_gemm_tiled(source, tile, k_tile, interleave_columns, params, epilogue)
 }
 
+/// Emit typed WGSL `fn store_c(...)` hook for scalar implicit-GEMM conv
+/// templates (`conv2d_gemm.wgsl` and `conv2d_grad_input_gemm.wgsl`).
+fn conv_store_hook_decl(epilogue: Option<&crate::compile::MatMulEpilogue>) -> String {
+    if let Some(epi) = epilogue {
+        let (decls, body) = matmul_epilogue_to_wgsl(epi);
+        let store_idx = output_scatter_expr(
+            epi.scatter.as_ref(),
+            "idx",
+            "n * output_stride",
+            "row",
+            "col",
+            "m_total",
+        );
+        format!(
+            "{decls}\n\
+             fn store_c(n: u32, row: u32, col: u32, m_total: u32, output_stride: u32, idx: u32, val_in: f32) {{\n\
+                 let batch_row = n * m_total + row;\n\
+                 let out_idx = {store_idx};\n\
+                 var val = val_in;\n\
+                 {body}\n\
+                 dst[out_idx] = val;\n\
+             }}"
+        )
+    } else {
+        template_section(include_str!("shaders/hook_defaults.wgsl"), "conv_store")
+            .trim()
+            .to_string()
+    }
+}
+
 /// All three implicit-GEMM conv skeletons stage A at stride K and B at
 /// stride BM, with BM·K/256 elements per thread.
 fn conv_gemm_tiled(
@@ -2766,29 +2795,7 @@ fn conv_gemm_tiled(
             crate::divisor::SHADER,
         )
     };
-    let (epi_decl, epi_body) = epilogue.map(matmul_epilogue_to_wgsl).unwrap_or_default();
-    let store_body = if let Some(epi) = epilogue {
-        let store_idx = output_scatter_expr(
-            epi.scatter.as_ref(),
-            "idx",
-            "n * output_stride",
-            "row",
-            "col",
-            "m_total",
-        );
-        format!(
-            "let row = ci;\n\
-             let col = ih * params.in_w + iw;\n\
-             let batch_row = n * m_total + ci;\n\
-             let idx = n * output_stride + ci * in_hw + col;\n\
-             let out_idx = {store_idx};\n\
-             var val = s[i][j];\n\
-             {epi_body}\n\
-             dst[out_idx] = val;"
-        )
-    } else {
-        "dst[n * output_stride + ci * in_hw + ih * params.in_w + iw] = s[i][j];".to_string()
-    };
+    let epi_decl = conv_store_hook_decl(epilogue);
     let helpers = format!("{divisor}\n{}", include_str!("shaders/digits.wgsl"));
     let src = preprocess(
         src,
@@ -2796,7 +2803,6 @@ fn conv_gemm_tiled(
             ("$DIVISOR", &helpers),
             ("$PARAMS_TYPE", include_str!("shaders/conv2d_params.wgsl")),
             ("$EPILOGUE_DECL", &epi_decl),
-            ("$STORE_BODY", &store_body),
             ("$PARAMS_DECL", &declaration),
             ("$BM_U", &format!("{bm}u")),
             ("$TM_U", &format!("{tm}u")),
@@ -2836,43 +2842,11 @@ fn conv_forward_tiled(
     } else {
         (split(""), String::new())
     };
-    let (epi_decl, store_body) = if let Some(epi) = epilogue {
-        let (decls, body) = matmul_epilogue_to_wgsl(epi);
-        let out_idx_expr = output_scatter_expr(
-            epi.scatter.as_ref(),
-            "idx",
-            "n * output_stride",
-            "row",
-            "col",
-            "m_total",
-        );
-        let store = format!(
-            "let idx = n * output_stride + co * n_total + hw;\n\
-             let row = co;\n\
-             let col = hw;\n\
-             let batch_row = n * m_total + co;\n\
-             let out_idx = {out_idx_expr};\n\
-             var val = s[i][j];\n\
-             {body}\n\
-             dst[out_idx] = val;"
-        );
-        (decls, store)
-    } else {
-        (
-            String::new(),
-            "dst[n * output_stride + co * n_total + hw] = s[i][j];".to_string(),
-        )
-    };
     let source = preprocess(
         include_str!("shaders/conv2d_gemm.wgsl"),
-        &[
-            ("$B_DIGITS_ONCE", &once),
-            ("$B_DIGITS_STAGE", &per_stage),
-            ("$EPILOGUE_DECL", &epi_decl),
-            ("$STORE_BODY", &store_body),
-        ],
+        &[("$B_DIGITS_ONCE", &once), ("$B_DIGITS_STAGE", &per_stage)],
     );
-    conv_gemm_tiled(&source, tile, k_tile, interleave_columns, params, None)
+    conv_gemm_tiled(&source, tile, k_tile, interleave_columns, params, epilogue)
 }
 
 fn conv_grad_weight_tiled(
@@ -3872,18 +3846,14 @@ fn generate_gemv(
         !transposed || epilogue.is_none_or(|e| e.scatter.is_none()),
         "CacheWriteRow scatter requires a forward vec4 GEMV shader"
     );
-    let (modifier_decl, store_vec4, bt_store, bt_row_store) =
-        gemv_modifier_slots(prologue, epilogue);
+    let hooks = gemv_hook_decls(transposed, prologue, epilogue);
     let (accumulate, store) = if rows == 1 {
         (
             preprocess(
                 fragment("bt_accumulate"),
                 &[("$B_VALUE", &load("row_off + kk_v4"))],
             ),
-            preprocess(
-                fragment("bt_store"),
-                &[("$GEMV_BT_STORE", &bt_store), ("$ADDEND", &addend("col"))],
-            ),
+            preprocess(fragment("bt_store"), &[("$ADDEND", &addend("col"))]),
         )
     } else {
         let mut accumulate = String::new();
@@ -3891,7 +3861,6 @@ fn generate_gemv(
         for (row, component) in ["x", "y", "z", "w"].iter().take(rows as usize).enumerate() {
             let index = format!("col + {row}u");
             let vars = [
-                ("$GEMV_BT_ROW_STORE", bt_row_store.clone()),
                 ("$ROW", row.to_string()),
                 ("$COMPONENT", component.to_string()),
                 (
@@ -3910,17 +3879,7 @@ fn generate_gemv(
         (accumulate, store)
     };
     let norm_prologue = if norm {
-        let norm_val = if prologue.is_some() {
-            "gemv_prologue_a(si)"
-        } else if transposed {
-            "matrix_a[si / 4u][si % 4u]"
-        } else {
-            "matrix_a[si]"
-        };
-        let norm_src = preprocess(
-            include_str!("shaders/matmul_gemv_norm_prologue.wgsl"),
-            &[("$NORM_VALUE", norm_val)],
-        );
+        let norm_src = include_str!("shaders/matmul_gemv_norm_prologue.wgsl");
         format!(
             "{norm_src}{}",
             if transposed {
@@ -3937,28 +3896,11 @@ fn generate_gemv(
     } else {
         format!("vec{rows}<f32>")
     };
-    let bt_a_load = if prologue.is_some() {
-        if norm {
-            "        let at = kk_v4 * 4u;\n        let a = vec4<f32>(gemv_prologue_a(at), gemv_prologue_a(at + 1u), gemv_prologue_a(at + 2u), gemv_prologue_a(at + 3u)) * rs * vec4<f32>(norm_w[at], norm_w[at+1u], norm_w[at+2u], norm_w[at+3u]);"
-        } else {
-            "        let at = kk_v4 * 4u;\n        let a = vec4<f32>(gemv_prologue_a(at), gemv_prologue_a(at + 1u), gemv_prologue_a(at + 2u), gemv_prologue_a(at + 3u));"
-        }
-    } else {
-        fragment(if norm { "bt_norm_a" } else { "bt_a" })
-    };
+    let bt_a_load = fragment(if norm { "bt_norm_a" } else { "bt_a" });
     let source = preprocess(
         fragment(if transposed { "transposed" } else { "forward" }),
         &[
-            ("$GEMV_MODIFIER_DECL", &modifier_decl),
-            ("$GEMV_STORE_VEC4", &store_vec4),
-            (
-                "$GEMV_FWD_A",
-                if prologue.is_some() {
-                    "gemv_prologue_a(kk)"
-                } else {
-                    "matrix_a[kk]"
-                },
-            ),
+            ("$GEMV_HOOKS", &hooks),
             (
                 "$A_STORAGE",
                 if prologue.is_some() {
@@ -4138,11 +4080,11 @@ pub(crate) fn generate_gemv_rope(
     if cache_rows.is_some() {
         extra_decls.push_str("var<storage> scatter_pos_buf: array<u32>;\n");
     }
+    if norm {
+        extra_decls.push_str("fn load_a(tc: u32) -> f32 { return matrix_a[tc]; }\n");
+    }
     let norm_prologue = if norm {
-        let prologue = preprocess(
-            include_str!("shaders/matmul_gemv_norm_prologue.wgsl"),
-            &[("$NORM_VALUE", "matrix_a[si]")],
-        );
+        let prologue = include_str!("shaders/matmul_gemv_norm_prologue.wgsl");
         format!("{prologue}    let rs = inv_rms;\n")
     } else {
         String::new()
@@ -4407,42 +4349,23 @@ pub(crate) fn generate_module_gemv_int_dot_with_modifiers(
         _ => unreachable!("checked above"),
     };
     let (norm_decl, a_fn, norm_prologue) = if norm {
-        let a_fn = if prologue.is_some() {
-            "fn a_val(at: u32) -> f32 {\n    return gemv_prologue_a(at) * inv_rms * norm_w[at];\n}"
-        } else {
-            include_str!("shaders/matmul_gemv_int_dot_norm_a.wgsl")
-        };
         (
             include_str!("shaders/matmul_gemv_int_dot_norm_decl.wgsl"),
-            a_fn,
+            include_str!("shaders/matmul_gemv_int_dot_norm_a.wgsl"),
             include_str!("shaders/matmul_gemv_norm_prologue.wgsl"),
         )
     } else {
-        let a_fn = if prologue.is_some() {
-            "fn a_val(at: u32) -> f32 {\n    return gemv_prologue_a(at);\n}"
-        } else {
-            include_str!("shaders/matmul_gemv_int_dot_a.wgsl")
-        };
-        ("", a_fn, "")
+        ("", include_str!("shaders/matmul_gemv_int_dot_a.wgsl"), "")
     };
-    let (modifier_decl, store_vec4, _, _) = gemv_modifier_slots(prologue, epilogue);
+    let hooks = gemv_hook_decls(false, prologue, epilogue);
     let source = preprocess(
         base,
         &[
-            ("$GEMV_MODIFIER_DECL", &modifier_decl),
-            ("$GEMV_STORE_VEC4", &store_vec4),
+            ("$GEMV_HOOKS", &hooks),
             ("$PACKED_DOT_HELPER", dot_helpers),
             ("$A_FN_DECL", a_fn),
             ("$NORM_DECL", norm_decl),
             ("$NORM_PROLOGUE", norm_prologue),
-            (
-                "$NORM_VALUE",
-                if prologue.is_some() {
-                    "gemv_prologue_a(si)"
-                } else {
-                    "matrix_a[si]"
-                },
-            ),
             ("$ADDEND_DECL", addend_decl),
             ("$ADDEND", addend),
             ("$WEIGHT_HELPERS", weight_helpers.as_str()),

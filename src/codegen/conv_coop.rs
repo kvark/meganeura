@@ -8,7 +8,7 @@ use super::workgroup::{
 use super::{CoopConfig, MatMulCoopVariant, MatrixTypes, ShaderModule};
 
 /// Conv2d cooperative-matrix GEMM direction.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Conv2dCoopDirection {
     /// Forward: C[Co, oH*oW] = A[Co, K] * B[K, oH*oW], K = Ci*kH*kW
     Forward,

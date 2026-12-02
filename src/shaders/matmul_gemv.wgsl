@@ -16,7 +16,7 @@ $NORM_WEIGHT
 var<storage> matrix_b: $B_STORAGE;
 var<storage, read_write> matrix_c: array<vec4<f32>>;
 $ADDEND_DECL
-$GEMV_MODIFIER_DECL
+$GEMV_HOOKS
 var<uniform> params: Params;
 const LANES: u32 = $LANESu;
 const COLUMNS: u32 = $COLUMN_GROUPSu;
@@ -35,14 +35,14 @@ $NORM_PROLOGUE
     var kk = lane;
     loop {
         if kk >= k { break; }
-        let a = $GEMV_FWD_A$A_SCALE;
+        let a = load_a(kk)$A_SCALE;
 $WEIGHT_LOAD
         acc = acc + vec4<f32>(a) * b;
         kk += LANES;
     }
 $REDUCTION
     if lane == 0u && col4 < n_v4 {
-        $GEMV_STORE_VEC4
+        store_c4(col4, $TOTAL$ADDEND);
     }
 }
 
@@ -58,7 +58,7 @@ $NORM_WEIGHT
 var<storage> matrix_b: $B_STORAGE;
 var<storage, read_write> matrix_c: array<f32>;
 $ADDEND_DECL
-$GEMV_MODIFIER_DECL
+$GEMV_HOOKS
 var<uniform> params: Params;
 const LANES: u32 = $LANESu;
 $NORM_SCRATCH
@@ -99,11 +99,11 @@ $STORE
         );
 
 // @section bt_a
-        let a = matrix_a[kk_v4];
+        let a = load_a4(kk_v4);
 
 // @section bt_norm_a
         let at = kk_v4 * 4u;
-        let a = matrix_a[kk_v4] * rs * vec4<f32>(norm_w[at], norm_w[at+1u], norm_w[at+2u], norm_w[at+3u]);
+        let a = load_a4(kk_v4) * rs * vec4<f32>(norm_w[at], norm_w[at+1u], norm_w[at+2u], norm_w[at+3u]);
 
 // @section bt_accumulate
         let b = $B_VALUE;
@@ -113,13 +113,13 @@ $STORE
         if col + $ROWu < params.n { acc.$COMPONENT += dot(a, $B_VALUE); }
 
 // @section bt_store
-        $GEMV_BT_STORE
+        store_c(col, $TOTAL$ADDEND);
 
 // @section bt_total
         let total = $TOTAL;
 
 // @section bt_row_store
-        if col + $ROWu < params.n { $GEMV_BT_ROW_STORE }
+        if col + $ROWu < params.n { store_c(col + $ROWu, total.$COMPONENT$ADDEND); }
 
 // @section addend
 var<storage> src: array<vec4<f32>>;

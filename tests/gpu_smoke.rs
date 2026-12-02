@@ -3786,3 +3786,91 @@ fn non_coop_kernel_census_preserves_register_paths_and_matches_reference() {
         );
     }
 }
+
+#[test]
+fn gemv_bt_rows_4_add_bias_epilogue_matches_unfused() {
+    use meganeura::codegen::{GemvReduction, GemvShape};
+    use meganeura::compile::{Kernel, ShaderEntry};
+
+    // Regression for #410 Comment #1 / #405: MatMulGemvBTAdd with bt_rows = 4
+    // and a BiasAdd epilogue (`bias = [1, 2, 3, 4, ...]`). Passing `(col, val)`
+    // explicitly to `fn store_c` must never shadow `col` or double-index `src`.
+    let (k, n) = (64usize, 128usize);
+    let mut g = Graph::new();
+    let x = g.input("x", &[1, k]);
+    let w = g.parameter("w", &[n, k]);
+    let res = g.input("res", &[1, n]);
+    let bias = g.parameter("bias", &[n]);
+    let mm = g.matmul_bt(x, w);
+    let added = g.add(mm, res);
+    let out = g.bias_add(added, bias);
+    g.set_outputs(vec![out]);
+
+    let x_data: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.13).sin() * 0.25).collect();
+    let w_data: Vec<f32> = (0..n * k)
+        .map(|i| ((i as f32) * 0.017).cos() * 0.1)
+        .collect();
+    let res_data: Vec<f32> = (0..n).map(|i| (i as f32) * 0.5 + 1.0).collect();
+    let bias_data: Vec<f32> = (1..=n).map(|i| i as f32).collect();
+
+    // Unfused reference.
+    let reference = {
+        let mut cfg = crate::support::gpu::inference_config();
+        cfg.options.fuse_dispatches = false;
+        let mut session = meganeura::build(&g, cfg).0;
+        session.set_input("x", &x_data);
+        session.set_parameter("w", &w_data);
+        session.set_input("res", &res_data);
+        session.set_parameter("bias", &bias_data);
+        session.step();
+        session.wait();
+        session.read_output(n)
+    };
+
+    // Fused MatMulGemvBTAdd explicitly forced to bt_rows = 4.
+    let mut plan = meganeura::compile::compile(&meganeura::optimize::optimize(&g));
+    let bt4 = GemvShape {
+        threads: 32,
+        reduction: GemvReduction::Tree,
+        bt_rows: 4,
+        column_groups: 1,
+    };
+    let mut forced = false;
+    for d in &mut plan.dispatches {
+        if d.shader == ShaderEntry::MatMulGemvBTAdd {
+            d.kernel = Kernel::Gemv {
+                shape: bt4,
+                integer_dot: false,
+            };
+            d.workgroups = [(n as u32).div_ceil(4), 1, 1];
+            assert!(
+                d.matmul_epilogue.is_some(),
+                "expected BiasAdd epilogue fused into MatMulGemvBTAdd"
+            );
+            forced = true;
+        }
+    }
+    assert!(forced, "expected MatMulGemvBTAdd dispatch");
+    plan.validate().expect("bt_rows=4 plan is valid");
+
+    let mut session = meganeura::Session::with_context(plan, crate::support::gpu::gpu());
+    session.set_input("x", &x_data);
+    session.set_parameter("w", &w_data);
+    session.set_input("res", &res_data);
+    session.set_parameter("bias", &bias_data);
+    session.step();
+    session.wait();
+    let actual = session.read_output(n);
+
+    let max_err = reference
+        .iter()
+        .zip(&actual)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_err <= 1e-4,
+        "MatMulGemvBTAdd bt_rows=4 + linear bias epilogue diverged: max_err={max_err}\nref={:?}\ngot={:?}",
+        &reference[..8],
+        &actual[..8]
+    );
+}
