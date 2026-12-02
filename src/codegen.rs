@@ -1835,7 +1835,8 @@ pub(crate) fn generate_checked_conv(
     params: &crate::kernels::conv::Params,
     subgroup: u32,
     split: bool,
-) -> ShaderModule {
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
+) -> Result<ShaderModule, String> {
     // Keep native C stores inside each channel's spatial row.
     let backward = matches!(group, ShaderGroup::Conv2dPointwiseGradInput);
     let pointwise = backward
@@ -1857,33 +1858,41 @@ pub(crate) fn generate_checked_conv(
         } else {
             ConvProduct::Forward
         };
-        return workgroup::generate_subgroup_pointwise_conv(
+        return Ok(workgroup::generate_subgroup_pointwise_conv(
             backward,
             conv_tile_for(product, params, subgroup),
             types,
             shape,
             subgroup,
             params,
-        );
+            epilogue,
+        ));
     }
     // Pointwise input gradients without whole vectors gather both operands.
     if backward && workgroup::gathered_conv_subgroup_shape(types, shape, subgroup).is_some() {
         let tile = conv_tile_for(ConvProduct::InputGradient, params, subgroup);
-        return workgroup::generate_subgroup_gathered_pointwise_grad_input(
-            tile, types, shape, subgroup, params, split,
-        );
+        return Ok(workgroup::generate_subgroup_gathered_pointwise_grad_input(
+            tile, types, shape, subgroup, params, split, epilogue,
+        ));
     }
     if !backward
         && matches!(group, ShaderGroup::Conv2dChecked { .. })
         && workgroup::gathered_conv_subgroup_shape(types, shape, subgroup).is_some()
     {
-        return workgroup::generate_subgroup_gathered_conv(
+        return Ok(workgroup::generate_subgroup_gathered_conv(
             conv_tile_for(ConvProduct::Forward, params, subgroup),
             types,
             shape,
             subgroup,
             params,
             split,
+            epilogue,
+        ));
+    }
+    if epilogue.is_some() {
+        return Err(
+            "non-subgroup checked cooperative convolution does not support store epilogues"
+                .to_owned(),
         );
     }
     let (rows, columns, contiguous) = if backward {
@@ -1903,7 +1912,7 @@ pub(crate) fn generate_checked_conv(
         && contiguous
         && rows.is_multiple_of(16)
         && columns.is_multiple_of(16);
-    cooperative::generate_with_params(
+    Ok(cooperative::generate_with_params(
         group,
         types,
         shape,
@@ -1914,7 +1923,7 @@ pub(crate) fn generate_checked_conv(
             vectorized: backward && params.vectorized_forward(),
             ..Default::default()
         },
-    )
+    ))
 }
 
 /// A typed input gradient of a strided convolution by stride phases, when
@@ -1926,12 +1935,13 @@ pub(crate) fn generate_subgroup_phased_grad_input(
     subgroup: u32,
     params: &crate::kernels::conv::Params,
     transposed: bool,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> Option<ShaderModule> {
     workgroup::gathered_conv_subgroup_shape(types, shape, subgroup)?;
     let tile = conv_tile_for(ConvProduct::PhasedInputGradient, params, subgroup);
     phased_grad_input(params).then(|| {
         workgroup::generate_subgroup_phased_grad_input(
-            tile, types, shape, subgroup, params, transposed,
+            tile, types, shape, subgroup, params, transposed, epilogue,
         )
     })
 }
@@ -4942,6 +4952,7 @@ let k = params.k;"
                 None,
             ],
             scatter: None,
+            scatter_spatial: None,
         },
     )
 }

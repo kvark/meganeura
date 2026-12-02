@@ -3462,18 +3462,20 @@ fn reduction_split_norm_prologues_match_unfused() {
                 .dispatches
                 .iter()
                 .any(|dp| dp.shader == ShaderEntry::RmsNormRsqrt);
-            let fused_prologues = session
+            let fused_prologues: usize = session
                 .plan()
                 .dispatches
                 .iter()
                 .filter(|dp| dp.shader.is_matmul() && dp.matmul_prologue.is_some())
-                .count();
-            let coop_matmuls = session
+                .map(|dp| dp.horizontal_batch.max(1) as usize)
+                .sum();
+            let coop_matmuls: usize = session
                 .plan()
                 .dispatches
                 .iter()
                 .filter(|dp| dp.shader.is_matmul() && dp.use_coop())
-                .count();
+                .map(|dp| dp.horizontal_batch.max(1) as usize)
+                .sum();
             let wg_matmuls = session
                 .plan()
                 .dispatches
@@ -3781,6 +3783,7 @@ fn split_k_scalar_matmul_with_prologue_matches_unfused() {
         let mut cfg = crate::support::gpu::inference_config();
         cfg.options.fuse_dispatches = fuse;
         cfg.runtime.coop = CoopPolicy::Disabled;
+        cfg.options.knobs.prefer_matmul = Some(meganeura::kernels::matmul::Path::Compiled);
         let mut session = meganeura::build(&g, cfg).0;
         session.set_input("x", &x_data);
         session.set_parameter("w", &w_data);
@@ -4882,5 +4885,202 @@ fn paired_store_swiglu_geglu_and_rope_grad_match_reference() {
                 "MatMul -> RoPEGrad ({label}) max_err={max_err} > {tol}"
             );
         }
+    }
+}
+
+#[test]
+fn unnamed_custom_index_map_and_typed_conv_epilogue_match_reference() {
+    use meganeura::CoopPolicy;
+    use meganeura::compile::{
+        AffineTerm, BufferRef, Coord, IndexMap, Kernel, ShaderEntry, SlotInput, StoreSlot, Stride,
+    };
+    use meganeura::schedule::{PointwiseDAG, Pw};
+
+    // 1. Custom unnamed affine IndexMap: `(Col / 2) % 8 * 2 + 1` (not produced
+    //    by any named constructor) runs identically across Scalar, Register, and Cooperative paths.
+    {
+        let (m, k, n) = (64usize, 64usize, 64usize);
+        let table_len = 16usize;
+        let x_data: Vec<f32> = (0..m * k)
+            .map(|i| ((i as f32) * 0.021).sin() * 0.4)
+            .collect();
+        let w_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i as f32) * 0.013).cos() * 0.15)
+            .collect();
+        let table_data: Vec<f32> = (0..table_len).map(|i| (i as f32) * 0.125 - 0.75).collect();
+
+        // CPU reference: C[r, c] = (X @ W)[r, c] + table[((c / 2) % 8) * 2 + 1].
+        let mut expected = vec![0.0f32; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                let mut acc = 0.0f32;
+                for kk in 0..k {
+                    acc += x_data[r * k + kk] * w_data[kk * n + c];
+                }
+                let t_idx = ((c / 2) % 8) * 2 + 1;
+                expected[r * n + c] = acc + table_data[t_idx];
+            }
+        }
+
+        let custom_map = IndexMap::affine(
+            vec![AffineTerm {
+                coord: Coord::Col,
+                div: 2,
+                modulus: 8,
+                stride: Stride::Const(2),
+            }],
+            1,
+        );
+
+        let mut g = Graph::new();
+        let x = g.input("x", &[m, k]);
+        let w = g.parameter("w", &[k, n]);
+        let y = g.matmul(x, w);
+        g.set_outputs(vec![y]);
+
+        for (label, mode) in [("scalar", 0), ("register", 1), ("coop", 2)] {
+            let mut plan = meganeura::compile::compile(&g);
+            let tbl_buf = BufferRef(plan.buffers.len() as u32);
+            plan.buffers.push(table_len * 4);
+            plan.logical_buffers.push(table_len * 4);
+            plan.constant_buffers.push((tbl_buf, table_data.clone()));
+            plan.dispatches[0].matmul_epilogue = Some(StoreSlot {
+                dag: PointwiseDAG {
+                    n_inputs: 2,
+                    ops: vec![Pw::LoadInput(0), Pw::LoadInput(1), Pw::Add(0, 1)],
+                    output: 2,
+                },
+                inputs: vec![SlotInput {
+                    buf: tbl_buf,
+                    map: custom_map.clone(),
+                }],
+                neighbour: None,
+                scatter: None,
+                paired: None,
+            });
+            let gpu = crate::support::gpu::gpu();
+            let opts = meganeura::SessionOptions {
+                coop: if mode == 2 {
+                    CoopPolicy::AllowF16
+                } else {
+                    CoopPolicy::Disabled
+                },
+                ..Default::default()
+            };
+            if mode == 1 {
+                plan.knobs.prefer_matmul = Some(meganeura::kernels::matmul::Path::Register);
+            } else if mode == 0 {
+                plan.knobs.prefer_matmul = Some(meganeura::kernels::matmul::Path::Compiled);
+            }
+            let mut session = meganeura::Session::with_context_opts(plan, gpu, opts);
+            session.set_input("x", &x_data);
+            session.set_parameter("w", &w_data);
+            session.step();
+            session.wait();
+            let actual = session.read_output(m * n);
+            let tol = if mode == 2 { 5e-3 } else { 1e-4 };
+            let max_err = expected
+                .iter()
+                .zip(&actual)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err <= tol,
+                "custom unnamed IndexMap ({label}) max_err={max_err} > {tol}"
+            );
+        }
+    }
+
+    // 2. Subgroup-tiled CooperativeTyped convs (1x1 + 3x3 forward, strided 3x3
+    //    phased grad-input) with Bias+Residual+ReLU epilogues match unfused reference.
+    {
+        let (batch, c, h, w) = (1usize, 64usize, 14usize, 14usize);
+        let mut g = Graph::new();
+        let x = g.input("x", &[batch * c * h * w]);
+        let w1 = g.parameter("w1", &[c * c * 9]);
+        let b1 = g.parameter("b1", &[c]);
+        let c1 = g.conv2d(
+            x,
+            w1,
+            batch as u32,
+            c as u32,
+            h as u32,
+            w as u32,
+            c as u32,
+            3,
+            3,
+            2,
+            1,
+        );
+        let c1b = g.add_per_channel(c1, b1, c as u32, 7 * 7);
+        let c1a = g.relu(c1b);
+        let w2 = g.parameter("w2", &[c * c]);
+        let b2 = g.parameter("b2", &[c]);
+        let c2 = g.conv2d(c1a, w2, batch as u32, c as u32, 7, 7, c as u32, 1, 1, 1, 0);
+        let c2b = g.add_per_channel(c2, b2, c as u32, 7 * 7);
+        let c2r = g.add(c2b, c1a);
+        let sq = g.mul(c2r, c2r);
+        let loss = g.mean_all(sq);
+        g.set_outputs(vec![loss]);
+
+        let x_data: Vec<f32> = (0..batch * c * h * w)
+            .map(|i| ((i as f32) * 0.019).sin() * 0.4)
+            .collect();
+        let w1_data: Vec<f32> = (0..c * c * 9)
+            .map(|i| ((i as f32) * 0.011).cos() * 0.05)
+            .collect();
+        let b1_data: Vec<f32> = (0..c).map(|i| (i as f32) * 0.005 - 0.1).collect();
+        let w2_data: Vec<f32> = (0..c * c)
+            .map(|i| ((i as f32) * 0.017).sin() * 0.05)
+            .collect();
+        let b2_data: Vec<f32> = (0..c).map(|i| (i as f32) * 0.004 + 0.05).collect();
+
+        let run = |fuse: bool, typed_conv: bool| {
+            let mut cfg = crate::support::gpu::config();
+            cfg.options.fuse_dispatches = fuse;
+            cfg.runtime.coop = if typed_conv {
+                CoopPolicy::AllowF16
+            } else {
+                CoopPolicy::Disabled
+            };
+            let mut session = meganeura::build(&g, cfg).0;
+            if typed_conv {
+                let has_fused_conv = session.plan().dispatches.iter().any(|d| {
+                    (d.shader.is_conv2d_gemm()
+                        || matches!(
+                            d.shader,
+                            ShaderEntry::Conv2dGemmCoopGen(..)
+                                | ShaderEntry::Conv2dGradInputGemmCoopGen(..)
+                        ))
+                        && d.matmul_epilogue.is_some()
+                });
+                assert!(has_fused_conv, "expected fused conv epilogue");
+            }
+            session.set_input("x", &x_data);
+            session.set_parameter("w1", &w1_data);
+            session.set_parameter("b1", &b1_data);
+            session.set_parameter("w2", &w2_data);
+            session.set_parameter("b2", &b2_data);
+            session.step();
+            session.wait();
+            let loss_v = session.read_loss();
+            let mut gw1 = vec![0.0f32; c * c * 9];
+            session.read_param_grad("w1", &mut gw1);
+            (loss_v, gw1)
+        };
+
+        let (ref_loss, ref_gw1) = run(false, false);
+        let (act_loss, act_gw1) = run(true, true);
+        let loss_err = (ref_loss - act_loss).abs();
+        let gw1_err = ref_gw1
+            .iter()
+            .zip(&act_gw1)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            loss_err <= 5e-3 && gw1_err <= 5e-3,
+            "typed conv epilogue parity failed: loss_err={loss_err} gw1_err={gw1_err}"
+        );
+        let _ = Kernel::Default;
     }
 }

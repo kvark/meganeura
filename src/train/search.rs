@@ -1394,12 +1394,15 @@ fn fill_matrix_candidates_with_width(
     let mut remaining_budget = MAX_SPLIT_PARTIAL_BYTES;
     let mut splits_to_add = Vec::new();
     for (index, d) in plan.dispatches.iter_mut().enumerate() {
+        let conv_epi_ok = d.matmul_epilogue.as_ref().is_none_or(|e| {
+            subgroup_tiles && e.neighbour.is_none() && e.scatter.is_none() && e.paired.is_none()
+        });
         if d.shader.is_conv2d_gemm()
             && (!vector_convolutions_only
                 || crate::kernels::conv::Params::from(&*d).vectorized_forward())
             && !d.full_precision()
             && !d.schedule_locked
-            && d.matmul_epilogue.is_none()
+            && conv_epi_ok
             && d.extra_outputs.is_empty()
             && d.weight_format == compile::WeightFormat::F32
         {
@@ -1425,7 +1428,7 @@ fn fill_matrix_candidates_with_width(
                 subgroup_tiles && !crate::kernels::conv::Params::from(&*d).vectorized_forward();
             let mut chunks = 1;
             let mut split_info = None;
-            if gathered {
+            if gathered && d.matmul_epilogue.is_none() {
                 let total_cols = batch
                     .checked_mul(p[4])
                     .and_then(|v| v.checked_mul(positions));
@@ -1516,6 +1519,9 @@ fn fill_conv_gradient_candidates_with_width(
     let mut splits_to_add = Vec::new();
     let mut transposes_to_add = Vec::new();
     for (index, dispatch) in plan.dispatches.iter_mut().enumerate() {
+        let grad_epi_ok = dispatch.matmul_epilogue.as_ref().is_none_or(|e| {
+            gathered && e.neighbour.is_none() && e.scatter.is_none() && e.paired.is_none()
+        });
         if !matches!(
             dispatch.shader,
             compile::ShaderEntry::Conv2dGradInputGemm
@@ -1524,7 +1530,7 @@ fn fill_conv_gradient_candidates_with_width(
         ) || !dispatch.is_derivative
             || dispatch.requires_full_precision
             || (dispatch.schedule_locked && !replace_extracted)
-            || dispatch.matmul_epilogue.is_some()
+            || !grad_epi_ok
             || !dispatch.extra_outputs.is_empty()
             || dispatch.input_buffers.len() != 2
             || dispatch.weight_format != compile::WeightFormat::F32
@@ -1558,7 +1564,7 @@ fn fill_conv_gradient_candidates_with_width(
             let mut grid = [p[1].div_ceil(rows), columns.div_ceil(cols), p[0]];
             // A gathered one with few workgroups over a long K (a 7×7
             // stage's over 2048 channels) splits K over workgroup Z.
-            if gathered && !params.vectorized_forward() {
+            if gathered && !params.vectorized_forward() && dispatch.matmul_epilogue.is_none() {
                 let total_cols = batch.checked_mul(p[1]).and_then(|v| v.checked_mul(columns));
                 if let Some((candidate_chunks, split_grid, cols, bytes)) = plan_gathered_k_split(
                     grid,
@@ -5383,5 +5389,112 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    #[test]
+    fn fused_epilogue_convs_enter_subgroup_typed_search_candidates() {
+        let mut g = Graph::new();
+        let x = g.input("x", &[2 * 128 * 28 * 28]);
+        let w1 = g.parameter("w1", &[128 * 128 * 9]);
+        let b1 = g.parameter("b1", &[128]);
+        let c1 = g.conv2d(x, w1, 2, 128, 28, 28, 128, 3, 3, 1, 1);
+        let c1b = g.add_per_channel(c1, b1, 128, 28 * 28);
+        let c1a = g.relu(c1b);
+        let w2 = g.parameter("w2", &[128 * 128]);
+        let b2 = g.parameter("b2", &[128]);
+        let c2 = g.conv2d(c1a, w2, 2, 128, 28, 28, 128, 1, 1, 1, 0);
+        let c2b = g.add_per_channel(c2, b2, 128, 28 * 28);
+        let c2r = g.add(c2b, c1a);
+        let sq = g.mul(c2r, c2r);
+        let loss = g.mean_all(sq);
+        g.set_outputs(vec![loss]);
+
+        let train_g = crate::autodiff::differentiate(&g);
+        let mut plan = compile::compile(&train_g);
+        let fused_fwd_before = plan
+            .dispatches
+            .iter()
+            .filter(|d| d.shader.is_conv2d_gemm() && d.matmul_epilogue.is_some())
+            .count();
+        let fused_dx_before = plan
+            .dispatches
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.shader,
+                    compile::ShaderEntry::Conv2dGradInputGemm
+                        | compile::ShaderEntry::Conv2dGradInputGemmSmall
+                        | compile::ShaderEntry::Conv2dGradInputGemm16
+                ) && d.matmul_epilogue.is_some()
+            })
+            .count();
+        assert!(fused_fwd_before >= 2, "expected fused forward convs");
+        assert!(fused_dx_before >= 1, "expected fused grad-input convs");
+
+        // Subgroup-tiled candidates upgrade fused-epilogue forward & grad-input convs.
+        let mut with_sg = plan.clone();
+        let fwd_upgraded = fill_matrix_candidates_with_width(
+            &mut with_sg,
+            crate::DType::F16,
+            false,
+            false,
+            true,
+            None,
+        );
+        let dx_upgraded = fill_conv_gradient_candidates_with_width(
+            &mut with_sg,
+            crate::DType::F16,
+            true,
+            true,
+            None,
+        );
+        assert!(fwd_upgraded >= fused_fwd_before);
+        assert!(dx_upgraded >= fused_dx_before);
+        assert!(with_sg.dispatches.iter().any(|d| {
+            matches!(d.shader, compile::ShaderEntry::Conv2dGemmCoopGen(..))
+                && matches!(
+                    d.kernel,
+                    compile::Kernel::CooperativeTyped { splits: 1, .. }
+                )
+                && d.matmul_epilogue.is_some()
+        }));
+        assert!(
+            with_sg.dispatches.iter().any(|d| {
+                matches!(
+                    d.shader,
+                    compile::ShaderEntry::Conv2dGradInputGemmCoopGen(..)
+                ) && matches!(
+                    d.kernel,
+                    compile::Kernel::CooperativeTyped { splits: 1, .. }
+                ) && d.matmul_epilogue.is_some()
+            }),
+            "expected fused Conv2dGradInputGemmCoopGen, dispatches: {:?}",
+            with_sg
+                .dispatches
+                .iter()
+                .map(|d| (
+                    &d.shader,
+                    &d.kernel,
+                    d.is_derivative,
+                    d.requires_full_precision,
+                    d.matmul_epilogue.is_some(),
+                    &d.params
+                ))
+                .collect::<Vec<_>>()
+        );
+        with_sg
+            .validate()
+            .expect("fused subgroup-typed conv search plan is valid");
+
+        // Non-subgroup checked candidates must still skip fused-epilogue convs.
+        let fwd_no_sg = fill_matrix_candidates_with_width(
+            &mut plan,
+            crate::DType::F16,
+            false,
+            false,
+            false,
+            None,
+        );
+        assert_eq!(fwd_no_sg, 0);
     }
 }

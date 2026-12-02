@@ -550,6 +550,9 @@ impl MatmulTile {
         let tile = match self {
             Self::Tile16 | Self::SpecializedConv { tile_size: 16, .. } => 16,
             Self::Tile32 | Self::SpecializedConv { tile_size: 32, .. } => 32,
+            // Register forward conv tiles ignore the scalar tile-size entry
+            // (`Conv2dGemmSmall` / `Conv2dGemm16`); normalize to `Conv2dGemm`
+            // so tuning swaps match `conv::Code::from_dispatch`.
             Self::Tile64
             | Self::SpecializedConv { tile_size: 64, .. }
             | Self::Register(_)
@@ -702,6 +705,10 @@ impl MatmulTile {
                     && types.a == crate::DType::F32
                     && !transposed_a
                     && splits == 1,
+                load_dag: shape.subgroup_rows > 0
+                    && types.a == crate::DType::F32
+                    && !transposed_a
+                    && splits == 1,
                 load_gather: shape.subgroup_rows > 0
                     && types.a == crate::DType::F32
                     && !transposed_a
@@ -844,6 +851,7 @@ impl MatmulTile {
             } else {
                 crate::compile::SlotCapabilities {
                     load_prologue: !transposed_a,
+                    load_dag: false,
                     load_gather: !transposed_a,
                     load_simple_multiplicative_only: false,
                     store_epilogue: true,
@@ -891,6 +899,7 @@ impl MatmulTile {
         if let Self::CooperativeTiled { shape, splits } = self {
             let tiled_caps = crate::compile::SlotCapabilities {
                 load_prologue: !class.has_addend(),
+                load_dag: false,
                 load_gather: false,
                 load_simple_multiplicative_only: true,
                 store_epilogue: false,

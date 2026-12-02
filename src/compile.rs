@@ -1729,6 +1729,11 @@ pub struct ExecutionPlan {
     /// same values — they travel with the plan, not as ambient globals.
     #[serde(default)]
     pub knobs: TuningKnobs,
+    /// When `true` (`CompileOptions::fuse_dispatches == false`), lowering
+    /// also skips late norm/GEMV prologue fusion so unfused plans remain an
+    /// honest unfused reference on every target (including non-coop GPUs).
+    #[serde(default)]
+    pub(crate) skip_late_fusion: bool,
 }
 
 impl ExecutionPlan {
@@ -2012,6 +2017,7 @@ impl ExecutionPlan {
     }
 
     fn finish(mut self, options: &CompileOptions) -> Self {
+        self.skip_late_fusion = !options.fuse_dispatches;
         own_gradients(&mut self);
         self.debug_validate("own_gradients");
         if options.fuse_dispatches {
@@ -3345,7 +3351,9 @@ fn matmul_accepts_norm_prologue(
     let kernel_ok = match d.kernel {
         Kernel::Cooperative => true,
         Kernel::RegisterMatmul(_) => {
-            d.shader == ShaderEntry::MatMul && d.weight_format == WeightFormat::F32
+            simple_multiplicative
+                && d.shader == ShaderEntry::MatMul
+                && d.weight_format == WeightFormat::F32
         }
         Kernel::CooperativeTiled { .. } => {
             simple_multiplicative

@@ -306,6 +306,7 @@ pub fn generate_conv2d_coop_module(
             column_bounds: true,
             gather,
             scatter: None,
+            scatter_spatial: None,
         },
     )
 }

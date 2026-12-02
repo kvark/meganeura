@@ -718,6 +718,7 @@ mod tests {
             node_buffers: Vec::new(),
             node_names: Vec::new(),
             knobs: Default::default(),
+            skip_late_fusion: false,
         }
     }
 

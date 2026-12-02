@@ -684,6 +684,9 @@ impl Code {
                 },
             },
         };
+        // Register forward conv kernels ignore the scalar tile-size entry
+        // (`Conv2dGemmSmall` / `Conv2dGemm16`); normalize to `Conv2dGemm` so
+        // tuning swaps and pipeline keys are independent of the initial entry.
         let entry = match dispatch.kernel {
             Kernel::RegisterConv(_) | Kernel::RegisterMatmul(_)
                 if matches!(
@@ -754,13 +757,23 @@ impl Code {
                 | ShaderEntry::Conv2dGradWeightGemmSplitSmall
                 | ShaderEntry::Conv2dGradWeightGemmSplit16
         );
-        if is_grad_weight
-            || matches!(
-                self.implementation,
-                CodeImpl::CooperativeTyped { .. } | CodeImpl::Bf16 { .. }
-            )
-        {
+        if is_grad_weight || matches!(self.implementation, CodeImpl::Bf16 { .. }) {
             SlotCapabilities::NONE
+        } else if let CodeImpl::CooperativeTyped { split, .. } = self.implementation {
+            if !split
+                && matches!(
+                    self.entry,
+                    ShaderEntry::Conv2dGemmCoopGen(..)
+                        | ShaderEntry::Conv2dGradInputGemmCoopGen(..)
+                )
+            {
+                SlotCapabilities {
+                    store_epilogue: true,
+                    ..SlotCapabilities::NONE
+                }
+            } else {
+                SlotCapabilities::NONE
+            }
         } else {
             SlotCapabilities::STORE_ONLY
         }
@@ -893,6 +906,7 @@ pub(crate) fn module(
                         sg,
                         params,
                         transposed_weights,
+                        epi.as_ref(),
                     )
                     .ok_or("phased input gradients need supported cooperative matrices and whole phases")?
                 }
@@ -908,7 +922,8 @@ pub(crate) fn module(
                         params,
                         sg,
                         split,
-                    )
+                        epi.as_ref(),
+                    )?
                 }
                 ShaderEntry::Conv2dGradInputGemmCoopGen(1, 1, 1) => {
                     crate::codegen::generate_checked_conv(
@@ -918,7 +933,8 @@ pub(crate) fn module(
                         params,
                         sg,
                         split,
-                    )
+                        epi.as_ref(),
+                    )?
                 }
                 _ => {
                     return Err(format!(

@@ -410,7 +410,76 @@ fn validate_bindings(index: usize, d: &Dispatch) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_slot_index_maps(index: usize, d: &Dispatch) -> Result<(), String> {
+    use super::Coord;
+    const MATMUL_LOAD_COORDS: &[Coord] = &[
+        Coord::Batch,
+        Coord::Row,
+        Coord::K,
+        Coord::Flat,
+        Coord::BatchRow,
+    ];
+    const WINOGRAD_LOAD_COORDS: &[Coord] = &[
+        Coord::Batch,
+        Coord::Row,
+        Coord::K,
+        Coord::Flat,
+        Coord::BatchRow,
+        Coord::InH,
+        Coord::InW,
+    ];
+    const STORE_INPUT_COORDS: &[Coord] = &[
+        Coord::Batch,
+        Coord::Row,
+        Coord::Col,
+        Coord::Flat,
+        Coord::ScatteredFlat,
+        Coord::BatchRow,
+        Coord::PlaneBase,
+    ];
+    const STORE_SCATTER_COORDS: &[Coord] = &[
+        Coord::Batch,
+        Coord::Row,
+        Coord::Col,
+        Coord::Flat,
+        Coord::BatchRow,
+        Coord::PlaneBase,
+    ];
+
+    if let Some(ref pro) = d.matmul_prologue {
+        let allowed = if d.shader == super::ShaderEntry::WinogradInputTransform {
+            WINOGRAD_LOAD_COORDS
+        } else {
+            MATMUL_LOAD_COORDS
+        };
+        for (i, inp) in pro.inputs.iter().enumerate() {
+            inp.map
+                .validate_coords(allowed)
+                .map_err(|e| format!("dispatch {index} prologue input {i}: {e}"))?;
+        }
+        if let Some(ref g) = pro.gather {
+            g.map
+                .validate_coords(allowed)
+                .map_err(|e| format!("dispatch {index} prologue gather: {e}"))?;
+        }
+    }
+    if let Some(ref epi) = d.matmul_epilogue {
+        for (i, inp) in epi.inputs.iter().enumerate() {
+            inp.map
+                .validate_coords(STORE_INPUT_COORDS)
+                .map_err(|e| format!("dispatch {index} epilogue input {i}: {e}"))?;
+        }
+        if let Some(ref scatter) = epi.scatter {
+            scatter
+                .validate_coords(STORE_SCATTER_COORDS)
+                .map_err(|e| format!("dispatch {index} epilogue scatter: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_attachments(index: usize, d: &Dispatch) -> Result<(), String> {
+    validate_slot_index_maps(index, d)?;
     let has_pro = d.matmul_prologue.is_some();
     let has_epi = d.matmul_epilogue.is_some();
     let has_rms = d.gemv_rmsnorm.is_some();
@@ -419,6 +488,16 @@ fn validate_attachments(index: usize, d: &Dispatch) -> Result<(), String> {
         if has_rms {
             return Err(format!(
                 "dispatch {index} ({:?}): horizontal batch cannot carry gemv_rmsnorm",
+                d.shader
+            ));
+        }
+        if d.matmul_epilogue
+            .as_ref()
+            .is_some_and(|e| e.paired.is_some())
+            || d.writes_cache_row()
+        {
+            return Err(format!(
+                "dispatch {index} ({:?}): horizontal batch does not support paired or cache-row store epilogue",
                 d.shader
             ));
         }
@@ -1058,11 +1137,34 @@ mod tests {
                 .is_some_and(|e| e.contains("shared bytes"))
         );
 
-        // 12. Horizontal batch carrying epilogue.
-        let mut p = base;
+        // 12. Horizontal batch accepts unary epilogue, rejects gemv_rmsnorm and paired store.
+        let mut p = base.clone();
         p.dispatches[0].horizontal_batch = 2;
         p.dispatches[0].matmul_epilogue = Some(identity_epilogue());
-        assert!(p.validate().unwrap_err().contains("horizontal batch"));
+        p.validate()
+            .expect("horizontal batch with unary epilogue is valid");
+        let mut p_paired = p.clone();
+        p_paired.dispatches[0]
+            .matmul_epilogue
+            .as_mut()
+            .unwrap()
+            .paired = Some(crate::compile::PairedStore {
+            dag: identity_epilogue().dag,
+            offset: 32,
+        });
+        assert!(
+            p_paired
+                .validate()
+                .unwrap_err()
+                .contains("horizontal batch")
+        );
+        let mut p_rms = base;
+        p_rms.dispatches[0].horizontal_batch = 2;
+        p_rms.dispatches[0].gemv_rmsnorm = Some(GemvRmsNorm {
+            weight: BufferRef(0),
+            eps_bits: 1e-5f32.to_bits(),
+        });
+        assert!(p_rms.validate().unwrap_err().contains("horizontal batch"));
     }
 
     #[test]
@@ -1190,5 +1292,62 @@ mod tests {
             mod_err.contains("integer-dot") && mod_err.contains("RoPE"),
             "unexpected module error: {mod_err}"
         );
+    }
+
+    #[test]
+    fn rejects_out_of_site_index_map_coords_and_non_canonical_gemv_scatter() {
+        use crate::compile::Coord;
+
+        // 1. StoreSlot input referencing Coord::K (load-only) fails validation.
+        let mut plan = simple_matmul_plan();
+        let extra = BufferRef(plan.buffers.len() as u32);
+        plan.buffers.push(64 * 4);
+        plan.constant_buffers.push((extra, vec![1.0; 64]));
+        plan.dispatches[0].matmul_epilogue = Some(StoreSlot {
+            dag: PointwiseDAG {
+                n_inputs: 2,
+                ops: vec![Pw::LoadInput(0), Pw::LoadInput(1), Pw::Add(0, 1)],
+                output: 2,
+            },
+            inputs: vec![SlotInput {
+                buf: extra,
+                map: IndexMap::axis(Coord::K),
+            }],
+            neighbour: None,
+            scatter: None,
+            paired: None,
+        });
+        let err = plan
+            .validate()
+            .expect_err("store slot referencing Coord::K must fail validation");
+        assert!(err.contains("Coord::K") || err.contains("K"), "got: {err}");
+
+        // 2. Non-canonical GEMV CacheWriteRow (base = 4) fails both plan validation and gemv::module.
+        let mut g = Graph::new();
+        let x = g.input("x", &[1, 64]);
+        let w = g.parameter("w", &[64, 64]);
+        let cache = g.parameter("cache", &[16, 64]);
+        let pos = g.input_u32("pos", &[1]);
+        let proj = g.matmul(x, w);
+        let out = g.cache_write(proj, cache, pos);
+        g.set_outputs(vec![out]);
+        let mut gemv_plan = compile(&g);
+        let gi = gemv_plan
+            .dispatches
+            .iter()
+            .position(|d| d.shader == ShaderEntry::MatMulGemv)
+            .expect("GEMV dispatch");
+        gemv_plan.dispatches[gi]
+            .matmul_epilogue
+            .as_mut()
+            .unwrap()
+            .scatter
+            .as_mut()
+            .unwrap()
+            .base = 4;
+        let err = gemv_plan
+            .validate()
+            .expect_err("shifted GEMV CacheWriteRow must fail validation");
+        assert!(err.contains("CacheWriteRow"), "got: {err}");
     }
 }

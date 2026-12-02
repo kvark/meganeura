@@ -641,6 +641,7 @@ impl CodeImpl {
             Self::Register { .. } => (
                 SlotCapabilities {
                     load_prologue: !transposed_a,
+                    load_dag: false,
                     load_gather: !transposed_a,
                     load_simple_multiplicative_only: false,
                     store_epilogue: true,
@@ -654,6 +655,7 @@ impl CodeImpl {
             Self::CooperativeTiled { .. } => (
                 SlotCapabilities {
                     load_prologue: !layout.has_addend(),
+                    load_dag: false,
                     load_gather: false,
                     load_simple_multiplicative_only: true,
                     store_epilogue: false,
@@ -666,6 +668,7 @@ impl CodeImpl {
             Self::SplitScalar { .. } => (
                 SlotCapabilities {
                     load_prologue: true,
+                    load_dag: true,
                     load_gather: !transposed_a,
                     load_simple_multiplicative_only: false,
                     store_epilogue: false,
@@ -678,6 +681,9 @@ impl CodeImpl {
             Self::CooperativeWorkgroup { shape, types, .. } => (
                 SlotCapabilities {
                     load_prologue: shape.subgroup_rows > 0
+                        && types.a == crate::DType::F32
+                        && !transposed_a,
+                    load_dag: shape.subgroup_rows > 0
                         && types.a == crate::DType::F32
                         && !transposed_a,
                     load_gather: shape.subgroup_rows > 0
@@ -1061,6 +1067,7 @@ impl Path {
             },
             Path::Register => SlotCapabilities {
                 load_prologue: !transposed_a,
+                load_dag: false,
                 load_gather: !transposed_a,
                 load_simple_multiplicative_only: false,
                 store_epilogue: true,

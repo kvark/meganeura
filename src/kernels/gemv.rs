@@ -102,6 +102,15 @@ pub(crate) fn validate_code(code: &Code) -> Result<(), String> {
             code.entry
         ));
     }
+    if let Some(ref epi) = code.epilogue
+        && let Some(ref scatter) = epi.scatter
+        && scatter.cache_write_rows().is_none()
+    {
+        return Err(format!(
+            "{:?}: GEMV only supports canonical CacheWriteRow output scatter",
+            code.entry
+        ));
+    }
     if code.rmsnorm && has_pro {
         return Err(format!(
             "{:?}: GEMV cannot combine gemv_rmsnorm with matmul_prologue",

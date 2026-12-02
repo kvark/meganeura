@@ -163,6 +163,7 @@ pub(crate) fn validate_dispatch(dispatch: &Dispatch, code: &Code) -> Result<(), 
             }
             SlotCapabilities {
                 load_prologue: true,
+                load_dag: true,
                 load_gather: true,
                 ..SlotCapabilities::NONE
             }

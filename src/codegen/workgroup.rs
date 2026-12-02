@@ -722,6 +722,7 @@ fn generate_subgroup_matmul(
                 None,
             ],
             scatter: None,
+            scatter_spatial: None,
         },
     )
 }
@@ -737,6 +738,7 @@ pub(crate) fn generate_subgroup_pointwise_conv(
     native: [u32; 3],
     subgroup: u32,
     params: &crate::kernels::conv::Params,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     assert!(params.vectorized_forward());
     assert_eq!(
@@ -770,7 +772,7 @@ pub(crate) fn generate_subgroup_pointwise_conv(
             c: "dst",
             addend: None,
             prologue: None,
-            epilogue: None,
+            epilogue,
             images: Some(Images {
                 a: "0u".into(),
                 b: "image * k * n".into(),
@@ -784,6 +786,7 @@ pub(crate) fn generate_subgroup_pointwise_conv(
             column_bounds: !spatial.is_multiple_of(shape.columns),
             gather: [None, None],
             scatter: None,
+            scatter_spatial: None,
         },
     )
 }
@@ -837,6 +840,7 @@ pub(crate) fn generate_subgroup_pointwise_weight_grad(
             column_bounds: !n.is_multiple_of(shape.columns),
             gather: [None, None],
             scatter: None,
+            scatter_spatial: None,
         },
     )
 }
@@ -1015,6 +1019,7 @@ fn gather_x4(_chunk: u32, column: u32, kk0: u32, end: u32) -> vec4<f32> {{
                 }),
             ],
             scatter: None,
+            scatter_spatial: None,
         },
     )
 }
@@ -1031,6 +1036,7 @@ pub(crate) fn generate_subgroup_gathered_conv(
     subgroup: u32,
     params: &crate::kernels::conv::Params,
     split: bool,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     assert_eq!(
         (types.a, types.b, types.output),
@@ -1121,7 +1127,7 @@ fn gather_x4(image: u32, pos: u32, tap0: u32, end: u32) -> vec4<f32> {{
             c: "dst",
             addend: None,
             prologue: None,
-            epilogue: None,
+            epilogue,
             // Split K: workgroup Z is (image, chunk), and each chunk writes its
             // partial at [chunk][image] for the SumRows that follows.
             images: Some(conv_split_images(split, p.batch)),
@@ -1141,6 +1147,7 @@ fn gather_x4(image: u32, pos: u32, tap0: u32, end: u32) -> vec4<f32> {{
                 }),
             ],
             scatter: None,
+            scatter_spatial: None,
         },
     )
 }
@@ -1156,6 +1163,7 @@ pub(crate) fn generate_subgroup_gathered_pointwise_grad_input(
     subgroup: u32,
     params: &crate::kernels::conv::Params,
     split: bool,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     assert_eq!(
         (types.a, types.b, types.output),
@@ -1209,7 +1217,7 @@ fn gather_dy4(image: u32, pos: u32, co0: u32, end: u32) -> vec4<f32> {{
             c: "dst",
             addend: None,
             prologue: None,
-            epilogue: None,
+            epilogue,
             images: Some(conv_split_images(split, p.batch)),
             fixed_splits: None,
             unaligned_loads: false,
@@ -1227,6 +1235,7 @@ fn gather_dy4(image: u32, pos: u32, co0: u32, end: u32) -> vec4<f32> {{
                 }),
             ],
             scatter: None,
+            scatter_spatial: None,
         },
     )
 }
@@ -1248,6 +1257,7 @@ pub(crate) fn generate_subgroup_phased_grad_input(
     subgroup: u32,
     params: &crate::kernels::conv::Params,
     transposed: bool,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     use std::fmt::Write as _;
     assert_eq!(
@@ -1521,7 +1531,7 @@ let k = {co_n}u * taps;",
             c: "dst",
             addend: None,
             prologue: None,
-            epilogue: None,
+            epilogue,
             images: Some(Images {
                 a: "0u".into(),
                 b: "0u".into(),
@@ -1545,6 +1555,7 @@ let k = {co_n}u * taps;",
                 }),
             ],
             scatter: Some(scatter),
+            scatter_spatial: Some(p.in_h * p.in_w),
         },
     )
 }
@@ -1648,6 +1659,7 @@ pub(crate) fn generate_subgroup_winograd(
             column_bounds: true,
             gather: [None, None],
             scatter: None,
+            scatter_spatial: None,
         },
     )
 }
@@ -1824,6 +1836,10 @@ pub(super) struct SubgroupLayout<'a> {
     /// positions (one stride phase of an image). Stores pass through shared
     /// memory.
     pub(super) scatter: Option<String>,
+    /// When `scatter` remaps a phase-compressed column to an NCHW spatial pixel
+    /// (`ph_image`, `r`, `ih`, `iw`), `scatter_spatial` is `in_h * in_w` so
+    /// fused store epilogues read the true NCHW coordinates `(idx, row, col, batch_row)`.
+    pub(super) scatter_spatial: Option<u32>,
 }
 
 /// A WGSL function `fn(image, row, k) -> T` in a kernel's header that
@@ -2018,21 +2034,19 @@ let first = (group.z * base + min(group.z, extra)) * {ks}u;
 let end = min(k, first + (base + select(0u, 1u, group.z < extra)) * {ks}u);"
         )
     };
+    let store_env = crate::compile::slot::CoordEnv {
+        m: "m",
+        n: "n",
+        k_dim: "k",
+        ..crate::compile::slot::CoordEnv::STORE_DEFAULT
+    };
     let emit_body = |b_buf: &str, c_buf: &str, slice_suffix: &str| -> String {
         let epi_body = match layout.epilogue {
-            Some(epi) => super::matmul_epilogue_body_with_suffix(
-                epi,
-                &crate::compile::slot::CoordEnv::STORE_DEFAULT,
-                slice_suffix,
-            ),
+            Some(epi) => super::matmul_epilogue_body_with_suffix(epi, &store_env, slice_suffix),
             None => String::new(),
         };
         let epi_paired = layout.epilogue.and_then(|epi| {
-            super::matmul_epilogue_paired_body_with_suffix(
-                epi,
-                &crate::compile::slot::CoordEnv::STORE_DEFAULT,
-                slice_suffix,
-            )
+            super::matmul_epilogue_paired_body_with_suffix(epi, &store_env, slice_suffix)
         });
         let mut body = String::new();
         let _ = writeln!(
@@ -2553,30 +2567,38 @@ let wcol = (sg % {wc}u) * {}u;",
                                 DType::BF16 => "round_bf16(val)".to_owned(),
                                 dtype => format!("{}(val)", MatrixTypes::name(dtype)),
                             };
-                            let batch_row_expr = if layout.images.is_some() {
-                                "image * m + r"
+                            let coord_prelude = if let Some(s) = layout.scatter.as_deref() {
+                                let spatial = layout.scatter_spatial.expect(
+                                    "SubgroupLayout::scatter with epilogue requires scatter_spatial",
+                                );
+                                format!(
+                                    "let out_idx = {s}; let idx = out_idx; let row = r; let col = out_idx % {spatial}u; let batch_row = ph_image * m + r;"
+                                )
                             } else {
-                                "r"
-                            };
-                            let out_idx_expr = if let Some(s) = layout.scatter.as_deref() {
-                                s.to_owned()
-                            } else {
-                                super::output_scatter_expr(
+                                let batch_row_expr = if layout.images.is_some() {
+                                    "image * m + r"
+                                } else {
+                                    "r"
+                                };
+                                let out_idx_expr = super::output_scatter_expr(
                                     epi_scatter,
                                     "idx",
                                     "c_base",
                                     "row",
                                     "col",
                                     "m",
+                                );
+                                format!(
+                                    "let idx = c_base + r * ldc + c; let row = r; let col = c; let batch_row = {batch_row_expr}; let out_idx = {out_idx_expr};"
                                 )
                             };
                             if let Some((ref paired_body, offset)) = epi_paired {
                                 format!(
-                                    "if r < m && c < n {{ let idx = c_base + r * ldc + c; let row = r; let col = c; let batch_row = {batch_row_expr}; let out_idx = {out_idx_expr}; let acc_val = {base_val};\n{{ var val = acc_val;\n{epi_body}\n{c_buf}[out_idx] = {final_val}; }}\n{{ var val = acc_val;\n{paired_body}\n{c_buf}[out_idx + {offset}u] = {final_val}; }} }}"
+                                    "if r < m && c < n {{ {coord_prelude} let acc_val = {base_val};\n{{ var val = acc_val;\n{epi_body}\n{c_buf}[out_idx] = {final_val}; }}\n{{ var val = acc_val;\n{paired_body}\n{c_buf}[out_idx + {offset}u] = {final_val}; }} }}"
                                 )
                             } else {
                                 format!(
-                                    "if r < m && c < n {{ let idx = c_base + r * ldc + c; let row = r; let col = c; let batch_row = {batch_row_expr}; let out_idx = {out_idx_expr}; var val = {base_val};\n{epi_body}\n{c_buf}[out_idx] = {final_val}; }}"
+                                    "if r < m && c < n {{ {coord_prelude} var val = {base_val};\n{epi_body}\n{c_buf}[out_idx] = {final_val}; }}"
                                 )
                             }
                         } else {
@@ -2782,6 +2804,7 @@ mod tests {
                         [16, 16, 16],
                         SUBGROUP_WIDTH,
                         &params,
+                        None,
                     );
                     super::super::validate_shader_for_test(
                         &mut module.module,
@@ -3125,5 +3148,123 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn subgroup_typed_convs_with_store_epilogues_validate() {
+        use crate::compile::{BufferRef, IndexMap, SlotInput, StoreSlot};
+        use crate::schedule::{PointwiseDAG, Pw};
+
+        let capabilities = naga::valid::Capabilities::COOPERATIVE_MATRIX
+            | naga::valid::Capabilities::SUBGROUP
+            | naga::valid::Capabilities::SHADER_FLOAT16;
+        let types = MatrixTypes::F32_AS_F16;
+        let native = [16, 16, 16];
+        let bias_res_relu = StoreSlot {
+            dag: PointwiseDAG {
+                n_inputs: 3,
+                ops: vec![
+                    Pw::LoadInput(0),
+                    Pw::LoadInput(1),
+                    Pw::Add(0, 1),
+                    Pw::LoadInput(2),
+                    Pw::Add(2, 3),
+                    Pw::Relu(4),
+                ],
+                output: 5,
+            },
+            inputs: vec![
+                SlotInput {
+                    buf: BufferRef(10),
+                    map: IndexMap::per_row(),
+                },
+                SlotInput {
+                    buf: BufferRef(11),
+                    map: IndexMap::per_element(),
+                },
+            ],
+            neighbour: None,
+            scatter: None,
+            paired: None,
+        };
+
+        let mk_params =
+            |batch, ci, h, w, co, kh, kw, stride, pad, oh, ow| crate::kernels::conv::Params {
+                batch,
+                in_channels: ci,
+                in_h: h,
+                in_w: w,
+                out_channels: co,
+                kernel_h: kh,
+                kernel_w: kw,
+                stride,
+                padding_h: pad,
+                out_h: oh,
+                out_w: ow,
+                padding_w: pad,
+                kernel_w_multiplier: 0,
+                kernel_hw_multiplier: 0,
+                column_width_multiplier: 0,
+                output_spatial_multiplier: 0,
+            };
+
+        // 1. Pointwise forward & grad-input conv.
+        let p1 = mk_params(2, 64, 16, 16, 64, 1, 1, 1, 0, 16, 16);
+        let s1 = pointwise_conv_subgroup_shape(types, native, SUBGROUP_WIDTH, &p1).expect("shape");
+        for backward in [false, true] {
+            let mut m = generate_subgroup_pointwise_conv(
+                backward,
+                s1,
+                types,
+                native,
+                SUBGROUP_WIDTH,
+                &p1,
+                Some(&bias_res_relu),
+            );
+            super::super::validate_shader_for_test(&mut m.module, capabilities, (1, 6))
+                .unwrap_or_else(|e| panic!("pointwise conv backward={backward}: {e}"));
+        }
+
+        // 2. Gathered forward 3x3 conv and gathered pointwise grad-input conv.
+        let p3 = mk_params(2, 64, 14, 14, 64, 3, 3, 1, 1, 14, 14);
+        let sg = gathered_conv_subgroup_shape(types, native, SUBGROUP_WIDTH).expect("gathered");
+        let mut m_g = generate_subgroup_gathered_conv(
+            sg,
+            types,
+            native,
+            SUBGROUP_WIDTH,
+            &p3,
+            false,
+            Some(&bias_res_relu),
+        );
+        super::super::validate_shader_for_test(&mut m_g.module, capabilities, (1, 6))
+            .expect("gathered conv epilogue");
+
+        let p_pw_odd = mk_params(1, 64, 7, 7, 64, 1, 1, 1, 0, 7, 7);
+        let mut m_gpw = generate_subgroup_gathered_pointwise_grad_input(
+            sg,
+            types,
+            native,
+            SUBGROUP_WIDTH,
+            &p_pw_odd,
+            false,
+            Some(&bias_res_relu),
+        );
+        super::super::validate_shader_for_test(&mut m_gpw.module, capabilities, (1, 6))
+            .expect("gathered pointwise grad input epilogue");
+
+        // 3. Phased strided grad-input conv.
+        let p_strided = mk_params(2, 64, 14, 14, 64, 3, 3, 2, 1, 7, 7);
+        let mut m_ph = generate_subgroup_phased_grad_input(
+            sg,
+            types,
+            native,
+            SUBGROUP_WIDTH,
+            &p_strided,
+            false,
+            Some(&bias_res_relu),
+        );
+        super::super::validate_shader_for_test(&mut m_ph.module, capabilities, (1, 6))
+            .expect("phased grad input epilogue");
     }
 }

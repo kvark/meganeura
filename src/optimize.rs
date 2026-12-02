@@ -990,6 +990,11 @@ fn segment_program(
     uses: &GraphUseInfo,
     include_search_facts: bool,
 ) -> (String, Vec<usize>) {
+    debug_assert_eq!(
+        uses.facts.len(),
+        g.nodes().len(),
+        "GraphUseInfo must come from the same Graph as the segment"
+    );
     let idset: HashSet<usize> = seg.ids.iter().copied().collect();
     let mut externals: Vec<usize> = Vec::new();
     let mut seen = HashSet::new();

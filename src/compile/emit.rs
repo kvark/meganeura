@@ -128,6 +128,7 @@ impl<'a> Compiler<'a> {
                 node_buffers: Vec::new(),
                 node_names: Vec::new(),
                 knobs: options.knobs,
+                skip_late_fusion: !options.fuse_dispatches,
             },
             node_buffers: HashMap::new(),
             options,

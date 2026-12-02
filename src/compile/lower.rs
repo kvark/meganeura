@@ -100,7 +100,12 @@ impl ExecutionPlan {
             .workgroup_matmul
             .filter(|_| target.coop_policy == CoopPolicy::AllowF16)
             .map(|shape| (shape, target.capabilities));
-        select_target_variants(self, &matmul, !target.debug, workgroup_ctx);
+        select_target_variants(
+            self,
+            &matmul,
+            !self.skip_late_fusion && !target.debug,
+            workgroup_ctx,
+        );
         select_workgroup_matmuls(
             self,
             target.capabilities,
@@ -270,6 +275,9 @@ fn workgroup_shape_admits(
         load_prologue: shape.subgroup_rows > 0
             && types.is_none_or(|t| t.a == crate::DType::F32)
             && !transposed_a,
+        load_dag: shape.subgroup_rows > 0
+            && types.is_none_or(|t| t.a == crate::DType::F32)
+            && !transposed_a,
         load_gather: shape.subgroup_rows > 0
             && types.is_none_or(|t| t.a == crate::DType::F32)
             && !transposed_a,
@@ -366,7 +374,25 @@ fn resolve_fusion_with_kernel_selection(
         } else {
             (d.requires_full_precision, d.is_derivative)
         };
+        // Preserve any precision/derivative requirement attached after fusion
+        // (for instance by a layout flip or caller override) rather than
+        // dropping it when an unrelated stage is popped.
+        let extra_fp = d.requires_full_precision
+            && !base_fp
+            && !d
+                .unfused_prologue
+                .iter()
+                .any(|s| s.displaced.requires_full_precision)
+            && !d
+                .unfused_epilogue
+                .iter()
+                .any(|s| s.displaced.requires_full_precision);
+        let extra_deriv = d.is_derivative
+            && !base_deriv
+            && !d.unfused_prologue.iter().any(|s| s.displaced.is_derivative)
+            && !d.unfused_epilogue.iter().any(|s| s.displaced.is_derivative);
         let fp = base_fp
+            || extra_fp
             || d.unfused_prologue[..kept_p]
                 .iter()
                 .any(|s| s.displaced.requires_full_precision)
@@ -374,6 +400,7 @@ fn resolve_fusion_with_kernel_selection(
                 .iter()
                 .any(|s| s.displaced.requires_full_precision);
         let deriv = base_deriv
+            || extra_deriv
             || d.unfused_prologue[..kept_p]
                 .iter()
                 .any(|s| s.displaced.is_derivative)
@@ -1315,5 +1342,64 @@ mod tests {
         ));
         assert!(plan.dispatches[0].matmul_prologue.is_some());
         assert!(plan.dispatches[0].matmul_epilogue.is_some());
+    }
+
+    #[test]
+    fn register_pops_pointwise_dag_prologue_and_preserves_post_fusion_precision() {
+        // 1. SwiGLUConcat -> MatMul on a bare (non-coop) target pops its
+        //    UnfusedPrologueStage so RegisterMatmul runs without per-column SiLU recomputation.
+        let mut g = Graph::new();
+        let x = g.input("x", &[128, 128]);
+        let act = g.swiglu_concat(x);
+        let w = g.parameter("w", &[64, 128]);
+        let y = g.matmul(act, w);
+        g.set_outputs(vec![y]);
+        let mut plan = compile::compile(&g);
+        assert_eq!(plan.dispatches.len(), 1);
+        assert!(plan.dispatches[0].matmul_prologue.is_some());
+        let bare = matmul::Target {
+            cooperative: None,
+            matrix_hardware: false,
+            allow_raw_f16: false,
+            prefer: None,
+        };
+        select_target_variants(&mut plan, &bare, false, None);
+        plan.validate().expect("popped prologue plan is valid");
+        assert_eq!(
+            plan.dispatches.len(),
+            2,
+            "SwiGLUConcat should be materialized before RegisterMatmul"
+        );
+        assert_eq!(plan.dispatches[0].shader, ShaderEntry::SwiGLUConcat);
+        assert!(matches!(
+            plan.dispatches[1].kernel,
+            Kernel::RegisterMatmul(_)
+        ));
+        assert!(plan.dispatches[1].matmul_prologue.is_none());
+
+        // 2. Post-fusion requires_full_precision survives when an unrelated epilogue stage is popped.
+        let mut g2 = Graph::new();
+        let x2 = g2.input("x", &[64, 64]);
+        let w2 = g2.parameter("w", &[64, 64]);
+        let h = g2.matmul(x2, w2);
+        let r = g2.rope(h, 10000.0, 64);
+        g2.set_outputs(vec![r]);
+        let mut plan2 = compile::compile(&g2);
+        assert_eq!(plan2.dispatches.len(), 1);
+        plan2.dispatches[0].requires_full_precision = true;
+        let coop16 = matmul::Target {
+            cooperative: Some(crate::codegen::CoopConfig::square(16, true)),
+            matrix_hardware: true,
+            allow_raw_f16: true,
+            prefer: None,
+        };
+        select_target_variants(&mut plan2, &coop16, false, None);
+        plan2
+            .validate()
+            .expect("precision-preserving plan is valid");
+        assert!(
+            plan2.dispatches[0].requires_full_precision,
+            "post-fusion requires_full_precision must not be dropped when RoPE is popped"
+        );
     }
 }

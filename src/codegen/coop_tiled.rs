@@ -113,6 +113,7 @@ pub fn generate_tiled_coop_matmul(
             column_bounds: false,
             gather: [None, None],
             scatter: None,
+            scatter_spatial: None,
         },
     )
 }

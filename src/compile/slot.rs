@@ -550,9 +550,22 @@ impl<B> IndexMap<B> {
             })
     }
 
-    /// If this map is a guarded row-write scatter (`CacheWriteRow`), return its
-    /// `cache_rows` bound.
+    /// If this map is the exact canonical guarded row-write scatter
+    /// (`CacheWriteRow`: `pos_buf[0] * N + Col`, with `base == 0` and no extra
+    /// terms), return its `cache_rows` bound.
     pub fn cache_write_rows(&self) -> Option<u32> {
+        if self.base != 0
+            || self.terms.len() != 1
+            || self.terms[0]
+                != (AffineTerm {
+                    coord: Coord::Col,
+                    div: 1,
+                    modulus: 0,
+                    stride: Stride::Const(1),
+                })
+        {
+            return None;
+        }
         match self.indirection {
             Some(Indirection {
                 coord: None,
@@ -562,6 +575,29 @@ impl<B> IndexMap<B> {
             }) => Some(rows),
             _ => None,
         }
+    }
+
+    /// Check that every coordinate referenced by this map's affine terms and
+    /// optional indirection is provided by the target hook site.
+    pub fn validate_coords(&self, allowed: &[Coord]) -> Result<(), String> {
+        for term in &self.terms {
+            if !allowed.contains(&term.coord) {
+                return Err(format!(
+                    "IndexMap references coordinate {:?} which is not provided at this slot site",
+                    term.coord
+                ));
+            }
+        }
+        if let Some(ref ind) = self.indirection
+            && let Some(coord) = ind.coord
+            && !allowed.contains(&coord)
+        {
+            return Err(format!(
+                "IndexMap indirection references coordinate {:?} which is not provided at this slot site",
+                coord
+            ));
+        }
+        Ok(())
     }
 
     /// True if this map is valid as a `WinogradInputTransform` gather (affine
@@ -1149,6 +1185,8 @@ impl StoreSlot<()> {
 pub struct AttachmentSummary {
     /// Load slot carries any prologue factors, DAG, or gather.
     pub has_load: bool,
+    /// Load slot includes a pointwise transform DAG (`dag.is_some()`).
+    pub has_load_dag: bool,
     /// Load slot includes an input gather (`IndexMap` / `PairedSlice` / `Embedding`).
     pub has_load_gather: bool,
     /// Load slot is strictly simple multiplicative `PerRow`/`PerKCol` factors.
@@ -1183,6 +1221,7 @@ impl AttachmentSummary {
     ) -> Self {
         Self {
             has_load: load.is_some(),
+            has_load_dag: load.is_some_and(|p| p.dag.is_some()),
             has_load_gather: load.is_some_and(|p| p.gather.is_some()),
             simple_multiplicative_load: load.is_some_and(LoadSlot::is_simple_multiplicative),
             has_gemv_rmsnorm,
@@ -1209,6 +1248,7 @@ impl AttachmentSummary {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlotCapabilities {
     pub load_prologue: bool,
+    pub load_dag: bool,
     pub load_gather: bool,
     pub load_simple_multiplicative_only: bool,
     pub store_epilogue: bool,
@@ -1221,6 +1261,7 @@ impl SlotCapabilities {
     /// Supports no load or store fusion attachments.
     pub const NONE: Self = Self {
         load_prologue: false,
+        load_dag: false,
         load_gather: false,
         load_simple_multiplicative_only: false,
         store_epilogue: false,
@@ -1233,6 +1274,7 @@ impl SlotCapabilities {
     /// or paired writes.
     pub const STORE_ONLY: Self = Self {
         load_prologue: false,
+        load_dag: false,
         load_gather: false,
         load_simple_multiplicative_only: false,
         store_epilogue: true,
@@ -1244,6 +1286,7 @@ impl SlotCapabilities {
     /// Supports full load prologues/gathers and store epilogues/scatters/neighbours/paired writes.
     pub const FULL: Self = Self {
         load_prologue: true,
+        load_dag: true,
         load_gather: true,
         load_simple_multiplicative_only: false,
         store_epilogue: true,
@@ -1262,6 +1305,9 @@ impl SlotCapabilities {
         if attachments.has_load {
             if !self.load_prologue {
                 return Err("kernel does not support load-slot prologues");
+            }
+            if attachments.has_load_dag && !self.load_dag {
+                return Err("kernel does not support load-slot pointwise DAG prologues");
             }
             if attachments.has_load_gather && !self.load_gather {
                 return Err("kernel does not support load-slot input gathers");
@@ -1479,5 +1525,106 @@ mod tests {
             right.emit_wgsl(&CoordEnv::STORE_DEFAULT),
             "row * 128u + col + 64u"
         );
+
+        // Strict cache_write_rows rejects non-zero base or extra terms.
+        let canonical_cache = IndexMap::cache_write_row(BufferRef(1), 64);
+        assert_eq!(canonical_cache.cache_write_rows(), Some(64));
+        let mut shifted_cache = canonical_cache.clone();
+        shifted_cache.base = 4;
+        assert_eq!(shifted_cache.cache_write_rows(), None);
+
+        // Raw vs canonicalized IndexMap evaluation agrees at every element.
+        fn eval_raw(map: &IndexMap<()>, flat: u32) -> u32 {
+            let mut sum = map.base;
+            for t in &map.terms {
+                assert_eq!(t.coord, Coord::Flat);
+                let mut v = flat / t.div.max(1);
+                if t.modulus > 0 {
+                    v %= t.modulus;
+                }
+                let Stride::Const(s) = t.stride else {
+                    panic!("expected constant stride");
+                };
+                sum += v * s;
+            }
+            sum
+        }
+        let raw_cases = [
+            // Contiguous inner+middle run on a 3D permute with a unit axis:
+            IndexMap::<()>::from_raw_for_test(
+                vec![
+                    AffineTerm {
+                        coord: Coord::Flat,
+                        div: 24,
+                        modulus: 2,
+                        stride: Stride::Const(1),
+                    },
+                    AffineTerm {
+                        coord: Coord::Flat,
+                        div: 24,
+                        modulus: 1,
+                        stride: Stride::Const(99),
+                    },
+                    AffineTerm {
+                        coord: Coord::Flat,
+                        div: 6,
+                        modulus: 4,
+                        stride: Stride::Const(12),
+                    },
+                    AffineTerm {
+                        coord: Coord::Flat,
+                        div: 1,
+                        modulus: 6,
+                        stride: Stride::Const(2),
+                    },
+                ],
+                3,
+            ),
+            // Identity decomposition of 3x4x5 into flat:
+            IndexMap::<()>::from_raw_for_test(
+                vec![
+                    AffineTerm {
+                        coord: Coord::Flat,
+                        div: 20,
+                        modulus: 3,
+                        stride: Stride::Const(20),
+                    },
+                    AffineTerm {
+                        coord: Coord::Flat,
+                        div: 5,
+                        modulus: 4,
+                        stride: Stride::Const(5),
+                    },
+                    AffineTerm {
+                        coord: Coord::Flat,
+                        div: 1,
+                        modulus: 5,
+                        stride: Stride::Const(1),
+                    },
+                ],
+                0,
+            ),
+        ];
+        for raw in raw_cases {
+            let mut canon = raw.clone();
+            canon.canonicalize();
+            for flat in 0..60u32 {
+                assert_eq!(
+                    eval_raw(&raw, flat),
+                    eval_raw(&canon, flat),
+                    "canonicalization diverged at flat={flat}: raw={raw:?} canon={canon:?}"
+                );
+            }
+        }
+    }
+
+    impl IndexMap<()> {
+        fn from_raw_for_test(terms: Vec<AffineTerm>, base: u32) -> Self {
+            Self {
+                terms,
+                base,
+                indirection: None,
+            }
+        }
     }
 }
