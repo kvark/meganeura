@@ -417,6 +417,15 @@ pub struct DispatchProfile {
     pub p25_ms: f64,
     pub p75_ms: f64,
     pub share_of_dispatch_median_sum_pct: f64,
+    /// Index of the barrier group this dispatch runs in. An ordinary step
+    /// puts no barrier between the dispatches of one group, so the device may
+    /// run them at the same time; the capture times each on its own.
+    pub barrier_group: usize,
+    /// The output depends on parameters only. An ordinary step runs this
+    /// dispatch once and again after a parameter write; the capture runs it
+    /// in every sample.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub parameter_invariant: bool,
 }
 
 /// Compiler-reported statistics of one pipeline, from Blade's
@@ -678,6 +687,11 @@ fn capture_windows(
         })
         .collect();
 
+    let mut barrier_groups = vec![0; dispatch_count];
+    for (group, range) in session.groups().iter().enumerate() {
+        barrier_groups[range.clone()].fill(group);
+    }
+
     let dispatch_medians: Vec<f64> = timing_samples
         .iter()
         .map(|samples| quantile(samples, 0.5))
@@ -726,6 +740,8 @@ fn capture_windows(
             p25_ms: quantile(&timing_samples[index], 0.25),
             p75_ms: quantile(&timing_samples[index], 0.75),
             share_of_dispatch_median_sum_pct: percentage(median_ms, dispatch_median_total),
+            barrier_group: barrier_groups[index],
+            parameter_invariant: dispatch.parameter_invariant,
         });
     }
 

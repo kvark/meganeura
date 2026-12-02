@@ -327,3 +327,118 @@ fn a_failed_capture_leaves_the_session_unprofiled() {
     assert!(out.iter().all(|v| v.is_finite()));
     assert_eq!(out, run_unprofiled(), "the later step did not match");
 }
+
+/// Two 3×3 convolutions of one input. Each becomes a Winograd sequence whose
+/// weight transform depends on parameters only, so an ordinary step runs it
+/// once and reuses the result.
+const CONV_CHANNELS: u32 = 64;
+const CONV_SIDE: u32 = 8;
+
+fn winograd_pair_session() -> Option<Session> {
+    // The Winograd rewrite needs 4096 channel pairs.
+    const CHANNELS: u32 = CONV_CHANNELS;
+    const SIDE: u32 = CONV_SIDE;
+    let elements = (CHANNELS * SIDE * SIDE) as usize;
+    let mut g = meganeura::Graph::new();
+    let x = g.input("x", &[elements]);
+    let mut outputs = Vec::new();
+    for name in ["k0", "k1"] {
+        let kernel = g.parameter(name, &[(CHANNELS * CHANNELS * 9) as usize]);
+        outputs.push(g.conv2d(x, kernel, 1, CHANNELS, SIDE, SIDE, CHANNELS, 3, 3, 1, 1));
+    }
+    g.set_outputs(outputs);
+
+    let base = SessionConfig::inference_from_env_on(timing_context()?);
+    let config = SessionConfig {
+        runtime: meganeura::SessionOptions {
+            gpu_timing: true,
+            ..base.runtime
+        },
+        ..base
+    };
+    let (mut session, _) = meganeura::train::build(&g, config);
+    for (seed, name) in ["k0", "k1"].into_iter().enumerate() {
+        let kernel: Vec<f32> = (0..CHANNELS * CHANNELS * 9)
+            .map(|i| ((i as usize + seed * 5) as f32 * 0.13).sin() * 0.2)
+            .collect();
+        session.set_parameter(name, &kernel);
+    }
+    session.set_input("x", &chain::input(1, elements));
+    Some(session)
+}
+
+#[test]
+fn capture_times_parameter_invariant_dispatches_and_reports_barrier_groups() {
+    let Some(mut session) = winograd_pair_session() else {
+        eprintln!("SKIP: selected device cannot timestamp GPU passes");
+        return;
+    };
+    let invariant: Vec<bool> = session
+        .plan()
+        .dispatches
+        .iter()
+        .map(|dispatch| dispatch.parameter_invariant)
+        .collect();
+    assert!(
+        invariant.contains(&true),
+        "the plan has no parameter-invariant dispatch; this test no longer covers the cached case"
+    );
+
+    // The step before the capture leaves the invariant outputs cached, which
+    // is the state every sample after the first sees as well.
+    session.step();
+    session.wait();
+    let mut reference = vec![0.0f32; (CONV_CHANNELS * CONV_SIDE * CONV_SIDE) as usize];
+    session.read_output_by_index(0, &mut reference);
+
+    const SAMPLES: usize = 3;
+    let profile = capture_session_profile(
+        &mut session,
+        |_| {},
+        CaptureOptions {
+            samples: SAMPLES,
+            include_pipeline_statistics: false,
+            ..CaptureOptions::default()
+        },
+    )
+    .expect("capture of a plan with cached dispatches");
+
+    assert_eq!(profile.dispatches.len(), invariant.len());
+    for (dispatch, &expected) in profile.dispatches.iter().zip(&invariant) {
+        assert_eq!(dispatch.parameter_invariant, expected, "{}", dispatch.label);
+        assert_eq!(
+            dispatch.timing_samples_ms.len(),
+            SAMPLES,
+            "{} was not timed in every sample",
+            dispatch.label
+        );
+    }
+
+    let groups: Vec<usize> = profile
+        .dispatches
+        .iter()
+        .map(|dispatch| dispatch.barrier_group)
+        .collect();
+    assert_eq!(groups[0], 0);
+    assert!(
+        groups
+            .windows(2)
+            .all(|pair| pair[1] == pair[0] || pair[1] == pair[0] + 1),
+        "barrier groups are not consecutive runs of dispatches: {groups:?}"
+    );
+    assert_eq!(
+        groups[groups.len() - 1] + 1,
+        profile.plan.barrier_group_count
+    );
+    assert!(
+        profile.plan.barrier_group_count < groups.len(),
+        "the two independent convolutions share no barrier group: {groups:?}"
+    );
+
+    let mut out = vec![0.0f32; reference.len()];
+    session.read_output_by_index(0, &mut out);
+    assert!(
+        close(&out, &reference, 1.0e-4),
+        "profiling changed the result"
+    );
+}

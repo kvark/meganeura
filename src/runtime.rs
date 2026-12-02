@@ -6832,14 +6832,15 @@ impl Session {
             // Multi-pass mode: one compute pass per dispatch in the window,
             // with per-pass barriers and GPU timestamps. Enables
             // dump_gpu_timings() and profiled_dispatch_timings() after wait().
+            //
+            // A timed dispatch runs even where an ordinary step would reuse
+            // its cached output: the capture expects one timing per dispatch
+            // of the window, and running it again writes the same values.
             let passes = profile_pass_plan(&self.groups, self.plan.dispatches.len(), window);
             for encoded in passes {
                 match encoded {
                     ProfilePass::Timed(i) => {
                         let dispatch = &self.plan.dispatches[i];
-                        if skip_invariants && dispatch.parameter_invariant {
-                            continue;
-                        }
                         let pipeline = self.pipelines.get(i);
                         let mut pass = self.encoder.compute(&dispatch.label);
                         let mut pc = pass.with(pipeline);
@@ -7416,7 +7417,6 @@ impl Session {
     }
 
     /// The barrier groups, which [`Self::plan`] leaves out.
-    #[cfg(test)]
     pub(crate) fn groups(&self) -> &[std::ops::Range<usize>] {
         &self.groups
     }
