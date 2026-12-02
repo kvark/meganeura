@@ -836,6 +836,7 @@ pub(crate) fn module(
             mnk,
             tile,
             crate::codegen::ProductBindings::Conv,
+            None,
             epi.as_ref(),
         ),
         CodeImpl::Cooperative {

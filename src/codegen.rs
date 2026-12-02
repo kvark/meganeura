@@ -646,6 +646,13 @@ pub(crate) fn pairwise_rope_exprs(
 /// `LoadInput(1+)` maps to `epi_buf_{n}` indexed by its canonical
 /// [`crate::compile::IndexMap`].
 pub fn matmul_epilogue_to_wgsl(epi: &crate::compile::MatMulEpilogue) -> (String, String) {
+    matmul_epilogue_to_wgsl_with_env(epi, &crate::compile::slot::CoordEnv::STORE_DEFAULT)
+}
+
+pub(crate) fn matmul_epilogue_to_wgsl_with_env(
+    epi: &crate::compile::MatMulEpilogue,
+    env: &crate::compile::slot::CoordEnv<'_>,
+) -> (String, String) {
     let mut decls = Vec::new();
     for (i, _) in epi.inputs.iter().enumerate() {
         decls.push(format!("var<storage> epi_buf_{}: array<f32>;", i));
@@ -657,13 +664,12 @@ pub fn matmul_epilogue_to_wgsl(epi: &crate::compile::MatMulEpilogue) -> (String,
         decls.push(crate::schedule::ERF_WGSL.trim_end().to_string());
     }
 
-    let env = crate::compile::slot::CoordEnv::STORE_DEFAULT;
     let body = epi.dag.emit_body(|idx| {
         if idx == 0 {
             "val".to_string()
         } else {
             let inp = &epi.inputs[(idx - 1) as usize];
-            format!("epi_buf_{}[{}]", idx - 1, inp.map.emit_wgsl(&env))
+            format!("epi_buf_{}[{}]", idx - 1, inp.map.emit_wgsl(env))
         }
     });
 
@@ -678,11 +684,20 @@ pub fn matmul_epilogue_to_wgsl(epi: &crate::compile::MatMulEpilogue) -> (String,
 /// WGSL declarations and scalar element gather function `gather_a_elem(gr, tc)`
 /// for scalar `matmul.wgsl`, GEMV hooks, and Apple 8×8 F32 cooperative matmul.
 pub(crate) fn input_gather_elem_decl(gather: &crate::compile::LoadGather) -> String {
+    input_gather_elem_decl_with_k(gather, "params.k")
+}
+
+/// Same as [`input_gather_elem_decl`], parameterized by the WGSL expression
+/// for the K dimension (e.g. `"params.k"` or a specialized constant `"{k}u"`).
+pub(crate) fn input_gather_elem_decl_with_k(
+    gather: &crate::compile::LoadGather,
+    k_expr: &str,
+) -> String {
     let env = crate::compile::slot::CoordEnv {
         row: "gr",
         k: "tc",
         flat: "flat",
-        k_dim: "params.k",
+        k_dim: k_expr,
         indirection_buf: "gather_idx_buf",
         ..crate::compile::slot::CoordEnv::STORE_DEFAULT
     };
@@ -697,9 +712,9 @@ pub(crate) fn input_gather_elem_decl(gather: &crate::compile::LoadGather) -> Str
         .iter()
         .any(|t| t.coord == crate::compile::Coord::Flat);
     let flat_stmt = if needs_flat {
-        "    let flat = gr * params.k + tc;\n"
+        format!("    let flat = gr * {k_expr} + tc;\n")
     } else {
-        ""
+        String::new()
     };
     let expr = gather.map.emit_wgsl(&env);
     format!(
@@ -2137,14 +2152,113 @@ fn optimizer_module(source: &str) -> ShaderModule {
     ))
 }
 
+/// Generate a split-K `SumRows` reduction shader with a fused [`crate::compile::StoreSlot`]
+/// (pointwise DAG + optional extra inputs + optional output scatter).
+///
+/// The `Params` uniform uses `[splits, total_elems, mat_m, mat_n]` (`16 bytes`,
+/// matching `UnaryData` layout), always executing the 256-column serial-row
+/// reduction (`1 thread per output element`).
+pub(crate) fn generate_sum_rows_with_epilogue(
+    epilogue: &crate::compile::MatMulEpilogue,
+) -> ShaderModule {
+    use std::fmt::Write;
+    assert!(
+        epilogue.neighbour.is_none(),
+        "SumRows epilogue does not support neighbour stages"
+    );
+    let env = crate::compile::slot::CoordEnv {
+        m: "params.mat_m",
+        n: "params.mat_n",
+        ..crate::compile::slot::CoordEnv::STORE_DEFAULT
+    };
+    let (epi_decl, epi_body) = matmul_epilogue_to_wgsl_with_env(epilogue, &env);
+    let cache_rows = epilogue
+        .scatter
+        .as_ref()
+        .and_then(crate::compile::IndexMap::cache_write_rows);
+
+    let mut s = String::from(
+        "struct Params {\n\
+             m: u32,\n\
+             n: u32,\n\
+             mat_m: u32,\n\
+             mat_n: u32,\n\
+         }\n\n\
+         var<storage> src: array<f32>;\n\
+         var<storage, read_write> dst: array<f32>;\n\
+         var<uniform> params: Params;\n",
+    );
+    if !epi_decl.is_empty() {
+        let _ = writeln!(s, "{epi_decl}");
+    }
+    if cache_rows.is_some() {
+        s.push_str("var<storage> scatter_pos_buf: array<u32>;\n");
+    }
+    let _ = writeln!(
+        s,
+        "fn apply_epilogue(val_in: f32, row: u32, col: u32, batch_row: u32, idx: u32, out_idx: u32) -> f32 {{\n    \
+             var val = val_in;\n    \
+             {epi_body}\n    \
+             return val;\n\
+         }}\n\n\
+         @compute @workgroup_size(32, 8)\n\
+         fn sum_rows(\n    \
+             @builtin(workgroup_id) wgid: vec3<u32>,\n    \
+             @builtin(local_invocation_id) lid: vec3<u32>,\n\
+         ) {{\n    \
+             let idx = wgid.x * 256u + lid.y * 32u + lid.x;\n    \
+             if idx < params.n {{\n        \
+                 var acc = 0.0;\n        \
+                 if params.m == 8u {{\n            \
+                     for (var s = 0u; s < 8u; s += 1u) {{\n                \
+                         acc += src[s * params.n + idx];\n            \
+                     }}\n        \
+                 }} else {{\n            \
+                     for (var s = 0u; s < params.m; s += 1u) {{\n                \
+                         acc += src[s * params.n + idx];\n            \
+                     }}\n        \
+                 }}\n        \
+                 let row = idx / params.mat_n;\n        \
+                 let col = idx % params.mat_n;\n        \
+                 let batch_row = row;"
+    );
+    if let Some(limit) = cache_rows {
+        let _ = writeln!(
+            s,
+            "        let cache_pos = scatter_pos_buf[0u];\n        \
+                 if cache_pos < {limit}u {{\n            \
+                     let out_idx = cache_pos * params.mat_n + col;\n            \
+                     dst[out_idx] = apply_epilogue(acc, row, col, batch_row, idx, out_idx);\n        \
+                 }}"
+        );
+    } else {
+        let scatter_expr = output_scatter_expr(
+            epilogue.scatter.as_ref(),
+            "idx",
+            "0u",
+            "row",
+            "col",
+            "params.mat_m",
+        );
+        let _ = writeln!(
+            s,
+            "        let out_idx = {scatter_expr};\n        \
+                 dst[out_idx] = apply_epilogue(acc, row, col, batch_row, idx, out_idx);"
+        );
+    }
+    s.push_str("    }\n}\n");
+    ShaderModule::new(&s)
+}
+
 /// Generate the direct register-tiled product `C[z] = A[z]·B[z]` for row-major
 /// `A` `[m, k]`, `B` `[k, n]` and `C` `[m, n]`, with image `z` on the grid's Z
 /// axis and the dimensions baked in.
 ///
 /// Global thread `g` owns rows `(g / (n/4))·R .. +R` and the vec4 column
 /// `g % (n/4)`. Per four-deep step it reads four vec4 rows of B and one vec4
-/// of A per row, and accumulates `R` vec4s. Rows past `m` read the last row
-/// and are not stored.
+/// of A per row (or through a fused `load_a(gr, tc)` hook when `prologue` is
+/// present), and accumulates `R` vec4s. Rows past `m` read the last row and are
+/// not stored.
 ///
 /// A 1×1 convolution is the same product per image, `out[Co, HW] = W[Co, Ci]
 /// · x[Ci, HW]`: it binds its weight as A, shared by every image, its input
@@ -2153,6 +2267,7 @@ pub(crate) fn generate_register_matmul(
     [m, n, k]: [u32; 3],
     tile: crate::kernels::matmul::RegisterTile,
     bindings: ProductBindings,
+    prologue: Option<&crate::compile::MatMulPrologue>,
     epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     use std::fmt::Write;
@@ -2162,8 +2277,21 @@ pub(crate) fn generate_register_matmul(
         ProductBindings::Matmul => ("matrix_a", "matrix_b", "matrix_c", m * k4),
         ProductBindings::Conv => ("weight", "src", "dst", 0),
     };
+    if prologue.is_some() {
+        assert_eq!(
+            bindings,
+            ProductBindings::Matmul,
+            "register matmul prologue requires Matmul bindings"
+        );
+    }
     let scatter = epilogue.and_then(|e| e.scatter.as_ref());
     let (epi_decl, epi_body) = epilogue.map(matmul_epilogue_to_wgsl).unwrap_or_default();
+    let epi_uses_erf = epilogue.is_some_and(|e| e.dag.uses_erf());
+    let a_storage = if prologue.is_some() {
+        "array<f32>"
+    } else {
+        "array<vec4<f32>>"
+    };
     let c_storage = if scatter.is_some() {
         "array<f32>"
     } else {
@@ -2172,10 +2300,84 @@ pub(crate) fn generate_register_matmul(
     let mut s = String::new();
     let _ = writeln!(
         s,
-        "var<storage> {a}: array<vec4<f32>>;\n\
+        "var<storage> {a}: {a_storage};\n\
          var<storage> {b}: array<vec4<f32>>;\n\
          var<storage, read_write> {c}: {c_storage};"
     );
+    if let Some(pro) = prologue {
+        let m_str = format!("{m}u");
+        let k_str = format!("{k}u");
+        let flat_expr = format!("gr * {k}u + tc");
+        let pro_env = crate::compile::slot::CoordEnv {
+            row: "gr",
+            k: "tc",
+            flat: &flat_expr,
+            m: &m_str,
+            k_dim: &k_str,
+            indirection_buf: "gather_idx_buf",
+            ..crate::compile::slot::CoordEnv::STORE_DEFAULT
+        };
+        let mut factor_exprs = Vec::with_capacity(pro.inputs.len());
+        for (i, inp) in pro.inputs.iter().enumerate() {
+            let name = format!("prologue_buf_{i}");
+            let _ = writeln!(s, "var<storage> {name}: array<f32>;");
+            factor_exprs.push(format!("{name}[{}]", inp.map.emit_wgsl(&pro_env)));
+        }
+        if let Some(ref gather) = pro.gather {
+            let _ = writeln!(s, "{}", input_gather_elem_decl_with_k(gather, &k_str));
+        }
+        if !epi_uses_erf
+            && pro
+                .dag
+                .as_ref()
+                .is_some_and(crate::schedule::PointwiseDAG::uses_erf)
+        {
+            let _ = writeln!(s, "{}", crate::schedule::ERF_WGSL.trim_end());
+        }
+        let load_raw = if pro.gather.is_some() {
+            "var a_val = gather_a_elem(gr, tc);".to_string()
+        } else {
+            format!("var a_val = matrix_a[gr * {k}u + tc];")
+        };
+        let paired_expr = pro.gather.as_ref().and_then(|g| {
+            g.paired_offset
+                .map(|offset| g.map.with_added_base(offset).emit_wgsl(&pro_env))
+        });
+        let apply_body = if let Some(ref dag) = pro.dag {
+            let expected_inputs = if paired_expr.is_some() { 2 } else { 1 } + factor_exprs.len();
+            assert_eq!(
+                dag.n_inputs as usize, expected_inputs,
+                "register matmul prologue DAG input count ({}) must equal {expected_inputs}",
+                dag.n_inputs,
+            );
+            let body = dag.emit_body(|idx| {
+                if idx == 0 {
+                    "a_val".to_string()
+                } else if let Some(ref second_idx) = paired_expr {
+                    if idx == 1 {
+                        format!("matrix_a[{second_idx}]")
+                    } else {
+                        factor_exprs[(idx - 2) as usize].clone()
+                    }
+                } else {
+                    factor_exprs[(idx - 1) as usize].clone()
+                }
+            });
+            format!("{}\n    a_val = v{};", body.trim_end(), dag.output)
+        } else if !factor_exprs.is_empty() {
+            format!("a_val = a_val * {};", factor_exprs.join(" * "))
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            s,
+            "fn load_a(gr: u32, tc: u32) -> f32 {{\n    \
+                 {load_raw}\n    \
+                 {apply_body}\n    \
+                 return a_val;\n\
+             }}"
+        );
+    }
     if !epi_decl.is_empty() {
         let _ = writeln!(s, "{epi_decl}");
     }
@@ -2196,20 +2398,25 @@ pub(crate) fn generate_register_matmul(
              let g = wid.x * {threads}u + lid.x;\n    \
              let col = g % {n4}u;\n    \
              let r0 = (g / {n4}u) * {rows}u;\n    \
-             let abase = wid.z * {};\n    \
              let bbase = wid.z * {}u + col;\n    \
              let cbase = wid.z * {}u + col;",
-        format_args!("{a_stride}u"),
         k * n4,
         m * n4,
     );
+    if prologue.is_none() {
+        let _ = writeln!(s, "    let abase = wid.z * {a_stride}u;");
+    }
     // Threads past the last row block, and rows past `m`, read the last row.
     for i in 0..rows {
-        let _ = writeln!(
-            s,
-            "    let a{i} = abase + min(r0 + {i}u, {}u) * {k4}u;",
-            m - 1
-        );
+        if prologue.is_some() {
+            let _ = writeln!(s, "    let ar{i} = min(r0 + {i}u, {}u);", m - 1);
+        } else {
+            let _ = writeln!(
+                s,
+                "    let a{i} = abase + min(r0 + {i}u, {}u) * {k4}u;",
+                m - 1
+            );
+        }
         let _ = writeln!(s, "    var acc{i} = vec4<f32>();");
     }
     let _ = writeln!(
@@ -2221,12 +2428,23 @@ pub(crate) fn generate_register_matmul(
     for q in 0..4 {
         let _ = writeln!(s, "        let b{q} = {b}[b + {}u];", q * n4);
     }
+    if prologue.is_some() {
+        s.push_str("        let k0 = t * 4u;\n");
+    }
     for i in 0..rows {
-        let _ = writeln!(
-            s,
-            "        let x{i} = {a}[a{i} + t];\n        \
+        if prologue.is_some() {
+            let _ = writeln!(
+                s,
+                "        let x{i} = vec4<f32>(load_a(ar{i}, k0), load_a(ar{i}, k0 + 1u), load_a(ar{i}, k0 + 2u), load_a(ar{i}, k0 + 3u));\n        \
                  acc{i} += x{i}.x * b0 + x{i}.y * b1 + x{i}.z * b2 + x{i}.w * b3;"
-        );
+            );
+        } else {
+            let _ = writeln!(
+                s,
+                "        let x{i} = {a}[a{i} + t];\n        \
+                 acc{i} += x{i}.x * b0 + x{i}.y * b1 + x{i}.z * b2 + x{i}.w * b3;"
+            );
+        }
     }
     s.push_str("    }\n");
     if scatter.is_some() {
@@ -6625,6 +6843,7 @@ mod tests {
                     threads: 64,
                 },
                 ProductBindings::Conv,
+                None,
                 Some(&epi),
             );
             Validator::new(flags, Capabilities::empty())
@@ -7995,7 +8214,7 @@ mod tests {
             threads: 64,
         };
         for bindings in [ProductBindings::Matmul, ProductBindings::Conv] {
-            let mut m = generate_register_matmul([64, 64, 64], tile, bindings, Some(&epi));
+            let mut m = generate_register_matmul([64, 64, 64], tile, bindings, None, Some(&epi));
             validate_shader_for_test(&mut m.module, naga::valid::Capabilities::empty(), (1, 5))
                 .unwrap_or_else(|e| panic!("register matmul {bindings:?}: {e}"));
         }
@@ -8295,6 +8514,119 @@ mod tests {
                 validate_shader_for_test(&mut m.module, caps, (1, 5))
                     .unwrap_or_else(|e| panic!("split-K {name} {format:?}: {e}"));
             }
+        }
+    }
+
+    #[test]
+    fn register_matmul_prologue_and_sum_rows_epilogue_validate() {
+        use crate::compile::{
+            BufferRef, IndexMap, LoadGather, MatMulEpilogue, MatMulPrologue, SlotInput,
+        };
+        use crate::schedule::{PointwiseDAG, Pw};
+        use naga::valid::Capabilities;
+
+        let tile = crate::kernels::matmul::RegisterTile {
+            rows: 4,
+            threads: 64,
+        };
+        // 1. RegisterMatmul with Embedding + PerRow/PerKCol/Erf prologue AND Bias + Erf + Transpose2D epilogue.
+        let embed_erf_pro = MatMulPrologue {
+            inputs: vec![
+                SlotInput {
+                    buf: BufferRef(10),
+                    map: IndexMap::per_row(),
+                },
+                SlotInput {
+                    buf: BufferRef(11),
+                    map: IndexMap::per_k_col(),
+                },
+            ],
+            dag: Some(PointwiseDAG {
+                n_inputs: 3,
+                ops: vec![
+                    Pw::LoadInput(0),
+                    Pw::LoadInput(1),
+                    Pw::LoadInput(2),
+                    Pw::Mul(0, 1),
+                    Pw::Erf(3),
+                    Pw::Add(4, 2),
+                ],
+                output: 5,
+            }),
+            gather: Some(LoadGather::new(IndexMap::embedding(BufferRef(12), 128))),
+        };
+        let swiglu_pro = MatMulPrologue {
+            inputs: vec![],
+            dag: Some(PointwiseDAG {
+                n_inputs: 2,
+                ops: vec![
+                    Pw::LoadInput(0),
+                    Pw::Silu(0),
+                    Pw::LoadInput(1),
+                    Pw::Mul(1, 2),
+                ],
+                output: 3,
+            }),
+            gather: Some(LoadGather::paired(128, 64)),
+        };
+        let scatter_epi = MatMulEpilogue {
+            dag: PointwiseDAG {
+                n_inputs: 3,
+                ops: vec![
+                    Pw::LoadInput(0),
+                    Pw::LoadInput(1),
+                    Pw::Add(0, 1),
+                    Pw::Erf(2),
+                    Pw::LoadInput(2),
+                    Pw::Add(3, 4),
+                ],
+                output: 5,
+            },
+            inputs: vec![
+                SlotInput {
+                    buf: BufferRef(20),
+                    map: IndexMap::per_col(),
+                },
+                SlotInput {
+                    buf: BufferRef(21),
+                    map: IndexMap::per_scattered_element(),
+                },
+            ],
+            neighbour: None,
+            scatter: Some(IndexMap::transpose_2d()),
+        };
+        for (label, pro) in [("embed+erf", &embed_erf_pro), ("swiglu", &swiglu_pro)] {
+            let mut m = generate_register_matmul(
+                [64, 64, 64],
+                tile,
+                ProductBindings::Matmul,
+                Some(pro),
+                Some(&scatter_epi),
+            );
+            validate_shader_for_test(&mut m.module, Capabilities::empty(), (1, 5))
+                .unwrap_or_else(|e| panic!("register matmul {label} prologue+epilogue: {e}"));
+        }
+
+        // 2. Split-K SumRows with multi-input DAG + None, Transpose2D, Permute, and CacheWriteRow scatters.
+        for (label, scatter) in [
+            ("plain", None),
+            ("transpose2d", Some(IndexMap::transpose_2d())),
+            (
+                "permute",
+                Some(IndexMap::permute(&[16, 4, 64], &[64, 1024, 1])),
+            ),
+            (
+                "cache_write_row",
+                Some(IndexMap::cache_write_row(BufferRef(22), 256)),
+            ),
+        ] {
+            let epi = MatMulEpilogue {
+                scatter,
+                ..scatter_epi.clone()
+            };
+            let mut m = generate_sum_rows_with_epilogue(&epi);
+            validate_shader_for_test(&mut m.module, Capabilities::empty(), (1, 5))
+                .unwrap_or_else(|e| panic!("SumRows epilogue ({label}): {e}"));
         }
     }
 }

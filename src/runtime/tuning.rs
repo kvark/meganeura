@@ -490,6 +490,7 @@ pub(super) fn tile_module(
             [m, n, k],
             tile,
             crate::codegen::ProductBindings::Matmul,
+            selected.matmul_prologue.as_ref(),
             selected.matmul_epilogue.as_ref(),
         );
     }

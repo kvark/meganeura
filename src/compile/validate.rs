@@ -475,7 +475,34 @@ fn validate_attachments(index: usize, d: &Dispatch) -> Result<(), String> {
         return Ok(());
     }
 
-    // 5. All other shaders carry no contraction fusion attachments.
+    // 5. Split-K SumRows partial reduction: admits store epilogue + scatter
+    //    (no load prologue, no neighbour stage, no gemv_rmsnorm).
+    if d.shader == super::ShaderEntry::SumRows && has_epi {
+        if has_pro || has_rms {
+            return Err(format!(
+                "dispatch {index} (SumRows): does not support prologue or gemv_rmsnorm attachments"
+            ));
+        }
+        let epi = d.matmul_epilogue.as_ref().expect("has_epi");
+        if epi.neighbour.is_some() {
+            return Err(format!(
+                "dispatch {index} (SumRows): store epilogue does not support neighbour stages"
+            ));
+        }
+        let valid_dims = d.params.len() == 4
+            && d.params[2] > 0
+            && d.params[3] > 0
+            && d.params[2].checked_mul(d.params[3]) == Some(d.params[1]);
+        if !valid_dims {
+            return Err(format!(
+                "dispatch {index} (SumRows): epilogue requires params = [splits, m*n, m, n], got {:?}",
+                d.params
+            ));
+        }
+        return Ok(());
+    }
+
+    // 6. All other shaders carry no contraction fusion attachments.
     if has_pro || has_epi || has_rms {
         return Err(format!(
             "dispatch {index} ({:?}, kernel {:?}): unsupported contraction attachment (prologue={has_pro}, epilogue={has_epi}, rmsnorm={has_rms})",
@@ -799,7 +826,7 @@ mod tests {
         p.dispatches[0].matmul_epilogue = Some(identity_epilogue());
         assert!(p.validate().unwrap_err().contains("SplitScalar"));
 
-        // 5. RegisterMatmul with prologue.
+        // 5. RegisterMatmul accepts a load prologue, but rejects a neighbour stage.
         let mut p = base.clone();
         p.dispatches[0].kernel = Kernel::RegisterMatmul(matmul::RegisterTile {
             rows: 4,
@@ -812,6 +839,22 @@ mod tests {
             }],
             dag: None,
             gather: None,
+        });
+        p.validate()
+            .expect("RegisterMatmul accepts a load prologue");
+        p.dispatches[0].matmul_epilogue = Some(StoreSlot {
+            dag: PointwiseDAG {
+                n_inputs: 1,
+                ops: Vec::new(),
+                output: 0,
+            },
+            inputs: Vec::new(),
+            neighbour: Some(NeighbourStage::RoPE {
+                head_dim: 32,
+                theta_bits: 10000.0f32.to_bits(),
+                position: RoPEPosition::Static { pos_offset: 0 },
+            }),
+            scatter: None,
         });
         assert!(p.validate().unwrap_err().contains("Register"));
 

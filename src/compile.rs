@@ -1317,6 +1317,43 @@ pub struct Dispatch {
     /// `Wt[(ci, ky, kx), co]` produced by an explicit preceding `Transpose`.
     #[serde(default)]
     pub conv_transposed_weights: bool,
+    /// Reversible store-slot fusion rollback stack recorded by `fuse_epilogues`
+    /// and resolved (then cleared) by `select_target_variants`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) unfused_epilogue: Vec<UnfusedEpilogueStage>,
+    /// Reversible load-slot fusion rollback stack recorded by `fuse_prologues`
+    /// and resolved (then cleared) by `select_target_variants`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) unfused_prologue: Vec<UnfusedPrologueStage>,
+}
+
+/// One reversible store-slot fusion stage recorded by `fuse_epilogues`.
+///
+/// Popping from the back peels off the outermost fused stage (for example, a
+/// `NeighbourStage::RoPE` or output scatter) while keeping inner fused
+/// pointwise ops, or restores the completely unfused contraction when every
+/// stage is popped.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct UnfusedEpilogueStage {
+    pub prev_epilogue: Option<MatMulEpilogue>,
+    pub orig_output_buffer: BufferRef,
+    pub orig_requires_full_precision: bool,
+    pub orig_is_derivative: bool,
+    pub displaced: Dispatch,
+}
+
+/// One reversible load-slot fusion stage recorded by `fuse_prologues`.
+///
+/// Popping from the back peels off the outermost fused load stage (gather or
+/// pointwise prologue) and restores the displaced producer dispatch ahead of
+/// the contraction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct UnfusedPrologueStage {
+    pub prev_prologue: Option<MatMulPrologue>,
+    pub orig_input_a: BufferRef,
+    pub orig_requires_full_precision: bool,
+    pub orig_is_derivative: bool,
+    pub displaced: Dispatch,
 }
 
 /// Mutually exclusive implementations. Bindings and launch geometry live on
@@ -3256,6 +3293,9 @@ fn matmul_accepts_norm_prologue(
     }
     let kernel_ok = match d.kernel {
         Kernel::Cooperative => true,
+        Kernel::RegisterMatmul(_) => {
+            d.shader == ShaderEntry::MatMul && d.weight_format == WeightFormat::F32
+        }
         Kernel::CooperativeTiled { .. } => {
             simple_multiplicative
                 && d.weight_format == WeightFormat::F32
@@ -3775,21 +3815,13 @@ fn epilogue_producer_shape(d: &Dispatch) -> Option<(u32, u32, u32, usize)> {
     let rms_storage = usize::from(d.gemv_rmsnorm.is_some());
     match d.shader {
         ShaderEntry::MatMul | ShaderEntry::MatMulAT | ShaderEntry::MatMulBT => {
-            let (m, n, k) = d.mnk()?;
-            // Preserve the long-K scalar precision split (K >= LONG_SCALAR_K),
-            // which cannot run once an epilogue is attached.
-            if k >= crate::kernels::matmul::LONG_SCALAR_K {
-                return None;
-            }
+            let (m, n, _k) = d.mnk()?;
             Some((1, m, n, 3 + pro_storage))
         }
         ShaderEntry::FusedMatMulAdd
         | ShaderEntry::FusedMatMulATAdd
         | ShaderEntry::FusedMatMulBTAdd => {
-            let (m, n, k) = d.mnk()?;
-            if k >= crate::kernels::matmul::LONG_SCALAR_K {
-                return None;
-            }
+            let (m, n, _k) = d.mnk()?;
             Some((1, m, n, 4 + pro_storage))
         }
         ShaderEntry::MatMulGemv => {
@@ -4491,12 +4523,20 @@ fn fuse_epilogues(plan: &mut ExecutionPlan) {
         };
 
         let consumer = &plan.dispatches[ci];
+        let displaced = consumer.clone();
         let elem_output = consumer.output_buffer;
         let consumer_requires_full_precision = consumer.requires_full_precision;
         let consumer_is_derivative = consumer.is_derivative;
         let absorbed_origin = consumer.origin.clone();
 
         let mut fused = plan.dispatches[pi].clone();
+        fused.unfused_epilogue.push(UnfusedEpilogueStage {
+            prev_epilogue: fused.matmul_epilogue.clone(),
+            orig_output_buffer: fused.output_buffer,
+            orig_requires_full_precision: fused.requires_full_precision,
+            orig_is_derivative: fused.is_derivative,
+            displaced,
+        });
         let added_neighbour = fused
             .matmul_epilogue
             .as_ref()
@@ -5062,10 +5102,18 @@ fn fuse_prologues(plan: &mut ExecutionPlan) {
                 src,
                 gather,
             } => {
-                let prod_origin = plan.dispatches[pi].origin.clone();
-                let prod_fp = plan.dispatches[pi].requires_full_precision;
-                let prod_deriv = plan.dispatches[pi].is_derivative;
+                let displaced = plan.dispatches[pi].clone();
+                let prod_origin = displaced.origin.clone();
+                let prod_fp = displaced.requires_full_precision;
+                let prod_deriv = displaced.is_derivative;
                 let c = &mut plan.dispatches[ci];
+                c.unfused_prologue.push(UnfusedPrologueStage {
+                    prev_prologue: c.matmul_prologue.clone(),
+                    orig_input_a: c.input_buffers[0],
+                    orig_requires_full_precision: c.requires_full_precision,
+                    orig_is_derivative: c.is_derivative,
+                    displaced,
+                });
                 c.input_buffers[0] = src;
                 match c.matmul_prologue {
                     Some(ref mut prev) => prev.gather = Some(gather),
@@ -5088,10 +5136,18 @@ fn fuse_prologues(plan: &mut ExecutionPlan) {
                 src,
                 prologue,
             } => {
-                let prod_origin = plan.dispatches[pi].origin.clone();
-                let prod_fp = plan.dispatches[pi].requires_full_precision;
-                let prod_deriv = plan.dispatches[pi].is_derivative;
+                let displaced = plan.dispatches[pi].clone();
+                let prod_origin = displaced.origin.clone();
+                let prod_fp = displaced.requires_full_precision;
+                let prod_deriv = displaced.is_derivative;
                 let c = &mut plan.dispatches[ci];
+                c.unfused_prologue.push(UnfusedPrologueStage {
+                    prev_prologue: c.matmul_prologue.clone(),
+                    orig_input_a: c.input_buffers[0],
+                    orig_requires_full_precision: c.requires_full_precision,
+                    orig_is_derivative: c.is_derivative,
+                    displaced,
+                });
                 c.input_buffers[0] = src;
                 c.matmul_prologue = Some(prologue);
                 c.origin.extend(prod_origin);

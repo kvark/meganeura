@@ -926,6 +926,9 @@ enum Variant {
     /// Winograd transform or batched product, keyed by
     /// [`crate::kernels::winograd::Code`].
     Winograd(crate::kernels::winograd::Code),
+    /// Split-K `SumRows` reduction with a fused store-slot epilogue/scatter
+    /// (keyed solely by `StoreSlot<()>`).
+    SumRowsEpilogue(crate::compile::StoreSlot<()>),
     StoredGate(ShaderEntry, crate::DType),
     /// Batch-major direct register product (`BatchMatMul` with `Kernel::RegisterMatmul`).
     RegisterBatchMatmul(ShaderEntry, [u32; 3], crate::kernels::matmul::RegisterTile),
@@ -982,6 +985,7 @@ impl Variant {
             Variant::Gemv(ref code) => Some(code.entry.clone()),
             Variant::Conv(ref code) => Some(code.entry.clone()),
             Variant::Winograd(ref code) => Some(code.entry()),
+            Variant::SumRowsEpilogue(_) => Some(ShaderEntry::SumRows),
             Variant::StoredGate(ref e, _)
             | Variant::BlockAttention(ref e, _)
             | Variant::Attention(ref e, _, _, _)
@@ -1000,6 +1004,12 @@ impl Variant {
             Variant::Gemv(ref code) => code.label(),
             Variant::Conv(ref code) => code.label(),
             Variant::Winograd(ref code) => code.label(),
+            Variant::SumRowsEpilogue(ref epi) => {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                epi.hash(&mut h);
+                format!("SumRows:epilogue:{:016x}", h.finish())
+            }
             Variant::StoredGate(ref entry, storage) => format!("{entry:?}:store-{storage:?}"),
             Variant::RegisterBatchMatmul(ref e, mnk, tile) => {
                 format!("{e:?}:register-r{}-t{}-{mnk:?}", tile.rows, tile.threads)
@@ -2079,6 +2089,19 @@ impl Pipelines {
                 crate::kernels::winograd::validate_dispatch(dispatch, code)?;
                 return crate::kernels::winograd::module(code, &code_target);
             }
+            Variant::SumRowsEpilogue(ref epi) => {
+                if epi.neighbour.is_some() {
+                    return Err("SumRows epilogue does not support neighbour stages".to_owned());
+                }
+                let layout = crate::kernels::matmul::layout_for_modifiers(
+                    shader_data_layout(&ShaderEntry::SumRows),
+                    None,
+                    Some(epi),
+                );
+                let placeholder = epi.to_placeholder();
+                let sm = crate::codegen::generate_sum_rows_with_epilogue(&placeholder);
+                return Ok((sm, layout, ShaderEntry::SumRows.entry_point()));
+            }
             _ => {}
         }
         let matmul_knobs = base_matmul_knobs;
@@ -2088,7 +2111,11 @@ impl Pipelines {
         let cooperative =
             || *coop_config.expect("cooperative dispatch needs a qualified device configuration");
         let module = match *key {
-            Variant::Product(_) | Variant::Gemv(_) | Variant::Conv(_) | Variant::Winograd(_) => {
+            Variant::Product(_)
+            | Variant::Gemv(_)
+            | Variant::Conv(_)
+            | Variant::Winograd(_)
+            | Variant::SumRowsEpilogue(_) => {
                 unreachable!()
             }
             Variant::StoredGate(_, output) => crate::codegen::generate_gated_module(output),
@@ -2118,6 +2145,7 @@ impl Pipelines {
                     mnk,
                     tile,
                     crate::codegen::ProductBindings::Matmul,
+                    None,
                     None,
                 )
             }
@@ -2352,6 +2380,11 @@ impl Pipelines {
         }
         if let Some(code) = crate::kernels::winograd::Code::from_dispatch(dispatch) {
             return Variant::Winograd(code);
+        }
+        if dispatch.shader == ShaderEntry::SumRows
+            && let Some(ref epi) = dispatch.matmul_epilogue
+        {
+            return Variant::SumRowsEpilogue(epi.key());
         }
         let entry = dispatch.shader.clone();
         if matches!(entry, ShaderEntry::SwiGLUConcat | ShaderEntry::GeGLUConcat) {

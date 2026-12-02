@@ -326,6 +326,20 @@ impl Session {
                     pc.bind(0, &BufferListData { buffers, params });
                     return;
                 }
+                ShaderEntry::SumRows => {
+                    let params = UnaryParams {
+                        len: dispatch.params[0],
+                        _pad0: dispatch.params[1],
+                        _pad1: dispatch.params.get(2).copied().unwrap_or(0),
+                        _pad2: dispatch.params.get(3).copied().unwrap_or(0),
+                    };
+                    let mut buffers = Vec::with_capacity(8);
+                    buffers.push(buf(dispatch.input_buffers[0]));
+                    buffers.push(buf(dispatch.output_buffer));
+                    append_modifiers(&mut buffers);
+                    pc.bind(0, &BufferListData { buffers, params });
+                    return;
+                }
                 _ => {
                     panic!("modifier binding not supported for {:?}", dispatch.shader);
                 }

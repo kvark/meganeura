@@ -638,7 +638,17 @@ impl CodeImpl {
     pub(crate) fn capabilities(&self, layout: Layout) -> (SlotCapabilities, Option<[u32; 2]>) {
         let transposed_a = matches!(layout, Layout::TransposedA | Layout::TransposedAAdd);
         match *self {
-            Self::Register { .. } => (SlotCapabilities::STORE_ONLY, None),
+            Self::Register { .. } => (
+                SlotCapabilities {
+                    load_prologue: !transposed_a,
+                    load_gather: !transposed_a,
+                    load_simple_multiplicative_only: false,
+                    store_epilogue: true,
+                    store_scatter: true,
+                    store_neighbour: false,
+                },
+                None,
+            ),
             Self::CooperativeTyped { .. } => (SlotCapabilities::NONE, None),
             Self::CooperativeTiled { .. } => (
                 SlotCapabilities {
@@ -821,6 +831,7 @@ pub(crate) fn module(
             mnk,
             tile,
             crate::codegen::ProductBindings::Matmul,
+            pro.as_ref(),
             epi.as_ref(),
         ),
         CodeImpl::SplitScalar { shape, splits } => crate::codegen::generate_split_matmul(
@@ -1043,7 +1054,14 @@ impl Path {
                 load_gather: !transposed_a,
                 ..SlotCapabilities::FULL
             },
-            Path::Register => SlotCapabilities::STORE_ONLY,
+            Path::Register => SlotCapabilities {
+                load_prologue: !transposed_a,
+                load_gather: !transposed_a,
+                load_simple_multiplicative_only: false,
+                store_epilogue: true,
+                store_scatter: true,
+                store_neighbour: false,
+            },
             Path::SmallTile | Path::WideTile | Path::Compiled => SlotCapabilities::FULL,
         }
     }
@@ -1549,8 +1567,8 @@ mod tests {
         let big = product(4096, 4096, 64);
         assert_eq!(select(&big, &bare), Path::Register);
 
-        // Register matmul admits a pointwise/scatter store epilogue, but rejects
-        // load prologues and neighbour stages and falls back to WideTile.
+        // Register matmul admits both pointwise/scatter store epilogues and
+        // load prologues, but rejects neighbour stages and falls back to WideTile.
         let with_store = Problem {
             attachments: AttachmentSummary {
                 has_store: true,
@@ -1568,8 +1586,8 @@ mod tests {
             },
             ..big
         };
-        assert!(Path::Register.admits(&with_load, &bare).is_err());
-        assert_eq!(select(&with_load, &bare), Path::WideTile);
+        assert_eq!(Path::Register.admits(&with_load, &bare), Ok(()));
+        assert_eq!(select(&with_load, &bare), Path::Register);
 
         let rope64 = Footprint {
             row_group: 1,

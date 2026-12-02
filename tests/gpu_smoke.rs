@@ -1620,6 +1620,32 @@ fn long_k_matmul_epilogue_preserves_split_k_accuracy() {
     // backends (including Apple Silicon, where `NativeF32` takes 8x8 coop).
     cfg.runtime.coop = CoopPolicy::Disabled;
     let mut session = meganeura::build(&g, cfg).0;
+    assert_eq!(
+        session.plan().dispatches.len(),
+        2,
+        "expected long-K split-K producer + SumRows with fused mul epilogue, got {:?}",
+        session
+            .plan()
+            .dispatches
+            .iter()
+            .map(|d| (&d.shader, &d.kernel, d.matmul_epilogue.is_some()))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        matches!(
+            session.plan().dispatches[0].kernel,
+            meganeura::compile::Kernel::SplitMatmul { .. }
+        ),
+        "expected SplitMatmul producer"
+    );
+    assert_eq!(
+        session.plan().dispatches[1].shader,
+        meganeura::compile::ShaderEntry::SumRows
+    );
+    assert!(
+        session.plan().dispatches[1].matmul_epilogue.is_some(),
+        "expected mul epilogue transferred onto SumRows reduction"
+    );
     session.set_input("a", &a_data);
     session.set_input("b", &b_data);
     session.set_input("scale", &scale_data);
@@ -3882,4 +3908,248 @@ fn gemv_bt_rows_4_add_bias_epilogue_matches_unfused() {
         &reference[..8],
         &actual[..8]
     );
+}
+
+#[test]
+fn register_matmul_prologue_split_k_epilogue_and_joint_selection_match_unfused() {
+    use meganeura::CoopPolicy;
+    use meganeura::compile::{Kernel, ShaderEntry};
+    use meganeura::kernels::matmul::Path;
+
+    // 1. RegisterMatmul with BOTH Embedding load prologue AND Bias+ReLU+Transpose2D epilogue.
+    {
+        let (m, k, n, vocab) = (128usize, 64usize, 128usize, 64usize);
+        let mut g = Graph::new();
+        let idx = g.input_u32("idx", &[m]);
+        let table = g.parameter("table", &[vocab, k]);
+        let w = g.parameter("w", &[k, n]);
+        let bias = g.parameter("bias", &[n]);
+        let emb = g.embedding(idx, table);
+        let mm = g.matmul(emb, w);
+        let biased = g.bias_add(mm, bias);
+        let act = g.relu(biased);
+        let out = g.transpose(act);
+        g.set_outputs(vec![out]);
+
+        let idx_data: Vec<u32> = (0..m).map(|i| ((i * 7 + 3) % vocab) as u32).collect();
+        let table_data: Vec<f32> = (0..vocab * k)
+            .map(|i| ((i as f32) * 0.021).sin() * 0.4)
+            .collect();
+        let w_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i as f32) * 0.017).cos() * 0.15)
+            .collect();
+        let bias_data: Vec<f32> = (0..n).map(|i| (i as f32) * 0.005 - 0.1).collect();
+
+        let run = |fuse: bool| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.options.fuse_dispatches = fuse;
+            cfg.runtime.coop = CoopPolicy::Disabled;
+            cfg.options.knobs.prefer_matmul = Some(Path::Register);
+            let mut session = meganeura::build(&g, cfg).0;
+            if fuse {
+                assert_eq!(session.plan().dispatches.len(), 1);
+                let d = &session.plan().dispatches[0];
+                assert!(matches!(d.kernel, Kernel::RegisterMatmul(_)));
+                assert!(d.matmul_prologue.is_some());
+                assert!(d.matmul_epilogue.is_some());
+            }
+            session.set_input_u32("idx", &idx_data);
+            session.set_parameter("table", &table_data);
+            session.set_parameter("w", &w_data);
+            session.set_parameter("bias", &bias_data);
+            session.step();
+            session.wait();
+            session.read_output(m * n)
+        };
+        let reference = run(false);
+        let actual = run(true);
+        let max_err = reference
+            .iter()
+            .zip(&actual)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= 1e-4,
+            "RegisterMatmul Embedding prologue + Bias+ReLU+Transpose2D epilogue max_err={max_err}"
+        );
+    }
+
+    // 2. RegisterMatmul with RmsNorm load prologue + Bias epilogue.
+    {
+        let (m, k, n) = (128usize, 64usize, 128usize);
+        let mut g = Graph::new();
+        let x = g.input("x", &[m, k]);
+        let nw = g.parameter("nw", &[k]);
+        let w = g.parameter("w", &[k, n]);
+        let bias = g.parameter("bias", &[n]);
+        let norm = g.rms_norm(x, nw, 1e-5);
+        let mm = g.matmul(norm, w);
+        let out = g.bias_add(mm, bias);
+        g.set_outputs(vec![out]);
+
+        let x_data: Vec<f32> = (0..m * k)
+            .map(|i| ((i as f32) * 0.031).sin() * 0.7)
+            .collect();
+        let nw_data: Vec<f32> = (0..k).map(|i| 0.8 + (i as f32) * 0.005).collect();
+        let w_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i as f32) * 0.019).cos() * 0.12)
+            .collect();
+        let bias_data: Vec<f32> = (0..n).map(|i| (i as f32) * 0.003 - 0.15).collect();
+
+        let run = |fuse: bool| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.options.fuse_dispatches = fuse;
+            cfg.runtime.coop = CoopPolicy::Disabled;
+            cfg.options.knobs.prefer_matmul = Some(Path::Register);
+            let mut session = meganeura::build(&g, cfg).0;
+            if fuse {
+                assert_eq!(session.plan().dispatches.len(), 2);
+                assert_eq!(
+                    session.plan().dispatches[0].shader,
+                    ShaderEntry::RmsNormRsqrt
+                );
+                let mm_d = &session.plan().dispatches[1];
+                assert!(matches!(mm_d.kernel, Kernel::RegisterMatmul(_)));
+                assert!(mm_d.matmul_prologue.is_some());
+                assert!(mm_d.matmul_epilogue.is_some());
+            }
+            session.set_input("x", &x_data);
+            session.set_parameter("nw", &nw_data);
+            session.set_parameter("w", &w_data);
+            session.set_parameter("bias", &bias_data);
+            session.step();
+            session.wait();
+            session.read_output(m * n)
+        };
+        let reference = run(false);
+        let actual = run(true);
+        let max_err = reference
+            .iter()
+            .zip(&actual)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= 1e-4,
+            "RegisterMatmul RmsNorm prologue + Bias epilogue max_err={max_err}"
+        );
+    }
+
+    // 3. Low-occupancy scalar split-K MatMul with Bias + ReLU + Transpose2D scatter on SumRows.
+    {
+        let (m, k, n) = (64usize, 1024usize, 64usize);
+        let mut g = Graph::new();
+        let a = g.input("a", &[m, k]);
+        let b = g.parameter("b", &[k, n]);
+        let bias = g.parameter("bias", &[n]);
+        let mm = g.matmul(a, b);
+        let biased = g.bias_add(mm, bias);
+        let act = g.relu(biased);
+        let out = g.transpose(act);
+        g.set_outputs(vec![out]);
+
+        let a_data: Vec<f32> = (0..m * k)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.2)
+            .collect();
+        let b_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i as f32) * 0.011).cos() * 0.1)
+            .collect();
+        let bias_data: Vec<f32> = (0..n).map(|i| (i as f32) * 0.01 - 0.25).collect();
+
+        let run = |fuse: bool| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.options.fuse_dispatches = fuse;
+            cfg.runtime.coop = CoopPolicy::Disabled;
+            cfg.options.knobs.prefer_matmul = Some(Path::SmallTile);
+            let mut session = meganeura::build(&g, cfg).0;
+            if fuse {
+                assert_eq!(session.plan().dispatches.len(), 2);
+                assert!(matches!(
+                    session.plan().dispatches[0].kernel,
+                    Kernel::SplitMatmul { .. }
+                ));
+                assert_eq!(session.plan().dispatches[1].shader, ShaderEntry::SumRows);
+                assert!(
+                    session.plan().dispatches[1]
+                        .matmul_epilogue
+                        .as_ref()
+                        .is_some_and(|e| e.scatter.is_some())
+                );
+            }
+            session.set_input("a", &a_data);
+            session.set_parameter("b", &b_data);
+            session.set_parameter("bias", &bias_data);
+            session.step();
+            session.wait();
+            session.read_output(m * n)
+        };
+        let reference = run(false);
+        let actual = run(true);
+        let max_err = reference
+            .iter()
+            .zip(&actual)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= 1e-3,
+            "Split-K SumRows Bias+ReLU+Transpose2D scatter max_err={max_err}"
+        );
+    }
+
+    // 4. Joint fusion + kernel selection: Bias + RoPE(head_dim=64) with preferred Path::Register
+    //    peels off RoPE while keeping Bias fused on RegisterMatmul and matches unfused reference.
+    {
+        let (m, k, n) = (128usize, 64usize, 128usize);
+        let mut g = Graph::new();
+        let a = g.input("a", &[m, k]);
+        let b = g.parameter("b", &[k, n]);
+        let bias = g.parameter("bias", &[n]);
+        let mm = g.matmul(a, b);
+        let biased = g.bias_add(mm, bias);
+        let out = g.rope(biased, 10000.0, 64);
+        g.set_outputs(vec![out]);
+
+        let a_data: Vec<f32> = (0..m * k)
+            .map(|i| ((i as f32) * 0.023).sin() * 0.3)
+            .collect();
+        let b_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i as f32) * 0.017).cos() * 0.15)
+            .collect();
+        let bias_data: Vec<f32> = (0..n).map(|i| (i as f32) * 0.004 - 0.1).collect();
+
+        let run = |fuse: bool| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.options.fuse_dispatches = fuse;
+            cfg.runtime.coop = CoopPolicy::Disabled;
+            cfg.options.knobs.prefer_matmul = Some(Path::Register);
+            let mut session = meganeura::build(&g, cfg).0;
+            if fuse {
+                assert_eq!(session.plan().dispatches.len(), 2);
+                let mm_d = &session.plan().dispatches[0];
+                assert!(matches!(mm_d.kernel, Kernel::RegisterMatmul(_)));
+                assert!(
+                    mm_d.matmul_epilogue
+                        .as_ref()
+                        .is_some_and(|e| e.neighbour.is_none() && e.inputs.len() == 1)
+                );
+                assert_eq!(session.plan().dispatches[1].shader, ShaderEntry::RoPE);
+            }
+            session.set_input("a", &a_data);
+            session.set_parameter("b", &b_data);
+            session.set_parameter("bias", &bias_data);
+            session.step();
+            session.wait();
+            session.read_output(m * n)
+        };
+        let reference = run(false);
+        let actual = run(true);
+        let max_err = reference
+            .iter()
+            .zip(&actual)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= 1e-4,
+            "Joint selection peeling RoPE off RegisterMatmul max_err={max_err}"
+        );
+    }
 }
