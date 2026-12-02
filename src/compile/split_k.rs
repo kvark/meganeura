@@ -207,6 +207,21 @@ impl ExecutionPlan {
             {
                 continue;
             }
+            // A neighbour stage can ride on the SumRows, and a product that
+            // must split K keeps it there. This split is a choice, and for
+            // the product it was measured on it does not pay: SmolLM2-135M's
+            // key projection shares its barrier group with the query
+            // projection, which is as deep in K and stays whole, so the
+            // group takes as long either way and the split adds a dispatch.
+            // Prefill takes 8.60 ms with the rotated product whole and 8.76
+            // ms with it split on RTX 5070; 25.41 and 25.32 ms on Arc B570.
+            if dispatch
+                .matmul_epilogue
+                .as_ref()
+                .is_some_and(|e| e.neighbour.is_some())
+            {
+                continue;
+            }
             if !matches!(
                 dispatch.kernel,
                 super::Kernel::Default | super::Kernel::SmallTile
@@ -1364,36 +1379,61 @@ mod tests {
     }
 
     #[test]
-    fn split_low_occupancy_scalar_products_carries_rope_on_sum_rows() {
-        // SmolLM2-135M's key projection at prefill: 24 workgroups of 32x32.
-        let mut g = crate::Graph::new();
-        let x = g.input("x", &[128, 576]);
-        let w = g.parameter("w", &[576, 192]);
-        let y = g.matmul(x, w);
-        let y = g.rope(y, 10000.0, 64);
-        g.set_outputs(vec![y]);
-
-        let mut plan = crate::compile::compile(&g);
-        assert_eq!(plan.dispatches.len(), 1);
+    fn split_k_carries_rope_on_sum_rows_where_it_splits() {
         let rotates = |d: &Dispatch| {
             d.matmul_epilogue
                 .as_ref()
                 .is_some_and(|e| e.neighbour.is_some())
         };
-        assert!(rotates(&plan.dispatches[0]));
-        plan.split_low_occupancy_scalar_products();
-        plan.validate().expect("split plan is valid");
-        assert_eq!(plan.dispatches.len(), 2);
-        assert!(matches!(
-            plan.dispatches[0].kernel,
-            crate::compile::Kernel::SplitMatmul { splits, .. } if splits >= 2
-        ));
-        assert!(
-            plan.dispatches[0].matmul_epilogue.is_none(),
-            "the partial products are rotated only after they are summed"
-        );
-        assert_eq!(plan.dispatches[1].shader, ShaderEntry::SumRows);
-        assert!(rotates(&plan.dispatches[1]));
+        let rotated_product = |m: usize, k: usize, n: usize| {
+            let mut g = crate::Graph::new();
+            let x = g.input("x", &[m, k]);
+            let w = g.parameter("w", &[k, n]);
+            let y = g.matmul(x, w);
+            let y = g.rope(y, 10000.0, 64);
+            g.set_outputs(vec![y]);
+            let plan = crate::compile::compile(&g);
+            assert_eq!(plan.dispatches.len(), 1);
+            assert!(rotates(&plan.dispatches[0]));
+            plan
+        };
+        let assert_split = |plan: &ExecutionPlan| {
+            plan.validate().expect("split plan is valid");
+            assert_eq!(plan.dispatches.len(), 2);
+            assert!(matches!(
+                plan.dispatches[0].kernel,
+                crate::compile::Kernel::SplitMatmul { splits, .. } if splits >= 2
+            ));
+            assert!(
+                plan.dispatches[0].matmul_epilogue.is_none(),
+                "the partial products are rotated only after they are summed"
+            );
+            assert_eq!(plan.dispatches[1].shader, ShaderEntry::SumRows);
+            assert!(rotates(&plan.dispatches[1]));
+        };
+
+        // A long reduction has to split, and keeps the rotation.
+        let mut long = rotated_product(8, 8192, 128);
+        long.split_long_scalar_products();
+        assert_split(&long);
+
+        // SmolLM2-135M's key projection at prefill. Splitting it for
+        // occupancy is left alone, and a caller that asks gets the same form.
+        let mut prefill = rotated_product(128, 576, 192);
+        prefill.split_low_occupancy_scalar_products();
+        assert_eq!(prefill.dispatches.len(), 1);
+        let shape = crate::codegen::ScalarMatmulShape {
+            tile_size: 32,
+            tile_n: 0,
+            k_stage: 16,
+            interleave_columns: false,
+            unroll_k: false,
+            vector_fragments: false,
+        };
+        prefill
+            .split_matmul(0, shape, 4, 32 << 20)
+            .expect("the rotated product can split K");
+        assert_split(&prefill);
     }
 
     #[test]

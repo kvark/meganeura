@@ -3835,16 +3835,15 @@ fn split_k_scalar_matmul_with_prologue_matches_unfused() {
     );
 }
 
-/// A product that splits K keeps its partitions when RoPE is fused: the
-/// rotation rides on the `SumRows` that adds the partials. Covers the
-/// low-occupancy split (SmolLM2's key projection at prefill) and the
-/// long-reduction split, each with a bias ahead of the rotation.
+/// A product that has to split K keeps its partitions when RoPE is fused:
+/// the rotation rides on the `SumRows` that adds the partials, with a bias
+/// ahead of it.
 #[test]
 fn split_k_matmul_keeps_partitions_under_fused_rope() {
     use meganeura::CoopPolicy;
     use meganeura::compile::{Kernel, ShaderEntry};
 
-    for (m, k, n) in [(128usize, 576usize, 192usize), (8, 8192, 128)] {
+    for (m, k, n) in [(8usize, 8192usize, 128usize), (24, 16_384, 192)] {
         let mut g = Graph::new();
         let x = g.input("x", &[m, k]);
         let w = g.parameter("w", &[k, n]);
