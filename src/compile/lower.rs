@@ -128,14 +128,12 @@ impl ExecutionPlan {
         let fuse = !target.serial_dispatch && !target.debug;
         if target.prepare_outputs.is_empty() {
             schedule_dispatches(self, target.serial_dispatch, fuse);
+            self.debug_validate("finalize_for_target");
             None
         } else {
-            Some(stages::schedule(
-                self,
-                target.prepare_outputs,
-                target.serial_dispatch,
-                fuse,
-            ))
+            let prep = stages::schedule(self, target.prepare_outputs, target.serial_dispatch, fuse);
+            self.debug_validate_prepared(&prep, "finalize_for_target(prepared)");
+            Some(prep)
         }
     }
 }
@@ -294,6 +292,9 @@ pub(crate) fn select_workgroup_matmuls(
 /// Mutates the plan in place. Tuning may replace these initial choices by
 /// measurement, asking the same families what is legal.
 fn select_target_variants(plan: &mut ExecutionPlan, target: &matmul::Target, fuse_prologues: bool) {
+    // Lowering may insert split-K dispatches or delete fused norms,
+    // invalidating any barrier groups computed before lowering.
+    plan.groups.clear();
     let coop_config = target.cooperative.as_ref();
     reset_workgroup_matmuls(plan);
     select_conv_paths(plan, coop_config, target.allow_raw_f16);
@@ -314,12 +315,14 @@ fn select_target_variants(plan: &mut ExecutionPlan, target: &matmul::Target, fus
 
     plan.split_long_scalar_products();
     plan.split_low_occupancy_scalar_products();
+    plan.debug_validate("select_target_variants(split_k)");
 
     // Apply RmsNorm+MatMul prologue fusion only after per-dispatch coop
     // selection. A coop-capable device can still route small matmuls to a
     // scalar pipeline, which has no prologue implementation. The fusion
-    // pass filters for kernels that support prologues and records factor
-    // buffers as inputs for scheduling and memory planning. Debug sessions skip it —
+    // pass filters for kernels that support prologues and attaches factor
+    // buffers on `matmul_prologue` (`Dispatch::read_buffers` reports them
+    // to scheduling and memory planning). Debug sessions skip it —
     // dispatch-level fusion is numerics-neutral, and keeping the RmsNorm
     // output materialized is the point of debug mode.
     if fuse_prologues {
@@ -358,6 +361,7 @@ fn select_target_variants(plan: &mut ExecutionPlan, target: &matmul::Target, fus
             let _ = plan.tile_native_f32_matmul(index, shape, splits, 32 * 1024 * 1024);
         }
     }
+    plan.debug_validate("select_target_variants");
 }
 
 /// Promote each 64-wide convolution its kernel family admits to a

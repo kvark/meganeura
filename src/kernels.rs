@@ -111,7 +111,7 @@ pub(crate) mod sweep {
     pub(crate) trait Swept: Family {
         /// What sets one problem apart from another of the same extents: a
         /// product's layout, a convolution's window.
-        type Kind: Copy + std::fmt::Debug;
+        type Kind: Copy + std::fmt::Debug + 'static;
         /// Every kind the family computes.
         const KINDS: &'static [Self::Kind];
 
@@ -133,9 +133,104 @@ pub(crate) mod sweep {
         fn ran(dispatch: &Dispatch) -> Option<Option<Self>>;
     }
 
+    /// What a sweep supplies so that each variant of `F` can be built,
+    /// preferred, recognized in a session, and checked for expected dispatch
+    /// properties (such as fused prologues/epilogues surviving lowering).
+    pub(crate) trait Case<F: Family> {
+        /// What sets one problem apart from another of the same extents: a
+        /// product's layout, a convolution's window, or a fusion pattern.
+        type Kind: Copy + std::fmt::Debug + 'static;
+        /// Every kind the sweep tests.
+        const KINDS: &'static [Self::Kind];
+
+        /// A graph whose one dispatch of the family computes `kind` over
+        /// `rows` by `columns` outputs, each reduced from `depth` terms.
+        fn graph(kind: Self::Kind, extents: [u32; 3]) -> Graph;
+        /// The problem that graph compiles to. Should the two ever differ
+        /// in what a variant admits, the sweep fails on the variant the
+        /// session ran.
+        fn problem(kind: Self::Kind, extents: [u32; 3]) -> F::Problem;
+        /// Ask sessions built with `options` to try `variant` first.
+        fn prefer(variant: F, options: &mut gpu::Options);
+        /// What a session built with `options` allows, with `variant`
+        /// preferred; `session` was built with the defaults.
+        fn target(variant: F, session: &Session, options: &gpu::Options) -> F::Target;
+        /// For a lowered `dispatch` of the family, the variant whose kernel
+        /// it runs, or `None` when a later pass replaced the family's choice
+        /// with a kernel of its own.
+        fn ran(dispatch: &Dispatch) -> Option<Option<F>>;
+
+        /// Whether `variant` is applicable to `kind` at all (e.g. a late norm
+        /// prologue that only attaches to cooperative paths).
+        fn admits_variant(_variant: F, _kind: Self::Kind) -> Result<(), &'static str> {
+            Ok(())
+        }
+
+        /// Whether `extents` is valid for `kind` (e.g. `N` divisible by a
+        /// pairwise stage's `head_dim`).
+        fn admits_extents(_kind: Self::Kind, _extents: [u32; 3]) -> Result<(), &'static str> {
+            Ok(())
+        }
+
+        /// Whether to also run a ragged tile-edge case after the whole-tile
+        /// case for `(variant, kind)`. Defaults to `true`.
+        fn test_tail(_variant: F, _kind: Self::Kind) -> bool {
+            true
+        }
+
+        /// Feeds for `graph`. Defaults to exact multiples of 1/64 for floats
+        /// and bounded indices for `U32` inputs.
+        fn feeds(_kind: Self::Kind, graph: &Graph) -> Feeds {
+            default_feeds(graph)
+        }
+
+        /// Adjust per-case options (e.g. f16-input tolerance for cooperative
+        /// tiles staging an irrational prologue output).
+        fn adjust_options(
+            _variant: F,
+            _kind: Self::Kind,
+            _target: &F::Target,
+            _options: &mut gpu::Options,
+        ) {
+        }
+
+        /// Extra verification on the lowered dispatch and plan that ran (e.g.
+        /// checking that a fused prologue or epilogue survived lowering and
+        /// no unfused auxiliary dispatches remained).
+        fn verify_dispatch(
+            _variant: F,
+            _kind: Self::Kind,
+            _dispatch: &Dispatch,
+            _plan: &crate::compile::ExecutionPlan,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    impl<F: Swept> Case<F> for F {
+        type Kind = F::Kind;
+        const KINDS: &'static [Self::Kind] = F::KINDS;
+
+        fn graph(kind: Self::Kind, extents: [u32; 3]) -> Graph {
+            F::graph(kind, extents)
+        }
+        fn problem(kind: Self::Kind, extents: [u32; 3]) -> F::Problem {
+            F::problem(kind, extents)
+        }
+        fn prefer(variant: F, options: &mut gpu::Options) {
+            variant.prefer(options)
+        }
+        fn target(variant: F, session: &Session, options: &gpu::Options) -> F::Target {
+            variant.target(session, options)
+        }
+        fn ran(dispatch: &Dispatch) -> Option<Option<F>> {
+            F::ran(dispatch)
+        }
+    }
+
     /// Tiles along each axis to try, smallest first. A variant with an
     /// occupancy floor first admits a problem at one of the larger ones.
-    const SCALES: [u32; 5] = [1, 2, 4, 8, 16];
+    const SCALES: [u32; 7] = [1, 2, 4, 6, 8, 12, 16];
 
     /// Extents of the problem a variant is asked its tile for.
     const SEED: [u32; 3] = [64, 64, 16];
@@ -161,15 +256,22 @@ pub(crate) mod sweep {
 
     /// Operands every kernel reads exactly, f16 tiles included: multiples of
     /// 1/64 between -31/64 and 31/64.
-    fn feeds(graph: &Graph) -> Feeds {
+    pub(crate) fn default_feeds(graph: &Graph) -> Feeds {
         let mut feeds = Feeds::new();
         for node in graph.nodes() {
             if let Op::Parameter { ref name } | Op::Input { ref name } = node.op {
-                let seed = 17 + 6 * node.id as usize;
-                let values: Vec<f32> = (0..node.ty.num_elements())
-                    .map(|i| ((i * seed) % 63) as f32 / 64.0 - 31.0 / 64.0)
-                    .collect();
-                feeds.set(name, &values);
+                if node.ty.dtype == crate::graph::DType::U32 {
+                    let values: Vec<u32> = (0..node.ty.num_elements())
+                        .map(|i| ((i * 7 + 3) % 16) as u32)
+                        .collect();
+                    feeds.set_u32(name, &values);
+                } else {
+                    let seed = 17 + 6 * node.id as usize;
+                    let values: Vec<f32> = (0..node.ty.num_elements())
+                        .map(|i| ((i * seed) % 63) as f32 / 64.0 - 31.0 / 64.0)
+                        .collect();
+                    feeds.set(name, &values);
+                }
             }
         }
         feeds
@@ -182,18 +284,27 @@ pub(crate) mod sweep {
     /// extents are tried from a different one for each kind, so that
     /// between them the kinds cover every edge.
     pub(crate) fn run<F: Swept>() {
+        run_cases::<F, F>();
+    }
+
+    /// Run a [`Case`] sweep for family `F` on the shared device.
+    pub(crate) fn run_cases<F: Family, C: Case<F>>() {
         let defaults = gpu::Options::default();
         // Any session of these options states what the device allows.
-        let probe = gpu::session(&F::graph(F::KINDS[0], SEED), &defaults, Mode::Inference);
+        let probe = gpu::session(&C::graph(C::KINDS[0], SEED), &defaults, Mode::Inference);
         let mut idle = Vec::new();
         for &variant in F::PREFERENCE {
             let mut options = defaults.clone();
-            variant.prefer(&mut options);
-            let target = variant.target(&probe, &options);
-            let admits = |kind, extents| variant.admits(&F::problem(kind, extents), &target);
+            C::prefer(variant, &mut options);
+            let target = C::target(variant, &probe, &options);
+            let admits = |kind, extents| {
+                C::admits_variant(variant, kind)?;
+                C::admits_extents(kind, extents)?;
+                variant.admits(&C::problem(kind, extents), &target)
+            };
             let mut checks = None;
-            for (index, &kind) in F::KINDS.iter().enumerate() {
-                let Some(tile) = variant.tile(&F::problem(kind, SEED), &target) else {
+            for (index, &kind) in C::KINDS.iter().enumerate() {
+                let Some(tile) = variant.tile(&C::problem(kind, SEED), &target) else {
                     continue;
                 };
                 let checks = checks.get_or_insert(0);
@@ -212,32 +323,54 @@ pub(crate) mod sweep {
                     println!("{variant:?} {kind:?}: declined, {reason}");
                     continue;
                 };
-                let first = index % ragged.len();
-                ragged.rotate_left(first);
-                let tail = ragged.into_iter().find(|&extents| {
-                    admits(kind, extents)
-                        .map_err(|reason| {
-                            println!("{variant:?} {kind:?} {extents:?}: declined, {reason}")
-                        })
-                        .is_ok()
-                });
+                let tail = if C::test_tail(variant, kind) {
+                    let first = index % ragged.len();
+                    ragged.rotate_left(first);
+                    ragged.into_iter().find(|&extents| {
+                        admits(kind, extents)
+                            .map_err(|reason| {
+                                println!("{variant:?} {kind:?} {extents:?}: declined, {reason}")
+                            })
+                            .is_ok()
+                    })
+                } else {
+                    None
+                };
+                let mut case_options = options.clone();
+                C::adjust_options(variant, kind, &target, &mut case_options);
                 for extents in [exact].into_iter().chain(tail) {
                     let what = format!("{variant:?} {kind:?} {extents:?}");
-                    let graph = F::graph(kind, extents);
-                    let (report, session) = gpu::run_inference(&graph, &feeds(&graph), &options)
-                        .unwrap_or_else(|error| panic!("{what}: {error}"));
+                    let graph = C::graph(kind, extents);
+                    let (report, session) = {
+                        let _gpu_guard =
+                            gpu::timing_gate().read().unwrap_or_else(|e| e.into_inner());
+                        gpu::run_inference(&graph, &C::feeds(kind, &graph), &case_options)
+                            .unwrap_or_else(|error| panic!("{what}: {error}"))
+                    };
                     report.assert_passed(&what);
                     let ran: Vec<_> = session
                         .plan()
                         .dispatches
                         .iter()
-                        .filter_map(F::ran)
+                        .filter_map(|d| C::ran(d).map(|r| (d, r)))
                         .collect();
                     match ran[..] {
-                        [Some(ran)] if ran == variant => *checks += 1,
-                        // The result above still had to match.
-                        [None] => println!("{what}: a later pass replaced the kernel"),
-                        _ => panic!("{what}: admitted and preferred, yet the session ran {ran:?}"),
+                        [(dispatch, Some(ran))] if ran == variant => {
+                            C::verify_dispatch(variant, kind, dispatch, session.plan())
+                                .unwrap_or_else(|err| panic!("{what}: {err}"));
+                            *checks += 1;
+                        }
+                        // The result above still had to match, and any fusion
+                        // invariants must still hold on the replacement kernel.
+                        [(dispatch, None)] => {
+                            C::verify_dispatch(variant, kind, dispatch, session.plan())
+                                .unwrap_or_else(|err| panic!("{what}: {err}"));
+                            println!("{what}: a later pass replaced the kernel");
+                        }
+                        _ => {
+                            let kinds: Vec<_> = ran.iter().map(|&(_, r)| r).collect();
+                            panic!("{what}: admitted and preferred, yet the session ran {kinds:?}")
+                        }
                     }
                 }
             }

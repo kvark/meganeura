@@ -3619,3 +3619,170 @@ fn split_k_scalar_matmul_with_prologue_matches_unfused() {
         "SplitMatmul with PairedSlice SwiGLU prologue max_err={max_err}"
     );
 }
+
+#[test]
+fn non_coop_kernel_census_preserves_register_paths_and_matches_reference() {
+    use meganeura::CoopPolicy;
+    use meganeura::kernels::matmul::Path;
+
+    let mut g = Graph::new();
+    let img = g.input("img", &[32 * 16 * 16]);
+    let w_conv3 = g.parameter("w_conv3", &[64 * 32 * 9]);
+    let b_conv3 = g.parameter("b_conv3", &[64]);
+    let c1 = g.conv2d(img, w_conv3, 1, 32, 16, 16, 64, 3, 3, 2, 1);
+    let c1_b = g.add_per_channel(c1, b_conv3, 64, 64);
+    let c1_act = g.relu(c1_b);
+
+    let w_conv1 = g.parameter("w_conv1", &[64 * 64]);
+    let b_conv1 = g.parameter("b_conv1", &[64]);
+    let c2 = g.conv2d(c1_act, w_conv1, 1, 64, 8, 8, 64, 1, 1, 1, 0);
+    let c2_b = g.add_per_channel(c2, b_conv1, 64, 64);
+    let c2_res = g.add(c2_b, c1_act);
+
+    let flat = g.reshape(c2_res, &[64, 64]);
+    let w_mm = g.parameter("w_mm", &[64, 64]);
+    let b_mm = g.parameter("b_mm", &[64]);
+    let mm = g.matmul(flat, w_mm);
+    let mm_b = g.bias_add(mm, b_mm);
+    let out = g.transpose(mm_b);
+    g.set_outputs(vec![out]);
+
+    let img_data: Vec<f32> = (0..32 * 16 * 16)
+        .map(|i| ((i as f32) * 0.031).sin() * 0.5)
+        .collect();
+    let w3_data: Vec<f32> = (0..64 * 32 * 9)
+        .map(|i| ((i as f32) * 0.019).cos() * 0.1)
+        .collect();
+    let b3_data: Vec<f32> = (0..64).map(|i| (i as f32) * 0.01 - 0.15).collect();
+    let w1_data: Vec<f32> = (0..64 * 64)
+        .map(|i| ((i as f32) * 0.023).sin() * 0.12)
+        .collect();
+    let b1_data: Vec<f32> = (0..64).map(|i| (i as f32) * 0.008 - 0.1).collect();
+    let wmm_data: Vec<f32> = (0..64 * 64)
+        .map(|i| ((i as f32) * 0.029).cos() * 0.15)
+        .collect();
+    let bmm_data: Vec<f32> = (0..64).map(|i| (i as f32) * 0.005 - 0.2).collect();
+
+    use meganeura::compile::KernelFamily;
+
+    let run = |fuse: bool, prefer_register: bool| {
+        let mut cfg = crate::support::gpu::inference_config();
+        cfg.options.fuse_dispatches = fuse;
+        cfg.runtime.coop = CoopPolicy::Disabled;
+        if prefer_register {
+            cfg.options.knobs.prefer_matmul = Some(Path::Register);
+        }
+        let mut session = meganeura::build(&g, cfg).0;
+        session
+            .plan()
+            .validate()
+            .expect("built plan passes validator");
+        let matrix_hardware = session
+            .context()
+            .capabilities()
+            .cooperative_matrix
+            .is_supported();
+        let census = session.plan().kernel_census();
+        let dispatch_count = session.plan().dispatches.len();
+        let all_fused = session
+            .plan()
+            .dispatches
+            .iter()
+            .all(|d| d.matmul_epilogue.is_some());
+        session.set_input("img", &img_data);
+        session.set_parameter("w_conv3", &w3_data);
+        session.set_parameter("b_conv3", &b3_data);
+        session.set_parameter("w_conv1", &w1_data);
+        session.set_parameter("b_conv1", &b1_data);
+        session.set_parameter("w_mm", &wmm_data);
+        session.set_parameter("b_mm", &bmm_data);
+        session.step();
+        session.wait();
+        (
+            session.read_output(64 * 64),
+            census,
+            dispatch_count,
+            all_fused,
+            matrix_hardware,
+        )
+    };
+
+    let (reference, _, _, _, _) = run(false, false);
+    // First test the default CoopPolicy::Disabled path without forcing any
+    // preference: on non-coop GPUs this must select RegisterConv + 2x RegisterMatmul;
+    // on matrix hardware it selects RegisterConv + 1x1 RegisterMatmul and keeps all
+    // 3 contractions fused.
+    let (default_actual, default_census, default_dispatches, default_all_fused, matrix_hardware) =
+        run(true, false);
+    assert_eq!(
+        default_dispatches, 3,
+        "expected all epilogues fused into 3 contractions, got {default_dispatches}: {default_census:?}"
+    );
+    assert!(
+        default_all_fused,
+        "expected every contraction dispatch to carry a fused epilogue"
+    );
+    assert_eq!(
+        default_census
+            .get(&KernelFamily::RegisterConv)
+            .copied()
+            .unwrap_or(0),
+        1,
+        "expected RegisterConv in default non-coop census, got {default_census:?}"
+    );
+    let expected_default_reg_mm = if matrix_hardware { 1 } else { 2 };
+    assert_eq!(
+        default_census
+            .get(&KernelFamily::RegisterMatmul)
+            .copied()
+            .unwrap_or(0),
+        expected_default_reg_mm,
+        "expected {expected_default_reg_mm} RegisterMatmul in default non-coop census, got {default_census:?}"
+    );
+    let max_err = reference
+        .iter()
+        .zip(&default_actual)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_err <= 1e-4,
+        "default non-coop fused workload max_err={max_err}"
+    );
+
+    if matrix_hardware {
+        // Also verify numerical parity and census when dense matmul takes
+        // RegisterMatmul on matrix-capable hardware.
+        let (actual, census, dispatches, all_fused, _) = run(true, true);
+        assert_eq!(dispatches, 3);
+        assert!(all_fused);
+        assert_eq!(
+            census
+                .get(&KernelFamily::RegisterConv)
+                .copied()
+                .unwrap_or(0),
+            1
+        );
+        assert_eq!(
+            census
+                .get(&KernelFamily::RegisterMatmul)
+                .copied()
+                .unwrap_or(0),
+            2
+        );
+        assert_eq!(
+            census.get(&KernelFamily::Default).copied().unwrap_or(0)
+                + census.get(&KernelFamily::SmallTile).copied().unwrap_or(0),
+            0,
+            "fused contractions fell back to scalar tiles: {census:?}"
+        );
+        let max_err = reference
+            .iter()
+            .zip(&actual)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= 1e-4,
+            "non-coop RegisterConv + RegisterMatmul fused workload max_err={max_err}"
+        );
+    }
+}

@@ -438,8 +438,7 @@ fn uniform_constant_aliases(plan: &ExecutionPlan) -> Vec<Option<usize>> {
         mark(buffer);
     }
     for dispatch in &plan.dispatches {
-        mark(dispatch.output_buffer);
-        for &buffer in &dispatch.extra_outputs {
+        for buffer in dispatch.write_buffers() {
             mark(buffer);
         }
     }
@@ -602,8 +601,7 @@ fn compute_pinned(
         for b in d.read_buffers() {
             uses[b.0 as usize].read(g);
         }
-        uses[d.output_buffer.0 as usize].write(g);
-        for b in &d.extra_outputs {
+        for b in d.write_buffers() {
             uses[b.0 as usize].write(g);
         }
         match d.shader {
@@ -642,7 +640,7 @@ fn compute_pinned(
         let first = group_of[producer];
         let last = group_of[i];
         uses[d.output_buffer.0 as usize].write(first);
-        for b in &plan.dispatches[producer].input_buffers {
+        for b in plan.dispatches[producer].read_buffers() {
             uses[b.0 as usize].read(last);
         }
     }
@@ -740,10 +738,9 @@ mod tests {
                 iv.0 = iv.0.min(g);
                 iv.1 = iv.1.max(g);
             };
-            for b in &d.input_buffers {
+            for b in d.read_buffers().chain(d.write_buffers()) {
                 touch(b.0);
             }
-            touch(d.output_buffer.0);
         }
         for a in 0..plan.buffers.len() {
             for b in (a + 1)..plan.buffers.len() {

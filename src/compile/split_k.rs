@@ -238,7 +238,13 @@ impl ExecutionPlan {
         // Tiled native f32 only supports legacy multiplicative PerRow/PerKCol
         // prologues without an addend.
         if dispatch.matmul_prologue.as_ref().is_some_and(|p| {
-            !p.is_simple_multiplicative() || dispatch.input_buffers.len() > 2 + p.factors.len()
+            !p.is_simple_multiplicative()
+                || matches!(
+                    dispatch.shader,
+                    ShaderEntry::FusedMatMulAdd
+                        | ShaderEntry::FusedMatMulATAdd
+                        | ShaderEntry::FusedMatMulBTAdd
+                )
         }) {
             return Err(TuneError(
                 "tiled native f32 requires a simple multiplicative prologue without addend",
@@ -257,7 +263,7 @@ impl ExecutionPlan {
                 "tiled native f32 needs complete tiles and a K stage per partition",
             ));
         }
-        if dispatch.input_buffers.contains(&dispatch.output_buffer) {
+        if dispatch.read_buffers().any(|b| b == dispatch.output_buffer) {
             return Err(TuneError(
                 "tiled native f32 cannot alias an input with its output",
             ));

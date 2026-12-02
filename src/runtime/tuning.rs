@@ -364,12 +364,19 @@ fn predicted_plan_ms(
         .zip(member_ms)
         .map(|(dispatch, ms)| {
             ms.or_else(|| {
-                let bytes: usize = dispatch
-                    .input_buffers
-                    .iter()
-                    .chain(std::iter::once(&dispatch.output_buffer))
+                let mut seen_reads = std::collections::HashSet::new();
+                let read_bytes: usize = dispatch
+                    .read_buffers()
+                    .filter(|buffer| seen_reads.insert(*buffer))
                     .filter_map(|buffer| plan.buffers.get(buffer.0 as usize))
                     .sum();
+                let mut seen_writes = std::collections::HashSet::new();
+                let write_bytes: usize = dispatch
+                    .write_buffers()
+                    .filter(|buffer| seen_writes.insert(*buffer))
+                    .filter_map(|buffer| plan.buffers.get(buffer.0 as usize))
+                    .sum();
+                let bytes = read_bytes + write_bytes;
                 let flops = dispatch.mnk().map_or(0.0, |(m, n, k)| {
                     2.0 * f64::from(m) * f64::from(n) * f64::from(k)
                 });

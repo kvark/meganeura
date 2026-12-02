@@ -10,7 +10,9 @@ pub(super) fn fuse_boundaries(plan: &mut ExecutionPlan) {
         let mut producers = HashMap::new();
         let mut reads = HashMap::<_, usize>::new();
         for (index, dispatch) in plan.dispatches.iter().enumerate() {
-            producers.insert(dispatch.output_buffer, index);
+            for buffer in dispatch.write_buffers() {
+                producers.insert(buffer, index);
+            }
             for buffer in dispatch.read_buffers() {
                 *reads.entry(buffer).or_default() += 1;
             }

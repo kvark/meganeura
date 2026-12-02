@@ -18,6 +18,8 @@ pub(crate) fn schedule(
     fuse: bool,
 ) -> Preparation {
     assert!(!outputs.is_empty());
+    #[cfg(any(test, debug_assertions))]
+    let before = plan.dataflow_digest();
     let mut producers = HashMap::new();
     let mut readers = HashMap::<_, Vec<usize>>::new();
     for (index, dispatch) in plan.dispatches.iter().enumerate() {
@@ -68,16 +70,30 @@ pub(crate) fn schedule(
     let mut suffix = Vec::new();
     for (index, dispatch) in std::mem::take(&mut plan.dispatches).into_iter().enumerate() {
         if early[index] {
-            ready.insert(dispatch.output_buffer);
-            ready.extend(dispatch.extra_outputs.iter().copied());
+            ready.extend(dispatch.write_buffers());
             prefix.push(dispatch);
         } else {
             suffix.push(dispatch);
         }
     }
-    let mut groups = super::schedule_sequence(&mut prefix, serial, fuse);
+    super::reorder_by_level(&mut prefix);
+    super::reorder_by_level(&mut suffix);
+    #[cfg(any(test, debug_assertions))]
+    {
+        let prefix_len = prefix.len();
+        plan.dispatches = prefix;
+        plan.dispatches.extend(suffix);
+        assert_eq!(
+            plan.dataflow_digest(),
+            before,
+            "stages::schedule altered plan dataflow"
+        );
+        suffix = plan.dispatches.split_off(prefix_len);
+        prefix = std::mem::take(&mut plan.dispatches);
+    }
+    let mut groups = super::group_and_fuse(&mut prefix, serial, fuse);
     let prefix_groups = groups.len();
-    let suffix_groups = super::schedule_sequence(&mut suffix, serial, fuse);
+    let suffix_groups = super::group_and_fuse(&mut suffix, serial, fuse);
     let offset = prefix.len();
     groups.extend(
         suffix_groups
@@ -87,11 +103,13 @@ pub(crate) fn schedule(
     prefix.extend(suffix);
     plan.dispatches = prefix;
     plan.groups = groups;
-    Preparation {
+    let prep = Preparation {
         groups: prefix_groups,
         inputs: early_inputs,
         ready,
-    }
+    };
+    plan.debug_validate_prepared(&prep, "stages::schedule");
+    prep
 }
 
 #[cfg(test)]
@@ -137,7 +155,7 @@ mod tests {
             assert!(
                 p.dispatches[..prefix_end]
                     .iter()
-                    .all(|d| !d.input_buffers.contains(&late))
+                    .all(|d| !d.read_buffers().any(|b| b == late))
             );
             assert!(
                 p.param_grad_pairs

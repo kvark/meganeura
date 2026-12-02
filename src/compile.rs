@@ -12,10 +12,12 @@ mod split_k;
 pub use lower::CoopPolicy;
 pub(crate) use split_k::plan_k_split;
 pub(crate) mod stages;
+mod validate;
 pub(crate) use params::{
     AttentionParams, CachedBlockAttentionParams, DispatchParams, RoPEParams, WinogradInputParams,
     WinogradOutputParams, WinogradWeightParams,
 };
+pub use validate::{KernelFamily, MAX_STORAGE_BINDINGS};
 
 /// Weight storage format for matmul B operands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1223,15 +1225,23 @@ fn norm_weight_grad_rows_per_workgroup(rows: u32) -> u32 {
 
 /// Order dependent dispatches, form barrier groups, then fuse within groups.
 pub fn schedule_dispatches(plan: &mut ExecutionPlan, serial: bool, fuse_horizontal: bool) {
-    plan.groups = schedule_sequence(&mut plan.dispatches, serial, fuse_horizontal);
+    #[cfg(any(test, debug_assertions))]
+    let before = plan.dataflow_digest();
+    reorder_by_level(&mut plan.dispatches);
+    #[cfg(any(test, debug_assertions))]
+    assert_eq!(
+        plan.dataflow_digest(),
+        before,
+        "reorder_by_level altered plan dataflow"
+    );
+    plan.groups = group_and_fuse(&mut plan.dispatches, serial, fuse_horizontal);
 }
 
-fn schedule_sequence(
+fn group_and_fuse(
     dispatches: &mut Vec<Dispatch>,
     serial: bool,
     fuse_horizontal: bool,
 ) -> Vec<std::ops::Range<usize>> {
-    reorder_by_level(dispatches);
     let mut groups = if serial {
         (0..dispatches.len()).map(|i| i..i + 1).collect()
     } else {
@@ -1247,9 +1257,9 @@ fn schedule_sequence(
 /// Stable dependency ordering places independent dispatches next to each other.
 ///
 /// The incoming order is the program: a dispatch follows the latest earlier
-/// write of each buffer it reads, and every earlier read of a buffer it
-/// writes. The second kind keeps an in-place cache write behind the readers
-/// of the cache it replaces.
+/// write of each buffer it reads or writes, and every earlier read of a buffer
+/// it writes. Keeping WAR and WAW edges preserves in-place cache updates and
+/// overlapping writes.
 fn reorder_by_level(dispatches: &mut Vec<Dispatch>) {
     let n = dispatches.len();
     if n == 0 {
@@ -1262,11 +1272,13 @@ fn reorder_by_level(dispatches: &mut Vec<Dispatch>) {
     let mut levels = vec![0u32; n];
     for (i, dispatch) in dispatches.iter().enumerate() {
         let writers = dispatch.read_buffers().filter_map(|b| producer.get(&b.0));
+        let overwritten = dispatch.write_buffers().filter_map(|b| producer.get(&b.0));
         let replaced = dispatch
             .write_buffers()
             .filter_map(|b| readers.get(&b.0))
             .flatten();
         let level = writers
+            .chain(overwritten)
             .chain(replaced)
             .map(|&pred| levels[pred] + 1)
             .max()
@@ -1287,8 +1299,9 @@ fn reorder_by_level(dispatches: &mut Vec<Dispatch>) {
     *dispatches = order.iter().map(|&i| old[i].clone()).collect();
 }
 
-/// Start a new compute pass when a dispatch reads an earlier write, or
-/// writes a buffer that an earlier dispatch of the pass reads.
+/// Start a new compute pass when a dispatch reads an earlier write (RAW),
+/// writes a buffer an earlier dispatch of the pass reads (WAR), or writes a
+/// buffer an earlier dispatch of the pass already wrote (WAW).
 fn compute_groups(dispatches: &[Dispatch]) -> Vec<std::ops::Range<usize>> {
     let mut groups = Vec::new();
     let mut dirty = HashSet::<u32>::new();
@@ -1296,7 +1309,9 @@ fn compute_groups(dispatches: &[Dispatch]) -> Vec<std::ops::Range<usize>> {
     let mut start = 0;
     for (i, dispatch) in dispatches.iter().enumerate() {
         if dispatch.read_buffers().any(|b| dirty.contains(&b.0))
-            || dispatch.write_buffers().any(|b| read.contains(&b.0))
+            || dispatch
+                .write_buffers()
+                .any(|b| read.contains(&b.0) || dirty.contains(&b.0))
         {
             groups.push(start..i);
             start = i;
@@ -1328,10 +1343,7 @@ fn warn_on_hazards(dispatches: &[Dispatch], groups: &[std::ops::Range<usize>]) {
                     );
                 }
             }
-            written.insert(d.output_buffer.0);
-            for &extra in &d.extra_outputs {
-                written.insert(extra.0);
-            }
+            written.extend(d.write_buffers().map(|b| b.0));
         }
     }
 }
@@ -1646,12 +1658,11 @@ impl Dispatch {
             // input). Reporting `output_buffer` here keeps consecutive cache
             // writes ordered across barrier groups.
             .chain(self.writes_cache_row().then_some(self.output_buffer))
-            .chain(self.matmul_prologue.iter().flat_map(|pro| {
-                pro.factors
+            .chain(
+                self.matmul_prologue
                     .iter()
-                    .map(|&(b, _)| b)
-                    .filter(|b| !self.input_buffers.contains(b))
-            }))
+                    .flat_map(|pro| pro.factors.iter().map(|&(b, _)| b)),
+            )
             .chain(
                 self.matmul_prologue
                     .iter()
@@ -2081,12 +2092,9 @@ impl ExecutionPlan {
                     d.is_derivative,
                 ),
             ));
-            for (slot, out) in std::iter::once(&d.output_buffer)
-                .chain(&d.extra_outputs)
-                .enumerate()
-            {
+            for (slot, out) in d.write_buffers().enumerate() {
                 let value = hash((produced, slot));
-                current.insert(*out, value);
+                current.insert(out, value);
                 written.push(value);
             }
         }
@@ -2202,12 +2210,18 @@ impl ExecutionPlan {
 
     fn finish(mut self, options: &CompileOptions) -> Self {
         own_gradients(&mut self);
+        self.debug_validate("own_gradients");
         if options.fuse_dispatches {
             fold_uniform_constants(&mut self);
+            self.debug_validate("fold_uniform_constants");
             fuse_pointwise_chains(&mut self);
+            self.debug_validate("fuse_pointwise_chains");
             fuse_winograd_add(&mut self);
+            self.debug_validate("fuse_winograd_add");
             fuse_epilogues(&mut self);
+            self.debug_validate("fuse_epilogues");
             fuse_prologues(&mut self);
+            self.debug_validate("fuse_prologues");
             // Clear compile-time fusion-policy flags that have already taken
             // effect (or had no effect) so structurally identical plans
             // deduplicate in measured search. Retain `unfuse_prologue` only
@@ -2231,14 +2245,18 @@ impl ExecutionPlan {
                 }
             }
             fuse_reduction_chains(&mut self);
+            self.debug_validate("fuse_reduction_chains");
             fuse_row_scaled_scatters(&mut self);
+            self.debug_validate("fuse_row_scaled_scatters");
             bf16::fuse_boundaries(&mut self);
+            self.debug_validate("bf16::fuse_boundaries");
         }
         // RmsNorm+MatMul prologue fusion is applied later in the runtime,
         // after per-dispatch coop selection — the prologue path currently
         // only has a coop-matmul implementation. See Session::with_context.
 
         self.split_low_occupancy_conv_weights(options.conv_weight_splits);
+        self.debug_validate("finish");
 
         self
     }
@@ -3356,6 +3374,7 @@ pub fn fuse_rmsnorm_into_gemv(plan: &mut ExecutionPlan) {
         plan.dispatches.remove(ni);
     }
     log::info!("fuse_rmsnorm_into_gemv: folded {dropped} RmsNorm dispatches into their GEMVs");
+    plan.debug_validate("fuse_rmsnorm_into_gemv");
 }
 
 /// Whether a dispatch between positions `from` and `to` writes `buffer`.
@@ -3464,6 +3483,7 @@ pub fn fuse_rmsnorm_into_add(plan: &mut ExecutionPlan) {
         plan.dispatches.remove(i);
     }
     log::info!("fuse_rmsnorm_into_add: fused {fused} norm+add pairs");
+    plan.debug_validate("fuse_rmsnorm_into_add");
 }
 
 /// Pointwise prologue DAG applying `(x - mean) * rstd * weight + bias`,
@@ -3781,8 +3801,6 @@ pub fn fuse_norm_prologues(plan: &mut ExecutionPlan) {
                     let d = &mut plan.dispatches[ci];
                     d.input_buffers[0] = x_buf;
                     d.origin.extend(norm_origin.iter().copied());
-                    d.input_buffers
-                        .extend(factors.iter().map(|&(buffer, _)| buffer));
                     d.matmul_prologue = Some(MatMulPrologue {
                         factors: factors.clone(),
                         dag: None,
@@ -3833,8 +3851,6 @@ pub fn fuse_norm_prologues(plan: &mut ExecutionPlan) {
                     let d = &mut plan.dispatches[ci];
                     d.input_buffers[0] = x_buf;
                     d.origin.extend(norm_origin.iter().copied());
-                    d.input_buffers
-                        .extend(factors.iter().map(|&(buffer, _)| buffer));
                     d.matmul_prologue = Some(MatMulPrologue {
                         factors: factors.clone(),
                         dag: Some(dag.clone()),
@@ -3930,8 +3946,6 @@ pub fn fuse_norm_prologues(plan: &mut ExecutionPlan) {
                     let d = &mut plan.dispatches[ci];
                     d.input_buffers[0] = x_buf;
                     d.origin.extend(norm_origin.iter().copied());
-                    d.input_buffers
-                        .extend(factors.iter().map(|&(buffer, _)| buffer));
                     d.matmul_prologue = Some(MatMulPrologue {
                         factors: factors.clone(),
                         dag: Some(dag.clone()),
@@ -3947,6 +3961,7 @@ pub fn fuse_norm_prologues(plan: &mut ExecutionPlan) {
             "fuse_norm_prologues: fused {rms_count} RmsNorm, {ln_count} LayerNorm, {gn_count} GroupNorm"
         );
     }
+    plan.debug_validate("fuse_norm_prologues");
 }
 
 /// Replace eligible normalization dispatches with statistics dispatches and
@@ -3963,7 +3978,9 @@ fn fuse_winograd_add(plan: &mut ExecutionPlan) {
     let mut producers = HashMap::new();
     let mut reads = HashMap::<_, usize>::new();
     for (index, dispatch) in plan.dispatches.iter().enumerate() {
-        producers.insert(dispatch.output_buffer, index);
+        for buffer in dispatch.write_buffers() {
+            producers.insert(buffer, index);
+        }
         for buffer in dispatch.read_buffers() {
             *reads.entry(buffer).or_default() += 1;
         }
@@ -6876,8 +6893,10 @@ mod tests {
         let matmul = &coop_plan.dispatches[matmul_index];
         let prologue = matmul.matmul_prologue.as_ref().expect("matmul prologue");
         assert_eq!(prologue.factors.len(), 2);
+        assert_eq!(matmul.input_buffers.len(), 2);
         for &(factor, _) in &prologue.factors {
-            assert!(matmul.input_buffers.contains(&factor));
+            assert!(!matmul.input_buffers.contains(&factor));
+            assert!(matmul.read_buffers().any(|b| b == factor));
         }
     }
 

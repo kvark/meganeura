@@ -785,6 +785,9 @@ mod tests {
     /// checked above, and `tests/race.rs` covers the per-context cache.
     #[test]
     fn larger_allowances_fill_missing_measurements_and_preserve_existing_ones() {
+        let _exclusive = crate::reference::gpu::timing_gate()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         let gpu = crate::reference::gpu::shared_context();
         // An expired first slice must not record an unmeasured zero round trip.
         let mut profile = MachineProfile::default();

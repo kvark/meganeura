@@ -4256,7 +4256,7 @@ pub(crate) fn shared_parameters(
         }
         plan.dispatches
             .iter()
-            .flat_map(|d| std::iter::once(d.output_buffer).chain(d.extra_outputs.iter().copied()))
+            .flat_map(|d| d.write_buffers())
             .collect()
     };
     let (target_writes, source_writes) = (writes(plan), writes(source));
@@ -4958,8 +4958,7 @@ impl Session {
         // zeros that look like data.
         let mut written = vec![false; plan.buffers.len()];
         for d in &plan.dispatches {
-            written[d.output_buffer.0 as usize] = true;
-            for b in &d.extra_outputs {
+            for b in d.write_buffers() {
                 written[b.0 as usize] = true;
             }
         }

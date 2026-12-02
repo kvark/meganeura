@@ -40,7 +40,7 @@ pub(super) fn fill(plan: &mut ExecutionPlan) -> usize {
     let mut reads = HashMap::<_, usize>::new();
     let mut requested = HashMap::<_, (usize, usize)>::new();
     for (index, d) in plan.dispatches.iter().enumerate() {
-        for buffer in std::iter::once(d.output_buffer).chain(d.extra_outputs.iter().copied()) {
+        for buffer in d.write_buffers() {
             writers
                 .entry(buffer)
                 .and_modify(|writer| *writer = None)
