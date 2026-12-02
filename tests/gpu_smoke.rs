@@ -3263,49 +3263,83 @@ fn pairwise_rope_epilogues_match_unfused() {
             .collect();
         let b_data: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.07).sin() * 0.2).collect();
 
-        let run = |fuse: bool, coop: CoopPolicy| {
-            let mut cfg = crate::support::gpu::inference_config();
-            cfg.options.fuse_dispatches = fuse;
-            cfg.runtime.coop = coop;
-            let mut session = meganeura::build(&g, cfg).0;
-            session.set_input("x", &x_data);
-            session.set_parameter("w", &w_data);
-            session.set_parameter("b", &b_data);
-            session.step();
-            session.wait();
-            let used_coop = session.plan().dispatches.iter().any(|d| d.use_coop());
-            (
-                session.read_output(s * n),
-                session.plan().dispatches.len(),
-                used_coop,
-            )
-        };
-
-        let caps = meganeura::runtime::auto_tune(&crate::support::gpu::gpu(), 0).coop_caps;
-        let expect_coop_64 = caps.f16_shape().is_some_and(|s| s[1] == 16) || caps.f32_tile >= 16;
-        let (reference, _, _) = run(false, CoopPolicy::Disabled);
-        for (coop, tol) in [(CoopPolicy::Disabled, 1e-4), (CoopPolicy::AllowF16, 2e-2)] {
-            let (actual, dispatches, used_coop) = run(true, coop);
-            assert_eq!(
-                dispatches, 1,
-                "expected 1 fused MatMul+Bias+RoPE+Permute dispatch ({coop:?})"
-            );
-            if coop == CoopPolicy::AllowF16 && expect_coop_64 {
-                assert!(
+        let run =
+            |fuse: bool, coop: CoopPolicy, prefer: Option<meganeura::kernels::matmul::Path>| {
+                let mut cfg = crate::support::gpu::inference_config();
+                cfg.options.fuse_dispatches = fuse;
+                cfg.runtime.coop = coop;
+                cfg.options.knobs.prefer_matmul = prefer;
+                let mut session = meganeura::build(&g, cfg).0;
+                session.set_input("x", &x_data);
+                session.set_parameter("w", &w_data);
+                session.set_parameter("b", &b_data);
+                session.step();
+                session.wait();
+                let used_coop = session.plan().dispatches.iter().any(|d| d.use_coop());
+                (
+                    session.read_output(s * n),
+                    session.plan().dispatches.len(),
                     used_coop,
-                    "expected 32x64 cooperative matmul for head_dim=64 RoPE on 16-wide coop GPU"
-                );
-            }
-            let max_err = reference
-                .iter()
-                .zip(&actual)
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
+                )
+            };
+
+        let gpu = crate::support::gpu::gpu();
+        let caps = meganeura::runtime::auto_tune(&gpu, 0).coop_caps;
+        let expect_coop_64 = caps.f16_shape().is_some_and(|s| s[1] == 16) || caps.f32_tile >= 16;
+        let has_narrow_coop = !expect_coop_64 && (caps.f16_tile > 0 || caps.f32_tile > 0);
+        let (reference, _, _) = run(false, CoopPolicy::Disabled, None);
+
+        // Scalar tiled path (WideTile) fuses MatMul+Bias+RoPE+Permute into 1 dispatch on every GPU.
+        let (scalar_actual, scalar_dispatches, _) = run(
+            true,
+            CoopPolicy::Disabled,
+            Some(meganeura::kernels::matmul::Path::WideTile),
+        );
+        assert_eq!(
+            scalar_dispatches, 1,
+            "expected 1 fused MatMul+Bias+RoPE+Permute dispatch on WideTile"
+        );
+        let scalar_err = reference
+            .iter()
+            .zip(&scalar_actual)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            scalar_err <= 1e-4,
+            "MatMul+Bias+RoPE+Permute (WideTile) max_err={scalar_err} > 1e-4"
+        );
+
+        // Under AllowF16, 16-wide coop GPUs keep all 3 stages fused on 32x64 Cooperative;
+        // 8-wide coop GPUs (32x32 tiles) peel off RoPE(64)+Permute to keep MatMul+Bias on Cooperative.
+        let (coop_actual, coop_dispatches, used_coop) = run(true, CoopPolicy::AllowF16, None);
+        if expect_coop_64 {
+            assert_eq!(
+                coop_dispatches, 1,
+                "expected 1 fused MatMul+Bias+RoPE+Permute dispatch on 16-wide coop GPU"
+            );
             assert!(
-                max_err <= tol,
-                "MatMul+Bias+RoPE+Permute ({coop:?}) max_err={max_err} > {tol}"
+                used_coop,
+                "expected 32x64 cooperative matmul for head_dim=64 RoPE on 16-wide coop GPU"
+            );
+        } else if has_narrow_coop {
+            assert_eq!(
+                coop_dispatches, 3,
+                "expected narrow-tile coop GPU to peel RoPE(64)+Permute while keeping MatMul+Bias on Cooperative"
+            );
+            assert!(
+                used_coop,
+                "expected joint selection to preserve Cooperative on narrow-tile coop GPU"
             );
         }
+        let coop_err = reference
+            .iter()
+            .zip(&coop_actual)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            coop_err <= 2e-2,
+            "MatMul+Bias+RoPE+Permute (AllowF16) max_err={coop_err} > 2e-2"
+        );
     }
 
     // 3. Gated decode projection + dynamic RoPE:
