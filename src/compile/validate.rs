@@ -576,6 +576,7 @@ mod tests {
             inputs: Vec::new(),
             neighbour: None,
             scatter: None,
+            paired: None,
         }
     }
 
@@ -791,6 +792,7 @@ mod tests {
             ],
             neighbour: None,
             scatter: None,
+            paired: None,
         });
         let err = plan.validate().unwrap_err();
         assert!(
@@ -887,8 +889,10 @@ mod tests {
                 head_dim: 32,
                 theta_bits: 10000.0f32.to_bits(),
                 position: RoPEPosition::Static { pos_offset: 0 },
+                inverse: false,
             }),
             scatter: None,
+            paired: None,
         });
         assert!(p.validate().unwrap_err().contains("Register"));
 
@@ -913,8 +917,10 @@ mod tests {
                 head_dim: 64,
                 theta_bits: 10000.0f32.to_bits(),
                 position: RoPEPosition::Static { pos_offset: 0 },
+                inverse: false,
             }),
             scatter: None,
+            paired: None,
         });
         assert!(p.validate().unwrap_err().contains("footprint"));
 
@@ -937,8 +943,10 @@ mod tests {
                 head_dim: 32,
                 theta_bits: 10000.0f32.to_bits(),
                 position: RoPEPosition::Static { pos_offset: 0 },
+                inverse: false,
             }),
             scatter: None,
+            paired: None,
         });
         assert!(p.validate().unwrap_err().contains("pairwise epilogue"));
 
@@ -975,8 +983,10 @@ mod tests {
                 head_dim: 64,
                 theta_bits: 10000.0f32.to_bits(),
                 position: RoPEPosition::Static { pos_offset: 0 },
+                inverse: false,
             }),
             scatter: None,
+            paired: None,
         });
         assert!(p.validate().unwrap_err().contains("integer-dot"));
 

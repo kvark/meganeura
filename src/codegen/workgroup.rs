@@ -1868,7 +1868,9 @@ pub(super) fn subgroup_kernel(
     let bf16 = types.multiply == DType::BF16;
     let multiply = MatrixTypes::name(types.multiply);
     types.validate();
-    let epi_uses_erf = layout.epilogue.is_some_and(|e| e.dag.uses_erf());
+    let epi_uses_erf = layout
+        .epilogue
+        .is_some_and(|e| e.dag.uses_erf() || e.paired.as_ref().is_some_and(|p| p.dag.uses_erf()));
     let (prologue_decls, prologue_cache_decls, prologue_cache_init, prologue_transform) =
         if let Some(prologue) = layout.prologue {
             assert_eq!(
@@ -2025,6 +2027,13 @@ let end = min(k, first + (base + select(0u, 1u, group.z < extra)) * {ks}u);"
             ),
             None => String::new(),
         };
+        let epi_paired = layout.epilogue.and_then(|epi| {
+            super::matmul_epilogue_paired_body_with_suffix(
+                epi,
+                &crate::compile::slot::CoordEnv::STORE_DEFAULT,
+                slice_suffix,
+            )
+        });
         let mut body = String::new();
         let _ = writeln!(
             body,
@@ -2403,7 +2412,9 @@ let wcol = (sg % {wc}u) * {}u;",
         if scratch {
             if let Some(stage) = epi_pairwise {
                 let epi = layout.epilogue.expect("pairwise requires epilogue");
-                let (head_dim, theta_expr, pos_expr) = super::pairwise_rope_exprs(stage, "r");
+                let (head_dim, theta_expr, pos_expr, inverse) =
+                    super::pairwise_rope_exprs(stage, "r");
+                let sin_expr = if inverse { "-sin(angle)" } else { "sin(angle)" };
                 assert!(
                     bn >= head_dim && bn.is_multiple_of(head_dim),
                     "subgroup_kernel column tile {bn} must be a multiple of RoPE head_dim {head_dim}"
@@ -2494,7 +2505,7 @@ let wcol = (sg % {wc}u) * {}u;",
                                  let rope_pos = {pos_expr};\n\
                                  let angle = f32(rope_pos) * pow({theta_expr}, -2.0 * f32(pair_in_head) / f32({head_dim}u));\n\
                                  let cos_v = cos(angle);\n\
-                                 let sin_v = sin(angle);\n\
+                                 let sin_v = {sin_expr};\n\
                                  let val = select(v0 * sin_v + v1 * cos_v, v0 * cos_v - v1 * sin_v, is_first);\n\
                                  let out_idx = {out_idx_expr};\n\
                                  {c_buf}[out_idx] = {final_val};\n\
@@ -2559,9 +2570,15 @@ let wcol = (sg % {wc}u) * {}u;",
                                     "m",
                                 )
                             };
-                            format!(
-                                "if r < m && c < n {{ let idx = c_base + r * ldc + c; let row = r; let col = c; let batch_row = {batch_row_expr}; let out_idx = {out_idx_expr}; var val = {base_val};\n{epi_body}\n{c_buf}[out_idx] = {final_val}; }}"
-                            )
+                            if let Some((ref paired_body, offset)) = epi_paired {
+                                format!(
+                                    "if r < m && c < n {{ let idx = c_base + r * ldc + c; let row = r; let col = c; let batch_row = {batch_row_expr}; let out_idx = {out_idx_expr}; let acc_val = {base_val};\n{{ var val = acc_val;\n{epi_body}\n{c_buf}[out_idx] = {final_val}; }}\n{{ var val = acc_val;\n{paired_body}\n{c_buf}[out_idx + {offset}u] = {final_val}; }} }}"
+                                )
+                            } else {
+                                format!(
+                                    "if r < m && c < n {{ let idx = c_base + r * ldc + c; let row = r; let col = c; let batch_row = {batch_row_expr}; let out_idx = {out_idx_expr}; var val = {base_val};\n{epi_body}\n{c_buf}[out_idx] = {final_val}; }}"
+                                )
+                            }
                         } else {
                             let index = layout.scatter.as_deref().unwrap_or("c_base + r * ldc + c");
                             let value = match types.output {
@@ -2820,6 +2837,7 @@ mod tests {
             inputs: Vec::new(),
             neighbour: None,
             scatter: None,
+            paired: None,
         };
         for (native, subgroup) in [
             ([16, 16, 16], 32),

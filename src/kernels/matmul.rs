@@ -646,6 +646,7 @@ impl CodeImpl {
                     store_epilogue: true,
                     store_scatter: true,
                     store_neighbour: false,
+                    store_paired: true,
                 },
                 None,
             ),
@@ -658,6 +659,7 @@ impl CodeImpl {
                     store_epilogue: false,
                     store_scatter: false,
                     store_neighbour: false,
+                    store_paired: false,
                 },
                 None,
             ),
@@ -669,6 +671,7 @@ impl CodeImpl {
                     store_epilogue: false,
                     store_scatter: false,
                     store_neighbour: false,
+                    store_paired: false,
                 },
                 None,
             ),
@@ -684,6 +687,7 @@ impl CodeImpl {
                     store_epilogue: shape.subgroup_rows > 0,
                     store_scatter: shape.subgroup_rows > 0,
                     store_neighbour: shape.subgroup_rows > 0,
+                    store_paired: shape.subgroup_rows > 0,
                 },
                 Some([shape.rows, shape.columns]),
             ),
@@ -1062,6 +1066,7 @@ impl Path {
                 store_epilogue: true,
                 store_scatter: true,
                 store_neighbour: false,
+                store_paired: true,
             },
             Path::SmallTile | Path::WideTile | Path::Compiled => SlotCapabilities::FULL,
         }
@@ -1739,6 +1744,7 @@ mod tests {
             }],
             neighbour: None,
             scatter: Some(IndexMap::permute(&[1, 16, 1, 4, 64], &[0, 64, 0, 1024, 1])),
+            paired: None,
         };
         let epi_b = StoreSlot {
             dag,
@@ -1748,6 +1754,7 @@ mod tests {
             }],
             neighbour: None,
             scatter: Some(IndexMap::permute(&[16, 4, 64], &[64, 1024, 1])),
+            paired: None,
         };
         assert_eq!(epi_a.key(), epi_b.key());
     }

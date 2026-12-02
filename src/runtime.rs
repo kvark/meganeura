@@ -5389,6 +5389,7 @@ mod variant_tests {
             inputs: Vec::new(),
             neighbour: None,
             scatter: None,
+            paired: None,
         }
     }
 

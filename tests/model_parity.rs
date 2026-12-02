@@ -366,6 +366,7 @@ fn dataflow_digest_covers_fused_metadata() {
                 inputs: Vec::new(),
                 neighbour: None,
                 scatter: None,
+                paired: None,
             })
         }),
         ("f16 weights", |d| d.weight_format = WeightFormat::F16),

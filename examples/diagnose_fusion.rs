@@ -64,8 +64,33 @@ fn absorbable_into_matmul(d: &Dispatch) -> Option<&'static str> {
 fn count_consumers(plan: &ExecutionPlan) -> HashMap<BufferRef, Vec<usize>> {
     let mut m: HashMap<BufferRef, Vec<usize>> = HashMap::new();
     for (i, d) in plan.dispatches.iter().enumerate() {
-        for b in &d.input_buffers {
-            m.entry(*b).or_default().push(i);
+        for &b in &d.input_buffers {
+            m.entry(b).or_default().push(i);
+        }
+        if let Some(ref pro) = d.matmul_prologue {
+            for inp in &pro.inputs {
+                m.entry(inp.buf).or_default().push(i);
+            }
+            if let Some(b) = pro.gather_indices_buf() {
+                m.entry(b).or_default().push(i);
+            }
+        }
+        if let Some(ref epi) = d.matmul_epilogue {
+            for inp in &epi.inputs {
+                m.entry(inp.buf).or_default().push(i);
+            }
+            if let Some(b) = epi.neighbour_pos_buf() {
+                m.entry(b).or_default().push(i);
+            }
+            if let Some(b) = epi.scatter_pos_buf() {
+                m.entry(b).or_default().push(i);
+            }
+        }
+        for &b in &d.horizontal_epilogue_inputs {
+            m.entry(b).or_default().push(i);
+        }
+        if let Some(ref norm) = d.gemv_rmsnorm {
+            m.entry(norm.weight).or_default().push(i);
         }
     }
     m

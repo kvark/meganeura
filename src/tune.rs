@@ -710,6 +710,7 @@ impl MatmulTile {
                 store_epilogue: shape.subgroup_rows > 0 && splits == 1,
                 store_scatter: shape.subgroup_rows > 0 && splits == 1,
                 store_neighbour: shape.subgroup_rows > 0 && splits == 1 && shape.columns <= 64,
+                store_paired: shape.subgroup_rows > 0 && splits == 1,
             };
             if !matches!(types.multiply, crate::DType::F16 | crate::DType::BF16)
                 || class.conv2d.is_some()
@@ -848,6 +849,7 @@ impl MatmulTile {
                     store_epilogue: true,
                     store_scatter: true,
                     store_neighbour: false,
+                    store_paired: true,
                 }
             };
             if !(matches!(
@@ -894,6 +896,7 @@ impl MatmulTile {
                 store_epilogue: false,
                 store_scatter: false,
                 store_neighbour: false,
+                store_paired: false,
             };
             if class.conv2d.is_some()
                 || !class.shader.is_matmul()
@@ -1014,6 +1017,7 @@ impl TuneClass {
                 inputs: Vec::new(),
                 neighbour: None,
                 scatter: None,
+                paired: None,
             };
             Some(&store_from_unary)
         } else {
@@ -1124,46 +1128,45 @@ impl TuneClass {
             }
             _ => dispatch.shader.clone(),
         };
-        let conv2d = if matches!(
-            shader,
-            ShaderEntry::Conv2dGemm
-                | ShaderEntry::Conv2dGradInputGemm
-                | ShaderEntry::Conv2dGradWeightGemm
-        ) {
-            if dispatch.use_coop()
-                || dispatch.use_small_tiles()
-                || dispatch.weight_format.uses_reduced_storage()
-                || dispatch.matmul_prologue.is_some()
-                || dispatch
-                    .matmul_epilogue
-                    .as_ref()
-                    .is_some_and(|e| e.neighbour.is_some())
-                || (shader == ShaderEntry::Conv2dGradWeightGemm
-                    && dispatch.matmul_epilogue.is_some())
-            {
-                return None;
-            }
-            Some(TuneConv2d::from_params(&dispatch.params)?)
-        } else {
-            if dispatch.conv_k_tile().is_some()
-                || dispatch.workgroups[2] != partitions
-                || dispatch.params.len() != 4
-                || dispatch.params[3] != 0
-            {
-                return None;
-            }
+        let conv2d =
             if matches!(
                 shader,
-                ShaderEntry::MatMulGemvBT | ShaderEntry::MatMulGemvBTAdd
-            ) && dispatch
-                .matmul_epilogue
-                .as_ref()
-                .is_some_and(|e| e.neighbour.is_some() || e.scatter.is_some())
-            {
-                return None;
-            }
-            None
-        };
+                ShaderEntry::Conv2dGemm
+                    | ShaderEntry::Conv2dGradInputGemm
+                    | ShaderEntry::Conv2dGradWeightGemm
+            ) {
+                if dispatch.use_coop()
+                    || dispatch.use_small_tiles()
+                    || dispatch.weight_format.uses_reduced_storage()
+                    || dispatch.matmul_prologue.is_some()
+                    || dispatch
+                        .matmul_epilogue
+                        .as_ref()
+                        .is_some_and(|e| e.neighbour.is_some())
+                    || (shader == ShaderEntry::Conv2dGradWeightGemm
+                        && dispatch.matmul_epilogue.is_some())
+                {
+                    return None;
+                }
+                Some(TuneConv2d::from_params(&dispatch.params)?)
+            } else {
+                if dispatch.conv_k_tile().is_some()
+                    || dispatch.workgroups[2] != partitions
+                    || dispatch.params.len() != 4
+                    || dispatch.params[3] != 0
+                {
+                    return None;
+                }
+                if matches!(
+                    shader,
+                    ShaderEntry::MatMulGemvBT | ShaderEntry::MatMulGemvBTAdd
+                ) && dispatch.matmul_epilogue.as_ref().is_some_and(|e| {
+                    e.neighbour.is_some() || e.scatter.is_some() || e.paired.is_some()
+                }) {
+                    return None;
+                }
+                None
+            };
         let (m, n, k) = if let Some(s) = conv2d {
             let kernel = s.kernel_h.checked_mul(s.kernel_w)?;
             if shader == ShaderEntry::Conv2dGemm {
@@ -1206,6 +1209,7 @@ impl TuneClass {
                 if epi.inputs.is_empty()
                     && epi.neighbour.is_none()
                     && epi.scatter.is_none()
+                    && epi.paired.is_none()
                     && dispatch.shader.is_matmul() =>
             {
                 (Some(epi.dag.clone()), None)
@@ -3352,6 +3356,7 @@ mod tests {
             inputs: vec![],
             neighbour: None,
             scatter: None,
+            paired: None,
         });
         let mut class = TuneClass::from_dispatch(&d, None).expect("unary epilogue should tune");
         class.binding_bytes = class.buffer_sizes().unwrap();
@@ -3409,6 +3414,7 @@ mod tests {
             }],
             neighbour: None,
             scatter: None,
+            paired: None,
         });
         let mut multi = TuneClass::from_dispatch(&d, None).expect("multi-input epilogue tunes");
         assert!(multi.epilogue.is_none() && multi.store_slot.is_some());
@@ -3469,8 +3475,10 @@ mod tests {
                     pos_buf: BufferRef(4),
                     pos_offset: 0,
                 },
+                inverse: false,
             }),
             scatter: Some(IndexMap::cache_write_row(BufferRef(4), 16)),
+            paired: None,
         });
         let mut gemv_class =
             TuneClass::from_dispatch(&gemv, None).expect("fused RoPE+CacheWrite GEMV should tune");
@@ -3516,6 +3524,7 @@ mod tests {
             }],
             neighbour: None,
             scatter: None,
+            paired: None,
         });
         let mut conv_class = TuneClass::from_dispatch(&conv, None).expect("fused conv tunes");
         conv_class.binding_bytes = vec![
@@ -3571,8 +3580,10 @@ mod tests {
                 head_dim: 64,
                 theta_bits: 10_000.0f32.to_bits(),
                 position: RoPEPosition::Static { pos_offset: 0 },
+                inverse: false,
             }),
             scatter: None,
+            paired: None,
         });
         let mut rope_class =
             TuneClass::from_dispatch(&rope_mm, None).expect("prologue+RoPE matmul tunes");

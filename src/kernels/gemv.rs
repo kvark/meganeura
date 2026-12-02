@@ -95,6 +95,13 @@ pub(crate) fn validate_code(code: &Code) -> Result<(), String> {
         .epilogue
         .as_ref()
         .is_some_and(|e| e.neighbour.is_some());
+    let has_paired = code.epilogue.as_ref().is_some_and(|e| e.paired.is_some());
+    if has_paired {
+        return Err(format!(
+            "{:?}: GEMV does not support paired store epilogues",
+            code.entry
+        ));
+    }
     if code.rmsnorm && has_pro {
         return Err(format!(
             "{:?}: GEMV cannot combine gemv_rmsnorm with matmul_prologue",
@@ -202,6 +209,7 @@ mod tests {
             }],
             neighbour: None,
             scatter: None,
+            paired: None,
         };
         let rope_epi = StoreSlot {
             dag: PointwiseDAG {
@@ -217,8 +225,10 @@ mod tests {
                     pos_buf: BufferRef(0),
                     pos_offset: 0,
                 },
+                inverse: false,
             }),
             scatter: Some(IndexMap::cache_write_row(BufferRef(0), 128)),
+            paired: None,
         };
         let paired_pro = LoadSlot {
             inputs: Vec::new(),
@@ -345,8 +355,10 @@ mod tests {
                     head_dim: 64,
                     theta_bits: 10_000.0f32.to_bits(),
                     position: RoPEPosition::Static { pos_offset: 0 },
+                    inverse: false,
                 }),
                 scatter: None,
+                paired: None,
             }),
             ..Default::default()
         };

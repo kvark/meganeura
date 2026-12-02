@@ -301,6 +301,28 @@ impl<B> IndexMap<B> {
         )
     }
 
+    /// Row-strided column index `Row * stride + Col + base` (for paired-half
+    /// store epilogues such as `SwiGLUConcatGrad` / `GeGLUConcatGrad`).
+    pub fn row_strided_col(stride: u32, base: u32) -> Self {
+        Self::affine(
+            vec![
+                AffineTerm {
+                    coord: Coord::Row,
+                    div: 1,
+                    modulus: 0,
+                    stride: Stride::Const(stride),
+                },
+                AffineTerm {
+                    coord: Coord::Col,
+                    div: 1,
+                    modulus: 0,
+                    stride: Stride::Const(1),
+                },
+            ],
+            base,
+        )
+    }
+
     /// Nearest-neighbor 2× spatial upsample over NCHW logical coordinates:
     /// `BatchRow * (in_h * in_w) + (InH / 2) * in_w + (InW / 2)`.
     pub fn upsample_2x(in_h: u32, in_w: u32) -> Self {
@@ -793,10 +815,13 @@ impl RoPEPosition<BufferRef> {
 pub enum NeighbourStage<B = BufferRef> {
     /// Half-split per-head Rotary Position Embedding coupling
     /// `(head * head_dim + d, head * head_dim + d + head_dim / 2)`.
+    /// When `inverse` is true, applies the transpose rotation (`RoPEGrad`).
     RoPE {
         head_dim: u32,
         theta_bits: u32,
         position: RoPEPosition<B>,
+        #[serde(default)]
+        inverse: bool,
     },
 }
 
@@ -825,10 +850,12 @@ impl<B> NeighbourStage<B> {
                 head_dim,
                 theta_bits,
                 ref position,
+                inverse,
             } => NeighbourStage::RoPE {
                 head_dim,
                 theta_bits,
                 position: position.strip_buffers(),
+                inverse,
             },
         }
     }
@@ -840,10 +867,12 @@ impl<B> NeighbourStage<B> {
                 head_dim,
                 theta_bits,
                 ref position,
+                inverse,
             } => NeighbourStage::RoPE {
                 head_dim,
                 theta_bits,
                 position: position.map_buf(f),
+                inverse,
             },
         }
     }
@@ -996,9 +1025,23 @@ impl LoadSlot<()> {
     }
 }
 
+/// Secondary output write emitted alongside a [`StoreSlot`]'s primary store
+/// at `out_idx + offset`, evaluating `dag` over the same `LoadInput(0)`
+/// (pre-epilogue contraction accumulator) and `StoreSlot::inputs` (`LoadInput(1+)`).
+///
+/// Dual of [`LoadGather::paired_offset`]: fuses 1-to-2 paired-half backward
+/// ops such as `SwiGLUConcatGrad` and `GeGLUConcatGrad` into the preceding
+/// contraction without bespoke kernel logic.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PairedStore {
+    pub dag: PointwiseDAG,
+    pub offset: u32,
+}
+
 /// Unified store-slot attachment (`store(coords, value)`): a [`PointwiseDAG`]
 /// over `LoadInput(0)` (accumulator) + `inputs` (`LoadInput(1+)`), an optional
-/// [`NeighbourStage`] (e.g. RoPE), and an optional scatter [`IndexMap`].
+/// [`NeighbourStage`] (e.g. RoPE), an optional scatter [`IndexMap`], and an
+/// optional [`PairedStore`] secondary write.
 ///
 /// Parameterized by `B`: `StoreSlot<BufferRef>` lives on [`Dispatch`], while
 /// `StoreSlot<()>` is the canonical pipeline key (no separate mirror struct).
@@ -1011,6 +1054,8 @@ pub struct StoreSlot<B = BufferRef> {
     pub neighbour: Option<NeighbourStage<B>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scatter: Option<IndexMap<B>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired: Option<PairedStore>,
 }
 
 impl<B> StoreSlot<B> {
@@ -1028,6 +1073,7 @@ impl<B> StoreSlot<B> {
                 .collect(),
             neighbour: self.neighbour.as_ref().map(NeighbourStage::key),
             scatter: self.scatter.as_ref().map(IndexMap::canonical_key),
+            paired: self.paired.clone(),
         }
     }
 
@@ -1090,6 +1136,7 @@ impl StoreSlot<()> {
                 .collect(),
             neighbour: self.neighbour.as_ref().map(|n| n.map_buf(|_| BufferRef(0))),
             scatter: self.scatter.as_ref().map(|s| s.map_buf(|_| BufferRef(0))),
+            paired: self.paired.clone(),
         }
     }
 }
@@ -1112,6 +1159,8 @@ pub struct AttachmentSummary {
     pub has_store: bool,
     /// Store slot includes an output scatter [`IndexMap`].
     pub has_store_scatter: bool,
+    /// Store slot includes a [`PairedStore`] secondary write.
+    pub has_paired_store: bool,
     /// Store slot includes a neighbour-reading stage with this tile footprint.
     pub neighbour_footprint: Option<Footprint>,
 }
@@ -1139,6 +1188,7 @@ impl AttachmentSummary {
             has_gemv_rmsnorm,
             has_store: store.is_some(),
             has_store_scatter: store.is_some_and(|e| e.scatter.is_some()),
+            has_paired_store: store.is_some_and(|e| e.paired.is_some()),
             neighbour_footprint: store.and_then(StoreSlot::neighbour_footprint),
         }
     }
@@ -1164,6 +1214,7 @@ pub struct SlotCapabilities {
     pub store_epilogue: bool,
     pub store_scatter: bool,
     pub store_neighbour: bool,
+    pub store_paired: bool,
 }
 
 impl SlotCapabilities {
@@ -1175,9 +1226,11 @@ impl SlotCapabilities {
         store_epilogue: false,
         store_scatter: false,
         store_neighbour: false,
+        store_paired: false,
     };
 
-    /// Supports store epilogues and scatters, but no load prologues or neighbour stages.
+    /// Supports store epilogues and scatters, but no load prologues, neighbour stages,
+    /// or paired writes.
     pub const STORE_ONLY: Self = Self {
         load_prologue: false,
         load_gather: false,
@@ -1185,9 +1238,10 @@ impl SlotCapabilities {
         store_epilogue: true,
         store_scatter: true,
         store_neighbour: false,
+        store_paired: false,
     };
 
-    /// Supports full load prologues/gathers and store epilogues/scatters/neighbours.
+    /// Supports full load prologues/gathers and store epilogues/scatters/neighbours/paired writes.
     pub const FULL: Self = Self {
         load_prologue: true,
         load_gather: true,
@@ -1195,6 +1249,7 @@ impl SlotCapabilities {
         store_epilogue: true,
         store_scatter: true,
         store_neighbour: true,
+        store_paired: true,
     };
 
     /// Check whether `attachments` are admitted by these capabilities and
@@ -1221,6 +1276,9 @@ impl SlotCapabilities {
             }
             if attachments.has_store_scatter && !self.store_scatter {
                 return Err("kernel does not support store-slot output scatters");
+            }
+            if attachments.has_paired_store && !self.store_paired {
+                return Err("kernel does not support paired store epilogues");
             }
             if let Some(fp) = attachments.neighbour_footprint {
                 if !self.store_neighbour {
@@ -1398,6 +1456,28 @@ mod tests {
             SlotCapabilities::FULL
                 .check(&with_rope64, Some([64, 64]))
                 .is_ok()
+        );
+
+        // Paired store capability and row_strided_col WGSL emission.
+        let with_paired = AttachmentSummary {
+            has_store: true,
+            has_store_scatter: true,
+            has_paired_store: true,
+            ..Default::default()
+        };
+        assert!(
+            SlotCapabilities::STORE_ONLY
+                .check(&with_paired, None)
+                .is_err()
+        );
+        assert!(SlotCapabilities::FULL.check(&with_paired, None).is_ok());
+
+        let left = IndexMap::<()>::row_strided_col(128, 0);
+        let right = IndexMap::<()>::row_strided_col(128, 64);
+        assert_eq!(left.emit_wgsl(&CoordEnv::STORE_DEFAULT), "row * 128u + col");
+        assert_eq!(
+            right.emit_wgsl(&CoordEnv::STORE_DEFAULT),
+            "row * 128u + col + 64u"
         );
     }
 }

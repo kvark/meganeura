@@ -4715,3 +4715,172 @@ fn horizontal_packed_matmuls_preserve_prologues_and_per_slice_epilogues() {
         }
     }
 }
+
+#[test]
+fn paired_store_swiglu_geglu_and_rope_grad_match_reference() {
+    use meganeura::CoopPolicy;
+    use meganeura::compile::ShaderEntry;
+    use meganeura::graph::{Op, TensorType};
+    use meganeura::kernels::matmul::Path;
+
+    // 1. SwiGLUConcat & GeGLUConcat training backward: MatMulBT + PairedStore
+    //    matches unfused execution across Scalar, Register, and Cooperative paths.
+    for is_geglu in [false, true] {
+        let (m, k, half_n) = (64usize, 64usize, 64usize);
+        let mut g = Graph::new();
+        let x = g.input("x", &[m, k]);
+        let w1 = g.parameter("w1", &[k, 2 * half_n]);
+        let w2 = g.parameter("w2", &[half_n, k]);
+        let gu = g.matmul(x, w1);
+        let act = if is_geglu {
+            g.geglu_concat(gu)
+        } else {
+            g.swiglu_concat(gu)
+        };
+        let out = g.matmul(act, w2);
+        let sq = g.mul(out, out);
+        let loss = g.mean_all(sq);
+        g.set_outputs(vec![loss]);
+
+        let x_data: Vec<f32> = (0..m * k)
+            .map(|i| ((i as f32) * 0.031).sin() * 0.5)
+            .collect();
+        let w1_data: Vec<f32> = (0..k * 2 * half_n)
+            .map(|i| ((i as f32) * 0.017).cos() * 0.12)
+            .collect();
+        let w2_data: Vec<f32> = (0..half_n * k)
+            .map(|i| ((i as f32) * 0.023).sin() * 0.12)
+            .collect();
+
+        let run = |fuse: bool, coop: CoopPolicy, prefer: Option<Path>| {
+            let mut cfg = crate::support::gpu::config();
+            cfg.options.fuse_dispatches = fuse;
+            cfg.runtime.coop = coop;
+            cfg.options.knobs.prefer_matmul = prefer;
+            let mut session = meganeura::build(&g, cfg).0;
+            if fuse {
+                let forbidden = if is_geglu {
+                    ShaderEntry::GeGLUConcatGrad
+                } else {
+                    ShaderEntry::SwiGLUConcatGrad
+                };
+                assert!(
+                    !session
+                        .plan()
+                        .dispatches
+                        .iter()
+                        .any(|d| d.shader == forbidden),
+                    "expected {forbidden:?} fused into MatMulBT"
+                );
+                assert!(
+                    session.plan().dispatches.iter().any(|d| {
+                        d.shader == ShaderEntry::MatMulBT
+                            && d.matmul_epilogue
+                                .as_ref()
+                                .is_some_and(|e| e.paired.is_some())
+                    }),
+                    "expected MatMulBT with PairedStore"
+                );
+            }
+            session.set_input("x", &x_data);
+            session.set_parameter("w1", &w1_data);
+            session.set_parameter("w2", &w2_data);
+            session.step();
+            session.wait();
+            let loss_val = session.read_loss();
+            let mut gw1 = vec![0.0f32; k * 2 * half_n];
+            let mut gw2 = vec![0.0f32; half_n * k];
+            session.read_param_grad("w1", &mut gw1);
+            session.read_param_grad("w2", &mut gw2);
+            (loss_val, gw1, gw2)
+        };
+
+        let (ref_loss, ref_gw1, ref_gw2) = run(false, CoopPolicy::Disabled, Some(Path::WideTile));
+        for (label, coop, prefer) in [
+            ("scalar", CoopPolicy::Disabled, Some(Path::WideTile)),
+            ("register", CoopPolicy::Disabled, Some(Path::Register)),
+            ("coop", CoopPolicy::AllowF16, None),
+        ] {
+            let (loss_val, gw1, gw2) = run(true, coop, prefer);
+            let loss_err = (ref_loss - loss_val).abs();
+            let gw1_err = ref_gw1
+                .iter()
+                .zip(&gw1)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let gw2_err = ref_gw2
+                .iter()
+                .zip(&gw2)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let tol = if matches!(coop, CoopPolicy::AllowF16) {
+                5e-3
+            } else {
+                1e-4
+            };
+            assert!(
+                loss_err <= tol && gw1_err <= tol && gw2_err <= tol,
+                "is_geglu={is_geglu} {label}: loss_err={loss_err} gw1_err={gw1_err} gw2_err={gw2_err}"
+            );
+        }
+    }
+
+    // 2. MatMul -> RoPEGrad fuses into NeighbourStage::RoPE { inverse: true } and
+    //    matches unfused RoPEGrad on both Scalar and Cooperative paths.
+    {
+        let (m, k, n) = (64usize, 64usize, 64usize);
+        let mut g = Graph::new();
+        let x = g.input("x", &[m, k]);
+        let w = g.parameter("w", &[k, n]);
+        let h = g.matmul(x, w);
+        let r = g.add_raw_node(
+            Op::RoPEGrad {
+                theta: 10000.0,
+                pos_offset: 3,
+                head_dim: 32,
+            },
+            vec![h],
+            TensorType::f32(vec![m, n]),
+        );
+        g.set_outputs(vec![r]);
+
+        let x_data: Vec<f32> = (0..m * k)
+            .map(|i| ((i as f32) * 0.029).sin() * 0.6)
+            .collect();
+        let w_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i as f32) * 0.019).cos() * 0.15)
+            .collect();
+
+        let run = |fuse: bool, coop: CoopPolicy| {
+            let mut cfg = crate::support::gpu::inference_config();
+            cfg.options.fuse_dispatches = fuse;
+            cfg.runtime.coop = coop;
+            let mut session = meganeura::build(&g, cfg).0;
+            if fuse {
+                assert_eq!(session.plan().dispatches.len(), 1);
+            }
+            session.set_input("x", &x_data);
+            session.set_parameter("w", &w_data);
+            session.step();
+            session.wait();
+            session.read_output(m * n)
+        };
+
+        let reference = run(false, CoopPolicy::Disabled);
+        for (label, coop, tol) in [
+            ("scalar", CoopPolicy::Disabled, 1e-4f32),
+            ("coop", CoopPolicy::AllowF16, 5e-3f32),
+        ] {
+            let actual = run(true, coop);
+            let max_err = reference
+                .iter()
+                .zip(&actual)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err <= tol,
+                "MatMul -> RoPEGrad ({label}) max_err={max_err} > {tol}"
+            );
+        }
+    }
+}

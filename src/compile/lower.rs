@@ -278,6 +278,7 @@ fn workgroup_shape_admits(
         store_scatter: shape.subgroup_rows > 0,
         store_neighbour: shape.subgroup_rows > 0
             && (shape.columns <= 64 || caps.max_compute_shared_memory_size >= 48 * 1024),
+        store_paired: shape.subgroup_rows > 0,
     };
     if !matches!(
         dispatch.shader,
