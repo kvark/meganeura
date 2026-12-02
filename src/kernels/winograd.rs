@@ -3,8 +3,11 @@
 
 use crate::DType;
 use crate::codegen::{MatMulOptions, MatmulKnobs, ScalarMatmulShape, ShaderModule};
-use crate::compile::{Dispatch, Kernel, ShaderEntry, WeightFormat};
-use crate::kernels::matmul::{CodeTarget, EpilogueCode, PrologueCode, layout_for_modifiers};
+use crate::compile::{
+    AttachmentSummary, Dispatch, Kernel, LoadSlot, ShaderEntry, SlotCapabilities, StoreSlot,
+    WeightFormat,
+};
+use crate::kernels::matmul::{CodeTarget, layout_for_modifiers};
 
 /// Complete codegen input and pipeline key for every Winograd transform and
 /// batched-product dispatch.
@@ -12,14 +15,14 @@ use crate::kernels::matmul::{CodeTarget, EpilogueCode, PrologueCode, layout_for_
 pub(crate) enum Code {
     InputTransform {
         storage: DType,
-        prologue: Option<PrologueCode>,
+        prologue: Option<LoadSlot<()>>,
     },
     WeightTransform {
         storage: DType,
     },
     OutputTransform {
         fused_add: bool,
-        epilogue: Option<EpilogueCode>,
+        epilogue: Option<StoreSlot<()>>,
     },
     BatchedMatMulCoop {
         storage: DType,
@@ -42,18 +45,12 @@ impl Code {
         match dispatch.shader {
             ShaderEntry::WinogradInputTransform => Some(Self::InputTransform {
                 storage,
-                prologue: dispatch
-                    .matmul_prologue
-                    .as_ref()
-                    .map(PrologueCode::from_compile),
+                prologue: dispatch.matmul_prologue.as_ref().map(LoadSlot::key),
             }),
             ShaderEntry::WinogradWeightTransform => Some(Self::WeightTransform { storage }),
             ShaderEntry::WinogradOutputTransform { fused } => Some(Self::OutputTransform {
                 fused_add: fused,
-                epilogue: dispatch
-                    .matmul_epilogue
-                    .as_ref()
-                    .map(EpilogueCode::from_compile),
+                epilogue: dispatch.matmul_epilogue.as_ref().map(StoreSlot::key),
             }),
             ShaderEntry::WinogradBatchedMatMul => match dispatch.kernel {
                 Kernel::WinogradMatmul { storage, tile } => {
@@ -142,62 +139,47 @@ impl Code {
 /// Validate that a Winograd dispatch and [`Code`] carry only supported
 /// attachments (enforced in both plan validation and pipeline codegen).
 pub(crate) fn validate_dispatch(dispatch: &Dispatch, code: &Code) -> Result<(), String> {
-    let has_pro = dispatch.matmul_prologue.is_some();
-    let has_epi = dispatch.matmul_epilogue.is_some();
-    let has_rms = dispatch.gemv_rmsnorm.is_some();
-    let has_pairwise = dispatch
-        .matmul_epilogue
-        .as_ref()
-        .is_some_and(|e| e.pairwise.is_some());
-    match *code {
+    let attachments = AttachmentSummary::of(dispatch);
+    if attachments.has_gemv_rmsnorm {
+        return Err(format!(
+            "{:?}: Winograd stage does not support gemv_rmsnorm",
+            dispatch.shader
+        ));
+    }
+    let caps = match *code {
         Code::InputTransform { ref prologue, .. } => {
-            if has_epi || has_rms {
-                return Err(
-                    "WinogradInputTransform: does not support epilogue or gemv_rmsnorm".to_owned(),
-                );
-            }
-            if prologue.is_some() != has_pro {
+            if prologue.is_some() != attachments.has_load {
                 return Err(
                     "WinogradInputTransform: winograd::Code dropped matmul_prologue".to_owned(),
                 );
             }
             if let Some(ref pro) = dispatch.matmul_prologue
                 && let Some(ref gather) = pro.gather
-                && !matches!(
-                    gather,
-                    crate::compile::InputGather::Upsample2x { .. }
-                        | crate::compile::InputGather::Permute { .. }
-                )
+                && !gather.map.is_winograd_gather()
             {
                 return Err(format!(
                     "WinogradInputTransform: unsupported input gather {gather:?}"
                 ));
             }
+            SlotCapabilities {
+                load_prologue: true,
+                load_gather: true,
+                ..SlotCapabilities::NONE
+            }
         }
         Code::OutputTransform { ref epilogue, .. } => {
-            if has_pro || has_rms || has_pairwise {
-                return Err(format!(
-                    "{:?}: does not support prologue, gemv_rmsnorm, or pairwise epilogue",
-                    dispatch.shader
-                ));
-            }
-            if epilogue.is_some() != has_epi {
+            if epilogue.is_some() != attachments.has_store {
                 return Err(format!(
                     "{:?}: winograd::Code dropped matmul_epilogue",
                     dispatch.shader
                 ));
             }
+            SlotCapabilities::STORE_ONLY
         }
-        _ => {
-            if has_pro || has_epi || has_rms {
-                return Err(format!(
-                    "{:?}: unsupported contraction attachment on Winograd stage",
-                    dispatch.shader
-                ));
-            }
-        }
-    }
-    Ok(())
+        _ => SlotCapabilities::NONE,
+    };
+    caps.check(&attachments, None)
+        .map_err(|reason| format!("{:?}: {reason}", dispatch.shader))
 }
 
 /// Sole codegen entry point for Winograd transform and batched-product
@@ -216,7 +198,7 @@ pub(crate) fn module(
             ref prologue,
         } => {
             let layout = layout_for_modifiers(base, prologue.as_ref(), None);
-            let pro = prologue.as_ref().map(PrologueCode::to_compile);
+            let pro = prologue.as_ref().map(LoadSlot::to_placeholder);
             let sm = if pro.is_some() {
                 crate::codegen::winograd::transform_with_prologue(group, storage, pro.as_ref())
             } else {
@@ -233,11 +215,11 @@ pub(crate) fn module(
             fused_add,
             ref epilogue,
         } => {
-            if epilogue.as_ref().is_some_and(|e| e.pairwise.is_some()) {
-                return Err(format!("{entry:?}: does not support pairwise epilogue"));
+            if epilogue.as_ref().is_some_and(|e| e.neighbour.is_some()) {
+                return Err(format!("{entry:?}: does not support neighbour epilogue"));
             }
             let layout = layout_for_modifiers(base, None, epilogue.as_ref());
-            let epi = epilogue.as_ref().map(EpilogueCode::to_compile);
+            let epi = epilogue.as_ref().map(StoreSlot::to_placeholder);
             let sm =
                 crate::codegen::generate_winograd_output_with_epilogue(fused_add, epi.as_ref());
             Ok((sm, layout, entry_point))

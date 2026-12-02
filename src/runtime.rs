@@ -5255,7 +5255,7 @@ mod variant_tests {
                 output: 1,
             },
             inputs: Vec::new(),
-            pairwise: None,
+            neighbour: None,
             scatter: None,
         }
     }
@@ -5313,17 +5313,23 @@ mod variant_tests {
 
     #[test]
     fn cooperative_prologues_keep_weight_storage_in_the_key() {
-        use crate::compile::{BufferRef, Kernel, MatMulPrologue, PrologueLoadKind, WeightFormat};
+        use crate::compile::{BufferRef, IndexMap, Kernel, LoadSlot, SlotInput, WeightFormat};
         use crate::kernels::matmul::CodeImpl;
 
         let key = |format| {
             matmul(|dispatch| {
                 dispatch.kernel = Kernel::Cooperative;
                 dispatch.weight_format = format;
-                dispatch.matmul_prologue = Some(MatMulPrologue {
-                    factors: vec![
-                        (BufferRef(3), PrologueLoadKind::PerRow),
-                        (BufferRef(4), PrologueLoadKind::PerKCol),
+                dispatch.matmul_prologue = Some(LoadSlot {
+                    inputs: vec![
+                        SlotInput {
+                            buf: BufferRef(3),
+                            map: IndexMap::per_row(),
+                        },
+                        SlotInput {
+                            buf: BufferRef(4),
+                            map: IndexMap::per_k_col(),
+                        },
                     ],
                     dag: None,
                     gather: None,
@@ -5335,13 +5341,13 @@ mod variant_tests {
             f32,
             Variant::Product(ref code)
                 if code.implementation == CodeImpl::Cooperative
-                    && code.prologue.as_ref().is_some_and(|p| p.factor_kinds.len() == 2)
+                    && code.prologue.as_ref().is_some_and(|p| p.inputs.len() == 2)
         ));
         assert!(matches!(
             f16,
             Variant::Product(ref code)
                 if code.implementation == CodeImpl::Cooperative
-                    && code.prologue.as_ref().is_some_and(|p| p.factor_kinds.len() == 2)
+                    && code.prologue.as_ref().is_some_and(|p| p.inputs.len() == 2)
         ));
         assert_ne!(f32, f16, "mixed-storage prologues must not reuse a shader");
         assert_ne!(f32.label(), f16.label());

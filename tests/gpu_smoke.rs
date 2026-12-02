@@ -2330,7 +2330,7 @@ fn rmsnorm_prologue_and_epilogue_compose_on_coop() {
 #[test]
 fn dag_prologue_matmul_matches_reference() {
     use meganeura::CoopPolicy;
-    use meganeura::compile::{BufferRef, MatMulPrologue, PrologueLoadKind};
+    use meganeura::compile::{BufferRef, IndexMap, LoadSlot, SlotInput};
     use meganeura::schedule::{PointwiseDAG, Pw};
 
     let (m, k, n) = (128usize, 64usize, 64usize);
@@ -2378,11 +2378,20 @@ fn dag_prologue_matmul_matches_reference() {
         plan.buffers.push(m * k * 4);
         plan.input_buffers.push(("elem_bias".to_string(), elem_buf));
 
-        plan.dispatches[0].matmul_prologue = Some(MatMulPrologue {
-            factors: vec![
-                (row_buf, PrologueLoadKind::PerRow),
-                (col_buf, PrologueLoadKind::PerKCol),
-                (elem_buf, PrologueLoadKind::PerElement),
+        plan.dispatches[0].matmul_prologue = Some(LoadSlot {
+            inputs: vec![
+                SlotInput {
+                    buf: row_buf,
+                    map: IndexMap::per_row(),
+                },
+                SlotInput {
+                    buf: col_buf,
+                    map: IndexMap::per_k_col(),
+                },
+                SlotInput {
+                    buf: elem_buf,
+                    map: IndexMap::per_element(),
+                },
             ],
             dag: Some(PointwiseDAG {
                 n_inputs: 4,

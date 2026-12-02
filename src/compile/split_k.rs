@@ -757,7 +757,7 @@ mod tests {
 
     #[test]
     fn tiled_native_f32_covers_transposes_prologues_and_empty_partitions() {
-        use super::super::{Kernel, MatMulPrologue, PrologueLoadKind};
+        use super::super::{IndexMap, Kernel, LoadSlot, SlotInput};
         use crate::codegen::CooperativeMatmulShape;
         let gpu = crate::reference::gpu::shared_context();
         if !gpu
@@ -796,19 +796,19 @@ mod tests {
             base.dispatches[0].kernel = Kernel::Cooperative;
             base.dispatches[0].workgroups = [m as u32 / 32, n as u32 / 32, 1];
             if fusion == 2 {
-                let mut factors = Vec::new();
-                for (name, count, kind) in [
-                    ("row", m, PrologueLoadKind::PerRow),
-                    ("col", k, PrologueLoadKind::PerKCol),
+                let mut inputs = Vec::new();
+                for (name, count, map) in [
+                    ("row", m, IndexMap::per_row()),
+                    ("col", k, IndexMap::per_k_col()),
                 ] {
                     let buffer = BufferRef(base.buffers.len() as u32);
                     base.buffers.push(count * 4);
                     base.input_buffers.push((name.to_owned(), buffer));
                     base.dispatches[0].input_buffers.push(buffer);
-                    factors.push((buffer, kind));
+                    inputs.push(SlotInput { buf: buffer, map });
                 }
-                base.dispatches[0].matmul_prologue = Some(MatMulPrologue {
-                    factors,
+                base.dispatches[0].matmul_prologue = Some(LoadSlot {
+                    inputs,
                     dag: None,
                     gather: None,
                 });

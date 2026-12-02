@@ -369,12 +369,12 @@ fn validate_bindings(index: usize, d: &Dispatch) -> Result<(), String> {
         ));
     }
     if let Some(ref pro) = d.matmul_prologue
-        && pro.factors.len() > MAX_PROLOGUE_INPUTS
+        && pro.inputs.len() > MAX_PROLOGUE_INPUTS
     {
         return Err(format!(
-            "dispatch {index} ({:?}) has {} prologue factors (max {MAX_PROLOGUE_INPUTS})",
+            "dispatch {index} ({:?}) has {} load-slot inputs (max {MAX_PROLOGUE_INPUTS})",
             d.shader,
-            pro.factors.len()
+            pro.inputs.len()
         ));
     }
     if let Some(ref epi) = d.matmul_epilogue
@@ -491,9 +491,8 @@ mod tests {
     use crate::Graph;
     use crate::codegen::{CooperativeMatmulShape, MatrixTypes, ScalarMatmulShape};
     use crate::compile::{
-        EpilogueLoadKind, GemvRmsNorm, InputGather, MatMulEpilogue, MatMulPrologue, PairwiseStage,
-        PrologueLoadKind, RoPEPositionSource, ShaderEntry, WeightFormat, compile,
-        schedule_dispatches, stages,
+        GemvRmsNorm, IndexMap, LoadGather, LoadSlot, NeighbourStage, RoPEPosition, ShaderEntry,
+        SlotInput, StoreSlot, WeightFormat, compile, schedule_dispatches, stages,
     };
     use crate::schedule::{PointwiseDAG, Pw};
 
@@ -507,14 +506,14 @@ mod tests {
     }
 
     fn identity_epilogue() -> MatMulEpilogue {
-        MatMulEpilogue {
+        StoreSlot {
             dag: PointwiseDAG {
                 n_inputs: 1,
                 ops: vec![Pw::Relu(0)],
                 output: 0,
             },
             inputs: Vec::new(),
-            pairwise: None,
+            neighbour: None,
             scatter: None,
         }
     }
@@ -691,27 +690,45 @@ mod tests {
         let extra = plan.input_buffers[0].1;
         // Plain MatMul already has 3 base storage bindings (A, B, C).
         // Adding 4 prologue factors + 2 epilogue inputs = 9 > 8 bindings.
-        plan.dispatches[0].matmul_prologue = Some(MatMulPrologue {
-            factors: vec![
-                (extra, PrologueLoadKind::PerRow),
-                (extra, PrologueLoadKind::PerRow),
-                (extra, PrologueLoadKind::PerKCol),
-                (extra, PrologueLoadKind::PerKCol),
+        plan.dispatches[0].matmul_prologue = Some(LoadSlot {
+            inputs: vec![
+                SlotInput {
+                    buf: extra,
+                    map: IndexMap::per_row(),
+                },
+                SlotInput {
+                    buf: extra,
+                    map: IndexMap::per_row(),
+                },
+                SlotInput {
+                    buf: extra,
+                    map: IndexMap::per_k_col(),
+                },
+                SlotInput {
+                    buf: extra,
+                    map: IndexMap::per_k_col(),
+                },
             ],
             dag: None,
             gather: None,
         });
-        plan.dispatches[0].matmul_epilogue = Some(MatMulEpilogue {
+        plan.dispatches[0].matmul_epilogue = Some(StoreSlot {
             dag: PointwiseDAG {
                 n_inputs: 3,
                 ops: vec![Pw::Add(0, 1), Pw::Add(3, 2)],
                 output: 4,
             },
             inputs: vec![
-                (extra, EpilogueLoadKind::PerCol),
-                (extra, EpilogueLoadKind::PerCol),
+                SlotInput {
+                    buf: extra,
+                    map: IndexMap::per_col(),
+                },
+                SlotInput {
+                    buf: extra,
+                    map: IndexMap::per_col(),
+                },
             ],
-            pairwise: None,
+            neighbour: None,
             scatter: None,
         });
         let err = plan.validate().unwrap_err();
@@ -743,8 +760,11 @@ mod tests {
             splits: 1,
             specialize: false,
         };
-        p.dispatches[0].matmul_prologue = Some(MatMulPrologue {
-            factors: vec![(extra, PrologueLoadKind::PerRow)],
+        p.dispatches[0].matmul_prologue = Some(LoadSlot {
+            inputs: vec![SlotInput {
+                buf: extra,
+                map: IndexMap::per_row(),
+            }],
             dag: None,
             gather: None,
         });
@@ -777,7 +797,7 @@ mod tests {
             splits: 2,
         };
         p.dispatches[0].matmul_epilogue = Some(identity_epilogue());
-        assert!(p.validate().unwrap_err().contains("SplitMatmul"));
+        assert!(p.validate().unwrap_err().contains("SplitScalar"));
 
         // 5. RegisterMatmul with prologue.
         let mut p = base.clone();
@@ -785,12 +805,15 @@ mod tests {
             rows: 4,
             threads: 64,
         });
-        p.dispatches[0].matmul_prologue = Some(MatMulPrologue {
-            factors: vec![(extra, PrologueLoadKind::PerRow)],
+        p.dispatches[0].matmul_prologue = Some(LoadSlot {
+            inputs: vec![SlotInput {
+                buf: extra,
+                map: IndexMap::per_row(),
+            }],
             dag: None,
             gather: None,
         });
-        assert!(p.validate().unwrap_err().contains("RegisterMatmul"));
+        assert!(p.validate().unwrap_err().contains("Register"));
 
         // 6. Narrow pinned ScalarMatmul(tile_n=32) with head_dim=64 RoPE (#407 bug).
         let mut p = base.clone();
@@ -802,44 +825,41 @@ mod tests {
             unroll_k: false,
             vector_fragments: false,
         });
-        p.dispatches[0].matmul_epilogue = Some(MatMulEpilogue {
+        p.dispatches[0].matmul_epilogue = Some(StoreSlot {
             dag: PointwiseDAG {
                 n_inputs: 1,
                 ops: Vec::new(),
                 output: 0,
             },
             inputs: Vec::new(),
-            pairwise: Some(PairwiseStage::RoPE {
+            neighbour: Some(NeighbourStage::RoPE {
                 head_dim: 64,
                 theta_bits: 10000.0f32.to_bits(),
-                position: RoPEPositionSource::Static { pos_offset: 0 },
+                position: RoPEPosition::Static { pos_offset: 0 },
             }),
             scatter: None,
         });
-        assert!(p.validate().unwrap_err().contains("pairwise head_dim"));
+        assert!(p.validate().unwrap_err().contains("footprint"));
 
         // 7. GEMV combining pairwise RoPE with matmul_prologue (#407 gated-RoPE bug).
         let mut p = base.clone();
         p.dispatches[0].shader = ShaderEntry::MatMulGemv;
-        p.dispatches[0].matmul_prologue = Some(MatMulPrologue {
-            factors: Vec::new(),
+        p.dispatches[0].matmul_prologue = Some(LoadSlot {
+            inputs: Vec::new(),
             dag: None,
-            gather: Some(InputGather::PairedSlice {
-                stride: 64,
-                offset: 32,
-            }),
+            gather: Some(LoadGather::paired(64, 32)),
         });
-        p.dispatches[0].matmul_epilogue = Some(MatMulEpilogue {
+        p.dispatches[0].matmul_epilogue = Some(StoreSlot {
             dag: PointwiseDAG {
                 n_inputs: 1,
                 ops: Vec::new(),
                 output: 0,
             },
             inputs: Vec::new(),
-            pairwise: Some(PairwiseStage::RoPE {
+            neighbour: Some(NeighbourStage::RoPE {
                 head_dim: 32,
                 theta_bits: 10000.0f32.to_bits(),
-                position: RoPEPositionSource::Static { pos_offset: 0 },
+                position: RoPEPosition::Static { pos_offset: 0 },
             }),
             scatter: None,
         });
@@ -852,13 +872,10 @@ mod tests {
             weight: extra,
             eps_bits: 1e-5f32.to_bits(),
         });
-        p.dispatches[0].matmul_prologue = Some(MatMulPrologue {
-            factors: Vec::new(),
+        p.dispatches[0].matmul_prologue = Some(LoadSlot {
+            inputs: Vec::new(),
             dag: None,
-            gather: Some(InputGather::PairedSlice {
-                stride: 64,
-                offset: 32,
-            }),
+            gather: Some(LoadGather::paired(64, 32)),
         });
         assert!(p.validate().unwrap_err().contains("gemv_rmsnorm"));
 
@@ -870,17 +887,17 @@ mod tests {
             shape: crate::codegen::GemvShape::initial(crate::codegen::ShaderGroup::MatMulGemv),
             integer_dot: true,
         };
-        p.dispatches[0].matmul_epilogue = Some(MatMulEpilogue {
+        p.dispatches[0].matmul_epilogue = Some(StoreSlot {
             dag: PointwiseDAG {
                 n_inputs: 1,
                 ops: Vec::new(),
                 output: 0,
             },
             inputs: Vec::new(),
-            pairwise: Some(PairwiseStage::RoPE {
+            neighbour: Some(NeighbourStage::RoPE {
                 head_dim: 64,
                 theta_bits: 10000.0f32.to_bits(),
-                position: RoPEPositionSource::Static { pos_offset: 0 },
+                position: RoPEPosition::Static { pos_offset: 0 },
             }),
             scatter: None,
         });
@@ -1031,12 +1048,12 @@ mod tests {
                 d.kernel
             );
         }
-        assert!(matches!(
+        assert!(
             plan.dispatches[2]
                 .matmul_epilogue
                 .as_ref()
-                .and_then(|e| e.scatter.as_ref()),
-            Some(crate::compile::OutputScatter::Transpose2D)
-        ));
+                .and_then(|e| e.scatter.as_ref())
+                .is_some_and(IndexMap::is_row_contiguous_transpose)
+        );
     }
 }

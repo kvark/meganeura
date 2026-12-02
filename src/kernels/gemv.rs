@@ -2,8 +2,8 @@
 //! key and the sole input to [`module`].
 
 use crate::codegen::{GemvShape, ShaderModule};
-use crate::compile::{Dispatch, ShaderEntry, WeightFormat};
-use crate::kernels::matmul::{EpilogueCode, PrologueCode, layout_for_modifiers};
+use crate::compile::{Dispatch, LoadSlot, ShaderEntry, StoreSlot, WeightFormat};
+use crate::kernels::matmul::layout_for_modifiers;
 
 /// Complete codegen input and pipeline key for every K-split GEMV dispatch
 /// (forward, transposed B, fused addend, quantized/f16 weights, integer-dot
@@ -16,8 +16,8 @@ pub(crate) struct Code {
     pub shape: GemvShape,
     pub int_dot: bool,
     pub rmsnorm: bool,
-    pub prologue: Option<PrologueCode>,
-    pub epilogue: Option<EpilogueCode>,
+    pub prologue: Option<LoadSlot<()>>,
+    pub epilogue: Option<StoreSlot<()>>,
 }
 
 impl Code {
@@ -42,14 +42,8 @@ impl Code {
             shape,
             int_dot: dispatch.gemv_int_dot(),
             rmsnorm: dispatch.gemv_rmsnorm.is_some(),
-            prologue: dispatch
-                .matmul_prologue
-                .as_ref()
-                .map(PrologueCode::from_compile),
-            epilogue: dispatch
-                .matmul_epilogue
-                .as_ref()
-                .map(EpilogueCode::from_compile),
+            prologue: dispatch.matmul_prologue.as_ref().map(LoadSlot::key),
+            epilogue: dispatch.matmul_epilogue.as_ref().map(StoreSlot::key),
         })
     }
 
@@ -97,20 +91,23 @@ impl Code {
 /// attachments (enforced in both plan validation and pipeline codegen).
 pub(crate) fn validate_code(code: &Code) -> Result<(), String> {
     let has_pro = code.prologue.is_some();
-    let has_pairwise = code.epilogue.as_ref().is_some_and(|e| e.pairwise.is_some());
+    let has_neighbour = code
+        .epilogue
+        .as_ref()
+        .is_some_and(|e| e.neighbour.is_some());
     if code.rmsnorm && has_pro {
         return Err(format!(
             "{:?}: GEMV cannot combine gemv_rmsnorm with matmul_prologue",
             code.entry
         ));
     }
-    if has_pairwise && has_pro {
+    if has_neighbour && has_pro {
         return Err(format!(
             "{:?}: GEMV pairwise epilogue cannot combine with matmul_prologue",
             code.entry
         ));
     }
-    if code.int_dot && has_pairwise {
+    if code.int_dot && has_neighbour {
         return Err(format!(
             "{:?}: GEMV integer-dot quantized activations do not support pairwise RoPE epilogue",
             code.entry
@@ -132,11 +129,11 @@ pub(crate) fn module(
     let group = code.entry.shader_group();
     let layout = code.layout();
     let entry_point = code.entry.entry_point();
-    let pro = code.prologue.as_ref().map(PrologueCode::to_compile);
-    let epi = code.epilogue.as_ref().map(EpilogueCode::to_compile);
+    let pro = code.prologue.as_ref().map(LoadSlot::to_placeholder);
+    let epi = code.epilogue.as_ref().map(StoreSlot::to_placeholder);
 
     let shader_module = if let Some(ref epi_stage) = epi
-        && epi_stage.pairwise.is_some()
+        && epi_stage.neighbour.is_some()
     {
         crate::codegen::generate_gemv_rope(group, code.weights, code.shape, code.rmsnorm, epi_stage)
     } else if code.int_dot {
@@ -174,8 +171,8 @@ mod tests {
     use super::*;
     use crate::codegen::GemvReduction;
     use crate::compile::{
-        BufferRef, EpilogueLoadKind, GemvRmsNorm, InputGather, Kernel, MatMulEpilogue,
-        MatMulPrologue, OutputScatter, PairwiseStage, RoPEPositionSource,
+        BufferRef, GemvRmsNorm, IndexMap, Kernel, LoadGather, LoadSlot, NeighbourStage,
+        RoPEPosition, SlotInput, StoreSlot,
     };
     use crate::schedule::{PointwiseDAG, Pw};
 
@@ -193,38 +190,38 @@ mod tests {
 
     #[test]
     fn code_only_gemv_modules_validate_across_hooks_and_variants() {
-        let bias_epi = MatMulEpilogue {
+        let bias_epi = StoreSlot {
             dag: PointwiseDAG {
                 n_inputs: 2,
                 ops: vec![Pw::LoadInput(0), Pw::LoadInput(1), Pw::Add(0, 1)],
                 output: 2,
             },
-            inputs: vec![(BufferRef(0), EpilogueLoadKind::PerCol)],
-            pairwise: None,
+            inputs: vec![SlotInput {
+                buf: BufferRef(0),
+                map: IndexMap::per_col(),
+            }],
+            neighbour: None,
             scatter: None,
         };
-        let rope_epi = MatMulEpilogue {
+        let rope_epi = StoreSlot {
             dag: PointwiseDAG {
                 n_inputs: 1,
                 ops: vec![Pw::LoadInput(0)],
                 output: 0,
             },
             inputs: Vec::new(),
-            pairwise: Some(PairwiseStage::RoPE {
+            neighbour: Some(NeighbourStage::RoPE {
                 head_dim: 64,
                 theta_bits: 10_000.0f32.to_bits(),
-                position: RoPEPositionSource::DynamicOffset {
+                position: RoPEPosition::DynamicOffset {
                     pos_buf: BufferRef(0),
                     pos_offset: 0,
                 },
             }),
-            scatter: Some(OutputScatter::CacheWriteRow {
-                pos_buf: BufferRef(0),
-                cache_rows: 128,
-            }),
+            scatter: Some(IndexMap::cache_write_row(BufferRef(0), 128)),
         };
-        let paired_pro = MatMulPrologue {
-            factors: Vec::new(),
+        let paired_pro = LoadSlot {
+            inputs: Vec::new(),
             dag: Some(PointwiseDAG {
                 n_inputs: 2,
                 ops: vec![
@@ -235,10 +232,7 @@ mod tests {
                 ],
                 output: 3,
             }),
-            gather: Some(InputGather::PairedSlice {
-                stride: 128,
-                offset: 64,
-            }),
+            gather: Some(LoadGather::paired(128, 64)),
         };
         let bt4_shape = GemvShape {
             threads: 32,
@@ -340,17 +334,17 @@ mod tests {
                 shape: fwd_shape,
                 integer_dot: true,
             },
-            matmul_epilogue: Some(MatMulEpilogue {
+            matmul_epilogue: Some(StoreSlot {
                 dag: PointwiseDAG {
                     n_inputs: 1,
                     ops: vec![Pw::LoadInput(0)],
                     output: 0,
                 },
                 inputs: Vec::new(),
-                pairwise: Some(PairwiseStage::RoPE {
+                neighbour: Some(NeighbourStage::RoPE {
                     head_dim: 64,
                     theta_bits: 10_000.0f32.to_bits(),
-                    position: RoPEPositionSource::Static { pos_offset: 0 },
+                    position: RoPEPosition::Static { pos_offset: 0 },
                 }),
                 scatter: None,
             }),

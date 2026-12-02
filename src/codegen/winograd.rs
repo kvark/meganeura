@@ -19,8 +19,6 @@ pub(crate) fn transform_with_prologue(
     storage: DType,
     prologue: Option<&crate::compile::MatMulPrologue>,
 ) -> ShaderModule {
-    use crate::compile::{InputGather, PrologueLoadKind};
-
     let source = match group {
         ShaderGroup::WinogradInputTransform => {
             include_str!("../shaders/winograd_input_transform.wgsl")
@@ -35,20 +33,21 @@ pub(crate) fn transform_with_prologue(
         _ => unreachable!(),
     };
     let (prologue_decl, load_pixel) = if let Some(pro) = prologue {
+        let env = crate::compile::slot::CoordEnv {
+            row: "ci",
+            k: "ih * params.in_w + iw",
+            flat: "flat",
+            batch_row: "n * params.in_channels + ci",
+            in_h: "ih",
+            in_w: "iw",
+            ..crate::compile::slot::CoordEnv::STORE_DEFAULT
+        };
         let mut decls = Vec::new();
-        let mut factor_exprs = Vec::with_capacity(pro.factors.len());
-        for (i, entry) in pro.factors.iter().enumerate() {
+        let mut factor_exprs = Vec::with_capacity(pro.inputs.len());
+        for (i, inp) in pro.inputs.iter().enumerate() {
             let name = format!("prologue_buf_{i}");
             decls.push(format!("var<storage> {name}: array<f32>;"));
-            let access = match entry.1 {
-                PrologueLoadKind::PerRow => format!("{name}[ci]"),
-                PrologueLoadKind::PerKCol => format!("{name}[ih * params.in_w + iw]"),
-                PrologueLoadKind::PerElement => format!("{name}[flat]"),
-                PrologueLoadKind::Broadcast { divisor, modulus } => {
-                    format!("{name}[(flat / {divisor}u) % {modulus}u]")
-                }
-            };
-            factor_exprs.push(access);
+            factor_exprs.push(format!("{name}[{}]", inp.map.emit_wgsl(&env)));
         }
         if pro
             .dag
@@ -59,25 +58,12 @@ pub(crate) fn transform_with_prologue(
         }
         let load_raw = match pro.gather {
             None => "var a_val = src[flat];".to_string(),
-            Some(InputGather::Upsample2x { in_h, in_w }) => format!(
-                "let u_hw = {in_h}u * {in_w}u;\n\
-                 var a_val = src[(n * params.in_channels + ci) * u_hw + (ih / 2u) * {in_w}u + (iw / 2u)];"
-            ),
-            Some(InputGather::Permute { dims, in_strides }) => {
-                let [_, d1, d2, d3] = dims;
-                let [s0, s1, s2, s3] = in_strides;
-                format!(
-                    "let o3 = flat % {d3}u;\n\
-                     let r2 = flat / {d3}u;\n\
-                     let o2 = r2 % {d2}u;\n\
-                     let r1 = r2 / {d2}u;\n\
-                     let o1 = r1 % {d1}u;\n\
-                     let o0 = r1 / {d1}u;\n\
-                     var a_val = src[o0 * {s0}u + o1 * {s1}u + o2 * {s2}u + o3 * {s3}u];"
-                )
-            }
-            Some(ref other) => {
-                panic!("unsupported WinogradInputTransform input gather: {other:?}")
+            Some(ref gather) => {
+                assert!(
+                    gather.map.is_winograd_gather(),
+                    "unsupported WinogradInputTransform input gather: {gather:?}"
+                );
+                format!("var a_val = src[{}];", gather.map.emit_wgsl(&env))
             }
         };
         let apply_body = if let Some(ref dag) = pro.dag {

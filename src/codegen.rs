@@ -401,34 +401,32 @@ fn parse_source(source: &str) -> Result<naga::Module, naga::front::wgsl::ParseEr
     naga::front::wgsl::parse_str(source)
 }
 
-/// Generate WGSL for a [`crate::compile::MatMulEpilogue`].
-/// Returns (declarations, body).
-///
 /// WGSL expression giving the flat destination element offset for an optional
-/// [`crate::compile::OutputScatter`].
+/// scatter [`crate::compile::IndexMap`].
 pub(crate) fn output_scatter_expr(
-    scatter: Option<&crate::compile::OutputScatter>,
+    scatter: Option<&crate::compile::IndexMap>,
     idx: &str,
     c_base: &str,
     row: &str,
     col: &str,
     m: &str,
 ) -> String {
-    use crate::compile::OutputScatter;
-    match scatter {
-        None => idx.to_string(),
-        Some(&OutputScatter::Transpose2D) => {
-            if c_base == "0u" {
-                format!("{col} * {m} + {row}")
-            } else {
-                format!("{c_base} + {col} * {m} + {row}")
-            }
-        }
-        Some(&OutputScatter::Permute { .. }) => format!("scatter_index({idx})"),
-        Some(&OutputScatter::CacheWriteRow { .. }) => {
-            unreachable!("CacheWriteRow is handled by GEMV template slots")
-        }
-    }
+    let Some(map) = scatter else {
+        return idx.to_string();
+    };
+    assert!(
+        map.cache_write_rows().is_none(),
+        "CacheWriteRow is handled by GEMV template slots"
+    );
+    let env = crate::compile::slot::CoordEnv {
+        flat: idx,
+        plane_base: c_base,
+        row,
+        col,
+        m,
+        ..crate::compile::slot::CoordEnv::STORE_DEFAULT
+    };
+    map.emit_wgsl(&env)
 }
 
 /// Emit typed WGSL load/store hook functions for K-split GEMV templates:
@@ -445,31 +443,24 @@ fn gemv_hook_decls(
     prologue: Option<&crate::compile::MatMulPrologue>,
     epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> String {
-    use crate::compile::{InputGather, OutputScatter, PrologueLoadKind};
-
     let hooks = include_str!("shaders/hook_defaults.wgsl");
     let epi_uses_erf = epilogue.is_some_and(|e| !e.is_identity_dag() && e.dag.uses_erf());
     let mut decls = String::new();
 
     if let Some(pro) = prologue {
-        let mut factor_exprs = Vec::with_capacity(pro.factors.len());
-        for (i, entry) in pro.factors.iter().enumerate() {
+        let gemv_env = crate::compile::slot::CoordEnv {
+            row: "0u",
+            k: "tc",
+            flat: "tc",
+            k_dim: "params.k",
+            indirection_buf: "gather_idx_buf",
+            ..crate::compile::slot::CoordEnv::STORE_DEFAULT
+        };
+        let mut factor_exprs = Vec::with_capacity(pro.inputs.len());
+        for (i, inp) in pro.inputs.iter().enumerate() {
             let name = format!("prologue_buf_{i}");
             decls.push_str(&format!("var<storage> {name}: array<f32>;\n"));
-            let access = match entry.1 {
-                PrologueLoadKind::PerRow => format!("{name}[0u]"),
-                PrologueLoadKind::PerKCol | PrologueLoadKind::PerElement => format!("{name}[tc]"),
-                PrologueLoadKind::Broadcast { divisor, modulus } => {
-                    if modulus == 1 {
-                        format!("{name}[0u]")
-                    } else if divisor == 1 {
-                        format!("{name}[tc % {modulus}u]")
-                    } else {
-                        format!("{name}[(tc / {divisor}u) % {modulus}u]")
-                    }
-                }
-            };
-            factor_exprs.push(access);
+            factor_exprs.push(format!("{name}[{}]", inp.map.emit_wgsl(&gemv_env)));
         }
         if let Some(ref gather) = pro.gather {
             decls.push_str(&input_gather_elem_decl(gather));
@@ -489,12 +480,12 @@ fn gemv_hook_decls(
         } else {
             "var a_val = matrix_a[tc];"
         };
-        let paired_offset = match pro.gather {
-            Some(InputGather::PairedSlice { offset, .. }) => Some(offset),
-            _ => None,
-        };
+        let paired_expr = pro.gather.as_ref().and_then(|g| {
+            g.paired_offset
+                .map(|offset| g.map.with_added_base(offset).emit_wgsl(&gemv_env))
+        });
         let apply_body = if let Some(ref dag) = pro.dag {
-            let expected_inputs = if paired_offset.is_some() { 2 } else { 1 } + factor_exprs.len();
+            let expected_inputs = if paired_expr.is_some() { 2 } else { 1 } + factor_exprs.len();
             assert_eq!(
                 dag.n_inputs as usize, expected_inputs,
                 "GEMV prologue DAG input count ({}) must equal {expected_inputs}",
@@ -503,9 +494,9 @@ fn gemv_hook_decls(
             let body = dag.emit_body(|idx| {
                 if idx == 0 {
                     "a_val".to_string()
-                } else if let Some(offset) = paired_offset {
+                } else if let Some(ref second_idx) = paired_expr {
                     if idx == 1 {
-                        format!("matrix_a[{offset}u + tc]")
+                        format!("matrix_a[{second_idx}]")
                     } else {
                         factor_exprs[(idx - 2) as usize].clone()
                     }
@@ -544,11 +535,11 @@ fn gemv_hook_decls(
         return decls;
     };
 
-    let cache_rows = match epi.scatter {
-        Some(OutputScatter::CacheWriteRow { cache_rows, .. }) => Some(cache_rows),
-        None => None,
-        Some(ref other) => panic!("unsupported GEMV output scatter: {other:?}"),
-    };
+    let cache_rows = epi.scatter.as_ref().map(|scatter| {
+        scatter
+            .cache_write_rows()
+            .unwrap_or_else(|| panic!("unsupported GEMV output scatter: {scatter:?}"))
+    });
     let is_identity = epi.inputs.is_empty() && epi.is_identity_dag();
     let (epi_decl, epi_body) = if is_identity {
         (String::new(), String::new())
@@ -617,128 +608,62 @@ fn gemv_hook_decls(
     decls
 }
 
-/// Emit the WGSL `fn scatter_index(idx_in: u32) -> u32` helper for a general
-/// bijective [`crate::compile::OutputScatter::Permute`].
-fn scatter_helper_decl(scatter: Option<&crate::compile::OutputScatter>) -> Option<String> {
-    use crate::compile::OutputScatter;
-    use std::fmt::Write;
-    let OutputScatter::Permute {
-        ref in_dims,
-        ref dst_strides,
-    } = *scatter?
-    else {
-        return None;
-    };
-    assert_eq!(in_dims.len(), dst_strides.len());
-    assert!(!in_dims.is_empty());
-    let mut s = String::from(
-        "fn scatter_index(idx_in: u32) -> u32 {\n    var rem = idx_in;\n    var out_idx = 0u;\n",
-    );
-    for k in (1..in_dims.len()).rev() {
-        let d = in_dims[k];
-        let st = dst_strides[k];
-        let _ = writeln!(s, "    let c_{k} = rem % {d}u;");
-        let _ = writeln!(s, "    rem = rem / {d}u;");
-        if st == 1 {
-            let _ = writeln!(s, "    out_idx += c_{k};");
-        } else {
-            let _ = writeln!(s, "    out_idx += c_{k} * {st}u;");
-        }
-    }
-    let st0 = dst_strides[0];
-    if st0 == 1 {
-        let _ = writeln!(s, "    out_idx += rem;");
-    } else {
-        let _ = writeln!(s, "    out_idx += rem * {st0}u;");
-    }
-    s.push_str("    return out_idx;\n}");
-    Some(s)
-}
-
-/// WGSL helper metadata for a [`crate::compile::PairwiseStage::RoPE`]:
+/// WGSL helper metadata for a [`crate::compile::NeighbourStage::RoPE`]:
 /// returns `(head_dim, theta_wgsl_expr, pos_wgsl_expr)`.
 pub(crate) fn pairwise_rope_exprs(
-    stage: &crate::compile::PairwiseStage,
+    stage: &crate::compile::NeighbourStage,
     row_expr: &str,
 ) -> (u32, String, String) {
-    use crate::compile::{PairwiseStage, RoPEPositionSource};
+    use crate::compile::{NeighbourStage, RoPEPosition};
     match *stage {
-        PairwiseStage::RoPE {
+        NeighbourStage::RoPE {
             head_dim,
             theta_bits,
             ref position,
         } => {
             let theta = format!("bitcast<f32>({theta_bits:#x}u)");
             let pos = match *position {
-                RoPEPositionSource::Static { pos_offset: 0 } => row_expr.to_string(),
-                RoPEPositionSource::Static { pos_offset } => {
+                RoPEPosition::Static { pos_offset: 0 } => row_expr.to_string(),
+                RoPEPosition::Static { pos_offset } => {
                     format!("({row_expr} + {pos_offset}u)")
                 }
-                RoPEPositionSource::DynamicOffset { pos_offset: 0, .. } => {
+                RoPEPosition::DynamicOffset { pos_offset: 0, .. } => {
                     format!("({row_expr} + pairwise_pos_buf[0])")
                 }
-                RoPEPositionSource::DynamicOffset { pos_offset, .. } => {
+                RoPEPosition::DynamicOffset { pos_offset, .. } => {
                     format!("({row_expr} + {pos_offset}u + pairwise_pos_buf[0])")
                 }
-                RoPEPositionSource::PerRow { .. } => format!("pairwise_pos_buf[{row_expr}]"),
+                RoPEPosition::PerRow { .. } => format!("pairwise_pos_buf[{row_expr}]"),
             };
             (head_dim, theta, pos)
         }
     }
 }
 
+/// Emit WGSL declarations and body for a contraction [`crate::compile::StoreSlot`].
+///
 /// The DAG's `LoadInput(0)` maps to `val` (the contraction accumulator).
-/// `LoadInput(1+)` maps to `epi_buf_{n}` indexed by `idx`, `col`, `row`,
-/// `batch_row`, `out_idx`, or `(idx / divisor) % modulus` based on
-/// `EpilogueLoadKind`.
+/// `LoadInput(1+)` maps to `epi_buf_{n}` indexed by its canonical
+/// [`crate::compile::IndexMap`].
 pub fn matmul_epilogue_to_wgsl(epi: &crate::compile::MatMulEpilogue) -> (String, String) {
-    use crate::compile::EpilogueLoadKind;
-
     let mut decls = Vec::new();
     for (i, _) in epi.inputs.iter().enumerate() {
         decls.push(format!("var<storage> epi_buf_{}: array<f32>;", i));
     }
-    if epi.pairwise_pos_buf().is_some() {
+    if epi.neighbour_pos_buf().is_some() {
         decls.push("var<storage> pairwise_pos_buf: array<u32>;".to_string());
     }
     if epi.dag.uses_erf() {
         decls.push(crate::schedule::ERF_WGSL.trim_end().to_string());
     }
-    if let Some(helper) = scatter_helper_decl(epi.scatter.as_ref()) {
-        decls.push(helper);
-    }
 
+    let env = crate::compile::slot::CoordEnv::STORE_DEFAULT;
     let body = epi.dag.emit_body(|idx| {
         if idx == 0 {
             "val".to_string()
         } else {
-            let (_, ref kind) = epi.inputs[(idx - 1) as usize];
-            let index_expr = match *kind {
-                EpilogueLoadKind::PerElement => "idx".to_string(),
-                EpilogueLoadKind::PerCol => "col".to_string(),
-                EpilogueLoadKind::PerRow => "row".to_string(),
-                EpilogueLoadKind::PerBatchRow => "batch_row".to_string(),
-                EpilogueLoadKind::Broadcast { divisor, modulus } => {
-                    if modulus == 1 {
-                        "0u".to_string()
-                    } else if divisor == 1 {
-                        format!("(idx % {modulus}u)")
-                    } else {
-                        format!("((idx / {divisor}u) % {modulus}u)")
-                    }
-                }
-                EpilogueLoadKind::PerScatteredElement => "out_idx".to_string(),
-                EpilogueLoadKind::BroadcastScattered { divisor, modulus } => {
-                    if modulus == 1 {
-                        "0u".to_string()
-                    } else if divisor == 1 {
-                        format!("(out_idx % {modulus}u)")
-                    } else {
-                        format!("((out_idx / {divisor}u) % {modulus}u)")
-                    }
-                }
-            };
-            format!("epi_buf_{}[{}]", idx - 1, index_expr)
+            let inp = &epi.inputs[(idx - 1) as usize];
+            format!("epi_buf_{}[{}]", idx - 1, inp.map.emit_wgsl(&env))
         }
     });
 
@@ -751,135 +676,65 @@ pub fn matmul_epilogue_to_wgsl(epi: &crate::compile::MatMulEpilogue) -> (String,
 }
 
 /// WGSL declarations and scalar element gather function `gather_a_elem(gr, tc)`
-/// for scalar `matmul.wgsl` and Apple 8×8 F32 cooperative matmul.
-pub(crate) fn input_gather_elem_decl(gather: &crate::compile::InputGather) -> String {
-    use crate::compile::InputGather;
-    match *gather {
-        InputGather::Embedding { table_rows, .. } => {
-            let max_row = table_rows.saturating_sub(1);
-            format!(
-                "var<storage> gather_idx_buf: array<u32>;\n\
-                 fn gather_a_elem(gr: u32, tc: u32) -> f32 {{\n\
-                     let tok = min(gather_idx_buf[gr], {max_row}u);\n\
-                     return matrix_a[tok * params.k + tc];\n\
-                 }}"
-            )
-        }
-        InputGather::Permute { dims, in_strides } => {
-            let [_, d1, d2, d3] = dims;
-            let [s0, s1, s2, s3] = in_strides;
-            format!(
-                "fn gather_a_elem(gr: u32, tc: u32) -> f32 {{\n\
-                     let flat = gr * params.k + tc;\n\
-                     let o3 = flat % {d3}u;\n\
-                     let r2 = flat / {d3}u;\n\
-                     let o2 = r2 % {d2}u;\n\
-                     let r1 = r2 / {d2}u;\n\
-                     let o1 = r1 % {d1}u;\n\
-                     let o0 = r1 / {d1}u;\n\
-                     return matrix_a[o0 * {s0}u + o1 * {s1}u + o2 * {s2}u + o3 * {s3}u];\n\
-                 }}"
-            )
-        }
-        InputGather::PairedSlice { stride, .. } => format!(
-            "fn gather_a_elem(gr: u32, tc: u32) -> f32 {{\n\
-                 return matrix_a[gr * {stride}u + tc];\n\
-             }}"
-        ),
-        InputGather::Upsample2x { .. } => {
-            panic!("InputGather::Upsample2x is only supported on WinogradInputTransform")
-        }
-    }
+/// for scalar `matmul.wgsl`, GEMV hooks, and Apple 8×8 F32 cooperative matmul.
+pub(crate) fn input_gather_elem_decl(gather: &crate::compile::LoadGather) -> String {
+    let env = crate::compile::slot::CoordEnv {
+        row: "gr",
+        k: "tc",
+        flat: "flat",
+        k_dim: "params.k",
+        indirection_buf: "gather_idx_buf",
+        ..crate::compile::slot::CoordEnv::STORE_DEFAULT
+    };
+    let idx_decl = if gather.map.indirect_buf().is_some() {
+        "var<storage> gather_idx_buf: array<u32>;\n"
+    } else {
+        ""
+    };
+    let needs_flat = gather
+        .map
+        .terms
+        .iter()
+        .any(|t| t.coord == crate::compile::Coord::Flat);
+    let flat_stmt = if needs_flat {
+        "    let flat = gr * params.k + tc;\n"
+    } else {
+        ""
+    };
+    let expr = gather.map.emit_wgsl(&env);
+    format!(
+        "{idx_decl}fn gather_a_elem(gr: u32, tc: u32) -> f32 {{\n\
+         {flat_stmt}    return matrix_a[{expr}];\n\
+         }}"
+    )
 }
 
 /// WGSL declarations and subgroup gather functions `gather_a` / `gather_a4`
 /// matching `workgroup::SubgroupLayout::gather`.
-pub(crate) fn input_gather_subgroup_decl(gather: &crate::compile::InputGather) -> String {
-    use crate::compile::InputGather;
-    match *gather {
-        InputGather::Embedding { table_rows, .. } => {
-            let max_row = table_rows.saturating_sub(1);
-            format!(
-                "var<storage> gather_idx_buf: array<u32>;\n\
-                 fn gather_a(_img: u32, gr: u32, tc: u32) -> f32 {{\n\
-                     if gr >= params.m || tc >= params.k {{ return 0.0; }}\n\
-                     let tok = min(gather_idx_buf[gr], {max_row}u);\n\
-                     return matrix_a[tok * params.k + tc];\n\
-                 }}\n\
-                 fn gather_a4(_img: u32, gr: u32, tc0: u32, end: u32) -> vec4<f32> {{\n\
-                     var out = vec4<f32>(0.0);\n\
-                     if gr >= params.m {{ return out; }}\n\
-                     let tok = min(gather_idx_buf[gr], {max_row}u);\n\
-                     let base = tok * params.k + tc0;\n\
-                     let lim = min(end, params.k);\n\
-                     for (var e = 0u; e < 4u; e++) {{\n\
-                         if tc0 + e < lim {{ out[e] = matrix_a[base + e]; }}\n\
-                     }}\n\
-                     return out;\n\
-                 }}\n"
-            )
-        }
-        InputGather::Permute { dims, in_strides } => {
-            let [_, d1, d2, d3] = dims;
-            let [s0, s1, s2, s3] = in_strides;
-            format!(
-                "fn gather_a(_img: u32, gr: u32, tc: u32) -> f32 {{\n\
-                     if gr >= params.m || tc >= params.k {{ return 0.0; }}\n\
-                     let flat = gr * params.k + tc;\n\
-                     let o3 = flat % {d3}u;\n\
-                     let r2 = flat / {d3}u;\n\
-                     let o2 = r2 % {d2}u;\n\
-                     let r1 = r2 / {d2}u;\n\
-                     let o1 = r1 % {d1}u;\n\
-                     let o0 = r1 / {d1}u;\n\
-                     return matrix_a[o0 * {s0}u + o1 * {s1}u + o2 * {s2}u + o3 * {s3}u];\n\
-                 }}\n\
-                 fn gather_a4(_img: u32, gr: u32, tc0: u32, end: u32) -> vec4<f32> {{\n\
-                     var out = vec4<f32>(0.0);\n\
-                     if gr >= params.m {{ return out; }}\n\
-                     let lim = min(end, params.k);\n\
-                     for (var e = 0u; e < 4u; e++) {{\n\
-                         let tc = tc0 + e;\n\
-                         if tc < lim {{\n\
-                             let flat = gr * params.k + tc;\n\
-                             let o3 = flat % {d3}u;\n\
-                             let r2 = flat / {d3}u;\n\
-                             let o2 = r2 % {d2}u;\n\
-                             let r1 = r2 / {d2}u;\n\
-                             let o1 = r1 % {d1}u;\n\
-                             let o0 = r1 / {d1}u;\n\
-                             out[e] = matrix_a[o0 * {s0}u + o1 * {s1}u + o2 * {s2}u + o3 * {s3}u];\n\
-                         }}\n\
-                     }}\n\
-                     return out;\n\
-                 }}\n"
-            )
-        }
-        InputGather::PairedSlice { stride, .. } => format!(
-            "fn gather_a(_img: u32, gr: u32, tc: u32) -> f32 {{\n\
-                 if gr >= params.m || tc >= params.k {{ return 0.0; }}\n\
-                 return matrix_a[gr * {stride}u + tc];\n\
+pub(crate) fn input_gather_subgroup_decl(gather: &crate::compile::LoadGather) -> String {
+    let elem = input_gather_elem_decl(gather);
+    format!(
+        "{elem}\n\
+         fn gather_a(_img: u32, gr: u32, tc: u32) -> f32 {{\n\
+             if gr >= params.m || tc >= params.k {{ return 0.0; }}\n\
+             return gather_a_elem(gr, tc);\n\
+         }}\n\
+         fn gather_a4(_img: u32, gr: u32, tc0: u32, end: u32) -> vec4<f32> {{\n\
+             var out = vec4<f32>(0.0);\n\
+             if gr >= params.m {{ return out; }}\n\
+             let lim = min(end, params.k);\n\
+             for (var e = 0u; e < 4u; e++) {{\n\
+                 let tc = tc0 + e;\n\
+                 if tc < lim {{ out[e] = gather_a_elem(gr, tc); }}\n\
              }}\n\
-             fn gather_a4(_img: u32, gr: u32, tc0: u32, end: u32) -> vec4<f32> {{\n\
-                 var out = vec4<f32>(0.0);\n\
-                 if gr >= params.m {{ return out; }}\n\
-                 let base = gr * {stride}u + tc0;\n\
-                 let lim = min(end, params.k);\n\
-                 for (var e = 0u; e < 4u; e++) {{\n\
-                     if tc0 + e < lim {{ out[e] = matrix_a[base + e]; }}\n\
-                 }}\n\
-                 return out;\n\
-             }}\n"
-        ),
-        InputGather::Upsample2x { .. } => {
-            panic!("InputGather::Upsample2x is only supported on WinogradInputTransform")
-        }
-    }
+             return out;\n\
+         }}\n"
+    )
 }
 
 /// Generate WGSL declarations, optional `PerRow` shared-memory cache, and an
 /// in-place transform body operating on `var a_val: f32` (with `gr: u32` and
-/// `tc: u32` in scope) for a general [`crate::compile::MatMulPrologue`].
+/// `tc: u32` in scope) for a general [`crate::compile::LoadSlot`].
 ///
 /// `include_gather_elem` emits `input_gather_elem_decl` into `decls` when
 /// `prologue.gather` is present (used by scalar `matmul.wgsl` and Apple 8×8;
@@ -896,45 +751,44 @@ pub(crate) fn matmul_prologue_body_wgsl(
     include_gather_elem: bool,
     include_erf: bool,
 ) -> (String, String, String, String) {
-    use crate::compile::PrologueLoadKind;
-
     let mut decls = Vec::new();
     let mut cache_decls = Vec::new();
     let mut cache_inits = Vec::new();
-    let mut factor_exprs = Vec::with_capacity(prologue.factors.len());
+    let mut factor_exprs = Vec::with_capacity(prologue.inputs.len());
     let mut has_per_row = false;
 
-    for (i, entry) in prologue.factors.iter().enumerate() {
+    let per_row = crate::compile::IndexMap::<()>::per_row();
+    let flat_expr = format!("gr * {k_expr} + tc");
+    let env = crate::compile::slot::CoordEnv {
+        row: "gr",
+        k: "tc",
+        flat: &flat_expr,
+        m: m_expr,
+        k_dim: k_expr,
+        indirection_buf: "gather_idx_buf",
+        ..crate::compile::slot::CoordEnv::STORE_DEFAULT
+    };
+
+    for (i, inp) in prologue.inputs.iter().enumerate() {
         let buf_name = format!("prologue_buf_{i}");
         decls.push(format!("var<storage> {buf_name}: array<f32>;"));
-        let access = match entry.1 {
-            PrologueLoadKind::PerRow => {
-                has_per_row = true;
-                let cache_name = format!("prologue_cache_{i}");
-                cache_decls.push(format!(
-                    "var<workgroup> {cache_name}: array<f32, {output_tile}>;"
-                ));
-                cache_inits.push(format!(
-                    "for (var pi = {lid_expr}; pi < {output_tile}u; pi += {threads}u) {{\n\
-                         let gr = {row_base} + pi;\n\
-                         var factor = 0.0;\n\
-                         if gr < {m_expr} {{ factor = {buf_name}[gr]; }}\n\
-                         {cache_name}[pi] = factor;\n\
-                     }}"
-                ));
-                format!("{cache_name}[gr - {row_base}]")
-            }
-            PrologueLoadKind::PerKCol => format!("{buf_name}[tc]"),
-            PrologueLoadKind::PerElement => format!("{buf_name}[gr * {k_expr} + tc]"),
-            PrologueLoadKind::Broadcast { divisor, modulus } => {
-                if modulus == 1 {
-                    format!("{buf_name}[0u]")
-                } else if divisor == 1 {
-                    format!("{buf_name}[(gr * {k_expr} + tc) % {modulus}u]")
-                } else {
-                    format!("{buf_name}[((gr * {k_expr} + tc) / {divisor}u) % {modulus}u]")
-                }
-            }
+        let access = if inp.map == per_row {
+            has_per_row = true;
+            let cache_name = format!("prologue_cache_{i}");
+            cache_decls.push(format!(
+                "var<workgroup> {cache_name}: array<f32, {output_tile}>;"
+            ));
+            cache_inits.push(format!(
+                "for (var pi = {lid_expr}; pi < {output_tile}u; pi += {threads}u) {{\n\
+                     let gr = {row_base} + pi;\n\
+                     var factor = 0.0;\n\
+                     if gr < {m_expr} {{ factor = {buf_name}[gr]; }}\n\
+                     {cache_name}[pi] = factor;\n\
+                 }}"
+            ));
+            format!("{cache_name}[gr - {row_base}]")
+        } else {
+            format!("{buf_name}[{}]", inp.map.emit_wgsl(&env))
         };
         factor_exprs.push(access);
     }
@@ -957,12 +811,12 @@ pub(crate) fn matmul_prologue_body_wgsl(
         String::new()
     };
 
-    let paired_slice = match prologue.gather {
-        Some(crate::compile::InputGather::PairedSlice { stride, offset }) => Some((stride, offset)),
-        _ => None,
-    };
+    let paired_expr = prologue.gather.as_ref().and_then(|g| {
+        g.paired_offset
+            .map(|offset| g.map.with_added_base(offset).emit_wgsl(&env))
+    });
     let apply_body = if let Some(ref dag) = prologue.dag {
-        let expected_inputs = if paired_slice.is_some() { 2 } else { 1 } + factor_exprs.len();
+        let expected_inputs = if paired_expr.is_some() { 2 } else { 1 } + factor_exprs.len();
         assert_eq!(
             dag.n_inputs as usize, expected_inputs,
             "prologue DAG input count ({}) must equal {expected_inputs}",
@@ -971,9 +825,9 @@ pub(crate) fn matmul_prologue_body_wgsl(
         let body = dag.emit_body(|idx| {
             if idx == 0 {
                 "a_val".to_string()
-            } else if let Some((stride, offset)) = paired_slice {
+            } else if let Some(ref second_idx) = paired_expr {
                 if idx == 1 {
-                    format!("matrix_a[gr * {stride}u + {offset}u + tc]")
+                    format!("matrix_a[{second_idx}]")
                 } else {
                     factor_exprs[(idx - 2) as usize].clone()
                 }
@@ -1267,7 +1121,7 @@ fn generate_partitioned_matmul(
         has_gather,
         &epi_decl,
         &epi_body,
-        epilogue.and_then(|e| e.pairwise.as_ref()),
+        epilogue.and_then(|e| e.neighbour.as_ref()),
         &store_idx,
         options,
         splits,
@@ -2972,7 +2826,7 @@ fn matmul_vars_tiled(
     has_gather: bool,
     epilogue_decl: &str,
     epilogue_body: &str,
-    pairwise: Option<&crate::compile::PairwiseStage>,
+    pairwise: Option<&crate::compile::NeighbourStage>,
     store_idx: &str,
     options: MatMulOptions,
     splits: u32,
@@ -3994,7 +3848,6 @@ pub(crate) fn generate_gemv_rope(
     norm: bool,
     epi: &crate::compile::MatMulEpilogue,
 ) -> ShaderModule {
-    use crate::compile::OutputScatter;
     use std::fmt::Write as _;
 
     let add = match group {
@@ -4003,9 +3856,9 @@ pub(crate) fn generate_gemv_rope(
         _ => panic!("generate_gemv_rope only supports forward GEMV groups, got {group:?}"),
     };
     let stage = epi
-        .pairwise
+        .neighbour
         .as_ref()
-        .expect("generate_gemv_rope requires PairwiseStage");
+        .expect("generate_gemv_rope requires NeighbourStage");
     let (head_dim, theta_wgsl, pos_expr) = pairwise_rope_exprs(stage, "0u");
     assert!(
         head_dim >= 8 && head_dim.is_multiple_of(8),
@@ -4057,7 +3910,7 @@ pub(crate) fn generate_gemv_rope(
     };
 
     let (epi_decl, epi_body) = if epi.is_identity_dag() {
-        let pos_decl = if epi.pairwise_pos_buf().is_some() {
+        let pos_decl = if epi.neighbour_pos_buf().is_some() {
             "var<storage> pairwise_pos_buf: array<u32>;".to_string()
         } else {
             String::new()
@@ -4066,11 +3919,11 @@ pub(crate) fn generate_gemv_rope(
     } else {
         matmul_epilogue_to_wgsl(epi)
     };
-    let cache_rows = match epi.scatter {
-        Some(OutputScatter::CacheWriteRow { cache_rows, .. }) => Some(cache_rows),
-        None => None,
-        Some(ref other) => panic!("unsupported GEMV RoPE output scatter: {other:?}"),
-    };
+    let cache_rows = epi.scatter.as_ref().map(|scatter| {
+        scatter
+            .cache_write_rows()
+            .unwrap_or_else(|| panic!("unsupported GEMV RoPE output scatter: {scatter:?}"))
+    });
 
     let mut extra_decls = String::new();
     if !epi_decl.is_empty() {
@@ -4081,7 +3934,10 @@ pub(crate) fn generate_gemv_rope(
         extra_decls.push_str("var<storage> scatter_pos_buf: array<u32>;\n");
     }
     if norm {
-        extra_decls.push_str("fn load_a(tc: u32) -> f32 { return matrix_a[tc]; }\n");
+        extra_decls.push_str(template_section(
+            include_str!("shaders/hook_defaults.wgsl"),
+            "gemv_load_fwd",
+        ));
     }
     let norm_prologue = if norm {
         let prologue = include_str!("shaders/matmul_gemv_norm_prologue.wgsl");
@@ -4526,8 +4382,8 @@ fn gen_matmul_coop_stored(
     };
     let k_stage = if types.multiply == DType::F32 { 16 } else { 32 };
     let pairwise_hd = epilogue
-        .and_then(|e| e.pairwise.as_ref())
-        .map(crate::compile::PairwiseStage::head_dim);
+        .and_then(|e| e.neighbour.as_ref())
+        .map(crate::compile::NeighbourStage::head_dim);
     let tile_cols = config.matmul_output_tile_cols(pairwise_hd);
     let shape = workgroup::WorkgroupMatmulShape {
         rows: output_tile,
@@ -4793,7 +4649,7 @@ fn gen_matmul_coop_f32_8x8(
     if let Some(epi) = epilogue {
         let out_idx_expr =
             output_scatter_expr(epi.scatter.as_ref(), "idx", "0u", "row", "col", "m");
-        if let Some(ref stage) = epi.pairwise {
+        if let Some(ref stage) = epi.neighbour {
             let (head_dim, theta_expr, pos_expr) = pairwise_rope_exprs(stage, "row");
             assert!(
                 head_dim <= 32 && 32u32.is_multiple_of(head_dim),
@@ -4847,10 +4703,10 @@ fn gen_matmul_coop_f32_8x8(
                  }}"
             ));
         } else {
-            let transpose_scratch = matches!(
-                epi.scatter,
-                Some(crate::compile::OutputScatter::Transpose2D)
-            );
+            let transpose_scratch = epi
+                .scatter
+                .as_ref()
+                .is_some_and(crate::compile::IndexMap::is_row_contiguous_transpose);
             let (coords, read_shared) = if transpose_scratch {
                 (
                     "let lc = local_idx / 32u;\n\
@@ -5716,7 +5572,7 @@ mod tests {
 
     #[test]
     fn coop_f32_multi_simd_matmul_modules_validate() {
-        use crate::compile::{BufferRef, MatMulEpilogue, MatMulPrologue, PrologueLoadKind};
+        use crate::compile::{BufferRef, IndexMap, MatMulEpilogue, MatMulPrologue, SlotInput};
         use crate::schedule::{PointwiseDAG, Pw};
         use naga::valid::{Capabilities, ValidationFlags, Validator};
         let config = CoopConfig::square(8, false);
@@ -5727,9 +5583,15 @@ mod tests {
             "convolution geometry is unchanged"
         );
         let prologue = MatMulPrologue {
-            factors: vec![
-                (BufferRef(3), PrologueLoadKind::PerRow),
-                (BufferRef(4), PrologueLoadKind::PerKCol),
+            inputs: vec![
+                SlotInput {
+                    buf: BufferRef(3),
+                    map: IndexMap::per_row(),
+                },
+                SlotInput {
+                    buf: BufferRef(4),
+                    map: IndexMap::per_k_col(),
+                },
             ],
             dag: None,
             gather: None,
@@ -5741,7 +5603,7 @@ mod tests {
                 output: 1,
             },
             inputs: Vec::new(),
-            pairwise: None,
+            neighbour: None,
             scatter: None,
         };
         for group in [
@@ -5795,7 +5657,7 @@ mod tests {
                 output: 2,
             },
             inputs: Vec::new(),
-            pairwise: None,
+            neighbour: None,
             scatter: None,
         };
         let config = CoopConfig::square(16, true);
@@ -5831,7 +5693,7 @@ mod tests {
     /// with and without a fused epilogue.
     #[test]
     fn cooperative_matmul_reads_f16_weights() {
-        use crate::compile::{BufferRef, MatMulEpilogue, MatMulPrologue, PrologueLoadKind};
+        use crate::compile::{BufferRef, IndexMap, MatMulEpilogue, MatMulPrologue, SlotInput};
         use crate::schedule::{PointwiseDAG, Pw};
         use naga::valid::{Capabilities, ValidationFlags, Validator};
 
@@ -5843,13 +5705,19 @@ mod tests {
                 output: 1,
             },
             inputs: Vec::new(),
-            pairwise: None,
+            neighbour: None,
             scatter: None,
         };
         let prologue = MatMulPrologue {
-            factors: vec![
-                (BufferRef(3), PrologueLoadKind::PerRow),
-                (BufferRef(4), PrologueLoadKind::PerKCol),
+            inputs: vec![
+                SlotInput {
+                    buf: BufferRef(3),
+                    map: IndexMap::per_row(),
+                },
+                SlotInput {
+                    buf: BufferRef(4),
+                    map: IndexMap::per_k_col(),
+                },
             ],
             dag: None,
             gather: None,
@@ -6542,7 +6410,7 @@ mod tests {
 
     #[test]
     fn multi_input_epilogues_validate_across_contractions() {
-        use crate::compile::{BufferRef, EpilogueLoadKind, MatMulEpilogue};
+        use crate::compile::{BufferRef, IndexMap, MatMulEpilogue, SlotInput};
         use crate::schedule::{PointwiseDAG, Pw};
         use naga::valid::{Capabilities, ValidationFlags, Validator};
 
@@ -6570,12 +6438,24 @@ mod tests {
                 output: 9,
             },
             inputs: vec![
-                (BufferRef(10), EpilogueLoadKind::PerCol),
-                (BufferRef(11), EpilogueLoadKind::PerRow),
-                (BufferRef(12), EpilogueLoadKind::PerBatchRow),
-                (BufferRef(13), EpilogueLoadKind::PerElement),
+                SlotInput {
+                    buf: BufferRef(10),
+                    map: IndexMap::per_col(),
+                },
+                SlotInput {
+                    buf: BufferRef(11),
+                    map: IndexMap::per_row(),
+                },
+                SlotInput {
+                    buf: BufferRef(12),
+                    map: IndexMap::per_batch_row(),
+                },
+                SlotInput {
+                    buf: BufferRef(13),
+                    map: IndexMap::per_element(),
+                },
             ],
-            pairwise: None,
+            neighbour: None,
             scatter: None,
         };
 
@@ -6634,7 +6514,7 @@ mod tests {
 
     #[test]
     fn output_scatter_epilogues_validate_across_contractions() {
-        use crate::compile::{BufferRef, EpilogueLoadKind, MatMulEpilogue, OutputScatter};
+        use crate::compile::{BufferRef, IndexMap, MatMulEpilogue, SlotInput};
         use crate::schedule::{PointwiseDAG, Pw};
         use naga::valid::{Capabilities, ValidationFlags, Validator};
 
@@ -6645,11 +6525,8 @@ mod tests {
         let coop_cfg = CoopConfig::square(16, true);
 
         for scatter in [
-            OutputScatter::Transpose2D,
-            OutputScatter::Permute {
-                in_dims: vec![16, 4, 64],
-                dst_strides: vec![64, 1024, 1],
-            },
+            IndexMap::transpose_2d(),
+            IndexMap::permute(&[16, 4, 64], &[64, 1024, 1]),
         ] {
             // val + pre_bias[col] → relu + post_pos[out_idx] → scatter store
             let epi = MatMulEpilogue {
@@ -6666,10 +6543,16 @@ mod tests {
                     output: 5,
                 },
                 inputs: vec![
-                    (BufferRef(10), EpilogueLoadKind::PerCol),
-                    (BufferRef(11), EpilogueLoadKind::PerScatteredElement),
+                    SlotInput {
+                        buf: BufferRef(10),
+                        map: IndexMap::per_col(),
+                    },
+                    SlotInput {
+                        buf: BufferRef(11),
+                        map: IndexMap::per_scattered_element(),
+                    },
                 ],
-                pairwise: None,
+                neighbour: None,
                 scatter: Some(scatter.clone()),
             };
 
@@ -6690,7 +6573,7 @@ mod tests {
                     WeightFormat::F32,
                     workgroup::SUBGROUP_WIDTH,
                 );
-                if matches!(scatter, OutputScatter::Transpose2D) {
+                if scatter == IndexMap::transpose_2d() {
                     assert!(
                         coop_mm.source.contains("let lc = e /")
                             || coop_mm.source.contains("let lc = local_idx / 32u;"),
@@ -6774,11 +6657,8 @@ mod tests {
                 output: 0,
             },
             inputs: Vec::new(),
-            pairwise: None,
-            scatter: Some(OutputScatter::CacheWriteRow {
-                pos_buf: BufferRef(12),
-                cache_rows: 256,
-            }),
+            neighbour: None,
+            scatter: Some(IndexMap::cache_write_row(BufferRef(12), 256)),
         };
         for (format, norm) in [
             (WeightFormat::F32, false),
@@ -6823,7 +6703,7 @@ mod tests {
 
     #[test]
     fn gemv_and_conv2d_grad_input_epilogues_validate() {
-        use crate::compile::{BufferRef, EpilogueLoadKind, MatMulEpilogue, OutputScatter};
+        use crate::compile::{BufferRef, IndexMap, MatMulEpilogue, SlotInput};
         use crate::schedule::{PointwiseDAG, Pw};
         use naga::valid::{Capabilities, ValidationFlags, Validator};
 
@@ -6852,23 +6732,32 @@ mod tests {
         let epi_plain = MatMulEpilogue {
             dag: multi_dag.clone(),
             inputs: vec![
-                (BufferRef(10), EpilogueLoadKind::PerCol),
-                (BufferRef(11), EpilogueLoadKind::PerElement),
+                SlotInput {
+                    buf: BufferRef(10),
+                    map: IndexMap::per_col(),
+                },
+                SlotInput {
+                    buf: BufferRef(11),
+                    map: IndexMap::per_element(),
+                },
             ],
-            pairwise: None,
+            neighbour: None,
             scatter: None,
         };
         let epi_cache = MatMulEpilogue {
             dag: multi_dag,
             inputs: vec![
-                (BufferRef(10), EpilogueLoadKind::PerCol),
-                (BufferRef(11), EpilogueLoadKind::PerElement),
+                SlotInput {
+                    buf: BufferRef(10),
+                    map: IndexMap::per_col(),
+                },
+                SlotInput {
+                    buf: BufferRef(11),
+                    map: IndexMap::per_element(),
+                },
             ],
-            pairwise: None,
-            scatter: Some(OutputScatter::CacheWriteRow {
-                pos_buf: BufferRef(12),
-                cache_rows: 256,
-            }),
+            neighbour: None,
+            scatter: Some(IndexMap::cache_write_row(BufferRef(12), 256)),
         };
 
         // 1. Forward vec4 GEMV (F32, F16, Q40, RmsNorm, int-dot, Add) with & without CacheWriteRow.
@@ -6985,10 +6874,16 @@ mod tests {
                 output: 6,
             },
             inputs: vec![
-                (BufferRef(20), EpilogueLoadKind::PerElement),
-                (BufferRef(21), EpilogueLoadKind::PerElement),
+                SlotInput {
+                    buf: BufferRef(20),
+                    map: IndexMap::per_element(),
+                },
+                SlotInput {
+                    buf: BufferRef(21),
+                    map: IndexMap::per_element(),
+                },
             ],
-            pairwise: None,
+            neighbour: None,
             scatter: None,
         };
         for group in [
@@ -7024,8 +6919,7 @@ mod tests {
     #[test]
     fn paired_slice_and_winograd_input_prologues_validate() {
         use crate::compile::{
-            BufferRef, EpilogueLoadKind, InputGather, MatMulEpilogue, MatMulPrologue,
-            OutputScatter, PrologueLoadKind,
+            BufferRef, IndexMap, LoadGather, MatMulEpilogue, MatMulPrologue, SlotInput,
         };
         use crate::schedule::{PointwiseDAG, Pw};
         use naga::valid::{Capabilities, ValidationFlags, Validator};
@@ -7044,7 +6938,7 @@ mod tests {
 
         // SwiGLU PairedSlice prologue: silu(a0) * a1 with zero extra buffers.
         let swiglu_pro = MatMulPrologue {
-            factors: Vec::new(),
+            inputs: Vec::new(),
             dag: Some(PointwiseDAG {
                 n_inputs: 2,
                 ops: vec![
@@ -7055,10 +6949,7 @@ mod tests {
                 ],
                 output: 3,
             }),
-            gather: Some(InputGather::PairedSlice {
-                stride: 128,
-                offset: 64,
-            }),
+            gather: Some(LoadGather::paired(128, 64)),
         };
         let bias_epi = MatMulEpilogue {
             dag: PointwiseDAG {
@@ -7066,8 +6957,11 @@ mod tests {
                 ops: vec![Pw::LoadInput(0), Pw::LoadInput(1), Pw::Add(0, 1)],
                 output: 2,
             },
-            inputs: vec![(BufferRef(10), EpilogueLoadKind::PerCol)],
-            pairwise: None,
+            inputs: vec![SlotInput {
+                buf: BufferRef(10),
+                map: IndexMap::per_col(),
+            }],
+            neighbour: None,
             scatter: None,
         };
 
@@ -7103,11 +6997,8 @@ mod tests {
         // 2. GEMV: forward (F32, F16, Q40, int-dot) + BT (1-row & 4-row), with epilogue & CacheWriteRow.
         let fwd_shape = GemvShape::initial(ShaderGroup::MatMulGemv);
         let cw_epi = MatMulEpilogue {
-            pairwise: None,
-            scatter: Some(OutputScatter::CacheWriteRow {
-                pos_buf: BufferRef(11),
-                cache_rows: 128,
-            }),
+            neighbour: None,
+            scatter: Some(IndexMap::cache_write_row(BufferRef(11), 128)),
             ..bias_epi.clone()
         };
         for format in [WeightFormat::F32, WeightFormat::F16, WeightFormat::Q40] {
@@ -7152,13 +7043,10 @@ mod tests {
 
         // 3. WinogradInputTransform with Upsample2x + SiLU + Broadcast bias across F32/F16/BF16.
         let wino_pro = MatMulPrologue {
-            factors: vec![(
-                BufferRef(20),
-                PrologueLoadKind::Broadcast {
-                    divisor: 256,
-                    modulus: 64,
-                },
-            )],
+            inputs: vec![SlotInput {
+                buf: BufferRef(20),
+                map: IndexMap::broadcast(256, 64),
+            }],
             dag: Some(PointwiseDAG {
                 n_inputs: 2,
                 ops: vec![
@@ -7169,7 +7057,7 @@ mod tests {
                 ],
                 output: 3,
             }),
-            gather: Some(InputGather::Upsample2x { in_h: 8, in_w: 8 }),
+            gather: Some(LoadGather::new(IndexMap::upsample_2x(8, 8))),
         };
         for storage in [crate::DType::F32, crate::DType::F16, crate::DType::BF16] {
             let sm = winograd::transform_with_prologue(
@@ -7188,8 +7076,7 @@ mod tests {
     #[test]
     fn pairwise_rope_epilogues_validate() {
         use crate::compile::{
-            BufferRef, EpilogueLoadKind, MatMulEpilogue, OutputScatter, PairwiseStage,
-            RoPEPositionSource,
+            BufferRef, IndexMap, MatMulEpilogue, NeighbourStage, RoPEPosition, SlotInput,
         };
         use crate::schedule::{PointwiseDAG, Pw};
         use naga::valid::{Capabilities, ValidationFlags, Validator};
@@ -7212,24 +7099,27 @@ mod tests {
         // 1. Scalar matmul.wgsl (interleaved & plain) + subgroup coop 16x16 F16 (head_dim=64)
         //    + Apple 8x8 F32 (head_dim=32) across Static, DynamicOffset, PerRow RoPE + scatter.
         for pos in [
-            RoPEPositionSource::Static { pos_offset: 3 },
-            RoPEPositionSource::DynamicOffset {
+            RoPEPosition::Static { pos_offset: 3 },
+            RoPEPosition::DynamicOffset {
                 pos_buf: BufferRef(12),
                 pos_offset: 0,
             },
-            RoPEPositionSource::PerRow {
+            RoPEPosition::PerRow {
                 pos_buf: BufferRef(12),
             },
         ] {
             let epi64 = MatMulEpilogue {
                 dag: bias_dag.clone(),
-                inputs: vec![(BufferRef(10), EpilogueLoadKind::PerCol)],
-                pairwise: Some(PairwiseStage::RoPE {
+                inputs: vec![SlotInput {
+                    buf: BufferRef(10),
+                    map: IndexMap::per_col(),
+                }],
+                neighbour: Some(NeighbourStage::RoPE {
                     head_dim: 64,
                     theta_bits: 10000.0f32.to_bits(),
                     position: pos.clone(),
                 }),
-                scatter: Some(OutputScatter::Transpose2D),
+                scatter: Some(IndexMap::transpose_2d()),
             };
             for interleave in [false, true] {
                 let mut opts = MatMulOptions::default();
@@ -7266,7 +7156,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("workgroup coop 64x64 RoPE ({pos:?}) failed: {e}"));
 
             let epi32 = MatMulEpilogue {
-                pairwise: Some(PairwiseStage::RoPE {
+                neighbour: Some(NeighbourStage::RoPE {
                     head_dim: 32,
                     theta_bits: 10000.0f32.to_bits(),
                     position: pos.clone(),
@@ -7323,19 +7213,19 @@ mod tests {
         // 2. Paired-column GEMV RoPE across F32/F16/Q40/Q4K, RmsNorm, Add, Tree(cols=1,2), Subgroup, CacheWriteRow.
         let gemv_epi = MatMulEpilogue {
             dag: bias_dag,
-            inputs: vec![(BufferRef(10), EpilogueLoadKind::PerCol)],
-            pairwise: Some(PairwiseStage::RoPE {
+            inputs: vec![SlotInput {
+                buf: BufferRef(10),
+                map: IndexMap::per_col(),
+            }],
+            neighbour: Some(NeighbourStage::RoPE {
                 head_dim: 64,
                 theta_bits: 10000.0f32.to_bits(),
-                position: RoPEPositionSource::DynamicOffset {
+                position: RoPEPosition::DynamicOffset {
                     pos_buf: BufferRef(11),
                     pos_offset: 0,
                 },
             }),
-            scatter: Some(OutputScatter::CacheWriteRow {
-                pos_buf: BufferRef(11),
-                cache_rows: 256,
-            }),
+            scatter: Some(IndexMap::cache_write_row(BufferRef(11), 256)),
         };
         let mut tree_cols2 = GemvShape::initial(ShaderGroup::MatMulGemv);
         tree_cols2.reduction = GemvReduction::Tree;
@@ -7775,7 +7665,7 @@ mod tests {
                 output: 1,
             },
             inputs: vec![],
-            pairwise: None,
+            neighbour: None,
             scatter: None,
         };
         let sm = generate_matmul_with_epilogue(
@@ -8036,7 +7926,7 @@ mod tests {
                     output: 1,
                 },
                 inputs: Vec::new(),
-                pairwise: None,
+                neighbour: None,
                 scatter: None,
             };
             let small = generate_matmul_with_epilogue(
@@ -8071,7 +7961,7 @@ mod tests {
 
     #[test]
     fn register_matmul_and_conv_epilogues_validate() {
-        use crate::compile::{BufferRef, EpilogueLoadKind, MatMulEpilogue};
+        use crate::compile::{BufferRef, IndexMap, MatMulEpilogue, SlotInput};
         use crate::schedule::{PointwiseDAG, Pw};
 
         let epi = MatMulEpilogue {
@@ -8088,10 +7978,16 @@ mod tests {
                 output: 5,
             },
             inputs: vec![
-                (BufferRef(10), EpilogueLoadKind::PerRow),
-                (BufferRef(11), EpilogueLoadKind::PerElement),
+                SlotInput {
+                    buf: BufferRef(10),
+                    map: IndexMap::per_row(),
+                },
+                SlotInput {
+                    buf: BufferRef(11),
+                    map: IndexMap::per_element(),
+                },
             ],
-            pairwise: None,
+            neighbour: None,
             scatter: None,
         };
         let tile = crate::kernels::matmul::RegisterTile {
@@ -8117,8 +8013,7 @@ mod tests {
     #[test]
     fn input_gather_and_dag_prologues_validate_across_matmul_generators() {
         use crate::compile::{
-            BufferRef, EpilogueLoadKind, InputGather, MatMulEpilogue, MatMulPrologue,
-            OutputScatter, PrologueLoadKind,
+            BufferRef, IndexMap, LoadGather, MatMulEpilogue, MatMulPrologue, SlotInput,
         };
         use crate::schedule::{PointwiseDAG, Pw};
         use naga::valid::{Capabilities, ValidationFlags, Validator};
@@ -8130,10 +8025,19 @@ mod tests {
 
         // LayerNorm/GELU-style DAG prologue using PerRow + PerKCol + PerElement + Erf.
         let dag_pro_with_embed = MatMulPrologue {
-            factors: vec![
-                (BufferRef(10), PrologueLoadKind::PerRow),
-                (BufferRef(11), PrologueLoadKind::PerKCol),
-                (BufferRef(12), PrologueLoadKind::PerElement),
+            inputs: vec![
+                SlotInput {
+                    buf: BufferRef(10),
+                    map: IndexMap::per_row(),
+                },
+                SlotInput {
+                    buf: BufferRef(11),
+                    map: IndexMap::per_k_col(),
+                },
+                SlotInput {
+                    buf: BufferRef(12),
+                    map: IndexMap::per_element(),
+                },
             ],
             dag: Some(PointwiseDAG {
                 n_inputs: 4,
@@ -8149,19 +8053,16 @@ mod tests {
                 ],
                 output: 7,
             }),
-            gather: Some(InputGather::Embedding {
-                indices_buf: BufferRef(13),
-                table_rows: 128,
-            }),
+            gather: Some(LoadGather::new(IndexMap::embedding(BufferRef(13), 128))),
         };
 
         let permute_pro = MatMulPrologue {
-            factors: Vec::new(),
+            inputs: Vec::new(),
             dag: None,
-            gather: Some(InputGather::Permute {
-                dims: [1, 4, 8, 16],
-                in_strides: [0, 128, 1, 8],
-            }),
+            gather: Some(LoadGather::new(IndexMap::permute(
+                &[1, 4, 8, 16],
+                &[0, 128, 1, 8],
+            ))),
         };
 
         // Epilogue also uses Erf + PerCol + Transpose2D so we verify ERF_WGSL
@@ -8177,9 +8078,12 @@ mod tests {
                 ],
                 output: 3,
             },
-            inputs: vec![(BufferRef(20), EpilogueLoadKind::PerCol)],
-            pairwise: None,
-            scatter: Some(OutputScatter::Transpose2D),
+            inputs: vec![SlotInput {
+                buf: BufferRef(20),
+                map: IndexMap::per_col(),
+            }],
+            neighbour: None,
+            scatter: Some(IndexMap::transpose_2d()),
         };
 
         let coop_16 = CoopConfig::square(16, true);
@@ -8235,9 +8139,15 @@ mod tests {
 
         // Non-gather prologue + epilogue also validates on MatMulAT across all 3 generators.
         let rms_pro = MatMulPrologue {
-            factors: vec![
-                (BufferRef(10), PrologueLoadKind::PerRow),
-                (BufferRef(11), PrologueLoadKind::PerKCol),
+            inputs: vec![
+                SlotInput {
+                    buf: BufferRef(10),
+                    map: IndexMap::per_row(),
+                },
+                SlotInput {
+                    buf: BufferRef(11),
+                    map: IndexMap::per_k_col(),
+                },
             ],
             dag: None,
             gather: None,
@@ -8270,8 +8180,7 @@ mod tests {
     #[test]
     fn rectangular_coop_and_split_k_prologues_validate() {
         use crate::compile::{
-            BufferRef, EpilogueLoadKind, InputGather, MatMulEpilogue, MatMulPrologue,
-            PrologueLoadKind,
+            BufferRef, IndexMap, LoadGather, MatMulEpilogue, MatMulPrologue, SlotInput,
         };
         use crate::schedule::{PointwiseDAG, Pw};
         use naga::valid::Capabilities;
@@ -8286,7 +8195,7 @@ mod tests {
 
         // 1. Plain, F16-weight, horizontal, and modified matmuls on rectangular 8×16×16.
         let swiglu_pro = MatMulPrologue {
-            factors: vec![],
+            inputs: vec![],
             dag: Some(PointwiseDAG {
                 n_inputs: 2,
                 ops: vec![
@@ -8297,10 +8206,7 @@ mod tests {
                 ],
                 output: 3,
             }),
-            gather: Some(InputGather::PairedSlice {
-                stride: 256,
-                offset: 128,
-            }),
+            gather: Some(LoadGather::paired(256, 128)),
         };
         let bias_epi = MatMulEpilogue {
             dag: PointwiseDAG {
@@ -8308,8 +8214,11 @@ mod tests {
                 ops: vec![Pw::LoadInput(0), Pw::LoadInput(1), Pw::Add(0, 1)],
                 output: 2,
             },
-            inputs: vec![(BufferRef(9), EpilogueLoadKind::PerCol)],
-            pairwise: None,
+            inputs: vec![SlotInput {
+                buf: BufferRef(9),
+                map: IndexMap::per_col(),
+            }],
+            neighbour: None,
             scatter: None,
         };
         for group in [
@@ -8347,9 +8256,15 @@ mod tests {
 
         // 3. Scalar split-K matmul with PairedSlice SwiGLU and RmsNorm prologues.
         let rms_pro = MatMulPrologue {
-            factors: vec![
-                (BufferRef(10), PrologueLoadKind::PerRow),
-                (BufferRef(11), PrologueLoadKind::PerKCol),
+            inputs: vec![
+                SlotInput {
+                    buf: BufferRef(10),
+                    map: IndexMap::per_row(),
+                },
+                SlotInput {
+                    buf: BufferRef(11),
+                    map: IndexMap::per_k_col(),
+                },
             ],
             dag: None,
             gather: None,

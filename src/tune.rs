@@ -922,7 +922,7 @@ impl TuneClass {
             || dispatch.matmul_prologue.is_some()
             || dispatch.matmul_epilogue.as_ref().is_some_and(|epi| {
                 !epi.inputs.is_empty()
-                    || epi.pairwise.is_some()
+                    || epi.neighbour.is_some()
                     || epi.scatter.is_some()
                     || !dispatch.shader.is_matmul()
             })
@@ -3099,7 +3099,7 @@ mod tests {
         d.matmul_epilogue = Some(MatMulEpilogue {
             dag: relu.clone(),
             inputs: vec![],
-            pairwise: None,
+            neighbour: None,
             scatter: None,
         });
         let mut class = TuneClass::from_dispatch(&d, None).expect("unary epilogue should tune");
@@ -3139,11 +3139,11 @@ mod tests {
         // Non-unary epilogues with extra input bindings remain excluded.
         d.matmul_epilogue = Some(MatMulEpilogue {
             dag: relu,
-            inputs: vec![(
-                crate::compile::BufferRef(9),
-                crate::compile::EpilogueLoadKind::PerElement,
-            )],
-            pairwise: None,
+            inputs: vec![crate::compile::SlotInput {
+                buf: crate::compile::BufferRef(9),
+                map: crate::compile::IndexMap::per_element(),
+            }],
+            neighbour: None,
             scatter: None,
         });
         assert!(TuneClass::from_dispatch(&d, None).is_none());

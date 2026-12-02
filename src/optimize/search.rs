@@ -1510,7 +1510,7 @@ mod tests {
                 plan.dispatches[0]
                     .matmul_prologue
                     .as_ref()
-                    .is_some_and(|p| p.dag.is_some() && p.factors.len() == 1)
+                    .is_some_and(|p| p.dag.is_some() && p.inputs.len() == 1)
             );
         }
 

@@ -139,11 +139,9 @@ impl ExecutionPlan {
 }
 
 pub(crate) fn tiled_coop_shared_bytes(dispatch: &Dispatch, shape: CooperativeMatmulShape) -> u64 {
+    let per_row = super::IndexMap::<()>::per_row();
     let row_factors = dispatch.matmul_prologue.as_ref().map_or(0, |p| {
-        p.factors
-            .iter()
-            .filter(|f| f.1 == super::PrologueLoadKind::PerRow)
-            .count()
+        p.inputs.iter().filter(|inp| inp.map == per_row).count()
     });
     u64::from(shape.shared_bytes()) + row_factors as u64 * 64 * 4
 }
@@ -224,6 +222,24 @@ pub(crate) fn select_workgroup_matmuls(
             dispatch.kernel,
             Kernel::Default | Kernel::SmallTile | Kernel::Cooperative
         );
+        let attachments = super::AttachmentSummary::of(dispatch);
+        let transposed_a = matches!(
+            dispatch.shader,
+            ShaderEntry::MatMulAT | ShaderEntry::FusedMatMulATAdd
+        );
+        let wg_caps = super::SlotCapabilities {
+            load_prologue: shape.subgroup_rows > 0
+                && types.is_none_or(|t| t.a == crate::DType::F32)
+                && !transposed_a,
+            load_gather: shape.subgroup_rows > 0
+                && types.is_none_or(|t| t.a == crate::DType::F32)
+                && !transposed_a,
+            load_simple_multiplicative_only: false,
+            store_epilogue: shape.subgroup_rows > 0,
+            store_scatter: shape.subgroup_rows > 0,
+            store_neighbour: shape.subgroup_rows > 0
+                && (shape.columns <= 64 || caps.max_compute_shared_memory_size >= 48 * 1024),
+        };
         if !matches!(
             dispatch.shader,
             ShaderEntry::MatMul
@@ -233,24 +249,9 @@ pub(crate) fn select_workgroup_matmuls(
                 | ShaderEntry::FusedMatMulATAdd
                 | ShaderEntry::FusedMatMulBTAdd
         ) || dispatch.horizontal_batch > 1
-            || (dispatch.matmul_prologue.is_some()
-                && (shape.subgroup_rows == 0
-                    || types.is_some_and(|t| t.a != crate::DType::F32)
-                    || matches!(
-                        dispatch.shader,
-                        ShaderEntry::MatMulAT | ShaderEntry::FusedMatMulATAdd
-                    )))
-            || (dispatch.matmul_epilogue.is_some() && shape.subgroup_rows == 0)
-            || dispatch
-                .matmul_epilogue
-                .as_ref()
-                .and_then(|e| e.pairwise.as_ref())
-                .is_some_and(|p| {
-                    let hd = p.head_dim();
-                    shape.columns < hd
-                        || !shape.columns.is_multiple_of(hd)
-                        || (shape.columns > 64 && caps.max_compute_shared_memory_size < 48 * 1024)
-                })
+            || wg_caps
+                .check(&attachments, Some([shape.rows, shape.columns]))
+                .is_err()
             || dispatch.full_precision()
             || dispatch.weight_format != WeightFormat::F32
             || (types.is_none() && dispatch.schedule_locked)

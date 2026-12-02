@@ -75,7 +75,7 @@ impl Session {
                 eps_bits: rn.eps_bits,
             };
             if let Some(ref epi) = dispatch.matmul_epilogue {
-                let pairwise_pos = epi.pairwise_pos_buf();
+                let pairwise_pos = epi.neighbour_pos_buf();
                 let cache_pos = epi.scatter_pos_buf();
                 if !epi.inputs.is_empty() || pairwise_pos.is_some() || cache_pos.is_some() {
                     let mut buffers = Vec::with_capacity(4 + epi.storage_buffer_count());
@@ -83,8 +83,8 @@ impl Session {
                     buffers.push(buf(rn.weight));
                     buffers.push(buf(dispatch.input_buffers[1]));
                     buffers.push(buf(dispatch.output_buffer));
-                    for &(b, _) in &epi.inputs {
-                        buffers.push(buf(b));
+                    for inp in &epi.inputs {
+                        buffers.push(buf(inp.buf));
                     }
                     if let Some(pos_buf) = pairwise_pos {
                         buffers.push(buf(pos_buf));
@@ -214,7 +214,7 @@ impl Session {
         let extra_prologue = dispatch
             .matmul_prologue
             .as_ref()
-            .is_some_and(|p| !p.factors.is_empty() || p.gather_indices_buf().is_some());
+            .is_some_and(|p| p.storage_buffer_count() > 0);
         let extra_epilogue = dispatch
             .matmul_epilogue
             .as_ref()
@@ -222,18 +222,18 @@ impl Session {
         if extra_prologue || extra_epilogue {
             let append_modifiers = |buffers: &mut Vec<blade_graphics::BufferPiece>| {
                 if let Some(ref pro) = dispatch.matmul_prologue {
-                    for &(b, _) in &pro.factors {
-                        buffers.push(buf(b));
+                    for inp in &pro.inputs {
+                        buffers.push(buf(inp.buf));
                     }
                     if let Some(idx_buf) = pro.gather_indices_buf() {
                         buffers.push(buf(idx_buf));
                     }
                 }
                 if let Some(ref epi) = dispatch.matmul_epilogue {
-                    for &(b, _) in &epi.inputs {
-                        buffers.push(buf(b));
+                    for inp in &epi.inputs {
+                        buffers.push(buf(inp.buf));
                     }
-                    if let Some(pos_buf) = epi.pairwise_pos_buf() {
+                    if let Some(pos_buf) = epi.neighbour_pos_buf() {
                         buffers.push(buf(pos_buf));
                     }
                     if let Some(pos_buf) = epi.scatter_pos_buf() {

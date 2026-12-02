@@ -207,7 +207,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .inputs[0]
-            .0;
+            .buf;
 
         let prep = schedule(&mut p, &[0], false, true);
         let prefix_end = p.groups[prep.groups - 1].end;

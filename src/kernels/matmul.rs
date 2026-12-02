@@ -17,10 +17,9 @@ use crate::codegen::{
     ScalarMatmulShape, ShaderGroup, ShaderModule, TypedMatmulLayout, WorkgroupMatmulShape,
 };
 use crate::compile::{
-    BufferRef, Dispatch, EpilogueLoadKind, InputGather, Kernel, MatMulEpilogue, MatMulPrologue,
-    OutputScatter, PrologueLoadKind, ShaderEntry, WeightFormat,
+    AttachmentSummary, Dispatch, IndexMap, Kernel, LoadSlot, ShaderEntry, SlotCapabilities,
+    StoreSlot, WeightFormat,
 };
-use crate::schedule::PointwiseDAG;
 use serde::{Deserialize, Serialize};
 
 /// Scalar reductions this long use partial sums to limit F32 rounding error.
@@ -288,248 +287,6 @@ impl Product {
     }
 }
 
-/// Output scatter description without buffer handles: everything that affects WGSL.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum OutputScatterCode {
-    Transpose2D,
-    Permute {
-        in_dims: Vec<u32>,
-        dst_strides: Vec<u32>,
-    },
-    CacheWriteRow {
-        cache_rows: u32,
-    },
-}
-
-impl OutputScatterCode {
-    pub(crate) fn from_compile(scatter: &OutputScatter) -> Self {
-        match *scatter {
-            OutputScatter::Transpose2D => Self::Transpose2D,
-            OutputScatter::Permute {
-                ref in_dims,
-                ref dst_strides,
-            } => Self::Permute {
-                in_dims: in_dims.clone(),
-                dst_strides: dst_strides.clone(),
-            },
-            OutputScatter::CacheWriteRow { cache_rows, .. } => Self::CacheWriteRow { cache_rows },
-        }
-    }
-
-    pub(crate) fn to_compile(&self) -> OutputScatter {
-        match *self {
-            Self::Transpose2D => OutputScatter::Transpose2D,
-            Self::Permute {
-                ref in_dims,
-                ref dst_strides,
-            } => OutputScatter::Permute {
-                in_dims: in_dims.clone(),
-                dst_strides: dst_strides.clone(),
-            },
-            Self::CacheWriteRow { cache_rows } => OutputScatter::CacheWriteRow {
-                pos_buf: BufferRef(0),
-                cache_rows,
-            },
-        }
-    }
-}
-
-/// Pairwise-stage position source without buffer handles.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum RoPEPositionCode {
-    Static { pos_offset: u32 },
-    DynamicOffset { pos_offset: u32 },
-    PerRow,
-}
-
-/// Pairwise epilogue stage without buffer handles: everything that affects WGSL.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum PairwiseStageCode {
-    RoPE {
-        head_dim: u32,
-        theta_bits: u32,
-        position: RoPEPositionCode,
-    },
-}
-
-impl PairwiseStageCode {
-    pub(crate) fn from_compile(stage: &crate::compile::PairwiseStage) -> Self {
-        use crate::compile::{PairwiseStage, RoPEPositionSource};
-        match *stage {
-            PairwiseStage::RoPE {
-                head_dim,
-                theta_bits,
-                ref position,
-            } => Self::RoPE {
-                head_dim,
-                theta_bits,
-                position: match *position {
-                    RoPEPositionSource::Static { pos_offset } => {
-                        RoPEPositionCode::Static { pos_offset }
-                    }
-                    RoPEPositionSource::DynamicOffset { pos_offset, .. } => {
-                        RoPEPositionCode::DynamicOffset { pos_offset }
-                    }
-                    RoPEPositionSource::PerRow { .. } => RoPEPositionCode::PerRow,
-                },
-            },
-        }
-    }
-
-    pub(crate) fn to_compile(&self) -> crate::compile::PairwiseStage {
-        use crate::compile::{PairwiseStage, RoPEPositionSource};
-        match *self {
-            Self::RoPE {
-                head_dim,
-                theta_bits,
-                ref position,
-            } => PairwiseStage::RoPE {
-                head_dim,
-                theta_bits,
-                position: match *position {
-                    RoPEPositionCode::Static { pos_offset } => {
-                        RoPEPositionSource::Static { pos_offset }
-                    }
-                    RoPEPositionCode::DynamicOffset { pos_offset } => {
-                        RoPEPositionSource::DynamicOffset {
-                            pos_buf: BufferRef(0),
-                            pos_offset,
-                        }
-                    }
-                    RoPEPositionCode::PerRow => RoPEPositionSource::PerRow {
-                        pos_buf: BufferRef(0),
-                    },
-                },
-            },
-        }
-    }
-
-    pub(crate) fn has_pos_buf(&self) -> bool {
-        match *self {
-            Self::RoPE { ref position, .. } => {
-                !matches!(*position, RoPEPositionCode::Static { .. })
-            }
-        }
-    }
-}
-
-/// Epilogue description without buffer handles: everything that affects WGSL.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct EpilogueCode {
-    pub dag: PointwiseDAG,
-    pub input_kinds: Vec<EpilogueLoadKind>,
-    pub pairwise: Option<PairwiseStageCode>,
-    pub scatter: Option<OutputScatterCode>,
-}
-
-impl EpilogueCode {
-    pub(crate) fn from_compile(epi: &MatMulEpilogue) -> Self {
-        Self {
-            dag: epi.dag.clone(),
-            input_kinds: epi.inputs.iter().map(|entry| entry.1.clone()).collect(),
-            pairwise: epi.pairwise.as_ref().map(PairwiseStageCode::from_compile),
-            scatter: epi.scatter.as_ref().map(OutputScatterCode::from_compile),
-        }
-    }
-
-    pub(crate) fn to_compile(&self) -> MatMulEpilogue {
-        MatMulEpilogue {
-            dag: self.dag.clone(),
-            inputs: self
-                .input_kinds
-                .iter()
-                .map(|kind| (BufferRef(0), kind.clone()))
-                .collect(),
-            pairwise: self.pairwise.as_ref().map(PairwiseStageCode::to_compile),
-            scatter: self.scatter.as_ref().map(OutputScatterCode::to_compile),
-        }
-    }
-}
-
-/// Input-gather description without buffer handles: everything that affects WGSL.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum InputGatherCode {
-    Permute {
-        /// Inner dimensions `[dims[1], dims[2], dims[3]]`; `dims[0]` does not
-        /// appear in the generated WGSL.
-        inner_dims: [u32; 3],
-        in_strides: [u32; 4],
-    },
-    Embedding {
-        table_rows: u32,
-    },
-    PairedSlice {
-        stride: u32,
-        offset: u32,
-    },
-    Upsample2x {
-        in_h: u32,
-        in_w: u32,
-    },
-}
-
-impl InputGatherCode {
-    pub(crate) fn from_compile(gather: &InputGather) -> Self {
-        match *gather {
-            InputGather::Permute { dims, in_strides } => Self::Permute {
-                inner_dims: [dims[1], dims[2], dims[3]],
-                in_strides,
-            },
-            InputGather::Embedding { table_rows, .. } => Self::Embedding { table_rows },
-            InputGather::PairedSlice { stride, offset } => Self::PairedSlice { stride, offset },
-            InputGather::Upsample2x { in_h, in_w } => Self::Upsample2x { in_h, in_w },
-        }
-    }
-
-    pub(crate) fn to_compile(&self) -> InputGather {
-        match *self {
-            Self::Permute {
-                inner_dims: [d1, d2, d3],
-                in_strides,
-            } => InputGather::Permute {
-                dims: [1, d1, d2, d3],
-                in_strides,
-            },
-            Self::Embedding { table_rows } => InputGather::Embedding {
-                indices_buf: BufferRef(0),
-                table_rows,
-            },
-            Self::PairedSlice { stride, offset } => InputGather::PairedSlice { stride, offset },
-            Self::Upsample2x { in_h, in_w } => InputGather::Upsample2x { in_h, in_w },
-        }
-    }
-}
-
-/// Prologue description without buffer handles: everything that affects WGSL.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct PrologueCode {
-    pub factor_kinds: Vec<PrologueLoadKind>,
-    pub dag: Option<PointwiseDAG>,
-    pub gather: Option<InputGatherCode>,
-}
-
-impl PrologueCode {
-    pub(crate) fn from_compile(pro: &MatMulPrologue) -> Self {
-        Self {
-            factor_kinds: pro.factors.iter().map(|entry| entry.1.clone()).collect(),
-            dag: pro.dag.clone(),
-            gather: pro.gather.as_ref().map(InputGatherCode::from_compile),
-        }
-    }
-
-    pub(crate) fn to_compile(&self) -> MatMulPrologue {
-        MatMulPrologue {
-            factors: self
-                .factor_kinds
-                .iter()
-                .map(|kind| (BufferRef(0), kind.clone()))
-                .collect(),
-            dag: self.dag.clone(),
-            gather: self.gather.as_ref().map(InputGatherCode::to_compile),
-        }
-    }
-}
-
 /// Implementation-specific fields that determine a dense product's WGSL.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CodeImpl {
@@ -570,8 +327,8 @@ pub(crate) struct Code {
     pub layout: Layout,
     pub weights: WeightFormat,
     pub implementation: CodeImpl,
-    pub epilogue: Option<EpilogueCode>,
-    pub prologue: Option<PrologueCode>,
+    pub epilogue: Option<StoreSlot<()>>,
+    pub prologue: Option<LoadSlot<()>>,
 }
 
 /// Device and session context needed to lower a [`Code`] into WGSL.
@@ -615,23 +372,29 @@ pub(crate) fn checked_cooperative_shape_for(
 }
 
 /// Extend a contraction's base `ShaderDataLayout` with storage bindings for
-/// any attached [`PrologueCode`] and/or [`EpilogueCode`].
+/// any attached [`LoadSlot<()>`] and/or [`StoreSlot<()>`].
 pub(crate) fn layout_for_modifiers(
     base: blade_graphics::ShaderDataLayout,
-    prologue: Option<&PrologueCode>,
-    epilogue: Option<&EpilogueCode>,
+    prologue: Option<&LoadSlot<()>>,
+    epilogue: Option<&StoreSlot<()>>,
 ) -> blade_graphics::ShaderDataLayout {
-    let n_prologue = prologue.map_or(0, |p| p.factor_kinds.len());
-    let has_gather_idx =
-        prologue.is_some_and(|p| matches!(p.gather, Some(InputGatherCode::Embedding { .. })));
-    let n_epilogue = epilogue.map_or(0, |e| e.input_kinds.len());
-    let has_pairwise_pos = epilogue.is_some_and(|e| {
-        e.pairwise
+    let n_prologue = prologue.map_or(0, |p| p.inputs.len());
+    let has_gather_idx = prologue.is_some_and(|p| {
+        p.gather
             .as_ref()
-            .is_some_and(PairwiseStageCode::has_pos_buf)
+            .is_some_and(|g| g.map.indirect_buf().is_some())
     });
-    let has_scatter_pos = epilogue
-        .is_some_and(|e| matches!(e.scatter, Some(OutputScatterCode::CacheWriteRow { .. })));
+    let n_epilogue = epilogue.map_or(0, |e| e.inputs.len());
+    let has_pairwise_pos = epilogue.is_some_and(|e| {
+        e.neighbour
+            .as_ref()
+            .is_some_and(crate::compile::NeighbourStage::has_pos_buf)
+    });
+    let has_scatter_pos = epilogue.is_some_and(|e| {
+        e.scatter
+            .as_ref()
+            .is_some_and(|s| s.indirect_buf().is_some())
+    });
     if n_prologue > 0 || has_gather_idx || n_epilogue > 0 || has_pairwise_pos || has_scatter_pos {
         crate::runtime::layout_with_modifiers(
             base,
@@ -660,14 +423,12 @@ pub(crate) fn workgroup_shape_and_subgroup(
 }
 
 pub(crate) fn tiled_coop_shared_bytes_for(
-    prologue: Option<&PrologueCode>,
+    prologue: Option<&LoadSlot<()>>,
     shape: CooperativeMatmulShape,
 ) -> u64 {
+    let per_row = IndexMap::<()>::per_row();
     let row_factors = prologue.map_or(0, |p| {
-        p.factor_kinds
-            .iter()
-            .filter(|kind| **kind == PrologueLoadKind::PerRow)
-            .count()
+        p.inputs.iter().filter(|inp| inp.map == per_row).count()
     });
     u64::from(shape.shared_bytes()) + row_factors as u64 * 64 * 4
 }
@@ -685,14 +446,8 @@ impl Code {
             return None;
         }
         let dims = dispatch.product().map(|p| [p.m, p.n, p.k]);
-        let epilogue = dispatch
-            .matmul_epilogue
-            .as_ref()
-            .map(EpilogueCode::from_compile);
-        let prologue = dispatch
-            .matmul_prologue
-            .as_ref()
-            .map(PrologueCode::from_compile);
+        let epilogue = dispatch.matmul_epilogue.as_ref().map(StoreSlot::key);
+        let prologue = dispatch.matmul_prologue.as_ref().map(LoadSlot::key);
         let (implementation, weights) = match dispatch.kernel {
             Kernel::RegisterMatmul(tile) => {
                 let mnk = dims.expect("dense register product dimensions");
@@ -823,11 +578,12 @@ impl Code {
                 } else if let Some(ref pro) = self.prologue {
                     if pro.dag.is_none() && pro.gather.is_none() {
                         if self.weights == WeightFormat::F32 {
-                            format!("{e:?}:cooperative-prologue:{:?}", pro.factor_kinds)
+                            format!("{e:?}:cooperative-prologue:{}", hash_suffix())
                         } else {
                             format!(
-                                "{e:?}:cooperative-prologue-{:?}-weights:{:?}",
-                                self.weights, pro.factor_kinds
+                                "{e:?}:cooperative-prologue-{:?}-weights:{}",
+                                self.weights,
+                                hash_suffix()
                             )
                         }
                     } else {
@@ -876,141 +632,79 @@ impl Code {
     }
 }
 
-/// Validate that a dense-matmul [`Code`] carries only attachments its
-/// [`CodeImpl`] actually implements (enforced in both plan validation and
-/// pipeline codegen in all build profiles).
-pub(crate) fn validate_code(code: &Code) -> Result<(), String> {
-    let has_pro = code.prologue.is_some();
-    let has_epi = code.epilogue.is_some();
-    let pairwise_hd = code
-        .epilogue
-        .as_ref()
-        .and_then(|e| e.pairwise.as_ref())
-        .map(|p| match *p {
-            PairwiseStageCode::RoPE { head_dim, .. } => head_dim,
-        });
-    let pro_has_gather = code.prologue.as_ref().is_some_and(|p| p.gather.is_some());
-    let pro_simple_mul = code
-        .prologue
-        .as_ref()
-        .is_some_and(|p| p.dag.is_none() && p.gather.is_none());
-    let transposed_a = matches!(code.layout, Layout::TransposedA | Layout::TransposedAAdd);
-    match code.implementation {
-        CodeImpl::Register { .. } => {
-            if has_pro {
-                return Err(format!(
-                    "{:?}: RegisterMatmul does not support matmul_prologue",
-                    code.layout.entry_ref()
-                ));
-            }
-            if pairwise_hd.is_some() {
-                return Err(format!(
-                    "{:?}: RegisterMatmul does not support pairwise epilogues",
-                    code.layout.entry_ref()
-                ));
-            }
-        }
-        CodeImpl::CooperativeTyped { .. } => {
-            if has_pro || has_epi {
-                return Err(format!(
-                    "{:?}: CooperativeTyped does not support prologue/epilogue attachments",
-                    code.layout.entry_ref()
-                ));
-            }
-        }
-        CodeImpl::CooperativeTiled { .. } => {
-            if has_epi {
-                return Err(format!(
-                    "{:?}: CooperativeTiled does not support matmul_epilogue",
-                    code.layout.entry_ref()
-                ));
-            }
-            if has_pro && (!pro_simple_mul || code.layout.has_addend()) {
-                return Err(format!(
-                    "{:?}: CooperativeTiled only supports simple multiplicative prologues without addend",
-                    code.layout.entry_ref()
-                ));
-            }
-        }
-        CodeImpl::SplitScalar { .. } => {
-            if has_epi {
-                return Err(format!(
-                    "{:?}: SplitMatmul does not support matmul_epilogue",
-                    code.layout.entry_ref()
-                ));
-            }
-            if pro_has_gather && transposed_a {
-                return Err(format!(
-                    "{:?}: SplitMatmul gather prologue requires non-transposed A",
-                    code.layout.entry_ref()
-                ));
-            }
-        }
-        CodeImpl::CooperativeWorkgroup { shape, types, .. } => {
-            if has_pro && (shape.subgroup_rows == 0 || types.a != crate::DType::F32 || transposed_a)
-            {
-                return Err(format!(
-                    "{:?}: CooperativeWorkgroup shape {shape:?} does not support this matmul_prologue",
-                    code.layout.entry_ref()
-                ));
-            }
-            if has_epi && shape.subgroup_rows == 0 {
-                return Err(format!(
-                    "{:?}: CooperativeWorkgroup with subgroup_rows==0 does not support matmul_epilogue",
-                    code.layout.entry_ref()
-                ));
-            }
-            if let Some(hd) = pairwise_hd
-                && (shape.columns < hd || !shape.columns.is_multiple_of(hd))
-            {
-                return Err(format!(
-                    "{:?}: CooperativeWorkgroup columns {} incompatible with pairwise head_dim {hd}",
-                    code.layout.entry_ref(),
-                    shape.columns
-                ));
-            }
-        }
-        CodeImpl::Scalar(shape) => {
-            if let Some(hd) = pairwise_hd
-                && (shape.cols() < hd || !shape.cols().is_multiple_of(hd))
-            {
-                return Err(format!(
-                    "{:?}: ScalarMatmul tile cols {} incompatible with pairwise head_dim {hd}",
-                    code.layout.entry_ref(),
-                    shape.cols()
-                ));
-            }
-        }
-        CodeImpl::SmallScalar => {
-            if let Some(hd) = pairwise_hd
-                && (32 < hd || !32u32.is_multiple_of(hd))
-            {
-                return Err(format!(
-                    "{:?}: SmallTile (32 cols) incompatible with pairwise head_dim {hd}",
-                    code.layout.entry_ref()
-                ));
-            }
-        }
-        CodeImpl::DefaultScalar => {
-            if let Some(hd) = pairwise_hd
-                && (64 < hd || !64u32.is_multiple_of(hd))
-            {
-                return Err(format!(
-                    "{:?}: Default 64-col matmul incompatible with pairwise head_dim {hd}",
-                    code.layout.entry_ref()
-                ));
-            }
-        }
-        CodeImpl::Cooperative => {
-            if pro_has_gather && transposed_a {
-                return Err(format!(
-                    "{:?}: Cooperative gather prologue requires non-transposed A",
-                    code.layout.entry_ref()
-                ));
-            }
+impl CodeImpl {
+    /// Declared fusion-slot capabilities and output tile (when tile-local
+    /// neighbour footprints must be checked statically).
+    pub(crate) fn capabilities(&self, layout: Layout) -> (SlotCapabilities, Option<[u32; 2]>) {
+        let transposed_a = matches!(layout, Layout::TransposedA | Layout::TransposedAAdd);
+        match *self {
+            Self::Register { .. } => (SlotCapabilities::STORE_ONLY, None),
+            Self::CooperativeTyped { .. } => (SlotCapabilities::NONE, None),
+            Self::CooperativeTiled { .. } => (
+                SlotCapabilities {
+                    load_prologue: !layout.has_addend(),
+                    load_gather: false,
+                    load_simple_multiplicative_only: true,
+                    store_epilogue: false,
+                    store_scatter: false,
+                    store_neighbour: false,
+                },
+                None,
+            ),
+            Self::SplitScalar { .. } => (
+                SlotCapabilities {
+                    load_prologue: true,
+                    load_gather: !transposed_a,
+                    load_simple_multiplicative_only: false,
+                    store_epilogue: false,
+                    store_scatter: false,
+                    store_neighbour: false,
+                },
+                None,
+            ),
+            Self::CooperativeWorkgroup { shape, types, .. } => (
+                SlotCapabilities {
+                    load_prologue: shape.subgroup_rows > 0
+                        && types.a == crate::DType::F32
+                        && !transposed_a,
+                    load_gather: shape.subgroup_rows > 0
+                        && types.a == crate::DType::F32
+                        && !transposed_a,
+                    load_simple_multiplicative_only: false,
+                    store_epilogue: shape.subgroup_rows > 0,
+                    store_scatter: shape.subgroup_rows > 0,
+                    store_neighbour: shape.subgroup_rows > 0,
+                },
+                Some([shape.rows, shape.columns]),
+            ),
+            Self::Scalar(shape) => (SlotCapabilities::FULL, Some([shape.rows(), shape.cols()])),
+            Self::SmallScalar => (SlotCapabilities::FULL, Some([32, 32])),
+            Self::DefaultScalar => (SlotCapabilities::FULL, Some([64, 64])),
+            Self::Cooperative => (
+                SlotCapabilities {
+                    load_gather: !transposed_a,
+                    ..SlotCapabilities::FULL
+                },
+                None,
+            ),
         }
     }
-    Ok(())
+}
+
+/// Validate that a dense-matmul [`Code`] carries only attachments its
+/// [`CodeImpl`] declares support for (enforced in both plan validation and
+/// pipeline codegen in all build profiles).
+pub(crate) fn validate_code(code: &Code) -> Result<(), String> {
+    let attachments =
+        AttachmentSummary::from_slots(code.prologue.as_ref(), code.epilogue.as_ref(), false);
+    let (caps, tile) = code.implementation.capabilities(code.layout);
+    caps.check(&attachments, tile).map_err(|reason| {
+        format!(
+            "{:?} ({:?}): {reason}",
+            code.layout.entry_ref(),
+            code.implementation
+        )
+    })
 }
 
 /// Check per-dispatch dimension and attachment legality that is not encoded in
@@ -1062,8 +756,8 @@ pub(crate) fn module(
     let entry_point = entry.entry_point();
     let base = crate::runtime::shader_data_layout(entry);
     let layout = layout_for_modifiers(base, code.prologue.as_ref(), code.epilogue.as_ref());
-    let epi = code.epilogue.as_ref().map(EpilogueCode::to_compile);
-    let pro = code.prologue.as_ref().map(PrologueCode::to_compile);
+    let epi = code.epilogue.as_ref().map(StoreSlot::to_placeholder);
+    let pro = code.prologue.as_ref().map(LoadSlot::to_placeholder);
     let cooperative = || {
         target
             .cooperative
@@ -1238,13 +932,9 @@ pub(crate) struct Problem {
     pub requires_full_precision: bool,
     /// A measured schedule or explicit storage policy fixed the kernel.
     pub pinned: bool,
-    /// Head dimension of a fused `PairwiseStage::RoPE`, which must divide the
-    /// column tile width.
-    pub pairwise_head_dim: Option<u32>,
-    /// Any fused prologue or input gather, which only the tiled kernels apply.
-    pub prologue: bool,
-    /// Input gather on A (`InputGather`), which requires non-transposed A.
-    pub prologue_gather: bool,
+    /// Fusion attachments carried by the load and store slots, checked against
+    /// each path's declared [`SlotCapabilities`] in [`Family::admits`].
+    pub attachments: AttachmentSummary,
     /// The compiler fixed the schedule (`Dispatch::schedule_locked`).
     pub locked: bool,
     /// Workgroups of the compiled 64-wide tiling.
@@ -1263,9 +953,7 @@ impl Problem {
             f16_weights: false,
             requires_full_precision: false,
             pinned: false,
-            pairwise_head_dim: None,
-            prologue: false,
-            prologue_gather: false,
+            attachments: AttachmentSummary::default(),
             locked: false,
             compiled_workgroups: m.div_ceil(64) * n.div_ceil(64),
         }
@@ -1290,16 +978,7 @@ impl Problem {
                         | Kernel::CooperativeTyped { .. }
                         | Kernel::CooperativeWorkgroup { .. }
                 ),
-            pairwise_head_dim: dispatch
-                .matmul_epilogue
-                .as_ref()
-                .and_then(|e| e.pairwise.as_ref())
-                .map(crate::compile::PairwiseStage::head_dim),
-            prologue: dispatch.matmul_prologue.is_some(),
-            prologue_gather: dispatch
-                .matmul_prologue
-                .as_ref()
-                .is_some_and(|p| p.gather.is_some()),
+            attachments: AttachmentSummary::of(dispatch),
             locked: dispatch.schedule_locked,
             compiled_workgroups: dispatch.workgroups.iter().product(),
         })
@@ -1355,6 +1034,21 @@ pub(crate) const WIDE_TILE: ScalarMatmulShape = ScalarMatmulShape {
     vector_fragments: false,
 };
 
+impl Path {
+    /// Declared fusion-slot capabilities of this path for `problem`.
+    pub(crate) fn capabilities(self, problem: &Problem) -> SlotCapabilities {
+        let transposed_a = matches!(problem.layout, Layout::TransposedA | Layout::TransposedAAdd);
+        match self {
+            Path::Cooperative => SlotCapabilities {
+                load_gather: !transposed_a,
+                ..SlotCapabilities::FULL
+            },
+            Path::Register => SlotCapabilities::STORE_ONLY,
+            Path::SmallTile | Path::WideTile | Path::Compiled => SlotCapabilities::FULL,
+        }
+    }
+}
+
 impl Family for Path {
     type Problem = Problem;
     type Target = Target;
@@ -1376,7 +1070,7 @@ impl Family for Path {
                 let c = target.cooperative?;
                 [
                     c.matmul_output_tile(),
-                    c.matmul_output_tile_cols(problem.pairwise_head_dim),
+                    c.matmul_output_tile_cols(problem.attachments.neighbour_col_group()),
                 ]
             }
             Path::Register => [REGISTER_TILE.rows, 4],
@@ -1387,22 +1081,16 @@ impl Family for Path {
     }
 
     fn admits(self, problem: &Problem, target: &Target) -> Result<(), Rejection> {
+        let tile = self.tile(problem, target);
+        self.capabilities(problem)
+            .check(&problem.attachments, tile)?;
         match self {
             Path::Cooperative => {
                 let Some(ref config) = target.cooperative else {
                     return Err("no cooperative matrices");
                 };
-                let tile_cols = config.matmul_output_tile_cols(problem.pairwise_head_dim);
                 if problem.pinned {
                     Err("the kernel is fixed by a schedule or storage policy")
-                } else if problem.prologue_gather
-                    && matches!(problem.layout, Layout::TransposedA | Layout::TransposedAAdd)
-                {
-                    Err("cooperative input gather requires non-transposed A")
-                } else if let Some(hd) = problem.pairwise_head_dim
-                    && (tile_cols < hd || !tile_cols.is_multiple_of(hd))
-                {
-                    Err("pairwise epilogue head_dim exceeds cooperative column tile")
                 } else if problem.layout.transposed_with_addend() && config.use_f16_input {
                     Err("f16 transposed addends are not qualified for automatic promotion")
                 } else if config.use_f16_input
@@ -1437,10 +1125,6 @@ impl Family for Path {
                     Err("packed weights keep their compiled kernel")
                 } else if problem.layout.transposed_with_addend() {
                     Err("no 32-wide kernel for transposed products with an addend")
-                } else if let Some(hd) = problem.pairwise_head_dim
-                    && (32 < hd || !32u32.is_multiple_of(hd))
-                {
-                    Err("pairwise epilogue head_dim exceeds 32-wide column tile")
                 } else if problem.compiled_workgroups >= occupancy::SMALL_TILE_BELOW_WORKGROUPS {
                     Err("64-wide tiles already occupy the device")
                 } else {
@@ -1521,10 +1205,6 @@ fn register_admits(problem: &Problem, target: &Target) -> Result<(), Rejection> 
         Err("the kernel is fixed by a schedule or storage policy")
     } else if problem.reduced_storage {
         Err("packed weights keep their compiled kernel")
-    } else if problem.prologue {
-        Err("the register kernel has no prologue")
-    } else if problem.pairwise_head_dim.is_some() {
-        Err("the register kernel has no pairwise epilogue")
     } else {
         register_admits_product([problem.m, problem.n, problem.k], 1, target).map(|_| ())
     }
@@ -1555,7 +1235,7 @@ pub(crate) fn cooperative_geometry(
     config: &CoopConfig,
 ) -> Result<CooperativeGeometry, Rejection> {
     let tile_rows = config.matmul_output_tile();
-    let tile_cols = config.matmul_output_tile_cols(problem.pairwise_head_dim);
+    let tile_cols = config.matmul_output_tile_cols(problem.attachments.neighbour_col_group());
     let grid = [
         problem.m.div_ceil(tile_rows),
         problem.n.div_ceil(tile_cols),
@@ -1856,6 +1536,186 @@ mod tests {
         }
     }
 
+    #[test]
+    fn slot_capabilities_gate_paths_and_footprints() {
+        use crate::compile::{AttachmentSummary, Footprint};
+
+        let bare = Target {
+            cooperative: None,
+            matrix_hardware: false,
+            allow_raw_f16: false,
+            prefer: None,
+        };
+        let big = product(4096, 4096, 64);
+        assert_eq!(select(&big, &bare), Path::Register);
+
+        // Register matmul admits a pointwise/scatter store epilogue, but rejects
+        // load prologues and neighbour stages and falls back to WideTile.
+        let with_store = Problem {
+            attachments: AttachmentSummary {
+                has_store: true,
+                ..Default::default()
+            },
+            ..big
+        };
+        assert_eq!(Path::Register.admits(&with_store, &bare), Ok(()));
+        assert_eq!(select(&with_store, &bare), Path::Register);
+
+        let with_load = Problem {
+            attachments: AttachmentSummary {
+                has_load: true,
+                ..Default::default()
+            },
+            ..big
+        };
+        assert!(Path::Register.admits(&with_load, &bare).is_err());
+        assert_eq!(select(&with_load, &bare), Path::WideTile);
+
+        let rope64 = Footprint {
+            row_group: 1,
+            col_group: 64,
+        };
+        let rope32 = Footprint {
+            row_group: 1,
+            col_group: 32,
+        };
+        let rope128 = Footprint {
+            row_group: 1,
+            col_group: 128,
+        };
+        let small_with_rope = |fp: Footprint| Problem {
+            attachments: AttachmentSummary {
+                has_store: true,
+                neighbour_footprint: Some(fp),
+                ..Default::default()
+            },
+            ..product(64, 64, 64)
+        };
+        // SmallTile (32×32) fits col_group=32 but rejects col_group=64.
+        assert_eq!(
+            Path::SmallTile.admits(&small_with_rope(rope32), &bare),
+            Ok(())
+        );
+        assert!(
+            Path::SmallTile
+                .admits(&small_with_rope(rope64), &bare)
+                .is_err()
+        );
+        // WideTile (128×64) fits col_group=64 but rejects col_group=128.
+        let big_with_rope = |fp: Footprint| Problem {
+            attachments: AttachmentSummary {
+                has_store: true,
+                neighbour_footprint: Some(fp),
+                ..Default::default()
+            },
+            ..big
+        };
+        assert!(
+            Path::Register
+                .admits(&big_with_rope(rope64), &bare)
+                .is_err()
+        );
+        assert_eq!(Path::WideTile.admits(&big_with_rope(rope64), &bare), Ok(()));
+        assert!(
+            Path::WideTile
+                .admits(&big_with_rope(rope128), &bare)
+                .is_err()
+        );
+        // Cooperative F16 widens to 32×64 for col_group=64, but rejects col_group=128;
+        // Cooperative F32 (8×8 → 32×32) fits col_group=32 and rejects col_group=64.
+        assert_eq!(
+            Path::Cooperative.admits(&big_with_rope(rope64), &target(&F16)),
+            Ok(())
+        );
+        assert!(
+            Path::Cooperative
+                .admits(&big_with_rope(rope128), &target(&F16))
+                .is_err()
+        );
+        assert_eq!(
+            Path::Cooperative.admits(&big_with_rope(rope32), &target(&F32)),
+            Ok(())
+        );
+        assert!(
+            Path::Cooperative
+                .admits(&big_with_rope(rope64), &target(&F32))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn canonical_index_map_shares_matmul_pipeline_keys() {
+        use crate::compile::{BufferRef, IndexMap, LoadGather, LoadSlot, SlotInput, StoreSlot};
+        use crate::schedule::{PointwiseDAG, Pw};
+
+        // Two batched Permute load gathers differing only in outermost batch dim
+        // (batch=1 vs batch=7 with contiguous outer stride 512) and buffer IDs
+        // must canonicalize (merge outer contiguous runs) to identical pipeline keys,
+        // while a zero-stride broadcast over batch=7 stays distinct.
+        let pro_a = LoadSlot {
+            inputs: vec![SlotInput {
+                buf: BufferRef(1),
+                map: IndexMap::per_row(),
+            }],
+            dag: None,
+            gather: Some(LoadGather::new(IndexMap::permute(
+                &[1, 4, 8, 16],
+                &[512, 128, 1, 8],
+            ))),
+        };
+        let pro_b = LoadSlot {
+            inputs: vec![SlotInput {
+                buf: BufferRef(99),
+                map: IndexMap::per_row(),
+            }],
+            dag: None,
+            gather: Some(LoadGather::new(IndexMap::permute(
+                &[7, 4, 8, 16],
+                &[512, 128, 1, 8],
+            ))),
+        };
+        let pro_bcast = LoadSlot {
+            inputs: vec![SlotInput {
+                buf: BufferRef(99),
+                map: IndexMap::per_row(),
+            }],
+            dag: None,
+            gather: Some(LoadGather::new(IndexMap::permute(
+                &[7, 4, 8, 16],
+                &[0, 128, 1, 8],
+            ))),
+        };
+        assert_eq!(pro_a.key(), pro_b.key());
+        assert_ne!(pro_a.key(), pro_bcast.key());
+
+        // Two Permute store scatters differing only in unit axes and buffer IDs
+        // must produce identical canonical StoreSlot<()> keys.
+        let dag = PointwiseDAG {
+            n_inputs: 2,
+            ops: vec![Pw::LoadInput(0), Pw::LoadInput(1), Pw::Add(0, 1)],
+            output: 2,
+        };
+        let epi_a = StoreSlot {
+            dag: dag.clone(),
+            inputs: vec![SlotInput {
+                buf: BufferRef(3),
+                map: IndexMap::per_col(),
+            }],
+            neighbour: None,
+            scatter: Some(IndexMap::permute(&[1, 16, 1, 4, 64], &[0, 64, 0, 1024, 1])),
+        };
+        let epi_b = StoreSlot {
+            dag,
+            inputs: vec![SlotInput {
+                buf: BufferRef(42),
+                map: IndexMap::per_col(),
+            }],
+            neighbour: None,
+            scatter: Some(IndexMap::permute(&[16, 4, 64], &[64, 1024, 1])),
+        };
+        assert_eq!(epi_a.key(), epi_b.key());
+    }
+
     impl crate::kernels::sweep::Swept for Path {
         type Kind = Layout;
         const KINDS: &'static [Layout] = &[
@@ -2095,16 +1955,35 @@ mod tests {
         }
 
         fn problem(kind: FusedKind, extents: [u32; 3]) -> Problem {
+            use crate::compile::Footprint;
             let mut problem = Problem::plain(Layout::Plain, extents, false);
             match kind {
-                FusedKind::BiasRelu | FusedKind::BiasScaleElem | FusedKind::BiasTranspose2D => {}
-                FusedKind::Rope32 => problem.pairwise_head_dim = Some(32),
-                FusedKind::Rope64 => problem.pairwise_head_dim = Some(64),
+                FusedKind::BiasRelu | FusedKind::BiasScaleElem => {
+                    problem.attachments.has_store = true;
+                }
+                FusedKind::BiasTranspose2D => {
+                    problem.attachments.has_store = true;
+                    problem.attachments.has_store_scatter = true;
+                }
+                FusedKind::Rope32 => {
+                    problem.attachments.has_store = true;
+                    problem.attachments.neighbour_footprint = Some(Footprint {
+                        row_group: 1,
+                        col_group: 32,
+                    });
+                }
+                FusedKind::Rope64 => {
+                    problem.attachments.has_store = true;
+                    problem.attachments.neighbour_footprint = Some(Footprint {
+                        row_group: 1,
+                        col_group: 64,
+                    });
+                }
                 FusedKind::EmbeddingPrologue
                 | FusedKind::PairedSliceBias
                 | FusedKind::PermuteGatherScatter => {
-                    problem.prologue = true;
-                    problem.prologue_gather = true;
+                    problem.attachments.has_load = true;
+                    problem.attachments.has_load_gather = true;
                 }
                 FusedKind::RmsNormPrologue => {
                     // Late RmsNorm prologue fusion runs after path selection.
@@ -2183,7 +2062,7 @@ mod tests {
             dispatch: &Dispatch,
             plan: &crate::compile::ExecutionPlan,
         ) -> Result<(), String> {
-            use crate::compile::{InputGather, OutputScatter, PairwiseStage};
+            use crate::compile::NeighbourStage;
             use crate::schedule::Pw;
             let expected_dispatches = match kind {
                 // RmsNormPrologue emits one RmsNormStats dispatch + one fused MatMul.
@@ -2203,7 +2082,7 @@ mod tests {
                         .matmul_epilogue
                         .as_ref()
                         .ok_or("expected fused Bias+ReLU epilogue")?;
-                    if epi.inputs.len() != 1 || epi.scatter.is_some() || epi.pairwise.is_some() {
+                    if epi.inputs.len() != 1 || epi.scatter.is_some() || epi.neighbour.is_some() {
                         return Err(format!("unexpected BiasRelu epilogue: {epi:?}"));
                     }
                     let has_add = epi.dag.ops.iter().any(|op| matches!(op, Pw::Add(_, _)));
@@ -2240,7 +2119,11 @@ mod tests {
                         .matmul_epilogue
                         .as_ref()
                         .ok_or("expected fused Bias+Transpose2D epilogue")?;
-                    if !matches!(epi.scatter, Some(OutputScatter::Transpose2D)) {
+                    if !epi
+                        .scatter
+                        .as_ref()
+                        .is_some_and(IndexMap::is_row_contiguous_transpose)
+                    {
                         return Err(format!(
                             "expected Transpose2D scatter, got {:?}",
                             epi.scatter
@@ -2259,8 +2142,14 @@ mod tests {
                         .matmul_epilogue
                         .as_ref()
                         .ok_or("expected fused RoPE-32 epilogue")?;
-                    if !matches!(epi.pairwise, Some(PairwiseStage::RoPE { head_dim: 32, .. })) {
-                        return Err(format!("expected RoPE-32 pairwise, got {:?}", epi.pairwise));
+                    if !matches!(
+                        epi.neighbour,
+                        Some(NeighbourStage::RoPE { head_dim: 32, .. })
+                    ) {
+                        return Err(format!(
+                            "expected RoPE-32 neighbour, got {:?}",
+                            epi.neighbour
+                        ));
                     }
                 }
                 FusedKind::Rope64 => {
@@ -2268,8 +2157,14 @@ mod tests {
                         .matmul_epilogue
                         .as_ref()
                         .ok_or("expected fused RoPE-64 epilogue")?;
-                    if !matches!(epi.pairwise, Some(PairwiseStage::RoPE { head_dim: 64, .. })) {
-                        return Err(format!("expected RoPE-64 pairwise, got {:?}", epi.pairwise));
+                    if !matches!(
+                        epi.neighbour,
+                        Some(NeighbourStage::RoPE { head_dim: 64, .. })
+                    ) {
+                        return Err(format!(
+                            "expected RoPE-64 neighbour, got {:?}",
+                            epi.neighbour
+                        ));
                     }
                 }
                 FusedKind::EmbeddingPrologue => {
@@ -2277,7 +2172,11 @@ mod tests {
                         .matmul_prologue
                         .as_ref()
                         .ok_or("expected fused Embedding prologue")?;
-                    if !matches!(pro.gather, Some(InputGather::Embedding { .. })) {
+                    if !pro
+                        .gather
+                        .as_ref()
+                        .is_some_and(|g| g.map.indirect_buf().is_some())
+                    {
                         return Err(format!("expected Embedding gather, got {:?}", pro.gather));
                     }
                 }
@@ -2286,7 +2185,11 @@ mod tests {
                         .matmul_prologue
                         .as_ref()
                         .ok_or("expected fused PairedSlice prologue")?;
-                    if !matches!(pro.gather, Some(InputGather::PairedSlice { .. })) {
+                    if !pro
+                        .gather
+                        .as_ref()
+                        .is_some_and(|g| g.paired_offset.is_some())
+                    {
                         return Err(format!("expected PairedSlice gather, got {:?}", pro.gather));
                     }
                     let has_swiglu = pro.dag.as_ref().is_some_and(|dag| {
@@ -2314,14 +2217,20 @@ mod tests {
                         .matmul_prologue
                         .as_ref()
                         .ok_or("expected fused Permute prologue")?;
-                    if !matches!(pro.gather, Some(InputGather::Permute { .. })) {
+                    if !pro.gather.as_ref().is_some_and(|g| {
+                        g.paired_offset.is_none() && g.map.indirect_buf().is_none()
+                    }) {
                         return Err(format!("expected Permute gather, got {:?}", pro.gather));
                     }
                     let epi = dispatch
                         .matmul_epilogue
                         .as_ref()
                         .ok_or("expected fused Permute scatter epilogue")?;
-                    if !matches!(epi.scatter, Some(OutputScatter::Permute { .. })) {
+                    if !epi
+                        .scatter
+                        .as_ref()
+                        .is_some_and(|s| s.indirect_buf().is_none())
+                    {
                         return Err(format!("expected Permute scatter, got {:?}", epi.scatter));
                     }
                 }
@@ -2331,10 +2240,10 @@ mod tests {
                             .matmul_prologue
                             .as_ref()
                             .ok_or("expected late RmsNorm prologue on Cooperative matmul")?;
-                        if pro.factors.len() != 2 {
+                        if pro.inputs.len() != 2 {
                             return Err(format!(
                                 "expected 2 RmsNorm prologue factors (weight + rsqrt), got {}",
-                                pro.factors.len()
+                                pro.inputs.len()
                             ));
                         }
                     }

@@ -1974,7 +1974,7 @@ pub(super) fn subgroup_kernel(
     if !prologue_cache_decls.is_empty() {
         s += &prologue_cache_decls;
     }
-    let epi_pairwise = layout.epilogue.and_then(|e| e.pairwise.as_ref());
+    let epi_pairwise = layout.epilogue.and_then(|e| e.neighbour.as_ref());
     if scratch {
         let scratch_len = if epi_pairwise.is_some() {
             wr * nm * bn
@@ -2500,10 +2500,8 @@ let wcol = (sg % {wc}u) * {}u;",
             } else {
                 let epi_scatter = layout.epilogue.and_then(|e| e.scatter.as_ref());
                 let transpose_scratch = layout.scatter.is_none()
-                    && matches!(
-                        epi_scatter,
-                        Some(crate::compile::OutputScatter::Transpose2D)
-                    );
+                    && epi_scatter
+                        .is_some_and(crate::compile::IndexMap::is_row_contiguous_transpose);
                 for i in 0..tr {
                     for j in 0..tc {
                         let (r, cc) = tile_origin(i, j);
@@ -2811,7 +2809,7 @@ mod tests {
                 output: 1,
             },
             inputs: Vec::new(),
-            pairwise: None,
+            neighbour: None,
             scatter: None,
         };
         for (native, subgroup) in [
@@ -3015,14 +3013,20 @@ mod tests {
             Conv2dCoopDirection, CoopConfig, CooperativeMatmulShape, generate_conv2d_coop_module,
             generate_horizontal_matmul, generate_tiled_coop_matmul,
         };
-        use crate::compile::{BufferRef, MatMulPrologue, PrologueLoadKind};
+        use crate::compile::{BufferRef, IndexMap, LoadSlot, SlotInput};
         let capabilities = naga::valid::Capabilities::SHADER_FLOAT16
             | naga::valid::Capabilities::COOPERATIVE_MATRIX
             | naga::valid::Capabilities::SUBGROUP;
-        let prologue = MatMulPrologue {
-            factors: vec![
-                (BufferRef(3), PrologueLoadKind::PerRow),
-                (BufferRef(4), PrologueLoadKind::PerKCol),
+        let prologue = LoadSlot {
+            inputs: vec![
+                SlotInput {
+                    buf: BufferRef(3),
+                    map: IndexMap::per_row(),
+                },
+                SlotInput {
+                    buf: BufferRef(4),
+                    map: IndexMap::per_k_col(),
+                },
             ],
             dag: None,
             gather: None,

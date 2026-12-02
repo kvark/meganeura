@@ -10,7 +10,9 @@
 
 use super::{Family, Rejection, occupancy};
 use crate::codegen::{CoopConfig, ShaderGroup};
-use crate::compile::{Dispatch, Kernel, ShaderEntry};
+use crate::compile::{
+    AttachmentSummary, Dispatch, Kernel, ShaderEntry, SlotCapabilities, StoreSlot,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, bytemuck::Zeroable, bytemuck::Pod)]
 #[repr(C)]
@@ -270,6 +272,9 @@ pub(crate) struct Problem {
     pub pinned: bool,
     pub reduced_storage: bool,
     pub requires_full_precision: bool,
+    /// Fusion attachments carried by this convolution's slots, checked against
+    /// each path's declared [`SlotCapabilities`] in [`Family::admits`].
+    pub attachments: AttachmentSummary,
 }
 
 impl Problem {
@@ -309,6 +314,7 @@ impl Problem {
             pinned: dispatch.conv_k_tile().is_some_and(|k| k != EXACT_K_TILE),
             reduced_storage: dispatch.weight_format.uses_reduced_storage(),
             requires_full_precision: dispatch.full_precision(),
+            attachments: AttachmentSummary::of(dispatch),
         })
     }
 
@@ -344,6 +350,22 @@ pub(crate) enum Path {
     Compiled,
 }
 
+impl Path {
+    /// Declared fusion-slot capabilities of this convolution path for `problem`.
+    pub(crate) fn capabilities(self, problem: &Problem) -> SlotCapabilities {
+        match self {
+            Path::Cooperative | Path::Product | Path::Register => SlotCapabilities::STORE_ONLY,
+            Path::Compiled => {
+                if problem.kind == Kind::GradWeight {
+                    SlotCapabilities::NONE
+                } else {
+                    SlotCapabilities::STORE_ONLY
+                }
+            }
+        }
+    }
+}
+
 impl Family for Path {
     type Problem = Problem;
     type Target = Target;
@@ -367,6 +389,9 @@ impl Family for Path {
     }
 
     fn admits(self, problem: &Problem, target: &Target) -> Result<(), Rejection> {
+        let tile = self.tile(problem, target);
+        self.capabilities(problem)
+            .check(&problem.attachments, tile)?;
         match self {
             Path::Compiled => return Ok(()),
             Path::Register => return register_admits(problem, target),
@@ -557,7 +582,7 @@ pub(crate) enum CodeImpl {
 pub(crate) struct Code {
     pub entry: ShaderEntry,
     pub implementation: CodeImpl,
-    pub epilogue: Option<crate::kernels::matmul::EpilogueCode>,
+    pub epilogue: Option<StoreSlot<()>>,
 }
 
 impl Code {
@@ -586,10 +611,7 @@ impl Code {
         if !is_conv_entry {
             return None;
         }
-        let epilogue = dispatch
-            .matmul_epilogue
-            .as_ref()
-            .map(crate::kernels::matmul::EpilogueCode::from_compile);
+        let epilogue = dispatch.matmul_epilogue.as_ref().map(StoreSlot::key);
         let implementation = match dispatch.kernel {
             Kernel::CooperativeTyped { types, splits, .. } => {
                 let split = matches!(
@@ -709,60 +731,59 @@ impl Code {
     }
 }
 
+impl Code {
+    /// Declared fusion-slot capabilities for this convolution [`Code`].
+    pub(crate) fn capabilities(&self) -> SlotCapabilities {
+        let is_grad_weight = matches!(
+            self.entry,
+            ShaderEntry::Conv2dGradWeightGemm
+                | ShaderEntry::Conv2dGradWeightGemmSmall
+                | ShaderEntry::Conv2dGradWeightGemm16
+                | ShaderEntry::Conv2dGradWeightGemmSplit
+                | ShaderEntry::Conv2dGradWeightGemmSplitSmall
+                | ShaderEntry::Conv2dGradWeightGemmSplit16
+        );
+        if is_grad_weight
+            || matches!(
+                self.implementation,
+                CodeImpl::CooperativeTyped { .. } | CodeImpl::Bf16 { .. }
+            )
+        {
+            SlotCapabilities::NONE
+        } else {
+            SlotCapabilities::STORE_ONLY
+        }
+    }
+}
+
 /// Validate that a convolution [`Code`] carries only supported attachments
 /// (enforced in both plan validation and pipeline codegen).
 pub(crate) fn validate_code(code: &Code) -> Result<(), String> {
-    let is_grad_weight = matches!(
-        code.entry,
-        ShaderEntry::Conv2dGradWeightGemm
-            | ShaderEntry::Conv2dGradWeightGemmSmall
-            | ShaderEntry::Conv2dGradWeightGemm16
-            | ShaderEntry::Conv2dGradWeightGemmSplit
-            | ShaderEntry::Conv2dGradWeightGemmSplitSmall
-            | ShaderEntry::Conv2dGradWeightGemmSplit16
-    );
-    if let Some(ref epi) = code.epilogue {
-        if epi.pairwise.is_some() {
-            return Err(format!(
-                "{:?}: convolution does not support pairwise epilogue",
-                code.entry
-            ));
-        }
-        if is_grad_weight {
-            return Err(format!(
-                "{:?}: grad-weight convolutions do not support fused epilogues",
-                code.entry
-            ));
-        }
-        if matches!(
-            code.implementation,
-            CodeImpl::CooperativeTyped { .. } | CodeImpl::Bf16 { .. }
-        ) {
-            return Err(format!(
-                "{:?}: typed/BF16 cooperative convolutions do not support fused epilogues",
-                code.entry
-            ));
-        }
-    }
-    Ok(())
+    let attachments = AttachmentSummary::from_slots(None, code.epilogue.as_ref(), false);
+    code.capabilities()
+        .check(&attachments, None)
+        .map_err(|reason| format!("{:?}: {reason}", code.entry))
 }
 
 /// Validate per-dispatch attachment legality for an implicit-GEMM convolution
 /// (enforced in both plan validation and pipeline codegen).
 pub(crate) fn validate_dispatch(dispatch: &Dispatch, code: &Code) -> Result<(), String> {
-    if dispatch.matmul_prologue.is_some() || dispatch.gemv_rmsnorm.is_some() {
+    let attachments = AttachmentSummary::of(dispatch);
+    if attachments.has_gemv_rmsnorm {
         return Err(format!(
-            "{:?}: convolution does not support prologue or gemv_rmsnorm",
+            "{:?}: convolution does not support gemv_rmsnorm",
             dispatch.shader
         ));
     }
-    if code.epilogue.is_some() != dispatch.matmul_epilogue.is_some() {
+    if code.epilogue.is_some() != attachments.has_store {
         return Err(format!(
             "{:?}: conv::Code dropped matmul_epilogue",
             dispatch.shader
         ));
     }
-    validate_code(code)
+    code.capabilities()
+        .check(&attachments, None)
+        .map_err(|reason| format!("{:?}: {reason}", dispatch.shader))
 }
 
 /// Sole codegen entry point for implicit-GEMM convolutions.
@@ -785,10 +806,7 @@ pub(crate) fn module(
     let entry_point = code.entry.entry_point();
     let base = crate::runtime::shader_data_layout(&code.entry);
     let layout = crate::kernels::matmul::layout_for_modifiers(base, None, code.epilogue.as_ref());
-    let epi = code
-        .epilogue
-        .as_ref()
-        .map(crate::kernels::matmul::EpilogueCode::to_compile);
+    let epi = code.epilogue.as_ref().map(StoreSlot::to_placeholder);
 
     let sm = match code.implementation {
         CodeImpl::Scalar {
@@ -978,6 +996,7 @@ mod tests {
             pinned: false,
             reduced_storage: false,
             requires_full_precision: false,
+            attachments: AttachmentSummary::default(),
         }
     }
 
@@ -1182,6 +1201,143 @@ mod tests {
             let geometry = cooperative_geometry(&half_workgroup, &F16).unwrap();
             assert_eq!(geometry.grid, [2, 98, 4]);
             assert_eq!(geometry.output_bytes, 64 * 3136 * 4 * 4);
+        }
+    }
+
+    #[test]
+    fn slot_capabilities_gate_conv_paths() {
+        use crate::compile::{AttachmentSummary, Footprint};
+
+        let bare = Target {
+            cooperative: None,
+            allow_raw_f16: false,
+        };
+        let fwd = problem(Kind::Forward, 256, 3136, 576);
+        let prod = Problem {
+            vectorized: true,
+            window: [1, 1, 1],
+            ..problem(Kind::Forward, 512, 300, 896)
+        };
+        let grad_w = problem(Kind::GradWeight, 64, 147, 3136);
+
+        let store_only = AttachmentSummary {
+            has_store: true,
+            ..Default::default()
+        };
+        let load_only = AttachmentSummary {
+            has_load: true,
+            ..Default::default()
+        };
+        let with_neighbour = AttachmentSummary {
+            has_store: true,
+            neighbour_footprint: Some(Footprint {
+                row_group: 1,
+                col_group: 64,
+            }),
+            ..Default::default()
+        };
+
+        // Forward Register, Product, Cooperative, and Compiled admit pointwise/scatter store epilogues.
+        assert_eq!(
+            Path::Register.admits(
+                &Problem {
+                    attachments: store_only,
+                    ..fwd
+                },
+                &bare
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            Path::Product.admits(
+                &Problem {
+                    attachments: store_only,
+                    ..prod
+                },
+                &bare
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            Path::Cooperative.admits(
+                &Problem {
+                    attachments: store_only,
+                    ..fwd
+                },
+                &target(F16)
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            Path::Compiled.admits(
+                &Problem {
+                    attachments: store_only,
+                    ..fwd
+                },
+                &bare
+            ),
+            Ok(())
+        );
+
+        // GradWeight does not admit store epilogues.
+        assert!(
+            Path::Compiled
+                .admits(
+                    &Problem {
+                        attachments: store_only,
+                        ..grad_w
+                    },
+                    &bare
+                )
+                .is_err()
+        );
+
+        // No convolution path currently admits load prologues or neighbour stages.
+        for att in [load_only, with_neighbour] {
+            assert!(
+                Path::Register
+                    .admits(
+                        &Problem {
+                            attachments: att,
+                            ..fwd
+                        },
+                        &bare
+                    )
+                    .is_err()
+            );
+            assert!(
+                Path::Product
+                    .admits(
+                        &Problem {
+                            attachments: att,
+                            ..prod
+                        },
+                        &bare
+                    )
+                    .is_err()
+            );
+            assert!(
+                Path::Cooperative
+                    .admits(
+                        &Problem {
+                            attachments: att,
+                            ..fwd
+                        },
+                        &target(F16)
+                    )
+                    .is_err()
+            );
+            assert!(
+                Path::Compiled
+                    .admits(
+                        &Problem {
+                            attachments: att,
+                            ..fwd
+                        },
+                        &bare
+                    )
+                    .is_err()
+            );
         }
     }
 }
