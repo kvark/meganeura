@@ -538,8 +538,8 @@ fn pairwise_grad() {
 fn rms_norm_fusions() {
     let mut sweep = Sweep::default();
     let (k, n) = (96, 40);
-    for schedule in [true, false] {
-        let opts = options(schedule);
+    for fuse in [true, false] {
+        let opts = options(fuse);
         for m in [1, 5] {
             for transposed in [false, true] {
                 let mut g = Graph::new();
@@ -556,16 +556,16 @@ fn rms_norm_fusions() {
                 g.set_outputs(vec![y]);
                 let dispatches = plan(&g, &opts);
                 let folded = dispatches.iter().any(|&(_, fused)| fused);
-                println!("M={m} transposed={transposed}: {dispatches:?}");
-                if m == 1 && !folded {
-                    sweep
-                        .failures
-                        .push(format!("M=1 transposed={transposed} schedule={schedule}: RmsNorm was not folded into the GEMV"));
+                println!("M={m} transposed={transposed} fuse={fuse}: {dispatches:?}");
+                if m == 1 && folded != fuse {
+                    sweep.failures.push(format!(
+                        "M=1 transposed={transposed} fuse={fuse}: expected GEMV RmsNorm fold={fuse}, got {folded}"
+                    ));
                 }
                 let feeds = random_feeds(&g, 140 + m as u64);
                 sweep.inference(
                     &format!(
-                        "rms_norm -> matmul M={m} transposed={transposed} schedule={schedule} folded={folded}"
+                        "rms_norm -> matmul M={m} transposed={transposed} fuse={fuse} folded={folded}"
                     ),
                     &g,
                     &feeds,
@@ -586,14 +586,14 @@ fn rms_norm_fusions() {
             let fused = dispatches
                 .iter()
                 .any(|(s, _)| *s == ShaderEntry::RmsNormAdd);
-            if !fused {
+            if fused != fuse {
                 sweep.failures.push(format!(
-                    "rows={rows} schedule={schedule}: RmsNorm+Add was not fused: {dispatches:?}"
+                    "rows={rows} fuse={fuse}: expected RmsNorm+Add fused={fuse}, got {dispatches:?}"
                 ));
             }
             let feeds = random_feeds(&g, 150 + rows as u64);
             sweep.inference(
-                &format!("rms_norm -> add rows={rows} schedule={schedule}"),
+                &format!("rms_norm -> add rows={rows} fuse={fuse}"),
                 &g,
                 &feeds,
                 &opts,
@@ -611,7 +611,7 @@ fn rms_norm_fusions() {
         g.set_outputs(vec![y, h]);
         let feeds = random_feeds(&g, 160);
         sweep.inference(
-            &format!("rms_norm -> matmul, norm exposed schedule={schedule}"),
+            &format!("rms_norm -> matmul, norm exposed fuse={fuse}"),
             &g,
             &feeds,
             &opts,
