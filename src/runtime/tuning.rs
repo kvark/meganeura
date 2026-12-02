@@ -638,6 +638,137 @@ fn selection_swaps(
     Ok(swaps)
 }
 
+/// Enumerate a tunable dispatch's storage bindings in canonical order, with
+/// `output_buffer` strictly last. Base inputs (`input_buffers` + optional
+/// `gemv_rmsnorm.weight`) are preserved without deduplication so aliasing
+/// between primary operands is still rejected; extra modifier bindings
+/// deduplicate against earlier inputs (e.g. shared `kv_pos` between RoPE and
+/// `CacheWriteRow`, or a residual epilogue reading `A`). Returns `None` if an
+/// input aliases `output_buffer`.
+fn dispatch_tune_bindings(dispatch: &Dispatch) -> Option<Vec<BufferRef>> {
+    let mut bindings = Vec::new();
+    for &b in &dispatch.input_buffers {
+        if b == dispatch.output_buffer {
+            return None;
+        }
+        bindings.push(b);
+    }
+    if let Some(ref rn) = dispatch.gemv_rmsnorm {
+        if rn.weight == dispatch.output_buffer {
+            return None;
+        }
+        bindings.push(rn.weight);
+    }
+    let mut push_extra = |buf: BufferRef| -> bool {
+        if buf == dispatch.output_buffer {
+            return false;
+        }
+        if !bindings.contains(&buf) {
+            bindings.push(buf);
+        }
+        true
+    };
+    if let Some(ref pro) = dispatch.matmul_prologue {
+        if let Some(idx) = pro.gather_indices_buf()
+            && !push_extra(idx)
+        {
+            return None;
+        }
+        for inp in &pro.inputs {
+            if !push_extra(inp.buf) {
+                return None;
+            }
+        }
+    }
+    if let Some(ref epi) = dispatch.matmul_epilogue {
+        for inp in &epi.inputs {
+            if !push_extra(inp.buf) {
+                return None;
+            }
+        }
+        if let Some(pos) = epi.neighbour_pos_buf()
+            && !push_extra(pos)
+        {
+            return None;
+        }
+        if let Some(pos) = epi.scatter_pos_buf()
+            && !push_extra(pos)
+        {
+            return None;
+        }
+    }
+    bindings.push(dispatch.output_buffer);
+    Some(bindings)
+}
+
+/// Rewire `dispatch` onto synthetic tuning buffers `0..=output_index`, matching
+/// [`dispatch_tune_bindings`], and return every `(binding_index, upper_bound)`
+/// pair that carries `u32` gather/position indices.
+fn rewire_tune_bindings(dispatch: &mut Dispatch, output_index: usize) -> Vec<(usize, u32)> {
+    use crate::compile::IndexBound;
+
+    let original = dispatch_tune_bindings(dispatch).expect("collected class bindings");
+    assert_eq!(original.len(), output_index + 1);
+    let mut map = HashMap::<BufferRef, BufferRef>::with_capacity(original.len());
+    for (i, &buf) in original.iter().enumerate() {
+        map.entry(buf).or_insert(BufferRef(i as u32));
+    }
+    let remap = |b: BufferRef| map[&b];
+    for b in &mut dispatch.input_buffers {
+        *b = remap(*b);
+    }
+    if let Some(ref mut norm) = dispatch.gemv_rmsnorm {
+        norm.weight = remap(norm.weight);
+    }
+    let mut u32_bounds = HashMap::<usize, u32>::new();
+    let mut record_u32 = |buf: BufferRef, bound: u32| {
+        let idx = buf.0 as usize;
+        let bound = bound.max(1);
+        u32_bounds
+            .entry(idx)
+            .and_modify(|cur| *cur = (*cur).min(bound))
+            .or_insert(bound);
+    };
+    if let Some(ref mut pro) = dispatch.matmul_prologue {
+        if let Some(ref mut gather) = pro.gather {
+            let bound = gather.map.indirection.as_ref().map(|ind| match ind.bound {
+                IndexBound::Clamp(n) | IndexBound::Guard(n) => n,
+            });
+            *gather = gather.map_buf(|&b| remap(b));
+            if let (Some(buf), Some(bound)) = (gather.map.indirect_buf(), bound) {
+                record_u32(*buf, bound);
+            }
+        }
+        for inp in &mut pro.inputs {
+            inp.buf = remap(inp.buf);
+        }
+    }
+    if let Some(ref mut epi) = dispatch.matmul_epilogue {
+        for inp in &mut epi.inputs {
+            inp.buf = remap(inp.buf);
+        }
+        if let Some(ref mut neighbour) = epi.neighbour {
+            *neighbour = neighbour.map_buf(|&b| remap(b));
+            if let Some(buf) = neighbour.pos_buf() {
+                record_u32(buf, 16);
+            }
+        }
+        if let Some(ref mut scatter) = epi.scatter {
+            let bound = scatter.indirection.as_ref().map(|ind| match ind.bound {
+                IndexBound::Clamp(n) | IndexBound::Guard(n) => n,
+            });
+            *scatter = scatter.map_buf(|&b| remap(b));
+            if let (Some(buf), Some(bound)) = (scatter.indirect_buf(), bound) {
+                record_u32(*buf, bound);
+            }
+        }
+    }
+    dispatch.output_buffer = BufferRef(output_index as u32);
+    let mut out: Vec<(usize, u32)> = u32_bounds.into_iter().collect();
+    out.sort_unstable_by_key(|&(idx, _)| idx);
+    out
+}
+
 fn collect_classes(
     plan: &crate::compile::ExecutionPlan,
     alias: &crate::memplan::AliasPlan,
@@ -652,16 +783,10 @@ fn collect_classes(
             excluded += 1;
             continue;
         };
-        let mut seen = std::collections::HashSet::new();
-        let mut binding_refs: Vec<BufferRef> = dispatch
-            .read_buffers()
-            .filter(|b| seen.insert(*b))
-            .collect();
-        for w in dispatch.write_buffers() {
-            if seen.insert(w) {
-                binding_refs.push(w);
-            }
-        }
+        let Some(binding_refs) = dispatch_tune_bindings(dispatch) else {
+            excluded += 1;
+            continue;
+        };
         let bindings: Vec<_> = binding_refs.iter().collect();
         let physical: Vec<_> = bindings.iter().map(|b| alias.map[b.0 as usize]).collect();
         // Do not transfer isolated timings to overlapping bindings, even if
@@ -674,9 +799,16 @@ fn collect_classes(
             excluded += 1;
             continue;
         }
+        key.extra_device_local.clear();
         for (i, &p) in physical.iter().enumerate() {
-            let slot = if i + 1 == physical.len() { 3 } else { i };
-            key.device_local[slot] = alias.device_local[p];
+            let is_local = alias.device_local[p];
+            if i + 1 == physical.len() {
+                key.device_local[3] = is_local;
+            } else if i < 3 {
+                key.device_local[i] = is_local;
+            } else {
+                key.extra_device_local.push(is_local);
+            }
         }
         key.binding_bytes = bindings
             .iter()
@@ -1282,6 +1414,7 @@ impl Session {
             sizes,
             output_index,
             device_local,
+            u32_bindings,
             sequences: variants,
         } = prepare_comparison(
             class,
@@ -1405,7 +1538,14 @@ impl Session {
             }
             {
                 let _timer = PhaseTimer::new(&mut details.input_preparation);
-                class_inputs(&mut inputs, class, &logical_sizes, &sizes, pattern as u32);
+                class_inputs(
+                    &mut inputs,
+                    class,
+                    &logical_sizes,
+                    &sizes,
+                    &u32_bindings,
+                    pattern as u32,
+                );
             }
             for (index, data) in inputs.iter().enumerate() {
                 // B is identical across this class, both patterns and warmup.
@@ -1506,6 +1646,9 @@ struct PreparedComparison {
     output_index: usize,
     /// Scratch placement per binding; split partials are device-local.
     device_local: Vec<bool>,
+    /// Synthetic input binding indices that carry `u32` gather/position indices
+    /// along with their exclusive upper bound.
+    u32_bindings: Vec<(usize, u32)>,
     sequences: Vec<Vec<Dispatch>>,
 }
 
@@ -1531,15 +1674,7 @@ fn prepare_comparison(
     }
     let output_index = sizes.len() - 1;
     let mut template = template.clone();
-    template.input_buffers = (0..output_index).map(|i| BufferRef(i as u32)).collect();
-    template.output_buffer = BufferRef(output_index as u32);
-    if let Some(ref mut norm) = template.gemv_rmsnorm {
-        // A, B, norm_w, C. bind_dispatch reads A/B from input_buffers
-        // and the norm vector from the fusion record.
-        template.input_buffers = vec![BufferRef(0), BufferRef(1)];
-        norm.weight = BufferRef(2);
-        template.output_buffer = BufferRef(3);
-    }
+    let u32_bindings = rewire_tune_bindings(&mut template, output_index);
     let mut sequences: Vec<Vec<Dispatch>> = tiles
         .iter()
         .map(|&tile| {
@@ -1566,13 +1701,14 @@ fn prepare_comparison(
         }
     }
     let device_local = (0..sizes.len())
-        .map(|i| i > output_index || class.key.device_local[if i == output_index { 3 } else { i }])
+        .map(|i| i > output_index || class.key.binding_device_local(i, output_index))
         .collect();
     PreparedComparison {
         logical_sizes,
         sizes,
         output_index,
         device_local,
+        u32_bindings,
         sequences,
     }
 }
@@ -1585,6 +1721,7 @@ fn class_inputs(
     class: &SearchClass,
     logical_sizes: &[usize],
     sizes: &[usize],
+    u32_bindings: &[(usize, u32)],
     pattern: u32,
 ) {
     if let Some(types) = class.key.effective_matrix_types() {
@@ -1593,6 +1730,15 @@ fn class_inputs(
         *inputs = prepared_inputs(logical_sizes, sizes, pattern, class.key.weight_format);
     } else {
         update_input_pattern(inputs, logical_sizes, pattern);
+    }
+    for &(operand, bound) in u32_bindings {
+        if let Some(words) = inputs.get_mut(operand) {
+            let bound = bound.max(1);
+            for (i, slot) in words.iter_mut().enumerate() {
+                let idx = (i as u32).wrapping_add(pattern) % bound;
+                *slot = f32::from_bits(idx);
+            }
+        }
     }
 }
 
@@ -1973,12 +2119,19 @@ impl<'gpu, 'trial> Scratch<'gpu, 'trial> {
 
     fn poison_outputs(&mut self, sizes: &[usize], times: &mut TuneQualificationTimes) {
         let _timer = PhaseTimer::new(&mut times.output_clear);
+        // Partial-write scatters (CacheWriteRow) leave untouched cache rows in
+        // place, so fill them with a deterministic finite sentinel instead of
+        // NaN; full-write outputs still use 0xff (NaN) to catch unwritten lanes.
+        let fill = if self.class.writes_partial_output() {
+            0x3e
+        } else {
+            0xff
+        };
         self.encoder.start();
         {
             let mut transfer = self.encoder.transfer("tune_poison");
             for (index, &bytes) in sizes.iter().enumerate().skip(self.output_index) {
-                // Repeating 0xff produces an f32 NaN at every output element.
-                transfer.fill_buffer(self.buffers[index].into(), bytes as u64, 0xff);
+                transfer.fill_buffer(self.buffers[index].into(), bytes as u64, fill);
             }
         }
         self.submit_wait();
@@ -2195,10 +2348,16 @@ fn typed_inputs(
     sizes: &[usize],
 ) -> Vec<Vec<f32>> {
     let (m, n, k) = (class.m as usize, class.n as usize, class.k as usize);
-    let elements = [m * k, k * n, m * n];
-    [types.a, types.b, crate::DType::F32]
+    let a_elements = if class.has_load_gather() {
+        sizes[0] / crate::codegen::MatrixTypes::bytes(types.a)
+    } else {
+        m * k
+    };
+    let elements = [a_elements, k * n, m * n];
+    let base_count = if class.has_addend() { 3 } else { 2 };
+    let mut out: Vec<Vec<f32>> = [types.a, types.b, crate::DType::F32]
         .into_iter()
-        .take(if class.has_addend() { 3 } else { 2 })
+        .take(base_count)
         .enumerate()
         .map(|(operand, ty)| {
             let scale = if operand == 1 || pattern == 0 {
@@ -2223,7 +2382,26 @@ fn typed_inputs(
             }
             words
         })
-        .collect()
+        .collect();
+    // Extra fused modifier inputs (norm factors, bias, residual, etc.) are F32.
+    let extra_scale = if pattern == 0 {
+        1.0
+    } else {
+        small_pattern_scale(class) as f32
+    };
+    for (operand, &bytes) in sizes
+        .iter()
+        .enumerate()
+        .skip(base_count)
+        .take(sizes.len().saturating_sub(base_count + 1))
+    {
+        out.push(
+            (0..bytes / 4)
+                .map(|index| test_input_value(index, operand) * extra_scale)
+                .collect(),
+        );
+    }
+    out
 }
 
 fn update_input_pattern(inputs: &mut [Vec<f32>], logical_sizes: &[usize], pattern: u32) {
@@ -2430,12 +2608,11 @@ fn qualify_output(class: &TuneClass, inputs: &[Vec<f32>], output: &[f32], scale:
     if output.len() != class.output_elements() || output.iter().any(|x| !x.is_finite()) {
         return false;
     }
-    // A packed B's logical values are whatever its decoder makes of the bytes.
-    // Reconstructing them here to form a reference dot would mean writing a
-    // second decoder and trusting it, so the cross-variant comparison in the
-    // caller carries the qualification instead. The finiteness and extent
-    // checks above still apply.
-    if class.weight_format.uses_reduced_storage() {
+    // A packed B or general fused load/store slot (multi-input DAG, gather,
+    // scatter, or neighbour stage) relies on the full-buffer cross-variant
+    // agreement against the qualified incumbent on both input patterns, while
+    // retaining the finiteness and exact-extent checks above.
+    if class.weight_format.uses_reduced_storage() || class.has_modifiers() {
         return true;
     }
     let (m, n) = (class.m as usize, class.n as usize);
@@ -5151,5 +5328,127 @@ mod tests {
             required_full_subgroup_size(&variable_caps, req_64).is_err(),
             "64-lane pinned shader must be rejected on a [16, 32] variable-width device"
         );
+    }
+
+    #[test]
+    fn fused_tuning_candidates_rewire_and_validate_with_naga() {
+        use crate::Graph;
+        use crate::compile::{compile, lower};
+
+        let validate_wgsl = |source: &str, label: &str| {
+            let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| {
+                panic!("{label}: WGSL parse error:\n{}", e.emit_to_string(source))
+            });
+            let mut validator = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all() ^ naga::valid::ValidationFlags::BINDINGS,
+                naga::valid::Capabilities::all(),
+            );
+            validator
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{label}: WGSL validation error: {e}"));
+        };
+
+        let caps = bg::Capabilities {
+            subgroup_size: 32,
+            max_compute_shared_memory_size: 32 * 1024,
+            ..Default::default()
+        };
+
+        // 1. Decode RmsNorm -> GEMV + dynamic RoPE + CacheWriteRow (shared kv_pos).
+        let mut g_gemv = Graph::new();
+        let x = g_gemv.input("x", &[1, 64]);
+        let wn = g_gemv.parameter("wn", &[64]);
+        let w = g_gemv.parameter("w", &[64, 128]);
+        let cache = g_gemv.parameter("cache", &[16, 128]);
+        let pos = g_gemv.input_u32("pos", &[1]);
+        let norm = g_gemv.rms_norm(x, wn, 1e-5);
+        let proj = g_gemv.matmul(norm, w);
+        let rot = g_gemv.rope_dynamic_offset(proj, 10_000.0, pos, 64);
+        let updated = g_gemv.cache_write(rot, cache, pos);
+        g_gemv.set_outputs(vec![updated]);
+
+        // 2. Decode SwiGLUConcat -> GEMV + residual Add.
+        let mut g_swiglu = Graph::new();
+        let x2 = g_swiglu.input("x", &[1, 128]);
+        let w2 = g_swiglu.parameter("w", &[64, 64]);
+        let res = g_swiglu.input("res", &[1, 64]);
+        let gate = g_swiglu.swiglu_concat(x2);
+        let down = g_swiglu.matmul(gate, w2);
+        let out2 = g_swiglu.add(down, res);
+        g_swiglu.set_outputs(vec![out2]);
+
+        // 3. Forward Conv2d + Bias + ReLU.
+        let mut g_conv = Graph::new();
+        let img = g_conv.input("img", &[16 * 16 * 16]);
+        let filt = g_conv.parameter("filt", &[32 * 16 * 9]);
+        let bias = g_conv.parameter("bias", &[32]);
+        let c = g_conv.conv2d(img, filt, 1, 16, 16, 16, 32, 3, 3, 1, 1);
+        let cb = g_conv.add_per_channel(c, bias, 32, 16 * 16);
+        let ca = g_conv.relu(cb);
+        g_conv.set_outputs(vec![ca]);
+
+        // 4. Dense MatMul + Bias + ReLU.
+        let mut g_mm = Graph::new();
+        let a = g_mm.input("a", &[128, 64]);
+        let b = g_mm.parameter("b", &[64, 128]);
+        let bm = g_mm.parameter("bm", &[128]);
+        let mm = g_mm.matmul(a, b);
+        let mmb = g_mm.bias_add(mm, bm);
+        let mma = g_mm.relu(mmb);
+        g_mm.set_outputs(vec![mma]);
+
+        for (name, graph) in [
+            ("gemv_rmsnorm_rope_cache", g_gemv),
+            ("gemv_swiglu_residual", g_swiglu),
+            ("conv_bias_relu", g_conv),
+            ("matmul_bias_relu", g_mm),
+        ] {
+            let mut plan = compile(&graph);
+            lower::select_variants(&mut plan, None, true, false);
+            let alias = crate::memplan::AliasPlan::identity(&plan.buffers);
+            let (classes, _) = collect_classes(&plan, &alias, None, &caps);
+            assert!(
+                !classes.is_empty(),
+                "{name}: expected fused dispatch to produce a tunable class"
+            );
+            for class in &classes {
+                assert!(
+                    class.key.has_modifiers(),
+                    "{name}: expected fused modifier slot on TuneClass"
+                );
+                assert!(
+                    !class.challengers.is_empty(),
+                    "{name}: expected at least one legal challenger"
+                );
+                let sample_tiles: Vec<MatmulTile> = std::iter::once(class.initial)
+                    .chain(class.challengers.iter().copied().take(8))
+                    .collect();
+                let prepared =
+                    prepare_comparison(class, &plan.dispatches[class.members[0]], &sample_tiles);
+                if name == "gemv_rmsnorm_rope_cache" {
+                    assert_eq!(
+                        prepared.u32_bindings.len(),
+                        1,
+                        "shared kv_pos between RoPE and CacheWriteRow must deduplicate to one u32 binding"
+                    );
+                    assert_eq!(prepared.u32_bindings[0].1, 16);
+                }
+                let mut inputs = Vec::new();
+                class_inputs(
+                    &mut inputs,
+                    class,
+                    &prepared.logical_sizes,
+                    &prepared.sizes,
+                    &prepared.u32_bindings,
+                    0,
+                );
+                assert_eq!(inputs.len(), prepared.output_index);
+                for (seq, &tile) in prepared.sequences.iter().zip(&sample_tiles) {
+                    let module =
+                        tile_module(&seq[0], tile, crate::codegen::MatmulKnobs::default(), &caps);
+                    validate_wgsl(&module.source, &format!("{name}:{tile:?}"));
+                }
+            }
+        }
     }
 }
