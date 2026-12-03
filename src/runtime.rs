@@ -3349,6 +3349,22 @@ mod coop_precision_tests {
     }
 }
 
+/// How [`Session::wait`] waits for a submitted step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WaitPolicy {
+    /// Sleep until the device reports the step complete. The thread uses no
+    /// processor time meanwhile. On an otherwise idle machine the processor
+    /// then drops into its idle and low-frequency states between steps, and
+    /// recording the next step runs several times slower.
+    #[default]
+    Block,
+    /// Ask the device again and again without sleeping. This keeps one core
+    /// busy for as long as the step runs, and the processor awake for the
+    /// next one. Meant for a caller that waits on each step, such as a
+    /// benchmark or a latency-bound loop on mains power.
+    Poll,
+}
+
 /// Options for session construction beyond the plan itself.
 #[derive(Clone, Debug, Default)]
 pub struct SessionOptions {
@@ -3404,6 +3420,9 @@ pub struct SessionOptions {
     pub skip_parameter_zero: bool,
     /// One compute pass per dispatch — serial execution for bisection.
     pub serial_dispatch: bool,
+    /// How [`Session::wait`] waits for a step. [`SessionOptions::from_env`]
+    /// reads it from `MEGANEURA_WAIT`.
+    pub wait: WaitPolicy,
     /// Dump dispatch order, provenance, accesses, and the alias map at
     /// session build.
     pub dump_plan: bool,
@@ -3669,6 +3688,8 @@ pub struct Session {
     /// [`SessionOptions::gpu_timing`]; asking an encoder for timings it was
     /// not set up to collect panics, so this gates every harvest.
     gpu_timing: bool,
+    /// See [`SessionOptions::wait`].
+    wait_policy: WaitPolicy,
     /// When set, run in multi-pass mode over this range of dispatch indices:
     /// one compute pass with an individual GPU timestamp per dispatch inside
     /// the range, ordinary grouped passes outside it. Enables
@@ -4687,6 +4708,7 @@ impl Session {
             sync_point: None,
             external_sync_point: None,
             gpu_timing,
+            wait_policy: opts.wait,
             last_gpu_timings: None,
             profile_window: None,
             profiled_pass_map: Vec::new(),
@@ -6601,7 +6623,16 @@ impl Session {
         };
         log::debug!(target: "meganeura::submission", "wait begin");
         let _span = tracing::info_span!("wait").entered();
-        let step = completed(self.gpu.wait_for(&sp, !0), "step");
+        let waited = match self.wait_policy {
+            WaitPolicy::Block => self.gpu.wait_for(&sp, !0),
+            WaitPolicy::Poll => loop {
+                match self.gpu.wait_for(&sp, 0) {
+                    Ok(false) => std::hint::spin_loop(),
+                    finished => break finished,
+                }
+            },
+        };
+        let step = completed(waited, "step");
         self.last_gpu_timings = match step {
             Ok(()) => resolved_timings(&self.gpu, &mut self.encoder, self.gpu_timing),
             Err(_) => None,

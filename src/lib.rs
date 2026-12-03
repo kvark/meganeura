@@ -53,7 +53,7 @@ pub use optimize::{ExtractionCost, OptimizeConfig, OptimizeMode, OptimizeReport}
 pub use runtime::{
     BlendParameterError, CoopPolicy, DebugStepReport, DeviceMemoryStats, DispatchAnomaly,
     ExternalBindError, ExternalSlot, GpuOptions, MemorySummary, ReadNodeError, RecordError,
-    Session, SessionOptions, ShareParameterError, TuneOutcome, init_gpu_context,
+    Session, SessionOptions, ShareParameterError, TuneOutcome, WaitPolicy, init_gpu_context,
     init_gpu_context_with,
 };
 pub use train::{

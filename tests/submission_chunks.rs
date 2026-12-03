@@ -111,3 +111,43 @@ fn chunk_count_is_clamped_to_something_sensible() {
         assert_eq!(worst, 0.0, "chunks={chunks} changed the result");
     }
 }
+
+/// A polling wait returns the same result as a blocking one, step after step.
+#[test]
+fn polling_wait_matches_blocking_wait() {
+    const LAYERS: usize = 8;
+    const ROWS: usize = 64;
+    const DIM: usize = 64;
+    let run = |wait: meganeura::WaitPolicy| {
+        let g = chain::build_chain(LAYERS, ROWS, DIM);
+        let base = crate::support::gpu::config();
+        let (mut session, _) = meganeura::train::build(
+            &g,
+            SessionConfig {
+                mode: Mode::Inference,
+                runtime: meganeura::SessionOptions {
+                    wait,
+                    ..base.runtime.clone()
+                },
+                ..base
+            },
+        );
+        chain::seed(&mut session, LAYERS, DIM);
+        session.set_input("x", &chain::input(ROWS, DIM));
+        let mut out = vec![0.0f32; ROWS * DIM];
+        let mut first = None;
+        for _ in 0..4 {
+            session.step();
+            session.wait();
+            session.read_output_by_index(0, &mut out);
+            assert!(out.iter().all(|value| value.is_finite()));
+            let expected = first.get_or_insert_with(|| out.clone());
+            assert_eq!(&out, expected, "a later step changed the output");
+        }
+        out
+    };
+    assert_eq!(
+        run(meganeura::WaitPolicy::Poll),
+        run(meganeura::WaitPolicy::Block)
+    );
+}
