@@ -2586,6 +2586,19 @@ impl Pipelines {
                 dispatch.conv_transposed_weights,
             );
         }
+        // Register kernels ignore the scalar tile size, so the Small and 16
+        // forward entries name the same code; key them as `Conv2dGemm`.
+        let entry = match dispatch.kernel {
+            crate::compile::Kernel::RegisterConv(_) | crate::compile::Kernel::RegisterMatmul(_)
+                if matches!(
+                    entry,
+                    ShaderEntry::Conv2dGemmSmall | ShaderEntry::Conv2dGemm16
+                ) =>
+            {
+                ShaderEntry::Conv2dGemm
+            }
+            _ => entry,
+        };
         if let crate::compile::Kernel::RegisterMatmul(tile) = dispatch.kernel {
             // A 1×1 convolution's product: Co rows over Ci, one column per pixel.
             let (m, n, k) = dispatch.mnk().unwrap_or_else(|| {
