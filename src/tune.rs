@@ -538,7 +538,10 @@ impl MatmulTile {
         let tile = match self {
             Self::Tile16 | Self::SpecializedConv { tile_size: 16, .. } => 16,
             Self::Tile32 | Self::SpecializedConv { tile_size: 32, .. } => 32,
-            Self::Tile64 | Self::SpecializedConv { tile_size: 64, .. } => 64,
+            Self::Tile64
+            | Self::SpecializedConv { tile_size: 64, .. }
+            | Self::Register(_)
+            | Self::RegisterConv(_) => 64,
             Self::SpecializedConv { tile_size, .. } => tile_size,
             _ => return entry.clone(),
         };
