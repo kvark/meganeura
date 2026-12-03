@@ -185,6 +185,8 @@ registry! {
     // --- Tuning defaults (explicit code-level options win) ---
     TUNE: "MEGANEURA_TUNE", Bool, Tuning,
         "Run bounded scalar-f32 matmul tile searches on private scratch at build; never executes the live graph.";
+    WAIT: "MEGANEURA_WAIT", Text, Tuning,
+        "How Session::wait waits for a step: block (default) sleeps, poll keeps one core busy and the processor out of its idle states.";
     FLASH_EPT_CAP: "MEGANEURA_FLASH_EPT_CAP", U32, Tuning,
         "Elements-per-thread cap for flash-attention forward codegen (power of two ≥ 2).";
     FLASH_THREADS: "MEGANEURA_FLASH_THREADS", U32, Tuning,
@@ -353,6 +355,14 @@ impl SessionOptions {
             no_device_local: NO_DEVICE_LOCAL.bool_or(false),
             skip_parameter_zero: false,
             serial_dispatch: SERIAL_DISPATCH.bool_or(false),
+            wait: match WAIT.text().as_deref() {
+                None | Some("") | Some("block") => crate::runtime::WaitPolicy::Block,
+                Some("poll") => crate::runtime::WaitPolicy::Poll,
+                Some(other) => {
+                    log::warn!("unknown MEGANEURA_WAIT={other:?}; using block");
+                    crate::runtime::WaitPolicy::Block
+                }
+            },
             dump_plan: DUMP_PLAN.bool_or(false),
             pin_buffers: PIN_BUFS.text(),
             arena_chunk_bytes: ARENA_CHUNK_BYTES.u32_value().map(|bytes| bytes as usize),
