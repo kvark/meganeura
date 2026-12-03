@@ -374,6 +374,22 @@ pub struct ProfileMeasurement {
     pub instrumentation_wall_ratio: Option<f64>,
     /// Timestamped GPU total divided by profiled wall time.
     pub timestamped_gpu_share_of_profiled_wall_pct: f64,
+    /// One entry per sample: GPU time of an ordinary step of this session,
+    /// recorded as one pass with barriers only between barrier groups. The
+    /// device may overlap the dispatches of a group here, which the
+    /// per-dispatch timings above rule out, so this is the GPU time to
+    /// compare plans by; `gpu_total_median_ms` overstates it.
+    pub grouped_gpu_samples_ms: Vec<f64>,
+    pub grouped_gpu_median_ms: f64,
+    /// One entry per sample: host time of recording and submitting that
+    /// ordinary step. It grows with the dispatch count and depends on the
+    /// processor's idle and frequency state.
+    pub grouped_encode_samples_ms: Vec<f64>,
+    pub grouped_encode_median_ms: f64,
+    /// One entry per sample: host wall time of that ordinary step, from the
+    /// start of recording to the end of the wait.
+    pub grouped_wall_samples_ms: Vec<f64>,
+    pub grouped_wall_median_ms: f64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -662,6 +678,37 @@ fn capture_windows(
         gpu_total_samples_ms.push(total_ms);
     }
 
+    // Ordinary steps of the same session, for the time the plan takes with
+    // its own barrier groups. The first one is not kept: it follows a
+    // windowed replay.
+    session.set_profiling_window(None);
+    let mut grouped_gpu_samples_ms = Vec::with_capacity(options.samples);
+    let mut grouped_encode_samples_ms = Vec::with_capacity(options.samples);
+    let mut grouped_wall_samples_ms = Vec::with_capacity(options.samples);
+    for sample in 0..=options.samples {
+        prepare(session);
+        let start = Instant::now();
+        session.step();
+        let submitted = Instant::now();
+        session.wait();
+        let finished = Instant::now();
+        let passes = session.gpu_timings();
+        if passes.is_empty() {
+            return Err(ProfileError::MissingGpuTimings { sample });
+        }
+        if sample == 0 {
+            continue;
+        }
+        grouped_gpu_samples_ms.push(
+            passes
+                .iter()
+                .map(|pass| pass.1.as_secs_f64() * 1000.0)
+                .sum(),
+        );
+        grouped_encode_samples_ms.push((submitted - start).as_secs_f64() * 1000.0);
+        grouped_wall_samples_ms.push((finished - start).as_secs_f64() * 1000.0);
+    }
+
     let plan = session.plan();
     let pipeline_keys = session.dispatch_pipeline_keys();
     let loss_dispatch = plan.loss_buffer.and_then(|loss| {
@@ -853,6 +900,12 @@ fn capture_windows(
                 gpu_total_median_ms,
                 profiled_wall_median_ms,
             ),
+            grouped_gpu_median_ms: quantile(&grouped_gpu_samples_ms, 0.5),
+            grouped_gpu_samples_ms,
+            grouped_encode_median_ms: quantile(&grouped_encode_samples_ms, 0.5),
+            grouped_encode_samples_ms,
+            grouped_wall_median_ms: quantile(&grouped_wall_samples_ms, 0.5),
+            grouped_wall_samples_ms,
         },
         families,
         dispatches,
