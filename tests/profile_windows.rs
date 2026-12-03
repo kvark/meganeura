@@ -292,6 +292,21 @@ fn a_plan_within_the_budget_is_captured_in_one_replay() {
         "the single window must cover the plan"
     );
     assert_eq!(profile.measurement.profiled_wall_samples_ms.len(), 1);
+    // The ordinary step is timed as well: one pass for the whole plan, and
+    // the host time around it.
+    let measurement = &profile.measurement;
+    assert_eq!(measurement.grouped_gpu_samples_ms.len(), 1);
+    assert!(measurement.grouped_gpu_median_ms > 0.0);
+    assert!(measurement.grouped_encode_median_ms > 0.0);
+    assert!(
+        measurement.grouped_wall_median_ms >= measurement.grouped_encode_median_ms,
+        "the step's wall time includes recording it"
+    );
+    assert_eq!(
+        session.profiling_window(),
+        None,
+        "the capture left the session timing a window"
+    );
     for dispatch in &profile.dispatches {
         assert_eq!(dispatch.timing_samples_ms.len(), 1);
         assert_eq!(dispatch.timestamp_label, dispatch.label);
