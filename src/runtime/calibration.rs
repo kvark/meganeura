@@ -160,6 +160,17 @@ impl ProfileCache {
     }
 }
 
+/// Empty submissions timed for the round trip.
+const ROUND_TRIPS: usize = 4;
+
+/// The empty round trip from `trips`, when every try fit in its slice. One
+/// slow try that ran past the slice, such as a submission queued behind other
+/// work on a shared queue, is no estimate: kept, it would be subtracted from
+/// every later host sample and clip them all to zero.
+fn settled_round_trip(trips: &[f64]) -> Option<f64> {
+    (trips.len() == ROUND_TRIPS).then(|| trips.iter().copied().fold(f64::INFINITY, f64::min))
+}
+
 fn complete(profile: &MachineProfile) -> bool {
     profile.submit_round_trip.is_some()
         && (!profile.gpu_timestamps || profile.pass_overhead.is_some())
@@ -253,11 +264,6 @@ fn calibrate(
     // must not consume the whole allowance before bandwidth/matmul start.
     let mut bench = Bench::new(gpu, timestamps, start + budget / 8, buffer_budget, profile);
     profile.gpu_timestamps = bench.timestamps;
-    if let Some(round_trip_ms) = bench.round_trip_ms {
-        profile
-            .submit_round_trip
-            .get_or_insert(Duration::from_secs_f64(round_trip_ms / 1e3));
-    }
     bench.overheads(profile);
     bench.deadline = start + budget / 4;
     if profile.parallel_width.is_none() {
@@ -272,6 +278,13 @@ fn calibrate(
     bench.deadline = start + budget;
     if profile.matmul_flops.is_none() {
         bench.matmul(profile);
+    }
+    // A round trip no slice could settle gets what is left of the allowance.
+    bench.settle_round_trip();
+    if let Some(round_trip_ms) = bench.round_trip_ms {
+        profile
+            .submit_round_trip
+            .get_or_insert(Duration::from_secs_f64(round_trip_ms / 1e3));
     }
     bench.finish();
     profile.elapsed += start.elapsed();
@@ -322,22 +335,27 @@ impl<'a> Bench<'a> {
             stream: None,
             max_scratch_bytes,
         };
-        if profile.submit_round_trip.is_some() {
-            return bench;
+        bench.settle_round_trip();
+        bench
+    }
+
+    /// Time the empty round trip in the current slice, unless it is known.
+    fn settle_round_trip(&mut self) {
+        if self.round_trip_ms.is_some() {
+            return;
         }
         let mut trips = Vec::new();
-        for _ in 0..4 {
-            if bench.expired() {
+        for _ in 0..ROUND_TRIPS {
+            if self.expired() {
                 break;
             }
             let start = Instant::now();
-            bench.encoder.start();
-            let sync = bench.gpu.submit(&mut bench.encoder);
-            let _ = super::wait_for_timed_encoder(bench.gpu, &sync, &mut bench.encoder, false);
+            self.encoder.start();
+            let sync = self.gpu.submit(&mut self.encoder);
+            let _ = super::wait_for_timed_encoder(self.gpu, &sync, &mut self.encoder, false);
             trips.push(start.elapsed().as_secs_f64() * 1e3);
         }
-        bench.round_trip_ms = trips.into_iter().reduce(f64::min);
-        bench
+        self.round_trip_ms = settled_round_trip(&trips);
     }
 
     fn expired(&self) -> bool {
@@ -431,6 +449,11 @@ impl<'a> Bench<'a> {
             }
             return Vec::new();
         }
+        // Host samples mean something only less the empty round trip.
+        self.settle_round_trip();
+        let Some(round_trip_ms) = self.round_trip_ms else {
+            return Vec::new();
+        };
         let mut samples = Vec::new();
         for _ in 0..count {
             if self.expired() {
@@ -441,10 +464,7 @@ impl<'a> Bench<'a> {
             encode(&mut self.encoder, &self.pipelines);
             let sync = self.gpu.submit(&mut self.encoder);
             let _ = super::wait_for_timed_encoder(self.gpu, &sync, &mut self.encoder, false);
-            samples.push(
-                (start.elapsed().as_secs_f64() * 1e3 - self.round_trip_ms.unwrap_or_default())
-                    .max(0.0),
-            );
+            samples.push((start.elapsed().as_secs_f64() * 1e3 - round_trip_ms).max(0.0));
         }
         samples
     }
@@ -779,6 +799,59 @@ mod tests {
             profile.dispatch_overhead = Some(Duration::from_micros(1));
         });
         assert_eq!(cache.measure(resources(1000, 64), unused), complete);
+    }
+
+    #[test]
+    fn a_round_trip_needs_every_try_inside_its_slice() {
+        assert_eq!(settled_round_trip(&[0.3, 0.2, 0.25, 0.4]), Some(0.2));
+        // One try that ran past its slice.
+        assert_eq!(settled_round_trip(&[571.0]), None);
+        assert_eq!(settled_round_trip(&[]), None);
+    }
+
+    /// Calibration on a queue that other work keeps busy, as on a shared test
+    /// context: the empty submission waits behind that work. On Lavapipe the
+    /// work outlasts the first slice; a faster device finishes it sooner.
+    #[test]
+    fn a_round_trip_behind_queued_work_is_not_kept() {
+        let gpu = crate::reference::gpu::shared_context();
+        let unknown = MachineProfile::default();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut busy = Bench::new(&gpu, false, deadline, 256 << 20, &unknown);
+        let stream = busy.stream_pipeline().unwrap();
+        let bytes = 32 << 20;
+        let (src, dst) = (
+            busy.buffer("busy_src", bytes),
+            busy.buffer("busy_dst", bytes),
+        );
+        let count = (bytes / 16) as u32;
+        let groups = count.div_ceil(256);
+        let columns_groups = groups.min(32768);
+        let data = StreamData {
+            src: src.into(),
+            dst: dst.into(),
+            params: StreamParams {
+                count,
+                columns: columns_groups * 256,
+                pad0: 0,
+                pad1: 0,
+            },
+        };
+        busy.encoder.start();
+        let grid = [columns_groups, groups.div_ceil(columns_groups), 1];
+        Bench::record_stream(&mut busy.encoder, &busy.pipelines, stream, &data, grid, 64);
+        let sync = gpu.submit(&mut busy.encoder);
+
+        let mut profile = MachineProfile::default();
+        let resources = super::super::tuning::ENCODER_SCRATCH_BYTES + (64 << 10);
+        calibrate(&gpu, false, Duration::from_secs(1), resources, &mut profile);
+        let _ = super::super::wait_for_timed_encoder(&gpu, &sync, &mut busy.encoder, false);
+        busy.release(&[src, dst]);
+        busy.finish();
+        // A round trip kept from behind the queued work would clip every
+        // host sample of this calibration to zero, leaving it incomplete.
+        calibrate(&gpu, false, Duration::from_secs(60), 64 << 20, &mut profile);
+        assert!(complete(&profile), "{profile:?}");
     }
 
     /// What one calibration adds to a partial profile. The cache frontier is
