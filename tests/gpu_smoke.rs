@@ -1419,3 +1419,111 @@ fn upload_buffer_rejects_undersized_parameter_upload() {
     // "byte-size mismatch ... got 96, slot expects 192".
     session.set_parameter("bias", &undersized);
 }
+
+#[test]
+fn register_matmul_transposed_layouts_match_reference() {
+    use meganeura::CoopPolicy;
+    use meganeura::compile::Kernel;
+    use meganeura::kernels::matmul::Path;
+
+    // Covers both aligned and unaligned M across TransposedA (A^T @ B) and
+    // TransposedB (A @ B^T) on the RegisterMatmul path vs scalar Compiled.
+    for (m, k, n) in [(300usize, 128usize, 128usize), (67usize, 64usize, 96usize)] {
+        let a_t_data: Vec<f32> = (0..k * m)
+            .map(|i| ((i as f32) * 0.017).sin() * 0.3)
+            .collect();
+        let a_data: Vec<f32> = (0..m * k)
+            .map(|i| ((i as f32) * 0.023).sin() * 0.3)
+            .collect();
+        let b_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i as f32) * 0.013).cos() * 0.2)
+            .collect();
+        let b_t_data: Vec<f32> = (0..n * k)
+            .map(|i| ((i as f32) * 0.019).cos() * 0.2)
+            .collect();
+
+        // 1. TransposedA: A^T @ B
+        {
+            let mut g = Graph::new();
+            let a = g.input("a", &[k, m]);
+            let b = g.parameter("b", &[k, n]);
+            let y = g.matmul_at(a, b);
+            g.set_outputs(vec![y]);
+
+            let run = |prefer: Path| {
+                let mut cfg = crate::support::gpu::inference_config();
+                cfg.runtime.coop = CoopPolicy::Disabled;
+                cfg.options.knobs.prefer_matmul = Some(prefer);
+                let mut session = meganeura::build(&g, cfg).0;
+                if prefer == Path::Register {
+                    assert!(
+                        session
+                            .plan()
+                            .dispatches
+                            .iter()
+                            .any(|d| matches!(d.kernel, Kernel::RegisterMatmul(_))),
+                        "expected RegisterMatmul for TransposedA {m}x{k}x{n}"
+                    );
+                }
+                session.set_input("a", &a_t_data);
+                session.set_parameter("b", &b_data);
+                session.step();
+                session.wait();
+                session.read_output(m * n)
+            };
+            let expected = run(Path::Compiled);
+            let actual = run(Path::Register);
+            let max_err = expected
+                .iter()
+                .zip(&actual)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err <= 1e-4,
+                "RegisterMatmul TransposedA {m}x{k}x{n} mismatch: max_err={max_err}"
+            );
+        }
+
+        // 2. TransposedB: A @ B^T
+        {
+            let mut g = Graph::new();
+            let a = g.input("a", &[m, k]);
+            let b = g.parameter("b", &[n, k]);
+            let y = g.matmul_bt(a, b);
+            g.set_outputs(vec![y]);
+
+            let run = |prefer: Path| {
+                let mut cfg = crate::support::gpu::inference_config();
+                cfg.runtime.coop = CoopPolicy::Disabled;
+                cfg.options.knobs.prefer_matmul = Some(prefer);
+                let mut session = meganeura::build(&g, cfg).0;
+                if prefer == Path::Register {
+                    assert!(
+                        session
+                            .plan()
+                            .dispatches
+                            .iter()
+                            .any(|d| matches!(d.kernel, Kernel::RegisterMatmul(_))),
+                        "expected RegisterMatmul for TransposedB {m}x{k}x{n}"
+                    );
+                }
+                session.set_input("a", &a_data);
+                session.set_parameter("b", &b_t_data);
+                session.step();
+                session.wait();
+                session.read_output(m * n)
+            };
+            let expected = run(Path::Compiled);
+            let actual = run(Path::Register);
+            let max_err = expected
+                .iter()
+                .zip(&actual)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err <= 1e-4,
+                "RegisterMatmul TransposedB {m}x{k}x{n} mismatch: max_err={max_err}"
+            );
+        }
+    }
+}

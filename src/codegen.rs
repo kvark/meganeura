@@ -1683,19 +1683,47 @@ fn optimizer_module(source: &str) -> ShaderModule {
 pub(crate) fn generate_register_matmul(
     [m, n, k]: [u32; 3],
     tile: crate::kernels::matmul::RegisterTile,
+    layout: crate::kernels::matmul::Layout,
     bindings: ProductBindings,
 ) -> ShaderModule {
+    use crate::kernels::matmul::Layout;
     use std::fmt::Write;
+    assert!(
+        matches!(
+            layout,
+            Layout::Plain | Layout::TransposedA | Layout::TransposedB
+        ),
+        "register matmul supports Plain, TransposedA, and TransposedB only, got {layout:?}"
+    );
+    let transposed_a = layout == Layout::TransposedA;
+    let transposed_b = layout == Layout::TransposedB;
     let crate::kernels::matmul::RegisterTile { rows, threads } = tile;
     let (n4, k4) = (n / 4, k / 4);
     let (a, b, c, a_stride) = match bindings {
         ProductBindings::Matmul => ("matrix_a", "matrix_b", "matrix_c", m * k4),
-        ProductBindings::Conv => ("weight", "src", "dst", 0),
+        ProductBindings::Conv => {
+            assert_eq!(
+                layout,
+                Layout::Plain,
+                "convolution register product requires Plain layout"
+            );
+            ("weight", "src", "dst", 0)
+        }
+    };
+    let a_storage = if transposed_a {
+        "array<f32>"
+    } else {
+        "array<vec4<f32>>"
+    };
+    let bbase_expr = if transposed_b {
+        format!("wid.z * {}u + col * {}u", n * k4, 4 * k4)
+    } else {
+        format!("wid.z * {}u + col", k * n4)
     };
     let mut s = String::new();
     let _ = writeln!(
         s,
-        "var<storage> {a}: array<vec4<f32>>;\n\
+        "var<storage> {a}: {a_storage};\n\
          var<storage> {b}: array<vec4<f32>>;\n\
          var<storage, read_write> {c}: array<vec4<f32>>;\n\n\
          @compute @workgroup_size({threads})\n\
@@ -1703,37 +1731,68 @@ pub(crate) fn generate_register_matmul(
              let g = wid.x * {threads}u + lid.x;\n    \
              let col = g % {n4}u;\n    \
              let r0 = (g / {n4}u) * {rows}u;\n    \
-             let abase = wid.z * {};\n    \
-             let bbase = wid.z * {}u + col;\n    \
+             let abase = wid.z * {}u;\n    \
+             let bbase = {bbase_expr};\n    \
              let cbase = wid.z * {}u + col;",
-        format_args!("{a_stride}u"),
-        k * n4,
+        if transposed_a { k * m } else { a_stride },
         m * n4,
     );
     // Threads past the last row block, and rows past `m`, read the last row.
     for i in 0..rows {
-        let _ = writeln!(
-            s,
-            "    let a{i} = abase + min(r0 + {i}u, {}u) * {k4}u;",
-            m - 1
-        );
+        if transposed_a {
+            let _ = writeln!(s, "    let ar{i} = min(r0 + {i}u, {}u);", m - 1);
+        } else {
+            let _ = writeln!(
+                s,
+                "    let a{i} = abase + min(r0 + {i}u, {}u) * {k4}u;",
+                m - 1
+            );
+        }
         let _ = writeln!(s, "    var acc{i} = vec4<f32>();");
     }
-    let _ = writeln!(
-        s,
-        "    for (var t = 0u; t < {k4}u; t++) {{\n        \
-             let b = bbase + t * {};",
-        4 * n4
-    );
-    for q in 0..4 {
-        let _ = writeln!(s, "        let b{q} = {b}[b + {}u];", q * n4);
-    }
-    for i in 0..rows {
+    if transposed_b {
         let _ = writeln!(
             s,
-            "        let x{i} = {a}[a{i} + t];\n        \
-                 acc{i} += x{i}.x * b0 + x{i}.y * b1 + x{i}.z * b2 + x{i}.w * b3;"
+            "    for (var t = 0u; t < {k4}u; t++) {{\n        \
+                 let b = bbase + t;"
         );
+        for q in 0..4 {
+            let _ = writeln!(s, "        let b{q} = {b}[b + {}u];", q * k4);
+        }
+    } else {
+        let _ = writeln!(
+            s,
+            "    for (var t = 0u; t < {k4}u; t++) {{\n        \
+                 let b = bbase + t * {}u;",
+            4 * n4
+        );
+        for q in 0..4 {
+            let _ = writeln!(s, "        let b{q} = {b}[b + {}u];", q * n4);
+        }
+    }
+    for i in 0..rows {
+        if transposed_a {
+            let _ = writeln!(
+                s,
+                "        let a_off{i} = abase + (t * 4u) * {m}u + ar{i};\n        \
+                 let x{i} = vec4<f32>({a}[a_off{i}], {a}[a_off{i} + {m}u], {a}[a_off{i} + {}u], {a}[a_off{i} + {}u]);",
+                2 * m,
+                3 * m
+            );
+        } else {
+            let _ = writeln!(s, "        let x{i} = {a}[a{i} + t];");
+        }
+        if transposed_b {
+            let _ = writeln!(
+                s,
+                "        acc{i} += vec4<f32>(dot(x{i}, b0), dot(x{i}, b1), dot(x{i}, b2), dot(x{i}, b3));"
+            );
+        } else {
+            let _ = writeln!(
+                s,
+                "        acc{i} += x{i}.x * b0 + x{i}.y * b1 + x{i}.z * b2 + x{i}.w * b3;"
+            );
+        }
     }
     s.push_str("    }\n");
     for i in 0..rows {
