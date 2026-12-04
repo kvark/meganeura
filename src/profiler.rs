@@ -412,6 +412,9 @@ pub struct DispatchProfile {
     pub weight_format: String,
     pub has_prologue: bool,
     pub has_epilogue: bool,
+    /// Its output stays valid until a parameter changes, so steady-state
+    /// steps leave it out and its samples from those steps are zero.
+    pub parameter_invariant: bool,
     pub timing_samples_ms: Vec<f64>,
     pub median_ms: f64,
     pub p25_ms: f64,
@@ -617,7 +620,14 @@ fn capture_windows(
             wall_ms += wall_start.elapsed().as_secs_f64() * 1000.0;
 
             let timed = session.profiled_dispatch_timings();
-            if timed.len() != window.len() {
+            // A steady-state step leaves out the parameter-invariant
+            // dispatches, whose outputs stay valid until a parameter changes.
+            let dispatches = &session.plan().dispatches;
+            let steady: Vec<usize> = window
+                .clone()
+                .filter(|&index| !dispatches[index].parameter_invariant)
+                .collect();
+            if timed.len() != window.len() && timed.len() != steady.len() {
                 if session.gpu_timings().is_empty() {
                     return Err(ProfileError::MissingGpuTimings { sample });
                 }
@@ -628,23 +638,29 @@ fn capture_windows(
                 });
             }
 
-            // The session reports one entry per dispatch in the window, in
-            // order. Checking it here keeps a stitching bug from surfacing
-            // later as an out-of-bounds index in the aggregation, where the
-            // cause would be a good deal harder to see.
+            // The session reports one entry per dispatch it ran, in order.
+            // Checking it here keeps a stitching bug from surfacing later as
+            // an out-of-bounds index in the aggregation, where the cause would
+            // be a good deal harder to see.
             let attributed: Vec<usize> = timed.iter().map(|entry| entry.0).collect();
-            if !attributed.iter().copied().eq(window.clone()) {
+            if !attributed.iter().copied().eq(window.clone()) && attributed != steady {
                 return Err(ProfileError::Attribution {
                     sample,
                     detail: format!("window {window:?} came back as {attributed:?}"),
                 });
             }
 
-            for (index, name, duration) in timed {
+            let mut timed = timed.into_iter().peekable();
+            for index in window.clone() {
+                // A dispatch the step left out cost it nothing.
+                let Some((_, name, duration)) = timed.next_if(|entry| entry.0 == index) else {
+                    timing_samples[index].push(0.0);
+                    continue;
+                };
                 let duration_ms = duration.as_secs_f64() * 1000.0;
                 total_ms += duration_ms;
                 timing_samples[index].push(duration_ms);
-                if sample == 0 {
+                if timestamp_labels[index].is_empty() {
                     timestamp_labels[index] = name;
                 }
             }
@@ -721,6 +737,7 @@ fn capture_windows(
             weight_format: format!("{:?}", dispatch.weight_format),
             has_prologue: dispatch.matmul_prologue.is_some(),
             has_epilogue: dispatch.matmul_epilogue.is_some(),
+            parameter_invariant: dispatch.parameter_invariant,
             timing_samples_ms: timing_samples[index].clone(),
             median_ms,
             p25_ms: quantile(&timing_samples[index], 0.25),

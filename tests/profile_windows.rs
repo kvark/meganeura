@@ -5,7 +5,7 @@
 use crate::support::chain;
 use meganeura::profiler::{CaptureOptions, capture_session_profile};
 use meganeura::train::SessionConfig;
-use meganeura::{GpuOptions, Session, init_gpu_context_with};
+use meganeura::{CoopPolicy, GpuOptions, Graph, Session, init_gpu_context_with};
 use std::sync::{Arc, OnceLock};
 
 fn timing_context() -> Option<Arc<blade_graphics::Context>> {
@@ -326,4 +326,67 @@ fn a_failed_capture_leaves_the_session_unprofiled() {
     session.read_output_by_index(0, &mut out);
     assert!(out.iter().all(|v| v.is_finite()));
     assert_eq!(out, run_unprofiled(), "the later step did not match");
+}
+
+/// A steady-state step leaves out parameter-invariant dispatches, here a
+/// Winograd weight transform as in ResNet-50. A capture still covers every
+/// dispatch and counts the skipped ones as free.
+#[test]
+fn capture_counts_skipped_parameter_invariant_dispatches_as_free() {
+    let Some(gpu) = timing_context() else {
+        eprintln!("SKIP: selected device cannot timestamp GPU passes");
+        return;
+    };
+    let (channels, size) = (64, 28);
+    let mut graph = Graph::new();
+    let x = graph.input("x", &[channels * size * size]);
+    let w = graph.parameter("w", &[channels * channels * 9]);
+    let (c, hw) = (channels as u32, size as u32);
+    let y = graph.conv2d(x, w, 1, c, hw, hw, c, 3, 3, 1, 1);
+    graph.set_outputs(vec![y]);
+    let mut config = SessionConfig::inference_from_env_on(gpu);
+    config.runtime.gpu_timing = true;
+    config.runtime.coop = CoopPolicy::Disabled;
+    let (mut session, _) = meganeura::train::build(&graph, config);
+    let invariant: Vec<usize> = session
+        .plan()
+        .dispatches
+        .iter()
+        .enumerate()
+        .filter(|(_, dispatch)| dispatch.parameter_invariant)
+        .map(|(index, _)| index)
+        .collect();
+    assert!(
+        !invariant.is_empty(),
+        "a 3x3 convolution of a parameter no longer has a parameter-invariant dispatch"
+    );
+    let input = vec![0.25; channels * size * size];
+    session.set_parameter("w", &vec![0.05; channels * channels * 9]);
+    session.set_input("x", &input);
+    // The first step computes the invariant outputs; later steps reuse them.
+    session.step();
+    session.wait();
+
+    const SAMPLES: usize = 2;
+    let profile = capture_session_profile(
+        &mut session,
+        |s| s.set_input("x", &input),
+        CaptureOptions {
+            samples: SAMPLES,
+            ..CaptureOptions::default()
+        },
+    )
+    .expect("a steady-state capture skips parameter-invariant dispatches");
+    assert_eq!(profile.dispatches.len(), session.plan().dispatches.len());
+    for dispatch in &profile.dispatches {
+        let (label, samples) = (&dispatch.label, &dispatch.timing_samples_ms);
+        assert_eq!(samples.len(), SAMPLES, "{label}");
+        assert_eq!(
+            dispatch.parameter_invariant,
+            invariant.contains(&dispatch.index)
+        );
+        if dispatch.parameter_invariant {
+            assert_eq!(samples, &[0.0; SAMPLES], "{label}");
+        }
+    }
 }
