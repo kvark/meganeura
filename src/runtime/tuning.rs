@@ -455,13 +455,16 @@ pub(super) fn tile_module(
             let p = crate::kernels::conv::Params::from(dispatch);
             (p.out_channels, p.out_h * p.out_w, p.in_channels)
         });
+        let layout = crate::kernels::matmul::Layout::from_entry(&dispatch.shader)
+            .unwrap_or(crate::kernels::matmul::Layout::Plain);
         let bindings = match dispatch.shader.shader_group() {
-            crate::codegen::ShaderGroup::MatMul | crate::codegen::ShaderGroup::BatchMatMul => {
-                crate::codegen::ProductBindings::Matmul
-            }
+            crate::codegen::ShaderGroup::MatMul
+            | crate::codegen::ShaderGroup::MatMulAT
+            | crate::codegen::ShaderGroup::MatMulBT
+            | crate::codegen::ShaderGroup::BatchMatMul => crate::codegen::ProductBindings::Matmul,
             _ => crate::codegen::ProductBindings::Conv,
         };
-        return crate::codegen::generate_register_matmul([m, n, k], tile, bindings);
+        return crate::codegen::generate_register_matmul([m, n, k], tile, layout, bindings);
     }
     if crate::kernels::matmul::Layout::from_entry(&dispatch.shader).is_some() {
         let mut selected = dispatch.clone();

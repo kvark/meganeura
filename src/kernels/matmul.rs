@@ -1082,8 +1082,11 @@ pub(crate) fn register_product_tile(
 }
 
 fn register_admits(problem: &Problem, target: &Target) -> Result<(), Rejection> {
-    if problem.layout != Layout::Plain {
-        Err("the register kernel computes plain products only")
+    if !matches!(
+        problem.layout,
+        Layout::Plain | Layout::TransposedA | Layout::TransposedB
+    ) {
+        Err("the register kernel does not take a fused addend binding")
     } else if problem.k >= LONG_SCALAR_K {
         Err("long scalar reductions need partial sums")
     } else if problem.pinned || problem.locked {
@@ -1218,6 +1221,20 @@ mod tests {
         };
         let plain = Problem::plain(Layout::Plain, [300, 128, 512], false);
         assert_eq!(select(&plain, &bare), Path::Register);
+        assert_eq!(
+            select(
+                &Problem::plain(Layout::TransposedA, [300, 128, 512], false),
+                &bare
+            ),
+            Path::Register
+        );
+        assert_eq!(
+            select(
+                &Problem::plain(Layout::TransposedB, [300, 128, 512], false),
+                &bare
+            ),
+            Path::Register
+        );
         let coop = Target {
             matrix_hardware: true,
             ..bare
@@ -1234,9 +1251,9 @@ mod tests {
             ),
             (plain, preferred, "another path is preferred"),
             (
-                Problem::plain(Layout::TransposedB, [300, 128, 512], false),
+                Problem::plain(Layout::PlainAdd, [300, 128, 512], false),
                 bare,
-                "the register kernel computes plain products only",
+                "the register kernel does not take a fused addend binding",
             ),
             (
                 Problem::plain(Layout::Plain, [300, 130, 512], false),

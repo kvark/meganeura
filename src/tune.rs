@@ -754,7 +754,10 @@ impl MatmulTile {
             return None;
         }
         if let Self::Register(tile) = self
-            && (!(class.shader == ShaderEntry::MatMul && class.conv2d.is_none()
+            && (!(matches!(
+                class.shader,
+                ShaderEntry::MatMul | ShaderEntry::MatMulAT | ShaderEntry::MatMulBT
+            ) && class.conv2d.is_none()
                 || class.conv_product())
                 || class.weight_format != crate::compile::WeightFormat::F32
                 || class.epilogue.is_some()

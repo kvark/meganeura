@@ -2270,14 +2270,20 @@ impl Pipelines {
                 crate::codegen::generate_register_conv(params, block)
             }
             Variant::RegisterMatmul(ref entry, mnk, tile) => {
-                let bindings = if entry.shader_group() == crate::codegen::ShaderGroup::MatMul
-                    || entry.shader_group() == crate::codegen::ShaderGroup::BatchMatMul
-                {
+                let layout = crate::kernels::matmul::Layout::from_entry(entry)
+                    .unwrap_or(crate::kernels::matmul::Layout::Plain);
+                let bindings = if matches!(
+                    entry.shader_group(),
+                    crate::codegen::ShaderGroup::MatMul
+                        | crate::codegen::ShaderGroup::MatMulAT
+                        | crate::codegen::ShaderGroup::MatMulBT
+                        | crate::codegen::ShaderGroup::BatchMatMul
+                ) {
                     crate::codegen::ProductBindings::Matmul
                 } else {
                     crate::codegen::ProductBindings::Conv
                 };
-                crate::codegen::generate_register_matmul(mnk, tile, bindings)
+                crate::codegen::generate_register_matmul(mnk, tile, layout, bindings)
             }
             Variant::SpecializedConv(..) => {
                 let tile = crate::tune::MatmulTile::selected(dispatch, None)
