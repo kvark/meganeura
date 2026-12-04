@@ -125,18 +125,16 @@ impl GemvShape {
     /// The shape a group is generated with when nothing has chosen one.
     ///
     /// Every GEMV kernel is written at the width that suits its own access
-    /// pattern — the plain form wide enough to hide DRAM latency at M=1, the
-    /// fused-add and transposed forms narrow enough to stay coalesced — so
-    /// the default is per group rather than one number.
+    /// pattern — the non-transposed forms wide enough to hide DRAM latency at
+    /// M=1, the transposed forms narrow enough to stay coalesced — so the
+    /// default is per group rather than one number.
     ///
     /// [`crate::compile::CompileOptions::gemv_shape`] replaces it, and
     /// measurement challenges whichever is in force.
     pub(crate) fn initial(group: ShaderGroup) -> Self {
         let threads = match group {
-            ShaderGroup::MatMulGemv => 256,
-            ShaderGroup::MatMulGemvAdd
-            | ShaderGroup::MatMulGemvBT
-            | ShaderGroup::MatMulGemvBTAdd => 32,
+            ShaderGroup::MatMulGemv | ShaderGroup::MatMulGemvAdd => 256,
+            ShaderGroup::MatMulGemvBT | ShaderGroup::MatMulGemvBTAdd => 32,
             _ => panic!("{group:?} is not a GEMV group"),
         };
         Self {
