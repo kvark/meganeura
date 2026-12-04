@@ -176,14 +176,54 @@ impl GemvShape {
 /// Determines which shader variant is generated for coop matmul.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CoopConfig {
-    /// Cooperative matrix tile dimension (8 for Apple Silicon, 16 for RDNA3/Volta+).
+    /// Cooperative matrix tile column/K dimension (`8` for Apple Silicon /
+    /// lavapipe `8×8×8`, `16` for NVIDIA / RDNA3 `16×16×16` and Intel Xe2
+    /// rectangular `8×16×16`).
     pub tile_size: u32,
+    /// Cooperative matrix tile row dimension (`8` for Intel Xe2 `8×16×16` and
+    /// `8×8×8`; `16` for `16×16×16`; `0` aliases `tile_size`).
+    pub tile_rows: u32,
     /// Use f16 input with f32 accumulators when true, or all-f32 when false.
     pub use_f16_input: bool,
 }
 
 impl CoopConfig {
-    /// Output tile per workgroup = 2 × tile_size (2×2 grid of coop tiles).
+    /// Construct a square `[tile_size, tile_size, tile_size]` configuration.
+    pub const fn square(tile_size: u32, use_f16_input: bool) -> Self {
+        Self {
+            tile_size,
+            tile_rows: tile_size,
+            use_f16_input,
+        }
+    }
+
+    /// Construct from a native hardware cooperative matrix shape `[m, n, k]`
+    /// (with `n == k`).
+    pub const fn from_shape(shape: [u32; 3], use_f16_input: bool) -> Self {
+        Self {
+            tile_size: shape[1],
+            tile_rows: shape[0],
+            use_f16_input,
+        }
+    }
+
+    /// Effective cooperative matrix tile row dimension.
+    pub const fn tile_rows(&self) -> u32 {
+        if self.tile_rows == 0 {
+            self.tile_size
+        } else {
+            self.tile_rows
+        }
+    }
+
+    /// Native hardware cooperative matrix shape `[m, n, k]`.
+    pub const fn native_shape(&self) -> [u32; 3] {
+        [self.tile_rows(), self.tile_size, self.tile_size]
+    }
+
+    /// Output tile per workgroup = 2 × tile_size (2×2 subgroup grid; for
+    /// rectangular `8×16×16`, each subgroup stacks 2×1 tiles for the same
+    /// 32×32 workgroup tile).
     pub fn output_tile(&self) -> u32 {
         2 * self.tile_size
     }
@@ -1189,10 +1229,7 @@ pub(crate) fn generate_module_coop_typed_with_subgroup(
         return gen_matmul_coop_stored(
             addend,
             variant,
-            &CoopConfig {
-                tile_size: 16,
-                use_f16_input: types.multiply != crate::DType::F32,
-            },
+            &CoopConfig::square(16, types.multiply != crate::DType::F32),
             None,
             None,
             1,
@@ -3206,7 +3243,6 @@ fn gen_matmul_coop_stored(
     if config.tile_size == 8 && !config.use_f16_input {
         return gen_matmul_coop_f32_8x8(fused_add, variant, prologue, epilogue, copies);
     }
-    let tile = config.tile_size;
     let output_tile = config.output_tile();
     let subgroup = workgroup::checked_subgroup_kernel_width(subgroup);
     let types = match typed {
@@ -3265,7 +3301,7 @@ fn gen_matmul_coop_stored(
     workgroup::subgroup_kernel(
         shape,
         types,
-        [tile, tile, tile],
+        config.native_shape(),
         subgroup,
         &workgroup::SubgroupLayout {
             variant,
@@ -3496,6 +3532,21 @@ impl CoopCaps {
     pub fn supports_16x16_f16(&self) -> bool {
         self.f16_tile == 16
     }
+
+    /// Best native F16×F16→F32 cooperative matrix shape `[M, N, K]`,
+    /// including rectangular `[8, 16, 16]` (Intel Xe2 / XMX) alongside
+    /// square `[16, 16, 16]` and `[8, 8, 8]`.
+    pub fn f16_shape(&self) -> Option<[u32; 3]> {
+        if self.f16_tile == 16 {
+            Some([16, 16, 16])
+        } else if self.f16_attention_rows > 0 {
+            Some([self.f16_attention_rows, 16, 16])
+        } else if self.f16_tile > 0 {
+            Some([self.f16_tile; 3])
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3511,6 +3562,33 @@ mod coop_caps_tests {
             }
             .is_supported()
         );
+        assert_eq!(
+            CoopCaps {
+                f16_attention_rows: 8,
+                ..Default::default()
+            }
+            .f16_shape(),
+            Some([8, 16, 16])
+        );
+        assert_eq!(
+            CoopCaps {
+                f16_tile: 16,
+                f32_tile: 0,
+                f16_attention_rows: 16,
+            }
+            .f16_shape(),
+            Some([16, 16, 16])
+        );
+        assert_eq!(
+            CoopCaps {
+                f16_tile: 8,
+                f32_tile: 0,
+                f16_attention_rows: 0,
+            }
+            .f16_shape(),
+            Some([8, 8, 8])
+        );
+        assert_eq!(CoopCaps::default().f16_shape(), None);
         assert!(
             CoopCaps {
                 f16_tile: 16,
@@ -3767,10 +3845,7 @@ mod tests {
         let coop_caps = naga::valid::Capabilities::COOPERATIVE_MATRIX
             | naga::valid::Capabilities::SHADER_FLOAT16
             | naga::valid::Capabilities::SUBGROUP;
-        let config = CoopConfig {
-            tile_size: 16,
-            use_f16_input: true,
-        };
+        let config = CoopConfig::square(16, true);
         for &(group, caps) in &groups {
             if coop_shape(group).is_none() {
                 continue;
@@ -4164,10 +4239,10 @@ mod tests {
     fn horizontal_matmul_modules_validate() {
         use naga::valid::{Capabilities, ValidationFlags, Validator};
         let flags = ValidationFlags::all() ^ ValidationFlags::BINDINGS;
-        let coop = CoopConfig {
-            tile_size: 16,
-            use_f16_input: true,
-        };
+        let coops = [
+            CoopConfig::square(16, true),
+            CoopConfig::from_shape([8, 16, 16], true),
+        ];
         for count in [2u32, 3] {
             for group in [
                 ShaderGroup::MatMul,
@@ -4182,21 +4257,28 @@ mod tests {
                     .validate(&module.module)
                     .unwrap_or_else(|e| panic!("horizontal {group:?} {count} failed: {e:#?}"));
             }
-            let module = generate_horizontal_matmul(
-                ShaderGroup::MatMul,
-                count,
-                Some(&coop),
-                workgroup::SUBGROUP_WIDTH,
-            );
-            assert!(module.source.contains("matrix_b0"));
-            Validator::new(
-                flags,
-                Capabilities::COOPERATIVE_MATRIX
-                    | Capabilities::SHADER_FLOAT16
-                    | Capabilities::SUBGROUP,
-            )
-            .validate(&module.module)
-            .unwrap_or_else(|e| panic!("horizontal coop {count} failed: {e:#?}"));
+            for coop in &coops {
+                let module = generate_horizontal_matmul(
+                    ShaderGroup::MatMul,
+                    count,
+                    Some(coop),
+                    workgroup::SUBGROUP_WIDTH,
+                );
+                assert!(module.source.contains("matrix_b0"));
+                Validator::new(
+                    flags,
+                    Capabilities::COOPERATIVE_MATRIX
+                        | Capabilities::SHADER_FLOAT16
+                        | Capabilities::SUBGROUP,
+                )
+                .validate(&module.module)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "horizontal coop {count} {:?} failed: {e:#?}",
+                        coop.native_shape()
+                    )
+                });
+            }
         }
     }
 
@@ -4205,10 +4287,7 @@ mod tests {
         use crate::compile::{BufferRef, MatMulEpilogue, MatMulPrologue, PrologueLoadKind};
         use crate::schedule::{PointwiseDAG, Pw};
         use naga::valid::{Capabilities, ValidationFlags, Validator};
-        let config = CoopConfig {
-            tile_size: 8,
-            use_f16_input: false,
-        };
+        let config = CoopConfig::square(8, false);
         assert_eq!(config.matmul_output_tile(), 32);
         assert_eq!(
             config.output_tile(),
@@ -4281,10 +4360,7 @@ mod tests {
             },
             inputs: Vec::new(),
         };
-        let config = CoopConfig {
-            tile_size: 16,
-            use_f16_input: true,
-        };
+        let config = CoopConfig::square(16, true);
         let capabilities = Capabilities::COOPERATIVE_MATRIX
             | Capabilities::SHADER_FLOAT16
             | Capabilities::SUBGROUP;
@@ -4313,18 +4389,14 @@ mod tests {
         }
     }
 
-    /// f16-input tiles read stored f16 weights directly, in every layout,
-    /// with and without a fused epilogue.
+    /// f16-input tiles, square and rectangular, read stored f16 weights
+    /// directly in every layout, with and without a fused epilogue.
     #[test]
     fn cooperative_matmul_reads_f16_weights() {
         use crate::compile::{BufferRef, MatMulEpilogue, MatMulPrologue, PrologueLoadKind};
         use crate::schedule::{PointwiseDAG, Pw};
         use naga::valid::{Capabilities, ValidationFlags, Validator};
 
-        let config = CoopConfig {
-            tile_size: 16,
-            use_f16_input: true,
-        };
         let epilogue = MatMulEpilogue {
             dag: PointwiseDAG {
                 n_inputs: 1,
@@ -4343,23 +4415,30 @@ mod tests {
             | Capabilities::SHADER_FLOAT16
             | Capabilities::SUBGROUP;
         let flags = ValidationFlags::all() ^ ValidationFlags::BINDINGS;
-        for group in [
-            ShaderGroup::MatMul,
-            ShaderGroup::MatMulAdd,
-            ShaderGroup::MatMulAT,
-            ShaderGroup::MatMulBT,
-            ShaderGroup::MatMulBTAdd,
-        ] {
+        let configs = [
+            CoopConfig::square(16, true),
+            CoopConfig::from_shape([8, 16, 16], true),
+        ];
+        for (config, group) in configs.iter().flat_map(|config| {
+            [
+                ShaderGroup::MatMul,
+                ShaderGroup::MatMulAdd,
+                ShaderGroup::MatMulAT,
+                ShaderGroup::MatMulBT,
+                ShaderGroup::MatMulBTAdd,
+            ]
+            .map(|group| (config, group))
+        }) {
             let plain = generate_module_coop_weighted(
                 group,
-                &config,
+                config,
                 WeightFormat::F16,
                 workgroup::SUBGROUP_WIDTH,
             );
             assert!(plain.source.contains("vec4<f16>"), "{group:?}");
             let fused = generate_coop_matmul_with_dag_epilogue(
                 group,
-                &config,
+                config,
                 &epilogue,
                 WeightFormat::F16,
                 workgroup::SUBGROUP_WIDTH,
@@ -4368,7 +4447,7 @@ mod tests {
             let with_prologue = gen_matmul_coop_with_prologue(
                 add,
                 variant,
-                &config,
+                config,
                 &prologue,
                 WeightFormat::F16,
                 workgroup::SUBGROUP_WIDTH,
@@ -4376,7 +4455,12 @@ mod tests {
             for module in [plain, fused, with_prologue] {
                 Validator::new(flags, capabilities)
                     .validate(&module.module)
-                    .unwrap_or_else(|error| panic!("{group:?} f16 weights: {error:#?}"));
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "{group:?} {:?} f16 weights: {error:#?}",
+                            config.native_shape()
+                        )
+                    });
             }
         }
     }
@@ -4964,18 +5048,10 @@ mod tests {
             | Capabilities::SUBGROUP;
         let flags = ValidationFlags::all() ^ ValidationFlags::BINDINGS;
         let configs = [
-            CoopConfig {
-                tile_size: 8,
-                use_f16_input: false,
-            },
-            CoopConfig {
-                tile_size: 16,
-                use_f16_input: false,
-            },
-            CoopConfig {
-                tile_size: 16,
-                use_f16_input: true,
-            },
+            CoopConfig::square(8, false),
+            CoopConfig::square(16, false),
+            CoopConfig::square(16, true),
+            CoopConfig::from_shape([8, 16, 16], true),
         ];
 
         // Test several kernel configs x direction combinations

@@ -14,10 +14,7 @@ fn main() {
         // Cooperative execution is a modifier, not a group of its own, so
         // it needs a tile config rather than a group name.
         _ => {
-            let config = CoopConfig {
-                tile_size: 16,
-                use_f16_input: true,
-            };
+            let config = CoopConfig::square(16, true);
             generate_module_coop(ShaderGroup::MatMul, &config).source
         }
     };

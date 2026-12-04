@@ -1,5 +1,12 @@
 # Unreleased
 
+- The generic cooperative matmul and convolution paths use rectangular
+  hardware shapes. `CoopCaps::f16_shape` picks `16×16×16`, `8×16×16` or
+  `8×8×8`, and `CoopConfig` carries the native shape into `subgroup_kernel`
+  while keeping the 32-wide workgroup output tile. Intel Xe2 (Arc B570), whose
+  only F16 shape is `8×16×16`, previously ran no cooperative dispatches
+  outside the typed search path.
+
 - Cooperative dense matrix products (`coop_tiled.rs`, `gen_matmul_coop_stored`,
   horizontal batched cooperative matmuls) and cooperative 2D convolutions
   (`conv_coop.rs`) now all lower through the single subgroup-tiled product

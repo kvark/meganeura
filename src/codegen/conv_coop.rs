@@ -33,7 +33,6 @@ pub fn generate_conv2d_coop_module(
     config: &CoopConfig,
     subgroup: u32,
 ) -> ShaderModule {
-    let tile = config.tile_size;
     let output_tile = config.output_tile();
     let subgroup = checked_subgroup_kernel_width(subgroup);
     let types = if config.use_f16_input {
@@ -281,7 +280,7 @@ pub fn generate_conv2d_coop_module(
     subgroup_kernel(
         shape,
         types,
-        [tile, tile, tile],
+        config.native_shape(),
         subgroup,
         &SubgroupLayout {
             variant: MatMulCoopVariant::BT,
