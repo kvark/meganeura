@@ -603,10 +603,7 @@ mod tests {
 
     #[test]
     fn small_block_shapes_preserve_nvidia_scalar_geometry() {
-        let coop = CoopConfig {
-            tile_size: 16,
-            use_f16_input: true,
-        };
+        let coop = CoopConfig::square(16, true);
         for rows in [6, 16] {
             for (inner, columns) in [(1024, 256), (256, 768)] {
                 let mut serial = Graph::new();
@@ -858,10 +855,7 @@ mod tests {
         let logical = plan.buffers[out_buf.0 as usize];
         assert_eq!(logical, 385 * 384 * 4);
 
-        let coop = CoopConfig {
-            tile_size: 16,
-            use_f16_input: true,
-        };
+        let coop = CoopConfig::square(16, true);
         let device = caps();
         plan.finalize_for_target(&LowerTarget {
             coop_config: Some(&coop),

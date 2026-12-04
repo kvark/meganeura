@@ -621,10 +621,7 @@ mod tests {
                 .unwrap();
             assert_eq!(plan.dispatches[0].workgroups, [2, 2, splits]);
             assert_eq!(plan.output_buffers, base.output_buffers);
-            let config = CoopConfig {
-                tile_size: 16,
-                use_f16_input: false,
-            };
+            let config = CoopConfig::square(16, false);
             let mut class = TuneClass::from_dispatch(&plan.dispatches[0], Some(&config)).unwrap();
             assert_eq!(class.split_k, splits > 1);
             class.binding_bytes = plan.dispatches[0]

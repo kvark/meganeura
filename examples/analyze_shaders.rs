@@ -233,10 +233,7 @@ fn main() {
     // 1. Coop matmul (f16 path, tile=16)
     println!("Cooperative matmul (tile=16, f16 input, f32 accum):");
     {
-        let config = CoopConfig {
-            tile_size: 16,
-            use_f16_input: true,
-        };
+        let config = CoopConfig::square(16, true);
         // The cooperative form is a modifier on the scalar group, so the
         // entry alone names the kernel.
         let cases: &[(&str, ShaderEntry)] = &[
@@ -254,10 +251,7 @@ fn main() {
     // 2. Coop matmul (f32 path, tile=8 — Apple Silicon)
     println!("\nCooperative matmul (tile=8, f32 — Apple path):");
     {
-        let config = CoopConfig {
-            tile_size: 8,
-            use_f16_input: false,
-        };
+        let config = CoopConfig::square(8, false);
         let sm = meganeura::codegen::generate_module_coop(ShaderGroup::MatMul, &config);
         analyze(
             "matmul_coop_8x8_f32",
@@ -424,13 +418,7 @@ fn main() {
             &sm_coop,
             &ShaderEntry::FlashAttentionCoop,
             dump,
-            coop_gpu(
-                gpu_ref,
-                &CoopConfig {
-                    tile_size: 16,
-                    use_f16_input: true,
-                },
-            ),
+            coop_gpu(gpu_ref, &CoopConfig::square(16, true)),
         );
     }
 

@@ -195,6 +195,10 @@ pub(crate) fn gemv_group(entry: &ShaderEntry) -> Option<crate::codegen::ShaderGr
     }
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 /// Implementations with identical bindings and logical extents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MatmulTile {
@@ -217,6 +221,10 @@ pub enum MatmulTile {
     },
     CooperativeF16 {
         tile_size: u32,
+        /// Hardware row dimension when rectangular (e.g. `8` for `8×16×16`);
+        /// `0` means square (`tile_size`).
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        tile_rows: u32,
     },
     CooperativeWorkgroup {
         shape: crate::codegen::WorkgroupMatmulShape,
@@ -379,6 +387,11 @@ impl MatmulTile {
                     .filter(|c| c.use_f16_input)
                     .map(|c| Self::CooperativeF16 {
                         tile_size: c.tile_size,
+                        tile_rows: if c.tile_rows() == c.tile_size {
+                            0
+                        } else {
+                            c.tile_rows()
+                        },
                     })
                     .or_else(|| Self::native_cooperative(config)),
                 Kernel::CooperativeWorkgroup { shape, splits, .. } => {
@@ -400,18 +413,16 @@ impl MatmulTile {
 
     pub(crate) fn coop_config(self) -> Option<CoopConfig> {
         match self {
-            Self::CooperativeF16 { tile_size } => Some(CoopConfig {
+            Self::CooperativeF16 {
                 tile_size,
+                tile_rows,
+            } => Some(CoopConfig {
+                tile_size,
+                tile_rows: if tile_rows == 0 { tile_size } else { tile_rows },
                 use_f16_input: true,
             }),
-            Self::CooperativeTiled { .. } => Some(CoopConfig {
-                tile_size: 16,
-                use_f16_input: false,
-            }),
-            Self::CooperativeF32 { tile_size } => Some(CoopConfig {
-                tile_size,
-                use_f16_input: false,
-            }),
+            Self::CooperativeTiled { .. } => Some(CoopConfig::square(16, false)),
+            Self::CooperativeF32 { tile_size } => Some(CoopConfig::square(tile_size, false)),
             _ => None,
         }
     }
@@ -802,9 +813,19 @@ impl MatmulTile {
             // Each partition writes a whole output of partial sums.
             *sizes.last_mut()? = sizes.last()?.checked_mul(splits as usize)?;
         }
-        if let Self::CooperativeF32 { tile_size } | Self::CooperativeF16 { tile_size } = self {
+        if let Self::CooperativeF32 { tile_size }
+        | Self::CooperativeF16 {
+            tile_size,
+            tile_rows: _,
+        } = self
+        {
             use crate::kernels::matmul;
-            if class.conv2d.is_some() || !matches!(tile_size, 8 | 16) {
+            let rows = self.coop_config().map_or(tile_size, |c| c.tile_rows());
+            if class.conv2d.is_some()
+                || !matches!(tile_size, 8 | 16)
+                || !matches!(rows, 8 | 16)
+                || rows > tile_size
+            {
                 return None;
             }
             let problem = matmul::Problem::plain(
@@ -1297,6 +1318,11 @@ impl TuneClass {
             } else if let Some(config) = config.filter(|c| c.use_f16_input) {
                 candidates.push(MatmulTile::CooperativeF16 {
                     tile_size: config.tile_size,
+                    tile_rows: if config.tile_rows() == config.tile_size {
+                        0
+                    } else {
+                        config.tile_rows()
+                    },
                 });
             }
             // Keep the incumbent's partition count first, then explore other
@@ -2158,10 +2184,7 @@ mod tests {
             }
         }
         let mut automatic = class(256, 512, 256);
-        let native = CoopConfig {
-            tile_size: 16,
-            use_f16_input: false,
-        };
+        let native = CoopConfig::square(16, false);
         assert!(
             automatic
                 .challengers(MatmulTile::Tile64, Some(&native), &[])
@@ -2176,7 +2199,10 @@ mod tests {
             use_f16_input: true,
             ..native
         };
-        let legacy = MatmulTile::CooperativeF16 { tile_size: 16 };
+        let legacy = MatmulTile::CooperativeF16 {
+            tile_size: 16,
+            tile_rows: 0,
+        };
         assert!(legacy.fits(&automatic));
         assert!(!MatmulTile::Tile64.fits(&automatic));
         assert!(
@@ -2901,10 +2927,7 @@ mod tests {
     }
 
     fn native_config(tile_size: u32) -> CoopConfig {
-        CoopConfig {
-            tile_size,
-            use_f16_input: false,
-        }
+        CoopConfig::square(tile_size, false)
     }
 
     fn class(m: u32, n: u32, k: u32) -> TuneClass {
@@ -3092,12 +3115,12 @@ mod tests {
         // while workgroup-scope shapes (subgroup_rows == 0) are excluded.
         let mut coop_class = class.clone();
         coop_class.cooperative_f16 = true;
-        let f16 = CoopConfig {
-            tile_size: 16,
-            use_f16_input: true,
-        };
+        let f16 = CoopConfig::square(16, true);
         let coop_challengers = coop_class.challengers_for_device(
-            MatmulTile::CooperativeF16 { tile_size: 16 },
+            MatmulTile::CooperativeF16 {
+                tile_size: 16,
+                tile_rows: 0,
+            },
             Some(&f16),
             &[[16, 16, 16]],
             32,
