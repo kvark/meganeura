@@ -12,8 +12,9 @@ mod softplus;
 mod split_k;
 pub use lower::CoopPolicy;
 pub use slot::{
-    AffineTerm, AttachmentSummary, Coord, Footprint, IndexBound, IndexMap, Indirection, LoadSlot,
-    NeighbourStage, PairedStore, RoPEPosition, SlotCapabilities, SlotInput, StoreSlot, Stride,
+    AffineTerm, AttachmentSummary, Coord, Footprint, IndexBound, IndexMap, Indirection, LoadGather,
+    LoadSlot, NeighbourStage, PairedStore, RoPEPosition, SlotCapabilities, SlotInput, StoreSlot,
+    Stride,
 };
 pub(crate) use split_k::{epilogue_fits_sum_rows, plan_k_split};
 pub(crate) mod stages;
@@ -391,10 +392,16 @@ pub enum ShaderEntry {
     LayerNormGradX,
     /// Precompute rsqrt for RmsNorm (phase 1 of two-phase fusion)
     RmsNormRsqrt,
+    /// Precompute per-row `(mean, rstd)` for LayerNorm (phase 1 of two-phase fusion).
+    LayerNormStats,
     GroupNorm,
     GroupNormSilu,
     /// Per-slice (sum, M2) of a group, first pass of chunked GroupNorm.
     GroupNormStats,
+    /// Per-(batch, group) `(mean, rstd)` directly from NCHW input (chunks == 1).
+    GroupNormMeanRstd,
+    /// Combine `GroupNormStats` `(sum, M2)` partials into per-(batch, group) `(mean, rstd)`.
+    GroupNormCombineStats,
     GroupNormApply,
     GroupNormGradInput,
     GroupNormGradWeightBias,
@@ -565,9 +572,12 @@ impl ShaderEntry {
             | ShaderEntry::LayerNormGradWB
             | ShaderEntry::LayerNormGradX
             | ShaderEntry::RmsNormRsqrt
+            | ShaderEntry::LayerNormStats
             | ShaderEntry::GroupNorm
             | ShaderEntry::GroupNormSilu
             | ShaderEntry::GroupNormStats
+            | ShaderEntry::GroupNormMeanRstd
+            | ShaderEntry::GroupNormCombineStats
             | ShaderEntry::GroupNormApply
             | ShaderEntry::GroupNormGradInput
             | ShaderEntry::GroupNormGradWeightBias
@@ -707,9 +717,13 @@ impl ShaderEntry {
                 ShaderGroup::LayerNormGrad
             }
             ShaderEntry::RmsNormRsqrt => ShaderGroup::RmsNormRsqrt,
+            ShaderEntry::LayerNormStats => ShaderGroup::LayerNormStats,
             ShaderEntry::GroupNorm => ShaderGroup::GroupNorm,
             ShaderEntry::GroupNormSilu => ShaderGroup::GroupNormSilu,
             ShaderEntry::GroupNormApply | ShaderEntry::GroupNormStats => ShaderGroup::GroupNorm,
+            ShaderEntry::GroupNormMeanRstd | ShaderEntry::GroupNormCombineStats => {
+                ShaderGroup::GroupNormMeanRstd
+            }
             ShaderEntry::GroupNormGradInput => ShaderGroup::GroupNormGrad,
             ShaderEntry::GroupNormGradWeightBias => ShaderGroup::GroupNormGrad,
             ShaderEntry::GroupNormGradStats => ShaderGroup::GroupNormGrad,
@@ -832,10 +846,12 @@ impl ShaderEntry {
             ShaderEntry::RmsNormGradX => "rms_norm_grad_x",
             ShaderEntry::LayerNormGradWB => "layer_norm_grad_wb",
             ShaderEntry::LayerNormGradX => "layer_norm_grad_x",
-            ShaderEntry::RmsNormRsqrt => "main",
+            ShaderEntry::RmsNormRsqrt | ShaderEntry::LayerNormStats => "main",
             ShaderEntry::GroupNorm | ShaderEntry::GroupNormSilu => "main",
             ShaderEntry::GroupNormApply => "apply",
             ShaderEntry::GroupNormStats => "stats",
+            ShaderEntry::GroupNormMeanRstd => "from_src",
+            ShaderEntry::GroupNormCombineStats => "from_partials",
             ShaderEntry::GroupNormGradInput => "grad_input",
             ShaderEntry::GroupNormGradWeightBias => "grad_weight_bias",
             ShaderEntry::GroupNormGradStats => "grad_stats",
@@ -1439,6 +1455,10 @@ pub struct Dispatch {
     /// and resolved (then cleared) by `select_target_variants`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) unfused_epilogue: Vec<UnfusedEpilogueStage>,
+    /// Reversible load-slot fusion rollback stack recorded by `fuse_prologues`
+    /// and resolved (then cleared) by `select_target_variants`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) unfused_prologue: Vec<UnfusedPrologueStage>,
 }
 
 /// One reversible store-slot fusion stage recorded by `fuse_epilogues`.
@@ -1454,6 +1474,26 @@ pub(crate) struct UnfusedEpilogueStage {
     pub orig_requires_full_precision: bool,
     pub orig_is_derivative: bool,
     pub displaced: Dispatch,
+}
+
+/// One reversible load-slot fusion stage recorded by `fuse_prologues`.
+///
+/// Popping from the back peels off the outermost fused load stage (gather or
+/// pointwise prologue) and restores the displaced producer dispatch ahead of
+/// the contraction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct UnfusedPrologueStage {
+    pub prev_prologue: Option<MatMulPrologue>,
+    pub orig_input_a: BufferRef,
+    pub orig_requires_full_precision: bool,
+    pub orig_is_derivative: bool,
+    pub displaced: Dispatch,
+    /// The graph asked for this stage
+    /// ([`crate::graph::ContractionFusion::fuse_pointwise_prologue`]), so
+    /// kernel selection keeps it where the kernel can run it and leaves the
+    /// comparison with the materialized form to whoever asked.
+    #[serde(default)]
+    pub requested: bool,
 }
 
 /// Mutually exclusive implementations. Bindings and launch geometry live on
@@ -1608,6 +1648,11 @@ impl Dispatch {
                 self.matmul_prologue
                     .iter()
                     .flat_map(|pro| pro.inputs.iter().map(|inp| inp.buf)),
+            )
+            .chain(
+                self.matmul_prologue
+                    .iter()
+                    .filter_map(LoadSlot::gather_indices_buf),
             )
             .chain(self.gemv_rmsnorm.iter().map(|rn| rn.weight))
     }
@@ -1940,7 +1985,12 @@ impl ExecutionPlan {
                     .iter()
                     .map(|inp| (value(&inp.buf), inp.map.canonical_key()))
                     .collect();
-                inputs
+                let dag = p.dag.as_ref().map(structural_key);
+                let gather = p
+                    .gather
+                    .as_ref()
+                    .map(|g| (g.key(), g.map.indirect_buf().map(value)));
+                (inputs, dag, gather)
             });
             let norm = d
                 .gemv_rmsnorm
@@ -2103,6 +2153,8 @@ impl ExecutionPlan {
             self.debug_validate("fuse_winograd_add");
             fuse_epilogues(&mut self);
             self.debug_validate("fuse_epilogues");
+            fuse_prologues(&mut self);
+            self.debug_validate("fuse_prologues");
             // Clear compile-time fusion-policy flags that have already taken
             // effect (or had no effect) so structurally identical plans
             // deduplicate in measured search. Retain the prologue flags only
@@ -2110,7 +2162,7 @@ impl ExecutionPlan {
             let norm_outputs: HashSet<BufferRef> = self
                 .dispatches
                 .iter()
-                .filter(|d| is_plain_rmsnorm(d))
+                .filter(|d| is_plain_rmsnorm(d) || d.shader == ShaderEntry::LayerNorm)
                 .map(|d| d.output_buffer)
                 .collect();
             for d in &mut self.dispatches {
@@ -2120,6 +2172,7 @@ impl ExecutionPlan {
                         .first()
                         .is_some_and(|b| norm_outputs.contains(b));
                 if !reads_late_norm {
+                    d.contraction_fusion.fuse_pointwise_prologue = false;
                     d.contraction_fusion.unfuse_prologue = false;
                 }
             }
@@ -3365,6 +3418,34 @@ pub fn fuse_rmsnorm_into_add(plan: &mut ExecutionPlan) {
     plan.debug_validate("fuse_rmsnorm_into_add");
 }
 
+/// Pointwise prologue DAG applying `(x - mean) * rstd * weight + bias`,
+/// optionally followed by `SiLU` (for `GroupNormSilu`).
+///
+/// Inputs: `0 = x`, `1 = mean`, `2 = rstd`, `3 = weight`, `4 = bias`.
+fn norm_apply_dag(apply_silu: bool) -> crate::schedule::PointwiseDAG {
+    use crate::schedule::{PointwiseDAG, Pw};
+    let mut ops = vec![
+        Pw::LoadInput(0), // 0: x
+        Pw::LoadInput(1), // 1: mean
+        Pw::Sub(0, 1),    // 2: x - mean
+        Pw::LoadInput(2), // 3: rstd
+        Pw::Mul(2, 3),    // 4: (x - mean) * rstd
+        Pw::LoadInput(3), // 5: weight
+        Pw::Mul(4, 5),    // 6: norm * weight
+        Pw::LoadInput(4), // 7: bias
+        Pw::Add(6, 7),    // 8: norm * weight + bias
+    ];
+    if apply_silu {
+        ops.push(Pw::Silu(8)); // 9: silu(norm * weight + bias)
+    }
+    let output = ops.len() as u16 - 1;
+    PointwiseDAG {
+        n_inputs: 5,
+        ops,
+        output,
+    }
+}
+
 /// Whether `d` is a cooperative or workgroup matmul that can absorb a split
 /// normalization prologue on `norm_out` (`[rows, cols]`).
 fn matmul_accepts_norm_prologue(
@@ -3373,6 +3454,7 @@ fn matmul_accepts_norm_prologue(
     rows: u32,
     cols: u32,
     extra_factors: usize,
+    simple_multiplicative: bool,
 ) -> bool {
     // A weight-transposed product keeps its materialized input. The tied
     // vocabulary projection of SmolLM2-135M at prefill (128x49152x576) takes
@@ -3389,13 +3471,32 @@ fn matmul_accepts_norm_prologue(
     {
         return false;
     }
+    // A stage with arithmetic of its own (LayerNorm's centre, scale and
+    // shift) runs once per column tile that reads the element, and its
+    // statistics pass stays either way. Into 1500x384x1536 it takes a
+    // cooperative product from 82.9 to 110.6 us on RTX 5070 and from 195.4 to
+    // 293.9 us on Arc B570. Fuse it where one tile spans the output, or
+    // where the graph asks for it.
+    let one_column_tile = |columns: u32| {
+        simple_multiplicative
+            || d.contraction_fusion.fuse_pointwise_prologue
+            || d.mnk().is_some_and(|(_, n, _)| n <= columns)
+    };
     let kernel_ok = match d.kernel {
-        Kernel::Cooperative => true,
+        // Cooperative grids put the column tiles on Y.
+        Kernel::Cooperative => {
+            simple_multiplicative
+                || d.contraction_fusion.fuse_pointwise_prologue
+                || d.workgroups[1] <= 1
+        }
         Kernel::RegisterMatmul(_) => {
-            d.shader == ShaderEntry::MatMul && d.weight_format == WeightFormat::F32
+            simple_multiplicative
+                && d.shader == ShaderEntry::MatMul
+                && d.weight_format == WeightFormat::F32
         }
         Kernel::CooperativeTiled { .. } => {
-            d.weight_format == WeightFormat::F32
+            simple_multiplicative
+                && d.weight_format == WeightFormat::F32
                 && d.matmul_epilogue.is_none()
                 && matches!(d.shader, ShaderEntry::MatMul | ShaderEntry::MatMulBT)
         }
@@ -3403,6 +3504,7 @@ fn matmul_accepts_norm_prologue(
             d.weight_format == WeightFormat::F32
                 && shape.subgroup_rows > 0
                 && types.is_none_or(|t| t.a == crate::DType::F32)
+                && one_column_tile(shape.columns)
         }
         _ => false,
     };
@@ -3412,9 +3514,18 @@ fn matmul_accepts_norm_prologue(
     slot::slot_fits_binding_budget(d, extra_factors)
 }
 
-/// Replace a plain `RmsNorm` whose outputs are consumed solely by
-/// prologue-capable contractions with a tiny `RmsNormRsqrt` dispatch and a
-/// multiplicative prologue on each consumer (e.g. shared Q/K/V projections).
+/// Replace normalization dispatches whose outputs are consumed solely by
+/// prologue-capable contractions with tiny statistics dispatches + fused
+/// contraction prologues (reduction-split fusion):
+///
+/// 1. Single- or multi-consumer plain `RmsNorm` → `RmsNormRsqrt` + multiplicative
+///    prologue on cooperative / workgroup matmuls (e.g. shared Q/K/V projections).
+/// 2. Single- or multi-consumer `LayerNorm` → `LayerNormStats` + affine DAG
+///    prologue on cooperative / workgroup matmuls.
+/// 3. Single- or multi-consumer `GroupNorm`, `GroupNormSilu`, or `GroupNormApply`
+///    → `GroupNormMeanRstd` / `GroupNormCombineStats` + broadcast affine (or
+///    affine + SiLU) DAG prologue on `WinogradInputTransform`.
+///
 /// Scalar matmuls keep their materialized normalized input.
 pub fn fuse_norm_prologues(plan: &mut ExecutionPlan) {
     use std::collections::HashMap;
@@ -3433,6 +3544,16 @@ pub fn fuse_norm_prologues(plan: &mut ExecutionPlan) {
         Rms {
             norm_idx: usize,
             consumers: Vec<usize>,
+        },
+        Layer {
+            norm_idx: usize,
+            consumers: Vec<usize>,
+        },
+        Group {
+            norm_idx: usize,
+            consumers: Vec<usize>,
+            from_partials: bool,
+            apply_silu: bool,
         },
     }
 
@@ -3459,7 +3580,7 @@ pub fn fuse_norm_prologues(plan: &mut ExecutionPlan) {
             let rows = norm.params[0];
             let cols = norm.params[1];
             let all_ok = consumers.iter().all(|&ci| {
-                matmul_accepts_norm_prologue(&plan.dispatches[ci], norm_out, rows, cols, 2)
+                matmul_accepts_norm_prologue(&plan.dispatches[ci], norm_out, rows, cols, 2, true)
                     && !written_between(&plan.dispatches, x_buf, norm_idx, ci)
                     && !written_between(&plan.dispatches, w_buf, norm_idx, ci)
             });
@@ -3471,9 +3592,117 @@ pub fn fuse_norm_prologues(plan: &mut ExecutionPlan) {
             }
             continue;
         }
+
+        if norm.shader == ShaderEntry::LayerNorm
+            && norm.kernel == Kernel::Default
+            && norm.input_buffers.len() == 3
+            && norm.params.len() >= 3
+        {
+            let x_buf = norm.input_buffers[0];
+            let w_buf = norm.input_buffers[1];
+            let b_buf = norm.input_buffers[2];
+            let rows = norm.params[0];
+            let cols = norm.params[1];
+            let all_ok = consumers.iter().all(|&ci| {
+                matmul_accepts_norm_prologue(&plan.dispatches[ci], norm_out, rows, cols, 4, false)
+                    && !written_between(&plan.dispatches, x_buf, norm_idx, ci)
+                    && !written_between(&plan.dispatches, w_buf, norm_idx, ci)
+                    && !written_between(&plan.dispatches, b_buf, norm_idx, ci)
+            });
+            if all_ok {
+                fusions.push(NormFusion::Layer {
+                    norm_idx,
+                    consumers: consumers.clone(),
+                });
+            }
+            continue;
+        }
+
+        if norm.kernel == Kernel::Default
+            && matches!(
+                norm.shader,
+                ShaderEntry::GroupNorm | ShaderEntry::GroupNormSilu | ShaderEntry::GroupNormApply
+            )
+        {
+            let (from_partials, apply_silu, x_buf, weight_buf, bias_buf) = match norm.shader {
+                ShaderEntry::GroupNorm
+                    if norm.input_buffers.len() == 3 && norm.params.len() >= 5 =>
+                {
+                    (
+                        false,
+                        false,
+                        norm.input_buffers[0],
+                        norm.input_buffers[1],
+                        norm.input_buffers[2],
+                    )
+                }
+                ShaderEntry::GroupNormSilu
+                    if norm.input_buffers.len() == 3 && norm.params.len() >= 5 =>
+                {
+                    (
+                        false,
+                        true,
+                        norm.input_buffers[0],
+                        norm.input_buffers[1],
+                        norm.input_buffers[2],
+                    )
+                }
+                ShaderEntry::GroupNormApply
+                    if norm.input_buffers.len() == 4 && norm.params.len() >= 7 =>
+                {
+                    (
+                        true,
+                        norm.params[6] != 0,
+                        norm.input_buffers[0],
+                        norm.input_buffers[2],
+                        norm.input_buffers[3],
+                    )
+                }
+                _ => continue,
+            };
+            let batch = norm.params[0];
+            let channels = norm.params[1];
+            let spatial = norm.params[2];
+            let num_groups = norm.params[3];
+            if batch == 0
+                || channels == 0
+                || spatial == 0
+                || num_groups == 0
+                || !channels.is_multiple_of(num_groups)
+            {
+                continue;
+            }
+            let all_ok = consumers.iter().all(|&ci| {
+                let d = &plan.dispatches[ci];
+                d.shader == ShaderEntry::WinogradInputTransform
+                    && matches!(d.kernel, Kernel::Default | Kernel::WinogradTransform(_))
+                    && d.matmul_prologue.is_none()
+                    && !d.contraction_fusion.unfuse_prologue
+                    && d.input_buffers.first() == Some(&norm_out)
+                    && d.read_buffers().filter(|&b| b == norm_out).count() == 1
+                    && WinogradInputParams::from_words(&d.params).is_some_and(|wp| {
+                        wp.batch == batch
+                            && wp.in_channels == channels
+                            && wp.in_h.checked_mul(wp.in_w) == Some(spatial)
+                    })
+                    && !written_between(&plan.dispatches, x_buf, norm_idx, ci)
+                    && !written_between(&plan.dispatches, weight_buf, norm_idx, ci)
+                    && !written_between(&plan.dispatches, bias_buf, norm_idx, ci)
+            });
+            if all_ok {
+                fusions.push(NormFusion::Group {
+                    norm_idx,
+                    consumers: consumers.clone(),
+                    from_partials,
+                    apply_silu,
+                });
+            }
+        }
     }
 
     let mut rms_count = 0usize;
+    let mut ln_count = 0usize;
+    let mut gn_count = 0usize;
 
     for fusion in fusions {
         match fusion {
@@ -3517,6 +3746,165 @@ pub fn fuse_norm_prologues(plan: &mut ExecutionPlan) {
                             map: IndexMap::per_k_col(),
                         },
                     ],
+                    dag: None,
+                    gather: None,
+                };
+                slot::attach_load_slot_to_consumers(
+                    &mut plan.dispatches,
+                    &consumers,
+                    x_buf,
+                    &load_slot,
+                    &norm_origin,
+                );
+            }
+            NormFusion::Layer {
+                norm_idx,
+                consumers,
+            } => {
+                ln_count += 1;
+                let norm = &plan.dispatches[norm_idx];
+                let x_buf = norm.input_buffers[0];
+                let w_buf = norm.input_buffers[1];
+                let b_buf = norm.input_buffers[2];
+                let rows = norm.params[0];
+                let cols = norm.params[1];
+                let eps_bits = norm.params[2];
+                let norm_origin = norm.origin.clone();
+                let norm_label = norm.label.clone();
+
+                let mean_buf = BufferRef(plan.buffers.len() as u32);
+                plan.buffers.push((rows as usize) * 4);
+                let rstd_buf = BufferRef(plan.buffers.len() as u32);
+                plan.buffers.push((rows as usize) * 4);
+
+                plan.dispatches[norm_idx] = Dispatch {
+                    shader: ShaderEntry::LayerNormStats,
+                    workgroups: [rows, 1, 1],
+                    input_buffers: vec![x_buf],
+                    output_buffer: mean_buf,
+                    extra_outputs: vec![rstd_buf],
+                    params: vec![rows, cols, eps_bits, 0],
+                    origin: norm_origin.clone(),
+                    label: norm_label,
+                    ..Default::default()
+                };
+
+                let load_slot = LoadSlot {
+                    inputs: vec![
+                        SlotInput {
+                            buf: mean_buf,
+                            map: IndexMap::per_row(),
+                        },
+                        SlotInput {
+                            buf: rstd_buf,
+                            map: IndexMap::per_row(),
+                        },
+                        SlotInput {
+                            buf: w_buf,
+                            map: IndexMap::per_k_col(),
+                        },
+                        SlotInput {
+                            buf: b_buf,
+                            map: IndexMap::per_k_col(),
+                        },
+                    ],
+                    dag: Some(norm_apply_dag(false)),
+                    gather: None,
+                };
+                slot::attach_load_slot_to_consumers(
+                    &mut plan.dispatches,
+                    &consumers,
+                    x_buf,
+                    &load_slot,
+                    &norm_origin,
+                );
+            }
+            NormFusion::Group {
+                norm_idx,
+                consumers,
+                from_partials,
+                apply_silu,
+            } => {
+                gn_count += 1;
+                let norm = &plan.dispatches[norm_idx];
+                let batch = norm.params[0];
+                let channels = norm.params[1];
+                let spatial = norm.params[2];
+                let num_groups = norm.params[3];
+                let eps_bits = norm.params[4];
+                let (x_buf, stats_src, weight_buf, bias_buf, stats_params) = if from_partials {
+                    (
+                        norm.input_buffers[0],
+                        norm.input_buffers[1],
+                        norm.input_buffers[2],
+                        norm.input_buffers[3],
+                        norm.params.clone(),
+                    )
+                } else {
+                    (
+                        norm.input_buffers[0],
+                        norm.input_buffers[0],
+                        norm.input_buffers[1],
+                        norm.input_buffers[2],
+                        vec![
+                            batch,
+                            channels,
+                            spatial,
+                            num_groups,
+                            eps_bits,
+                            1,
+                            u32::from(apply_silu),
+                            0,
+                        ],
+                    )
+                };
+                let norm_origin = norm.origin.clone();
+                let norm_label = norm.label.clone();
+
+                let ng_total = batch * num_groups;
+                let mean_buf = BufferRef(plan.buffers.len() as u32);
+                plan.buffers.push((ng_total as usize) * 4);
+                let rstd_buf = BufferRef(plan.buffers.len() as u32);
+                plan.buffers.push((ng_total as usize) * 4);
+
+                plan.dispatches[norm_idx] = Dispatch {
+                    shader: if from_partials {
+                        ShaderEntry::GroupNormCombineStats
+                    } else {
+                        ShaderEntry::GroupNormMeanRstd
+                    },
+                    workgroups: [ng_total, 1, 1],
+                    input_buffers: vec![stats_src],
+                    output_buffer: mean_buf,
+                    extra_outputs: vec![rstd_buf],
+                    params: stats_params,
+                    origin: norm_origin.clone(),
+                    label: norm_label,
+                    ..Default::default()
+                };
+
+                let group_size = (channels / num_groups) * spatial;
+                let load_slot = LoadSlot {
+                    inputs: vec![
+                        SlotInput {
+                            buf: mean_buf,
+                            map: IndexMap::broadcast(group_size, ng_total),
+                        },
+                        SlotInput {
+                            buf: rstd_buf,
+                            map: IndexMap::broadcast(group_size, ng_total),
+                        },
+                        SlotInput {
+                            buf: weight_buf,
+                            map: IndexMap::per_row(),
+                        },
+                        SlotInput {
+                            buf: bias_buf,
+                            map: IndexMap::per_row(),
+                        },
+                    ],
+                    dag: Some(norm_apply_dag(apply_silu)),
+                    gather: None,
                 };
                 slot::attach_load_slot_to_consumers(
                     &mut plan.dispatches,
@@ -3529,8 +3917,10 @@ pub fn fuse_norm_prologues(plan: &mut ExecutionPlan) {
         }
     }
 
-    if rms_count > 0 {
-        log::info!("fuse_norm_prologues: fused {rms_count} RmsNorm");
+    if rms_count + ln_count + gn_count > 0 {
+        log::info!(
+            "fuse_norm_prologues: fused {rms_count} RmsNorm, {ln_count} LayerNorm, {gn_count} GroupNorm"
+        );
     }
     plan.debug_validate("fuse_norm_prologues");
 }
@@ -4592,6 +4982,617 @@ fn fuse_epilogues(plan: &mut ExecutionPlan) {
             plan.dispatches.remove(ci);
         }
     }
+}
+
+/// Absorb single-consumer input relayouts, gathers, paired gated activations,
+/// and pointwise prologues into a following dense matrix product, GEMV, or
+/// Winograd input transform:
+/// 1. Exact 2D `Transpose` on A or F32 B folds into `MatMulAT` / `MatMulBT`
+///    (and reverses back to plain `MatMul` if already transposed).
+/// 2. `Embedding(indices, F32 table) → MatMul/GEMV` folds into `InputGather::Embedding`.
+/// 3. `Permute(x) → MatMul/GEMV/WinogradInputTransform` (including `BroadcastTo`
+///    and reshaped/batched `Transpose`) folds into `InputGather::Permute`.
+/// 4. `SwiGLUConcat` / `GeGLUConcat → MatMul/GEMV` folds into
+///    `InputGather::PairedSlice` + `MatMulPrologue.dag` (zero extra buffers).
+/// 5. `PointwiseDAG → MatMul/GEMV` (when opted in via `ContractionFusion`) or
+///    `PointwiseDAG` / `Upsample2x → WinogradInputTransform` folds into
+///    `MatMulPrologue`.
+fn fuse_prologues(plan: &mut ExecutionPlan) {
+    use crate::kernels::matmul::Layout;
+    use std::collections::{HashMap, HashSet};
+
+    let protected: HashSet<BufferRef> = plan.externally_visible_buffers();
+
+    enum Action {
+        FlipLayout {
+            pi: usize,
+            ci: usize,
+            operand_slot: usize,
+            src: BufferRef,
+            new_layout: Layout,
+            m: u32,
+            n: u32,
+            k: u32,
+        },
+        AttachGather {
+            pi: usize,
+            ci: usize,
+            src: BufferRef,
+            gather: LoadGather<BufferRef>,
+        },
+        AttachPointwise {
+            pi: usize,
+            ci: usize,
+            src: BufferRef,
+            prologue: MatMulPrologue,
+        },
+    }
+
+    loop {
+        let dispatches = &plan.dispatches;
+        let mut producer: HashMap<BufferRef, usize> = HashMap::new();
+        let mut read_count: HashMap<BufferRef, usize> = HashMap::new();
+        for (i, d) in dispatches.iter().enumerate() {
+            producer.insert(d.output_buffer, i);
+            for buf in d.read_buffers() {
+                *read_count.entry(buf).or_default() += 1;
+            }
+        }
+
+        let mut action: Option<Action> = None;
+
+        for (ci, c) in dispatches.iter().enumerate() {
+            if c.fusion_barrier
+                || c.contraction_fusion.unfuse_prologue
+                || c.horizontal_batch >= 2
+                || !c.extra_outputs.is_empty()
+            {
+                continue;
+            }
+
+            // WinogradInputTransform consumer: Upsample2x, Permute, and PointwiseDAG prologues.
+            if c.shader == ShaderEntry::WinogradInputTransform
+                && matches!(c.kernel, Kernel::Default | Kernel::WinogradTransform(_))
+                && c.params.len() >= 8
+            {
+                let (batch, in_c, in_h, in_w) =
+                    (c.params[0], c.params[1], c.params[2], c.params[3]);
+                let Some(spatial) = in_h.checked_mul(in_w) else {
+                    continue;
+                };
+                let Some(total) = batch.checked_mul(in_c).and_then(|v| v.checked_mul(spatial))
+                else {
+                    continue;
+                };
+                let Some(&a_buf) = c.input_buffers.first() else {
+                    continue;
+                };
+                if protected.contains(&a_buf) || read_count.get(&a_buf).copied().unwrap_or(0) != 1 {
+                    continue;
+                }
+                let Some(&pi) = producer.get(&a_buf) else {
+                    continue;
+                };
+                if pi >= ci {
+                    continue;
+                }
+                let p = &dispatches[pi];
+                if p.fusion_barrier {
+                    continue;
+                }
+
+                let has_gather = c
+                    .matmul_prologue
+                    .as_ref()
+                    .is_some_and(|pr| pr.gather.is_some());
+                if !has_gather
+                    && p.shader == ShaderEntry::Upsample2x
+                    && p.input_buffers.len() == 1
+                    && p.params.len() >= 4
+                    && p.params[0] == batch
+                    && p.params[1] == in_c
+                    && p.params[2].checked_mul(2) == Some(in_h)
+                    && p.params[3].checked_mul(2) == Some(in_w)
+                    && !written_between(dispatches, p.input_buffers[0], pi, ci)
+                {
+                    action = Some(Action::AttachGather {
+                        pi,
+                        ci,
+                        src: p.input_buffers[0],
+                        gather: LoadGather::new(IndexMap::upsample_2x(p.params[2], p.params[3])),
+                    });
+                    break;
+                }
+
+                if !has_gather
+                    && p.shader == ShaderEntry::Permute
+                    && p.input_buffers.len() == 1
+                    && p.params.len() >= 8
+                    && p.params[0] == total
+                    && !written_between(dispatches, p.input_buffers[0], pi, ci)
+                {
+                    let (d1, d2, d3) = (p.params[1], p.params[2], p.params[3]);
+                    if let Some(inner) = d1.checked_mul(d2).and_then(|v| v.checked_mul(d3))
+                        && inner > 0
+                        && total.is_multiple_of(inner)
+                    {
+                        action = Some(Action::AttachGather {
+                            pi,
+                            ci,
+                            src: p.input_buffers[0],
+                            gather: LoadGather::new(IndexMap::permute(
+                                &[total / inner, d1, d2, d3],
+                                &[p.params[4], p.params[5], p.params[6], p.params[7]],
+                            )),
+                        });
+                        break;
+                    }
+                }
+
+                if c.matmul_prologue.is_none()
+                    && p.pointwise_storage == crate::schedule::PointwiseStorage::default()
+                    && let Kernel::Pointwise(ref p_dag) = p.kernel
+                    && !p.input_buffers.is_empty()
+                    && p.params.first().copied() == Some(total)
+                    && !p
+                        .input_buffers
+                        .iter()
+                        .any(|&b| written_between(dispatches, b, pi, ci))
+                    && let Some((primary_in, prologue)) =
+                        build_pointwise_prologue(p, p_dag, in_c, spatial, batch == 1, 2)
+                {
+                    action = Some(Action::AttachPointwise {
+                        pi,
+                        ci,
+                        src: primary_in,
+                        prologue,
+                    });
+                    break;
+                }
+                continue;
+            }
+
+            let is_gemv = matches!(
+                c.shader,
+                ShaderEntry::MatMulGemv
+                    | ShaderEntry::MatMulGemvBT
+                    | ShaderEntry::MatMulGemvAdd
+                    | ShaderEntry::MatMulGemvBTAdd
+            );
+            if (!c.shader.is_matmul() && !is_gemv)
+                || c.use_coop()
+                || c.gemv_rmsnorm.is_some()
+                || (is_gemv
+                    && c.matmul_epilogue
+                        .as_ref()
+                        .is_some_and(|e| e.neighbour.is_some()))
+                || !matches!(
+                    c.kernel,
+                    Kernel::Default
+                        | Kernel::SmallTile
+                        | Kernel::ScalarMatmul(_)
+                        | Kernel::Gemv { .. }
+                )
+            {
+                continue;
+            }
+
+            if let Some(product) = c.product() {
+                let (m, n, k) = (product.m, product.n, product.k);
+
+                // Pattern 1a: exact 2D Transpose on A -> flip Plain <-> TransposedA.
+                if c.matmul_prologue.is_none()
+                    && let Some(&a_buf) = c.input_buffers.first()
+                    && !protected.contains(&a_buf)
+                    && read_count.get(&a_buf).copied().unwrap_or(0) == 1
+                    && let Some(&pi) = producer.get(&a_buf)
+                    && pi < ci
+                {
+                    let p = &dispatches[pi];
+                    if p.shader == ShaderEntry::Transpose
+                        && !p.fusion_barrier
+                        && p.workgroups[2] == 1
+                        && p.input_buffers.len() == 1
+                        && p.params.len() >= 2
+                    {
+                        let src = p.input_buffers[0];
+                        let new_layout = match (product.layout, p.params[0], p.params[1]) {
+                            (Layout::Plain, tm, tn) if tm == k && tn == m => {
+                                Some(Layout::TransposedA)
+                            }
+                            (Layout::PlainAdd, tm, tn) if tm == k && tn == m => {
+                                Some(Layout::TransposedAAdd)
+                            }
+                            (Layout::TransposedA, tm, tn) if tm == m && tn == k => {
+                                Some(Layout::Plain)
+                            }
+                            (Layout::TransposedAAdd, tm, tn) if tm == m && tn == k => {
+                                Some(Layout::PlainAdd)
+                            }
+                            _ => None,
+                        };
+                        if let Some(new_layout) = new_layout
+                            && !written_between(dispatches, src, pi, ci)
+                        {
+                            action = Some(Action::FlipLayout {
+                                pi,
+                                ci,
+                                operand_slot: 0,
+                                src,
+                                new_layout,
+                                m,
+                                n,
+                                k,
+                            });
+                            break;
+                        }
+                    }
+                }
+
+                // Pattern 1b: exact 2D Transpose on F32 B -> flip Plain <-> TransposedB.
+                if c.weight_format == WeightFormat::F32
+                    && let Some(&b_buf) = c.input_buffers.get(1)
+                    && !protected.contains(&b_buf)
+                    && read_count.get(&b_buf).copied().unwrap_or(0) == 1
+                    && let Some(&pi) = producer.get(&b_buf)
+                    && pi < ci
+                {
+                    let p = &dispatches[pi];
+                    if p.shader == ShaderEntry::Transpose
+                        && !p.fusion_barrier
+                        && p.workgroups[2] == 1
+                        && p.input_buffers.len() == 1
+                        && p.params.len() >= 2
+                    {
+                        let src = p.input_buffers[0];
+                        let new_layout = match (product.layout, p.params[0], p.params[1]) {
+                            (Layout::Plain, tm, tn) if tm == n && tn == k => {
+                                Some(Layout::TransposedB)
+                            }
+                            (Layout::PlainAdd, tm, tn) if tm == n && tn == k => {
+                                Some(Layout::TransposedBAdd)
+                            }
+                            (Layout::TransposedB, tm, tn) if tm == k && tn == n => {
+                                Some(Layout::Plain)
+                            }
+                            (Layout::TransposedBAdd, tm, tn) if tm == k && tn == n => {
+                                Some(Layout::PlainAdd)
+                            }
+                            _ => None,
+                        };
+                        if let Some(new_layout) = new_layout
+                            && !written_between(dispatches, src, pi, ci)
+                        {
+                            action = Some(Action::FlipLayout {
+                                pi,
+                                ci,
+                                operand_slot: 1,
+                                src,
+                                new_layout,
+                                m,
+                                n,
+                                k,
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Patterns 2, 3, 3b, 4 require a non-transposed A operand and no existing prologue.
+            let (m, k, base_storage) = if let Some(product) = c.product() {
+                if matches!(product.layout, Layout::TransposedA | Layout::TransposedAAdd) {
+                    continue;
+                }
+                (
+                    product.m,
+                    product.k,
+                    if product.layout.has_addend() { 4 } else { 3 },
+                )
+            } else if is_gemv {
+                let Some((m, _n, k)) = c.mnk() else {
+                    continue;
+                };
+                if m != 1 {
+                    continue;
+                }
+                if matches!(
+                    c.shader,
+                    ShaderEntry::MatMulGemvBT | ShaderEntry::MatMulGemvBTAdd
+                ) && !k.is_multiple_of(4)
+                {
+                    continue;
+                }
+                let base = if matches!(
+                    c.shader,
+                    ShaderEntry::MatMulGemvAdd | ShaderEntry::MatMulGemvBTAdd
+                ) {
+                    4
+                } else {
+                    3
+                };
+                (m, k, base)
+            } else {
+                continue;
+            };
+
+            if c.matmul_prologue.is_some() {
+                continue;
+            }
+            let Some(&a_buf) = c.input_buffers.first() else {
+                continue;
+            };
+            if protected.contains(&a_buf) || read_count.get(&a_buf).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+            let Some(&pi) = producer.get(&a_buf) else {
+                continue;
+            };
+            if pi >= ci {
+                continue;
+            }
+            let p = &dispatches[pi];
+            if p.fusion_barrier {
+                continue;
+            }
+
+            let epilogue_storage = c
+                .matmul_epilogue
+                .as_ref()
+                .map_or(0, MatMulEpilogue::storage_buffer_count);
+
+            // Pattern 2: Embedding(indices, F32 table) -> indirect IndexMap::embedding.
+            if p.shader == ShaderEntry::Embedding
+                && p.weight_format == WeightFormat::F32
+                && p.input_buffers.len() == 2
+                && p.params.len() >= 3
+                && p.params[0] == m
+                && p.params[1] == k
+                && p.params[2] > 0
+                && base_storage + epilogue_storage < MAX_STORAGE_BINDINGS
+            {
+                let indices_buf = p.input_buffers[0];
+                let table_buf = p.input_buffers[1];
+                if !written_between(dispatches, indices_buf, pi, ci)
+                    && !written_between(dispatches, table_buf, pi, ci)
+                {
+                    action = Some(Action::AttachGather {
+                        pi,
+                        ci,
+                        src: table_buf,
+                        gather: LoadGather::new(IndexMap::embedding(indices_buf, p.params[2])),
+                    });
+                    break;
+                }
+            }
+
+            // Pattern 3: Permute (including BroadcastTo) or reshaped Transpose -> IndexMap::permute.
+            if p.input_buffers.len() == 1
+                && !written_between(dispatches, p.input_buffers[0], pi, ci)
+                && let Some(mk) = m.checked_mul(k)
+            {
+                let gather = if p.shader == ShaderEntry::Permute && p.params.len() >= 8 {
+                    let total = p.params[0];
+                    let (d1, d2, d3) = (p.params[1], p.params[2], p.params[3]);
+                    let inner = d1.checked_mul(d2).and_then(|v| v.checked_mul(d3));
+                    match inner {
+                        Some(inner) if total == mk && inner > 0 && total.is_multiple_of(inner) => {
+                            Some(LoadGather::new(IndexMap::permute(
+                                &[total / inner, d1, d2, d3],
+                                &[p.params[4], p.params[5], p.params[6], p.params[7]],
+                            )))
+                        }
+                        _ => None,
+                    }
+                } else if p.shader == ShaderEntry::Transpose && p.params.len() >= 2 {
+                    let (t_m, t_n, t_batch) = (p.params[0], p.params[1], p.workgroups[2]);
+                    let elems = t_batch.checked_mul(t_m).and_then(|v| v.checked_mul(t_n));
+                    match (elems, t_m.checked_mul(t_n)) {
+                        (Some(e), Some(plane)) if e == mk && t_m > 0 && t_n > 0 && t_batch > 0 => {
+                            Some(LoadGather::new(IndexMap::permute(
+                                &[1, t_batch, t_n, t_m],
+                                &[0, plane, 1, t_n],
+                            )))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(gather) = gather {
+                    action = Some(Action::AttachGather {
+                        pi,
+                        ci,
+                        src: p.input_buffers[0],
+                        gather,
+                    });
+                    break;
+                }
+            }
+
+            // Pattern 3b: SwiGLUConcat / GeGLUConcat -> paired_slice + PointwiseDAG (0 extra buffers).
+            if matches!(
+                p.shader,
+                ShaderEntry::SwiGLUConcat | ShaderEntry::GeGLUConcat
+            ) && p.pointwise_storage == crate::schedule::PointwiseStorage::default()
+                && !p.input_buffers.is_empty()
+                && p.params.len() >= 2
+                && p.params[0] == m.saturating_mul(k)
+                && p.params[1] == k
+                && let Some(stride) = k.checked_mul(2)
+                && !written_between(dispatches, p.input_buffers[0], pi, ci)
+            {
+                let dag = if p.shader == ShaderEntry::SwiGLUConcat {
+                    pointwise(2, [Pw::Silu(0), Pw::Mul(2, 1)])
+                } else {
+                    let mut ops = gelu_ops(0, 2).to_vec();
+                    ops.push(Pw::Mul(10, 1));
+                    pointwise(2, ops)
+                };
+                action = Some(Action::AttachPointwise {
+                    pi,
+                    ci,
+                    src: p.input_buffers[0],
+                    prologue: LoadSlot {
+                        inputs: Vec::new(),
+                        dag: Some(dag),
+                        gather: Some(LoadGather::paired(stride, k)),
+                    },
+                });
+                break;
+            }
+
+            // Pattern 4: PointwiseDAG producer on A -> MatMulPrologue.dag
+            // (recomputed per output tile; opted into via ContractionFusion).
+            if c.contraction_fusion.fuse_pointwise_prologue
+                && p.pointwise_storage == crate::schedule::PointwiseStorage::default()
+                && let Kernel::Pointwise(ref p_dag) = p.kernel
+                && !p.input_buffers.is_empty()
+                && p.params.first().copied() == m.checked_mul(k)
+                && !p
+                    .input_buffers
+                    .iter()
+                    .any(|&b| written_between(dispatches, b, pi, ci))
+                && let Some((primary_in, prologue)) =
+                    build_pointwise_prologue(p, p_dag, m, k, true, base_storage + epilogue_storage)
+            {
+                action = Some(Action::AttachPointwise {
+                    pi,
+                    ci,
+                    src: primary_in,
+                    prologue,
+                });
+                break;
+            }
+        }
+
+        let Some(action) = action else {
+            break;
+        };
+
+        match action {
+            Action::FlipLayout {
+                pi,
+                ci,
+                operand_slot,
+                src,
+                new_layout,
+                m,
+                n,
+                k,
+            } => {
+                let prod_origin = plan.dispatches[pi].origin.clone();
+                let prod_fp = plan.dispatches[pi].requires_full_precision;
+                let prod_deriv = plan.dispatches[pi].is_derivative;
+                let c = &mut plan.dispatches[ci];
+                c.shader = new_layout.entry_ref().clone();
+                c.params = new_layout.params_words(m, n, k);
+                c.input_buffers[operand_slot] = src;
+                if c.kernel == Kernel::SmallTile
+                    && matches!(new_layout, Layout::TransposedAAdd | Layout::TransposedBAdd)
+                {
+                    c.kernel = Kernel::Default;
+                    c.workgroups = matmul_workgroups(m, n, 64);
+                }
+                c.origin.extend(prod_origin);
+                c.requires_full_precision |= prod_fp;
+                c.is_derivative |= prod_deriv;
+                plan.dispatches.remove(pi);
+            }
+            Action::AttachGather {
+                pi,
+                ci,
+                src,
+                gather,
+            } => {
+                let displaced = plan.dispatches[pi].clone();
+                let prod_origin = displaced.origin.clone();
+                let prod_fp = displaced.requires_full_precision;
+                let prod_deriv = displaced.is_derivative;
+                let c = &mut plan.dispatches[ci];
+                c.unfused_prologue.push(UnfusedPrologueStage {
+                    prev_prologue: c.matmul_prologue.clone(),
+                    orig_input_a: c.input_buffers[0],
+                    orig_requires_full_precision: c.requires_full_precision,
+                    orig_is_derivative: c.is_derivative,
+                    displaced,
+                    requested: c.contraction_fusion.fuse_pointwise_prologue,
+                });
+                c.input_buffers[0] = src;
+                match c.matmul_prologue {
+                    Some(ref mut prev) => prev.gather = Some(gather),
+                    None => {
+                        c.matmul_prologue = Some(LoadSlot {
+                            inputs: Vec::new(),
+                            dag: None,
+                            gather: Some(gather),
+                        });
+                    }
+                }
+                c.origin.extend(prod_origin);
+                c.requires_full_precision |= prod_fp;
+                c.is_derivative |= prod_deriv;
+                plan.dispatches.remove(pi);
+            }
+            Action::AttachPointwise {
+                pi,
+                ci,
+                src,
+                prologue,
+            } => {
+                let displaced = plan.dispatches[pi].clone();
+                let prod_origin = displaced.origin.clone();
+                let prod_fp = displaced.requires_full_precision;
+                let prod_deriv = displaced.is_derivative;
+                let c = &mut plan.dispatches[ci];
+                c.unfused_prologue.push(UnfusedPrologueStage {
+                    prev_prologue: c.matmul_prologue.clone(),
+                    orig_input_a: c.input_buffers[0],
+                    orig_requires_full_precision: c.requires_full_precision,
+                    orig_is_derivative: c.is_derivative,
+                    displaced,
+                    requested: c.contraction_fusion.fuse_pointwise_prologue,
+                });
+                c.input_buffers[0] = src;
+                c.matmul_prologue = Some(prologue);
+                c.origin.extend(prod_origin);
+                c.requires_full_precision |= prod_fp;
+                c.is_derivative |= prod_deriv;
+                plan.dispatches.remove(pi);
+            }
+        }
+    }
+}
+
+/// Convert a single-consumer `Kernel::Pointwise` producer on A (`[m, k]` or
+/// batched NCHW `[batch, in_c, spatial]`) into `(primary_a_buf, LoadSlot)`.
+fn build_pointwise_prologue(
+    prod: &Dispatch,
+    dag: &PointwiseDAG,
+    m: u32,
+    k: u32,
+    allow_per_row: bool,
+    used_storage: usize,
+) -> Option<(BufferRef, MatMulPrologue)> {
+    let primary = *prod.input_buffers.first()?;
+    let (rewritten_dag, inputs) = rewrite_pointwise_for_slot(
+        slot::SlotSite::Load,
+        dag,
+        &prod.input_buffers,
+        primary,
+        Vec::new(),
+        MAX_PROLOGUE_INPUTS,
+        used_storage,
+        (if allow_per_row { 1 } else { 2 }, m, k, false),
+    )?;
+    Some((
+        primary,
+        LoadSlot {
+            inputs,
+            dag: Some(rewritten_dag),
+            gather: None,
+        },
+    ))
 }
 
 /// A pointwise DAG over `n_inputs` loads followed by `ops`, whose operand
@@ -6254,7 +7255,7 @@ mod tests {
     }
 
     #[test]
-    fn fuse_norm_prologues_covers_multi_consumer_rms_norm() {
+    fn fuse_norm_prologues_covers_multi_consumer_rms_layer_and_group_norm() {
         // 1. Multi-consumer RmsNorm -> Q/K/V (mixing Cooperative and CooperativeWorkgroup).
         {
             let mut g = Graph::new();
@@ -6307,7 +7308,125 @@ mod tests {
                     .as_ref()
                     .expect("RmsNorm prologue on Q/K/V");
                 assert_eq!(pro.inputs.len(), 2);
+                assert!(pro.dag.is_none());
             }
+        }
+
+        // 2. Multi-consumer LayerNorm -> Q/K/V with BiasAdd epilogues (8 storage buffers).
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[64, 64]);
+            let wn = g.parameter("wn", &[64]);
+            let bn = g.parameter("bn", &[64]);
+            let norm = g.layer_norm(x, wn, bn, 1e-5);
+            let wq = g.parameter("wq", &[64, 64]);
+            let bq = g.parameter("bq", &[64]);
+            let wk = g.parameter("wk", &[64, 64]);
+            let bk = g.parameter("bk", &[64]);
+            let wv = g.parameter("wv", &[64, 64]);
+            let bv = g.parameter("bv", &[64]);
+            let q_mm = g.matmul(norm, wq);
+            let q = g.bias_add(q_mm, bq);
+            let k_mm = g.matmul(norm, wk);
+            let k = g.bias_add(k_mm, bk);
+            let v_mm = g.matmul(norm, wv);
+            let v = g.bias_add(v_mm, bv);
+            g.set_outputs(vec![q, k, v]);
+
+            let mut plan = compile(&g);
+            let mut mm_indices = Vec::new();
+            for (i, d) in plan.dispatches.iter_mut().enumerate() {
+                if d.shader == ShaderEntry::MatMul {
+                    mm_indices.push(i);
+                    d.kernel = Kernel::Cooperative;
+                }
+            }
+            assert_eq!(mm_indices.len(), 3);
+            fuse_norm_prologues(&mut plan);
+            let stats = plan
+                .dispatches
+                .iter()
+                .find(|d| d.shader == ShaderEntry::LayerNormStats)
+                .expect("LayerNormStats dispatch");
+            assert_eq!(stats.extra_outputs.len(), 1);
+            assert!(
+                !plan
+                    .dispatches
+                    .iter()
+                    .any(|d| d.shader == ShaderEntry::LayerNorm)
+            );
+            for i in mm_indices {
+                let pro = plan.dispatches[i]
+                    .matmul_prologue
+                    .as_ref()
+                    .expect("LayerNorm prologue on Q/K/V");
+                assert_eq!(pro.inputs.len(), 4);
+                assert!(pro.dag.is_some());
+                assert!(plan.dispatches[i].matmul_epilogue.is_some());
+            }
+        }
+
+        // 3. GroupNormSilu (chunks == 1 and chunks > 1) -> WinogradInputTransform.
+        for (hw, expected_stats_shader) in [
+            (8usize, ShaderEntry::GroupNormMeanRstd),
+            (64usize, ShaderEntry::GroupNormCombineStats),
+        ] {
+            let mut g = Graph::new();
+            let c = 64usize;
+            let x = g.input("x", &[c * hw * hw]);
+            let w = g.parameter("w", &[c]);
+            let b = g.parameter("b", &[c]);
+            let gn = g.group_norm(x, w, b, 1, c as u32, (hw * hw) as u32, 16, 1e-5);
+            let act = g.silu(gn);
+            let filt = g.parameter("filt", &[c * c * 9]);
+            let conv = g.conv2d(
+                act, filt, 1, c as u32, hw as u32, hw as u32, c as u32, 3, 3, 1, 1,
+            );
+            g.set_outputs(vec![conv]);
+            let mut opt = crate::optimize::optimize(&g);
+            let mut fusions = Vec::new();
+            crate::optimize::apply_group_norm_silu_fusions(&mut opt, &mut fusions);
+            crate::optimize::apply_winograd_conv_fusions(
+                &mut opt,
+                &mut fusions,
+                &Default::default(),
+            );
+            let mut plan = compile(&opt);
+            fuse_norm_prologues(&mut plan);
+            let stats = plan
+                .dispatches
+                .iter()
+                .find(|d| d.shader == expected_stats_shader)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "expected {expected_stats_shader:?} for hw={hw}, got: {:?}",
+                        plan.dispatches
+                            .iter()
+                            .map(|d| (&d.shader, &d.kernel, &d.input_buffers, d.output_buffer))
+                            .collect::<Vec<_>>()
+                    )
+                });
+            assert_eq!(stats.extra_outputs.len(), 1);
+            let wino = plan
+                .dispatches
+                .iter()
+                .find(|d| d.shader == ShaderEntry::WinogradInputTransform)
+                .expect("WinogradInputTransform dispatch");
+            let pro = wino
+                .matmul_prologue
+                .as_ref()
+                .expect("GroupNormSilu prologue on WinogradInputTransform");
+            assert_eq!(pro.inputs.len(), 4);
+            assert_eq!(
+                pro.inputs[0].map,
+                IndexMap::broadcast((c as u32 / 16) * (hw * hw) as u32, 16)
+            );
+            assert_eq!(pro.inputs[2].map, IndexMap::per_row());
+            let dag = pro.dag.as_ref().expect("GroupNormSilu DAG");
+            assert!(matches!(
+                dag.ops[dag.output as usize],
+                crate::schedule::Pw::Silu(_)
+            ));
         }
     }
 
@@ -7570,6 +8689,114 @@ mod tests {
     }
 
     #[test]
+    fn fuse_prologues_folds_transpose_embedding_and_permute() {
+        // 1. Transpose(A) -> MatMul folds into 1 MatMulAT dispatch.
+        {
+            let mut g = Graph::new();
+            let a = g.input("a", &[32, 16]);
+            let b = g.parameter("b", &[32, 24]);
+            let at = g.transpose(a);
+            let out = g.matmul(at, b);
+            g.set_outputs(vec![out]);
+            let plan = compile(&g);
+            assert_eq!(plan.dispatches.len(), 1);
+            assert_eq!(plan.dispatches[0].shader, ShaderEntry::MatMulAT);
+            assert_eq!(plan.dispatches[0].mnk(), Some((16, 24, 32)));
+        }
+
+        // 2. Transpose(B) -> MatMul folds into 1 MatMulBT dispatch.
+        {
+            let mut g = Graph::new();
+            let a = g.input("a", &[16, 32]);
+            let b = g.parameter("b", &[24, 32]);
+            let bt = g.transpose(b);
+            let out = g.matmul(a, bt);
+            g.set_outputs(vec![out]);
+            let plan = compile(&g);
+            assert_eq!(plan.dispatches.len(), 1);
+            assert_eq!(plan.dispatches[0].shader, ShaderEntry::MatMulBT);
+            assert_eq!(plan.dispatches[0].mnk(), Some((16, 24, 32)));
+        }
+
+        // 3. Embedding -> MatMul -> BiasAdd -> ReLU -> Transpose fuses into 1 single dispatch!
+        {
+            let mut g = Graph::new();
+            let ids = g.input_u32("ids", &[16]);
+            let table = g.parameter("table", &[64, 32]);
+            let w = g.parameter("w", &[32, 24]);
+            let bias = g.parameter("bias", &[24]);
+            let emb = g.embedding(ids, table);
+            let mm = g.matmul(emb, w);
+            let biased = g.bias_add(mm, bias);
+            let act = g.relu(biased);
+            let out = g.transpose(act);
+            g.set_outputs(vec![out]);
+            let plan = compile(&g);
+            assert_eq!(plan.dispatches.len(), 1);
+            let d = &plan.dispatches[0];
+            assert_eq!(d.shader, ShaderEntry::MatMul);
+            assert!(matches!(
+                d.matmul_prologue
+                    .as_ref()
+                    .and_then(|p| p.gather.as_ref())
+                    .and_then(|g| g.map.indirection),
+                Some(Indirection {
+                    bound: IndexBound::Clamp(64),
+                    ..
+                })
+            ));
+            let epi = d.matmul_epilogue.as_ref().expect("fused epilogue");
+            assert_eq!(epi.inputs.len(), 1);
+            assert_eq!(epi.scatter, Some(IndexMap::transpose_2d()));
+        }
+
+        // 4. Permute -> MatMul fuses into 1 MatMul dispatch with affine Permute IndexMap.
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[2, 8, 4]);
+            let p = g.permute(x, &[0, 2, 1]);
+            let p2d = g.reshape(p, &[8, 8]);
+            let w = g.parameter("w", &[8, 16]);
+            let out = g.matmul(p2d, w);
+            g.set_outputs(vec![out]);
+            let plan = compile(&g);
+            assert_eq!(plan.dispatches.len(), 1);
+            assert!(
+                plan.dispatches[0]
+                    .matmul_prologue
+                    .as_ref()
+                    .and_then(|pr| pr.gather.as_ref())
+                    .is_some_and(|g| g.paired_offset.is_none() && g.map.indirection.is_none())
+            );
+        }
+
+        // 5. RmsNorm -> MatMul -> BiasAdd -> ReLU composes prologue + epilogue on coop.
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[32, 64]);
+            let w_norm = g.parameter("w_norm", &[64]);
+            let w = g.parameter("w", &[64, 64]);
+            let bias = g.parameter("bias", &[64]);
+            let normed = g.rms_norm(x, w_norm, 1e-5);
+            let mm = g.matmul(normed, w);
+            let biased = g.bias_add(mm, bias);
+            let out = g.relu(biased);
+            g.set_outputs(vec![out]);
+            let mut plan = compile(&g);
+            let mm_idx = plan
+                .dispatches
+                .iter()
+                .position(|d| d.shader == ShaderEntry::MatMul)
+                .expect("matmul");
+            plan.dispatches[mm_idx].kernel = Kernel::Cooperative;
+            fuse_rmsnorm_prologues(&mut plan);
+            let mm = &plan.dispatches[mm_idx];
+            assert!(mm.matmul_prologue.is_some(), "expected RmsNorm prologue");
+            assert!(mm.matmul_epilogue.is_some(), "expected Bias+ReLU epilogue");
+        }
+    }
+
+    #[test]
     fn fuse_epilogues_covers_gemv_and_conv2d_grad_input() {
         // 1. Forward GEMV (M=1, N%4==0) -> BiasAdd -> SiLU fuses into 1 MatMulGemv dispatch.
         {
@@ -7671,6 +8898,91 @@ mod tests {
                 grad_in.matmul_epilogue.is_some(),
                 "expected ReluGrad fused into Conv2dGradInputGemm epilogue"
             );
+        }
+    }
+
+    #[test]
+    fn fuse_prologues_covers_paired_slice_and_winograd_input() {
+        // 1. SwiGLUConcat -> MatMul (prefill M=16) fuses into 1 MatMul with PairedSlice.
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[16, 128]);
+            let w = g.parameter("w", &[64, 32]);
+            let gated = g.swiglu_concat(x);
+            let out = g.matmul(gated, w);
+            g.set_outputs(vec![out]);
+            let plan = compile(&g);
+            assert_eq!(plan.dispatches.len(), 1);
+            assert_eq!(plan.dispatches[0].shader, ShaderEntry::MatMul);
+            let pro = plan.dispatches[0]
+                .matmul_prologue
+                .as_ref()
+                .expect("expected PairedSlice prologue");
+            assert!(pro.inputs.is_empty());
+            assert_eq!(pro.gather, Some(LoadGather::paired(128, 64)));
+            assert!(pro.dag.is_some());
+        }
+
+        // 2. GeGLUConcat -> MatMulGemv -> BiasAdd -> SiLU fuses into 1 GEMV with prologue + epilogue.
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[1, 128]);
+            let w = g.parameter("w", &[64, 32]);
+            let b = g.parameter("b", &[32]);
+            let gated = g.geglu_concat(x);
+            let h = g.matmul(gated, w);
+            let h = g.bias_add(h, b);
+            let out = g.silu(h);
+            g.set_outputs(vec![out]);
+            let plan = compile(&g);
+            assert_eq!(plan.dispatches.len(), 1);
+            assert_eq!(plan.dispatches[0].shader, ShaderEntry::MatMulGemv);
+            assert_eq!(
+                plan.dispatches[0]
+                    .matmul_prologue
+                    .as_ref()
+                    .and_then(|p| p.gather.as_ref()),
+                Some(&LoadGather::paired(128, 64))
+            );
+            assert!(plan.dispatches[0].matmul_epilogue.is_some());
+        }
+
+        // 3. Upsample2x -> SiLU -> Conv2d(3x3, stride 1) fuses BOTH Upsample2x and SiLU into WinogradInputTransform.
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[64 * 8 * 8]);
+            let w = g.parameter("w", &[64 * 64 * 9]);
+            let up = g.upsample_2x(x, 1, 64, 8, 8);
+            let act = g.silu(up);
+            let out = g.conv2d(act, w, 1, 64, 16, 16, 64, 3, 3, 1, 1);
+            g.set_outputs(vec![out]);
+            crate::optimize::apply_winograd_conv_fusions(
+                &mut g,
+                &mut Vec::new(),
+                &Default::default(),
+            );
+            let plan = compile(&g);
+            assert!(
+                !plan
+                    .dispatches
+                    .iter()
+                    .any(|d| d.shader == ShaderEntry::Upsample2x || d.pointwise().is_some()),
+                "expected Upsample2x and SiLU both absorbed into WinogradInputTransform"
+            );
+            let wino_in = plan
+                .dispatches
+                .iter()
+                .find(|d| d.shader == ShaderEntry::WinogradInputTransform)
+                .expect("expected WinogradInputTransform");
+            let pro = wino_in
+                .matmul_prologue
+                .as_ref()
+                .expect("expected fused Winograd prologue");
+            assert_eq!(
+                pro.gather,
+                Some(LoadGather::new(IndexMap::upsample_2x(8, 8)))
+            );
+            assert!(pro.dag.is_some());
         }
     }
 

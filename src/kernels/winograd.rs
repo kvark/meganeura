@@ -4,7 +4,8 @@
 use crate::DType;
 use crate::codegen::{MatMulOptions, MatmulKnobs, ScalarMatmulShape, ShaderModule};
 use crate::compile::{
-    AttachmentSummary, Dispatch, Kernel, ShaderEntry, SlotCapabilities, StoreSlot, WeightFormat,
+    AttachmentSummary, Dispatch, Kernel, LoadSlot, ShaderEntry, SlotCapabilities, StoreSlot,
+    WeightFormat,
 };
 use crate::kernels::matmul::{CodeTarget, layout_for_modifiers};
 
@@ -14,6 +15,7 @@ use crate::kernels::matmul::{CodeTarget, layout_for_modifiers};
 pub(crate) enum Code {
     InputTransform {
         storage: DType,
+        prologue: Option<LoadSlot<()>>,
     },
     WeightTransform {
         storage: DType,
@@ -41,7 +43,10 @@ impl Code {
             _ => DType::F32,
         };
         match dispatch.shader {
-            ShaderEntry::WinogradInputTransform => Some(Self::InputTransform { storage }),
+            ShaderEntry::WinogradInputTransform => Some(Self::InputTransform {
+                storage,
+                prologue: dispatch.matmul_prologue.as_ref().map(LoadSlot::key),
+            }),
             ShaderEntry::WinogradWeightTransform => Some(Self::WeightTransform { storage }),
             ShaderEntry::WinogradOutputTransform { fused } => Some(Self::OutputTransform {
                 fused_add: fused,
@@ -85,7 +90,19 @@ impl Code {
             format!("{:016x}", h.finish())
         };
         match *self {
-            Self::InputTransform { storage } => format!("WinogradInputTransform:{storage:?}"),
+            Self::InputTransform {
+                storage,
+                ref prologue,
+            } => {
+                if prologue.is_some() {
+                    format!(
+                        "WinogradInputTransform:{storage:?}:prologue:{}",
+                        suffix(self)
+                    )
+                } else {
+                    format!("WinogradInputTransform:{storage:?}")
+                }
+            }
             Self::WeightTransform { storage } => format!("WinogradWeightTransform:{storage:?}"),
             Self::OutputTransform {
                 fused_add,
@@ -130,6 +147,27 @@ pub(crate) fn validate_dispatch(dispatch: &Dispatch, code: &Code) -> Result<(), 
         ));
     }
     let caps = match *code {
+        Code::InputTransform { ref prologue, .. } => {
+            if prologue.is_some() != attachments.has_load {
+                return Err(
+                    "WinogradInputTransform: winograd::Code dropped matmul_prologue".to_owned(),
+                );
+            }
+            if let Some(ref pro) = dispatch.matmul_prologue
+                && let Some(ref gather) = pro.gather
+                && !gather.map.is_winograd_gather()
+            {
+                return Err(format!(
+                    "WinogradInputTransform: unsupported input gather {gather:?}"
+                ));
+            }
+            SlotCapabilities {
+                load_prologue: true,
+                load_dag: true,
+                load_gather: true,
+                ..SlotCapabilities::NONE
+            }
+        }
         Code::OutputTransform { ref epilogue, .. } => {
             if epilogue.is_some() != attachments.has_store {
                 return Err(format!(
@@ -156,7 +194,20 @@ pub(crate) fn module(
     let entry_point = entry.entry_point();
     let base = crate::runtime::shader_data_layout(&entry);
     match *code {
-        Code::InputTransform { storage } | Code::WeightTransform { storage } => Ok((
+        Code::InputTransform {
+            storage,
+            ref prologue,
+        } => {
+            let layout = layout_for_modifiers(base, prologue.as_ref(), None);
+            let pro = prologue.as_ref().map(LoadSlot::to_placeholder);
+            let sm = if pro.is_some() {
+                crate::codegen::winograd::transform_with_prologue(group, storage, pro.as_ref())
+            } else {
+                crate::codegen::winograd::transform(group, storage)
+            };
+            Ok((sm, layout, entry_point))
+        }
+        Code::WeightTransform { storage } => Ok((
             crate::codegen::winograd::transform(group, storage),
             base,
             entry_point,

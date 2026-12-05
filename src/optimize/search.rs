@@ -1364,8 +1364,94 @@ mod tests {
     }
 
     #[test]
-    fn measured_search_exposes_epilogue_fusion_choices() {
-        // 1. MatMul -> Transpose exposes both fused OutputScatter (1 dispatch)
+    fn measured_search_exposes_prologue_gather_and_epilogue_fusion_choices() {
+        // 1. Silu(x) -> MatMul exposes both fused pointwise prologue (1 dispatch)
+        //    and unfused (2 dispatches).
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[32, 64]);
+            let w = g.parameter("w", &[64, 64]);
+            let s = g.silu(x);
+            let y = g.matmul(s, w);
+            g.set_outputs(vec![y]);
+            let space = candidates(&g, Default::default(), 8, Default::default()).unwrap();
+            let fused = space
+                .candidates
+                .iter()
+                .find(|c| {
+                    c.graph
+                        .nodes()
+                        .iter()
+                        .any(|n| n.contraction_fusion.fuse_pointwise_prologue)
+                })
+                .expect("expected fuse_pointwise_prologue candidate");
+            let fused_plan = crate::compile::compile(&fused.graph);
+            assert_eq!(fused_plan.dispatches.len(), 1);
+            assert!(
+                fused_plan.dispatches[0]
+                    .matmul_prologue
+                    .as_ref()
+                    .is_some_and(|p| p.dag.is_some()),
+                "fused pointwise prologue candidate must lower into MatMulPrologue.dag"
+            );
+            let unfused = space
+                .candidates
+                .iter()
+                .find(|c| {
+                    c.graph
+                        .nodes()
+                        .iter()
+                        .all(|n| !n.contraction_fusion.fuse_pointwise_prologue)
+                })
+                .expect("expected unfused candidate");
+            let unfused_plan = crate::compile::compile(&unfused.graph);
+            assert!(
+                unfused_plan.dispatches.len() >= 2
+                    && unfused_plan
+                        .dispatches
+                        .iter()
+                        .all(|d| d.matmul_prologue.is_none()),
+                "unfused candidate must keep Silu materialized"
+            );
+        }
+
+        // 2. Embedding -> MatMul exposes both fused gather (1 dispatch) and
+        //    unfused_prologue (2 dispatches).
+        {
+            let mut g = Graph::new();
+            let ids = g.input_u32("ids", &[32]);
+            let table = g.parameter("table", &[128, 64]);
+            let w = g.parameter("w", &[64, 64]);
+            let e = g.embedding(ids, table);
+            let y = g.matmul(e, w);
+            g.set_outputs(vec![y]);
+            let space = candidates(&g, Default::default(), 8, Default::default()).unwrap();
+            let unfused = space
+                .candidates
+                .iter()
+                .find(|c| {
+                    c.graph
+                        .nodes()
+                        .iter()
+                        .any(|n| n.contraction_fusion.unfuse_prologue)
+                })
+                .expect("expected unfuse_prologue candidate");
+            assert_eq!(crate::compile::compile(&unfused.graph).dispatches.len(), 2);
+            let has_fused = space.candidates.iter().any(|c| {
+                let plan = crate::compile::compile(&c.graph);
+                plan.dispatches.len() == 1
+                    && plan.dispatches[0]
+                        .matmul_prologue
+                        .as_ref()
+                        .is_some_and(|p| p.gather.is_some())
+            });
+            assert!(
+                has_fused,
+                "expected fused InputGather::Embedding candidate in search space"
+            );
+        }
+
+        // 3. MatMul -> Transpose exposes both fused OutputScatter (1 dispatch)
         //    and unfuse_epilogue (2 dispatches).
         {
             let mut g = Graph::new();
@@ -1400,8 +1486,27 @@ mod tests {
             );
         }
 
-        // 2. Binary per-element Mul after a product exposes both 1-dispatch and
-        //    2-dispatch plans (`mul(matmul(x, w), s)`).
+        // 4. Binary per-element Mul exposes both 1-dispatch and 2-dispatch plans
+        //    in both prologue (`matmul(mul(x, s), w)`) and epilogue (`mul(matmul(x, w), s)`).
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[32, 32]);
+            let s = g.input("s", &[32, 32]);
+            let w = g.parameter("w", &[32, 32]);
+            let prod = g.mul(x, s);
+            let y = g.matmul(prod, w);
+            g.set_outputs(vec![y]);
+            let space = candidates(&g, Default::default(), 32, Default::default()).unwrap();
+            let counts: Vec<usize> = space
+                .candidates
+                .iter()
+                .map(|c| crate::compile::compile(&c.graph).dispatches.len())
+                .collect();
+            assert!(
+                counts.contains(&1) && counts.contains(&2),
+                "expected both 1-dispatch and 2-dispatch plans for matmul(mul(x, s), w), got {counts:?}"
+            );
+        }
         {
             let mut g = Graph::new();
             let x = g.input("x", &[32, 32]);
@@ -1422,7 +1527,37 @@ mod tests {
             );
         }
 
-        // 3. RmsNorm -> MatMul exposes unfuse_prologue and MatMul -> RoPE
+        // 5. Binary pointwise Add(a, b) -> MatMul exposes fuse_pointwise_prologue.
+        {
+            let mut g = Graph::new();
+            let a = g.input("a", &[32, 64]);
+            let b = g.input("b", &[32, 64]);
+            let w = g.parameter("w", &[64, 64]);
+            let sum = g.add(a, b);
+            let y = g.matmul(sum, w);
+            g.set_outputs(vec![y]);
+            let space = candidates(&g, Default::default(), 8, Default::default()).unwrap();
+            let fused = space
+                .candidates
+                .iter()
+                .find(|c| {
+                    c.graph
+                        .nodes()
+                        .iter()
+                        .any(|n| n.contraction_fusion.fuse_pointwise_prologue)
+                })
+                .expect("expected fuse_pointwise_prologue candidate for Add -> MatMul");
+            let plan = crate::compile::compile(&fused.graph);
+            assert_eq!(plan.dispatches.len(), 1);
+            assert!(
+                plan.dispatches[0]
+                    .matmul_prologue
+                    .as_ref()
+                    .is_some_and(|p| p.dag.is_some() && p.inputs.len() == 1)
+            );
+        }
+
+        // 6. RmsNorm -> MatMul exposes unfuse_prologue and MatMul -> RoPE
         //    exposes unfuse_epilogue.
         {
             let mut g = Graph::new();

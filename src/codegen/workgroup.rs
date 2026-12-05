@@ -663,10 +663,21 @@ fn generate_subgroup_matmul(
     epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     let (addend, variant) = coop_shape(group).expect("workgroup matmul group");
+    let a_gather = prologue.and_then(|p| p.gather.as_ref());
+    if a_gather.is_some() {
+        assert!(
+            variant != MatMulCoopVariant::AT && types.a == DType::F32,
+            "subgroup input gather requires non-transposed F32 A"
+        );
+    }
     let mut header = String::from(
         "struct Params { m: u32, n: u32, k: u32, splits: u32 }\nvar<uniform> params: Params;\n",
     );
-    let a_array = format!("array<vec4<{}>>", MatrixTypes::name(types.a));
+    let a_array = if a_gather.is_some() {
+        format!("array<{}>", MatrixTypes::name(types.a))
+    } else {
+        format!("array<vec4<{}>>", MatrixTypes::name(types.a))
+    };
     header += &format!("var<storage> matrix_a: {a_array};\n");
     header += &format!(
         "var<storage> matrix_b: array<vec4<{}>>;\n",
@@ -678,6 +689,9 @@ fn generate_subgroup_matmul(
     );
     if addend {
         header += "var<storage> src: array<f32>;\n";
+    }
+    if let Some(gather) = a_gather {
+        header += &super::input_gather_subgroup_decl(gather);
     }
     subgroup_kernel(
         shape,
@@ -701,7 +715,13 @@ fn generate_subgroup_matmul(
             epilogue_slices: 0,
             row_bounds,
             column_bounds: false,
-            gather: [None, None],
+            gather: [
+                a_gather.map(|_| Gather {
+                    name: "gather_a",
+                    vector: true,
+                }),
+                None,
+            ],
             scatter: None,
             scatter_spatial: None,
         },
@@ -1875,6 +1895,9 @@ pub(super) fn subgroup_kernel(
     let bf16 = types.multiply == DType::BF16;
     let multiply = MatrixTypes::name(types.multiply);
     types.validate();
+    let epi_uses_erf = layout
+        .epilogue
+        .is_some_and(|e| e.dag.uses_erf() || e.paired.as_ref().is_some_and(|p| p.dag.uses_erf()));
     let (prologue_decls, prologue_cache_decls, prologue_cache_init, prologue_transform) =
         if let Some(prologue) = layout.prologue {
             assert_eq!(
@@ -1882,8 +1905,17 @@ pub(super) fn subgroup_kernel(
                 DType::F32,
                 "fused A prologue requires F32 A storage"
             );
-            let (mut d, mut cd, mut ci, body) =
-                super::matmul_prologue_body_wgsl(prologue, bm, threads, "lid", "row", "m", "k");
+            let (mut d, mut cd, mut ci, body) = super::matmul_prologue_body_wgsl(
+                prologue,
+                bm,
+                threads,
+                "lid",
+                "row",
+                "m",
+                "k",
+                false,
+                !epi_uses_erf,
+            );
             if !d.is_empty() {
                 d.push('\n');
             }
@@ -3067,6 +3099,8 @@ mod tests {
                     map: IndexMap::per_k_col(),
                 },
             ],
+            dag: None,
+            gather: None,
         };
         for subgroup in [8u32, 16, 32, 64] {
             for (idx, group) in [
