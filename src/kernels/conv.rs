@@ -10,7 +10,9 @@
 
 use super::{Family, Rejection, occupancy};
 use crate::codegen::{CoopConfig, ShaderGroup};
-use crate::compile::{Dispatch, Kernel, ShaderEntry};
+use crate::compile::{
+    AttachmentSummary, Dispatch, Kernel, ShaderEntry, SlotCapabilities, StoreSlot,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, bytemuck::Zeroable, bytemuck::Pod)]
 #[repr(C)]
@@ -270,10 +272,9 @@ pub(crate) struct Problem {
     pub pinned: bool,
     pub reduced_storage: bool,
     pub requires_full_precision: bool,
-    /// A fused epilogue that binds buffers of its own.
-    pub epilogue_inputs: bool,
-    /// Any fused epilogue, which the register kernel does not apply.
-    pub epilogue: bool,
+    /// Fusion attachments carried by this convolution's slots, checked against
+    /// each path's declared [`SlotCapabilities`] in [`Family::admits`].
+    pub attachments: AttachmentSummary,
 }
 
 impl Problem {
@@ -313,11 +314,7 @@ impl Problem {
             pinned: dispatch.conv_k_tile().is_some_and(|k| k != EXACT_K_TILE),
             reduced_storage: dispatch.weight_format.uses_reduced_storage(),
             requires_full_precision: dispatch.full_precision(),
-            epilogue_inputs: dispatch
-                .matmul_epilogue
-                .as_ref()
-                .is_some_and(|epilogue| !epilogue.inputs.is_empty()),
-            epilogue: dispatch.matmul_epilogue.is_some(),
+            attachments: AttachmentSummary::of(dispatch),
         })
     }
 
@@ -353,6 +350,22 @@ pub(crate) enum Path {
     Compiled,
 }
 
+impl Path {
+    /// Declared fusion-slot capabilities of this convolution path for `problem`.
+    pub(crate) fn capabilities(self, problem: &Problem) -> SlotCapabilities {
+        match self {
+            Path::Cooperative | Path::Product | Path::Register => SlotCapabilities::STORE_ONLY,
+            Path::Compiled => {
+                if problem.kind == Kind::GradWeight {
+                    SlotCapabilities::NONE
+                } else {
+                    SlotCapabilities::STORE_ONLY
+                }
+            }
+        }
+    }
+}
+
 impl Family for Path {
     type Problem = Problem;
     type Target = Target;
@@ -376,6 +389,9 @@ impl Family for Path {
     }
 
     fn admits(self, problem: &Problem, target: &Target) -> Result<(), Rejection> {
+        let tile = self.tile(problem, target);
+        self.capabilities(problem)
+            .check(&problem.attachments, tile)?;
         match self {
             Path::Compiled => return Ok(()),
             Path::Register => return register_admits(problem, target),
@@ -393,8 +409,6 @@ impl Family for Path {
             Err("tuning pinned a scalar K stage")
         } else if config.use_f16_input && problem.requires_full_precision && !target.allow_raw_f16 {
             Err("f16 operands would lose required precision")
-        } else if problem.epilogue_inputs {
-            Err("the epilogue binds buffers of its own")
         } else if problem.reduced_storage {
             Err("packed weights keep their compiled kernel")
         } else if f32_8x8 && problem.kind == Kind::Forward {
@@ -434,8 +448,6 @@ fn register_admits(problem: &Problem, target: &Target) -> Result<(), Rejection> 
         Err("a measurement fixed the kernel")
     } else if problem.reduced_storage {
         Err("packed weights keep their compiled kernel")
-    } else if problem.epilogue {
-        Err("the register kernel has no epilogue")
     } else if !crate::compile::workgroups_within_portable_limits(problem.register_workgroups()) {
         Err("grid exceeds the portable dispatch limit")
     } else {
@@ -521,6 +533,434 @@ pub(crate) fn cooperative_geometry(
     }
 }
 
+/// Implementation-specific fields that determine an implicit-GEMM convolution's
+/// compiled WGSL pipeline.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CodeImpl {
+    /// Ordinary or parameter-specialized scalar implicit-GEMM convolution
+    /// (forward, input gradient, or weight gradient).
+    Scalar {
+        k_tile: u32,
+        interleave_columns: bool,
+        params: Option<Params>,
+    },
+    /// Direct register-blocked forward convolution (`Kernel::RegisterConv`).
+    Register {
+        params: Vec<u32>,
+        block: RegisterBlock,
+    },
+    /// 1×1 forward convolution lowered to register product (`Kernel::RegisterMatmul`).
+    RegisterProduct {
+        mnk: [u32; 3],
+        tile: crate::kernels::matmul::RegisterTile,
+    },
+    /// Generated cooperative-matrix convolution (`Conv2dGemmCoopGen` /
+    /// `Conv2dGradInputGemmCoopGen`).
+    Cooperative {
+        kernel_h: u32,
+        kernel_w: u32,
+        stride: u32,
+        direction: crate::codegen::Conv2dCoopDirection,
+    },
+    /// Typed cooperative convolution (checked forward, pointwise grad-input,
+    /// phased grad-input, or subgroup weight-grad).
+    CooperativeTyped {
+        types: crate::codegen::MatrixTypes,
+        params: Params,
+        split: bool,
+        transposed_weights: bool,
+    },
+    /// Explicit BF16 cooperative forward convolution (`ShaderEntry::Conv2dBF16`).
+    Bf16 { types: crate::codegen::MatrixTypes },
+}
+
+/// Everything that determines an implicit-GEMM convolution's compiled pipeline.
+///
+/// `Code` is both the pipeline-map key and the sole per-dispatch input to
+/// [`module`]. Code generation receives no `&Dispatch`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Code {
+    pub entry: ShaderEntry,
+    pub implementation: CodeImpl,
+    pub epilogue: Option<StoreSlot<()>>,
+}
+
+impl Code {
+    /// Project an implicit-GEMM convolution `dispatch` onto its pipeline key,
+    /// or `None` for non-conv dispatches (such as depthwise or Winograd).
+    pub(crate) fn from_dispatch(dispatch: &Dispatch) -> Option<Self> {
+        let entry = dispatch.shader.clone();
+        let is_conv_entry = matches!(
+            entry,
+            ShaderEntry::Conv2dGemm
+                | ShaderEntry::Conv2dGemmSmall
+                | ShaderEntry::Conv2dGemm16
+                | ShaderEntry::Conv2dGemmCoopGen(..)
+                | ShaderEntry::Conv2dBF16 { .. }
+                | ShaderEntry::Conv2dGradInputGemm
+                | ShaderEntry::Conv2dGradInputGemmSmall
+                | ShaderEntry::Conv2dGradInputGemm16
+                | ShaderEntry::Conv2dGradInputGemmCoopGen(..)
+                | ShaderEntry::Conv2dGradWeightGemm
+                | ShaderEntry::Conv2dGradWeightGemmSmall
+                | ShaderEntry::Conv2dGradWeightGemm16
+                | ShaderEntry::Conv2dGradWeightGemmSplit
+                | ShaderEntry::Conv2dGradWeightGemmSplitSmall
+                | ShaderEntry::Conv2dGradWeightGemmSplit16
+        );
+        if !is_conv_entry {
+            return None;
+        }
+        let epilogue = dispatch.matmul_epilogue.as_ref().map(StoreSlot::key);
+        let implementation = match dispatch.kernel {
+            Kernel::CooperativeTyped { types, splits, .. } => {
+                let split = matches!(
+                    entry,
+                    ShaderEntry::Conv2dGemmCoopGen(..)
+                        | ShaderEntry::Conv2dGradInputGemmCoopGen(1, 1, 1)
+                ) && splits > 1;
+                CodeImpl::CooperativeTyped {
+                    types,
+                    params: Params::from(dispatch),
+                    split,
+                    transposed_weights: dispatch.conv_transposed_weights,
+                }
+            }
+            Kernel::RegisterMatmul(tile) => {
+                let p = Params::from(dispatch);
+                CodeImpl::RegisterProduct {
+                    mnk: [p.out_channels, p.out_h * p.out_w, p.in_channels],
+                    tile,
+                }
+            }
+            Kernel::RegisterConv(block) => {
+                // Batch comes from the grid, so zero it to share pipelines across batches.
+                let mut params = dispatch.params.clone();
+                if let Some(batch) = params.first_mut() {
+                    *batch = 0;
+                }
+                CodeImpl::Register { params, block }
+            }
+            Kernel::SpecializedConv {
+                k_tile,
+                interleave_columns,
+            } => CodeImpl::Scalar {
+                k_tile,
+                interleave_columns,
+                params: Some(Params::from(dispatch)),
+            },
+            _ => match entry {
+                ShaderEntry::Conv2dBF16 { output_bf16, .. } => {
+                    let types = crate::codegen::MatrixTypes {
+                        output: if output_bf16 {
+                            crate::DType::BF16
+                        } else {
+                            crate::DType::F32
+                        },
+                        ..crate::codegen::MatrixTypes::BF16
+                    };
+                    CodeImpl::Bf16 { types }
+                }
+                ShaderEntry::Conv2dGemmCoopGen(kernel_h, kernel_w, stride) => {
+                    CodeImpl::Cooperative {
+                        kernel_h,
+                        kernel_w,
+                        stride,
+                        direction: crate::codegen::Conv2dCoopDirection::Forward,
+                    }
+                }
+                ShaderEntry::Conv2dGradInputGemmCoopGen(kernel_h, kernel_w, stride) => {
+                    CodeImpl::Cooperative {
+                        kernel_h,
+                        kernel_w,
+                        stride,
+                        direction: crate::codegen::Conv2dCoopDirection::GradInput,
+                    }
+                }
+                _ => CodeImpl::Scalar {
+                    k_tile: EXACT_K_TILE,
+                    interleave_columns: false,
+                    params: None,
+                },
+            },
+        };
+        // Register forward conv kernels ignore the scalar tile-size entry
+        // (`Conv2dGemmSmall` / `Conv2dGemm16`); normalize to `Conv2dGemm` so
+        // tuning swaps and pipeline keys are independent of the initial entry.
+        let entry = match dispatch.kernel {
+            Kernel::RegisterConv(_) | Kernel::RegisterMatmul(_)
+                if matches!(
+                    entry,
+                    ShaderEntry::Conv2dGemmSmall | ShaderEntry::Conv2dGemm16
+                ) =>
+            {
+                ShaderEntry::Conv2dGemm
+            }
+            _ => entry,
+        };
+        Some(Self {
+            entry,
+            implementation,
+            epilogue,
+        })
+    }
+
+    pub(crate) fn label(&self) -> String {
+        use std::hash::{Hash, Hasher};
+        let e = &self.entry;
+        let base = match self.implementation {
+            CodeImpl::Scalar {
+                k_tile,
+                interleave_columns,
+                params: Some(ref p),
+            } => format!("{e:?}:fixed-native-div-k{k_tile}-interleave{interleave_columns}-{p:?}"),
+            CodeImpl::Scalar { params: None, .. } => format!("{e:?}:scalar"),
+            CodeImpl::Register { ref params, block } => format!(
+                "{e:?}:register-c{}-p{}-t{}-{params:?}",
+                block.channels, block.pixels, block.threads
+            ),
+            CodeImpl::RegisterProduct { mnk, tile } => {
+                format!("{e:?}:register-r{}-t{}-{mnk:?}", tile.rows, tile.threads)
+            }
+            CodeImpl::Cooperative { .. } => format!("{e:?}:cooperative"),
+            CodeImpl::CooperativeTyped {
+                types,
+                ref params,
+                split,
+                transposed_weights,
+            } => {
+                let split = if split { ":split-k" } else { "" };
+                let wt = if transposed_weights { ":wt" } else { "" };
+                format!("{e:?}:checked-{types:?}-fixed-{params:?}{split}{wt}")
+            }
+            CodeImpl::Bf16 { .. } => format!("{e:?}:scalar"),
+        };
+        if self.epilogue.is_some() {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            self.epilogue.hash(&mut h);
+            format!("{base}:epilogue:{:016x}", h.finish())
+        } else {
+            base
+        }
+    }
+}
+
+impl Code {
+    /// Declared fusion-slot capabilities for this convolution [`Code`].
+    pub(crate) fn capabilities(&self) -> SlotCapabilities {
+        let is_grad_weight = matches!(
+            self.entry,
+            ShaderEntry::Conv2dGradWeightGemm
+                | ShaderEntry::Conv2dGradWeightGemmSmall
+                | ShaderEntry::Conv2dGradWeightGemm16
+                | ShaderEntry::Conv2dGradWeightGemmSplit
+                | ShaderEntry::Conv2dGradWeightGemmSplitSmall
+                | ShaderEntry::Conv2dGradWeightGemmSplit16
+        );
+        if is_grad_weight || matches!(self.implementation, CodeImpl::Bf16 { .. }) {
+            SlotCapabilities::NONE
+        } else if let CodeImpl::CooperativeTyped { split, .. } = self.implementation {
+            if !split
+                && matches!(
+                    self.entry,
+                    ShaderEntry::Conv2dGemmCoopGen(..)
+                        | ShaderEntry::Conv2dGradInputGemmCoopGen(..)
+                )
+            {
+                SlotCapabilities {
+                    store_epilogue: true,
+                    ..SlotCapabilities::NONE
+                }
+            } else {
+                SlotCapabilities::NONE
+            }
+        } else {
+            SlotCapabilities::STORE_ONLY
+        }
+    }
+}
+
+/// Validate that a convolution [`Code`] carries only supported attachments
+/// (enforced in both plan validation and pipeline codegen).
+pub(crate) fn validate_code(code: &Code) -> Result<(), String> {
+    let attachments = AttachmentSummary::from_slots(None, code.epilogue.as_ref(), false);
+    code.capabilities()
+        .check(&attachments, None)
+        .map_err(|reason| format!("{:?}: {reason}", code.entry))
+}
+
+/// Validate per-dispatch attachment legality for an implicit-GEMM convolution
+/// (enforced in both plan validation and pipeline codegen).
+pub(crate) fn validate_dispatch(dispatch: &Dispatch, code: &Code) -> Result<(), String> {
+    let attachments = AttachmentSummary::of(dispatch);
+    if attachments.has_gemv_rmsnorm {
+        return Err(format!(
+            "{:?}: convolution does not support gemv_rmsnorm",
+            dispatch.shader
+        ));
+    }
+    if code.epilogue.is_some() != attachments.has_store {
+        return Err(format!(
+            "{:?}: conv::Code dropped matmul_epilogue",
+            dispatch.shader
+        ));
+    }
+    code.capabilities()
+        .check(&attachments, None)
+        .map_err(|reason| format!("{:?}: {reason}", dispatch.shader))
+}
+
+/// Sole codegen entry point for implicit-GEMM convolutions.
+///
+/// Takes only [`Code`] and [`crate::kernels::matmul::CodeTarget`] — never
+/// `&Dispatch`.
+pub(crate) fn module(
+    code: &Code,
+    target: &crate::kernels::matmul::CodeTarget<'_>,
+) -> Result<
+    (
+        crate::codegen::ShaderModule,
+        blade_graphics::ShaderDataLayout,
+        &'static str,
+    ),
+    String,
+> {
+    validate_code(code)?;
+    let group = code.entry.shader_group();
+    let entry_point = code.entry.entry_point();
+    let base = crate::runtime::shader_data_layout(&code.entry);
+    let layout = crate::kernels::matmul::layout_for_modifiers(base, None, code.epilogue.as_ref());
+    let epi = code.epilogue.as_ref().map(StoreSlot::to_placeholder);
+
+    let sm = match code.implementation {
+        CodeImpl::Scalar {
+            k_tile,
+            interleave_columns,
+            ref params,
+        } => {
+            if params.is_none() && k_tile == EXACT_K_TILE && !interleave_columns && epi.is_none() {
+                crate::codegen::generate_module(group, target.knobs)
+            } else {
+                let words = params
+                    .as_ref()
+                    .map(|p| bytemuck::cast_slice(std::slice::from_ref(p)));
+                crate::codegen::generate_conv_module_with_epilogue(
+                    group,
+                    k_tile,
+                    interleave_columns,
+                    words,
+                    epi.as_ref(),
+                )
+            }
+        }
+        CodeImpl::Register { ref params, block } => {
+            crate::codegen::generate_register_conv(params, block, epi.as_ref())
+        }
+        CodeImpl::RegisterProduct { mnk, tile } => crate::codegen::generate_register_matmul(
+            mnk,
+            tile,
+            crate::kernels::matmul::Layout::Plain,
+            crate::codegen::ProductBindings::Conv,
+            None,
+            epi.as_ref(),
+        ),
+        CodeImpl::Cooperative {
+            kernel_h,
+            kernel_w,
+            stride,
+            direction,
+        } => {
+            let config = target
+                .cooperative
+                .expect("cooperative conv dispatch needs a qualified device configuration");
+            crate::codegen::generate_conv2d_coop_module(
+                kernel_h,
+                kernel_w,
+                stride,
+                direction,
+                &config,
+                target.capabilities.subgroup_size,
+                epi.as_ref(),
+            )
+        }
+        CodeImpl::CooperativeTyped {
+            types,
+            ref params,
+            split,
+            transposed_weights,
+        } => {
+            let native = crate::kernels::matmul::checked_cooperative_shape_for(
+                target.capabilities,
+                types.multiply,
+            )?;
+            let sg = target.capabilities.subgroup_size;
+            match code.entry {
+                ShaderEntry::Conv2dGradWeightGemm | ShaderEntry::Conv2dGradWeightGemmSplit => {
+                    crate::codegen::generate_subgroup_weight_grad(types, native, sg, params)
+                        .ok_or("subgroup-tiled weight gradients need supported cooperative matrices")?
+                }
+                ShaderEntry::Conv2dGradInputGemmCoopGen(_, _, stride) if stride > 1 => {
+                    crate::codegen::generate_subgroup_phased_grad_input(
+                        types,
+                        native,
+                        sg,
+                        params,
+                        transposed_weights,
+                        epi.as_ref(),
+                    )
+                    .ok_or("phased input gradients need supported cooperative matrices and whole phases")?
+                }
+                ShaderEntry::Conv2dGemmCoopGen(kernel_h, kernel_w, stride) => {
+                    crate::codegen::generate_checked_conv(
+                        ShaderGroup::Conv2dChecked {
+                            kernel_h,
+                            kernel_w,
+                            stride,
+                        },
+                        types,
+                        native,
+                        params,
+                        sg,
+                        split,
+                        epi.as_ref(),
+                    )?
+                }
+                ShaderEntry::Conv2dGradInputGemmCoopGen(1, 1, 1) => {
+                    crate::codegen::generate_checked_conv(
+                        ShaderGroup::Conv2dPointwiseGradInput,
+                        types,
+                        native,
+                        params,
+                        sg,
+                        split,
+                        epi.as_ref(),
+                    )?
+                }
+                _ => {
+                    return Err(format!(
+                        "unsupported typed cooperative convolution entry {:?}",
+                        code.entry
+                    ));
+                }
+            }
+        }
+        CodeImpl::Bf16 { types } => {
+            let native = crate::kernels::matmul::checked_cooperative_shape_for(
+                target.capabilities,
+                types.multiply,
+            )?;
+            crate::codegen::generate_module_coop_typed_with_subgroup(
+                group,
+                types,
+                native,
+                Default::default(),
+                target.capabilities.subgroup_size,
+            )
+        }
+    };
+    Ok((sm, layout, entry_point))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,8 +1025,7 @@ mod tests {
             pinned: false,
             reduced_storage: false,
             requires_full_precision: false,
-            epilogue_inputs: false,
-            epilogue: false,
+            attachments: AttachmentSummary::default(),
         }
     }
 
@@ -694,14 +1133,6 @@ mod tests {
                 "packed weights keep their compiled kernel",
             ),
             (
-                Problem {
-                    epilogue: true,
-                    ..p
-                },
-                bare,
-                "the register kernel has no epilogue",
-            ),
-            (
                 // 2^24 pixels need 65,536 workgroups of 4 × 64.
                 problem(Kind::Forward, 16, 1 << 24, 27),
                 bare,
@@ -799,6 +1230,143 @@ mod tests {
             let geometry = cooperative_geometry(&half_workgroup, &F16).unwrap();
             assert_eq!(geometry.grid, [2, 98, 4]);
             assert_eq!(geometry.output_bytes, 64 * 3136 * 4 * 4);
+        }
+    }
+
+    #[test]
+    fn slot_capabilities_gate_conv_paths() {
+        use crate::compile::{AttachmentSummary, Footprint};
+
+        let bare = Target {
+            cooperative: None,
+            allow_raw_f16: false,
+        };
+        let fwd = problem(Kind::Forward, 256, 3136, 576);
+        let prod = Problem {
+            vectorized: true,
+            window: [1, 1, 1],
+            ..problem(Kind::Forward, 512, 300, 896)
+        };
+        let grad_w = problem(Kind::GradWeight, 64, 147, 3136);
+
+        let store_only = AttachmentSummary {
+            has_store: true,
+            ..Default::default()
+        };
+        let load_only = AttachmentSummary {
+            has_load: true,
+            ..Default::default()
+        };
+        let with_neighbour = AttachmentSummary {
+            has_store: true,
+            neighbour_footprint: Some(Footprint {
+                row_group: 1,
+                col_group: 64,
+            }),
+            ..Default::default()
+        };
+
+        // Forward Register, Product, Cooperative, and Compiled admit pointwise/scatter store epilogues.
+        assert_eq!(
+            Path::Register.admits(
+                &Problem {
+                    attachments: store_only,
+                    ..fwd
+                },
+                &bare
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            Path::Product.admits(
+                &Problem {
+                    attachments: store_only,
+                    ..prod
+                },
+                &bare
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            Path::Cooperative.admits(
+                &Problem {
+                    attachments: store_only,
+                    ..fwd
+                },
+                &target(F16)
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            Path::Compiled.admits(
+                &Problem {
+                    attachments: store_only,
+                    ..fwd
+                },
+                &bare
+            ),
+            Ok(())
+        );
+
+        // GradWeight does not admit store epilogues.
+        assert!(
+            Path::Compiled
+                .admits(
+                    &Problem {
+                        attachments: store_only,
+                        ..grad_w
+                    },
+                    &bare
+                )
+                .is_err()
+        );
+
+        // No convolution path currently admits load prologues or neighbour stages.
+        for att in [load_only, with_neighbour] {
+            assert!(
+                Path::Register
+                    .admits(
+                        &Problem {
+                            attachments: att,
+                            ..fwd
+                        },
+                        &bare
+                    )
+                    .is_err()
+            );
+            assert!(
+                Path::Product
+                    .admits(
+                        &Problem {
+                            attachments: att,
+                            ..prod
+                        },
+                        &bare
+                    )
+                    .is_err()
+            );
+            assert!(
+                Path::Cooperative
+                    .admits(
+                        &Problem {
+                            attachments: att,
+                            ..fwd
+                        },
+                        &target(F16)
+                    )
+                    .is_err()
+            );
+            assert!(
+                Path::Compiled
+                    .admits(
+                        &Problem {
+                            attachments: att,
+                            ..fwd
+                        },
+                        &bare
+                    )
+                    .is_err()
+            );
         }
     }
 }

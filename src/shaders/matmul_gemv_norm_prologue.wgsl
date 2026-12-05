@@ -3,7 +3,7 @@
     var si = lid.x;
     loop {
         if si >= k { break; }
-        let v = $NORM_VALUE;
+        let v = load_a(si);
         ss += v * v;
         si += $WORKGROUP_SIZEu;
     }

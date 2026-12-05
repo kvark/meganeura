@@ -364,12 +364,19 @@ fn predicted_plan_ms(
         .zip(member_ms)
         .map(|(dispatch, ms)| {
             ms.or_else(|| {
-                let bytes: usize = dispatch
-                    .input_buffers
-                    .iter()
-                    .chain(std::iter::once(&dispatch.output_buffer))
+                let mut seen_reads = std::collections::HashSet::new();
+                let read_bytes: usize = dispatch
+                    .read_buffers()
+                    .filter(|buffer| seen_reads.insert(*buffer))
                     .filter_map(|buffer| plan.buffers.get(buffer.0 as usize))
                     .sum();
+                let mut seen_writes = std::collections::HashSet::new();
+                let write_bytes: usize = dispatch
+                    .write_buffers()
+                    .filter(|buffer| seen_writes.insert(*buffer))
+                    .filter_map(|buffer| plan.buffers.get(buffer.0 as usize))
+                    .sum();
+                let bytes = read_bytes + write_bytes;
                 let flops = dispatch.mnk().map_or(0.0, |(m, n, k)| {
                     2.0 * f64::from(m) * f64::from(n) * f64::from(k)
                 });
@@ -443,121 +450,55 @@ impl Pipelines {
     }
 }
 
+#[cfg(test)]
 pub(super) fn tile_module(
     dispatch: &Dispatch,
     tile: MatmulTile,
     knobs: crate::codegen::MatmulKnobs,
     caps: &bg::Capabilities,
 ) -> crate::codegen::ShaderModule {
+    let mut selected = dispatch.clone();
+    tile.configure(&mut selected);
+    let target = crate::kernels::matmul::CodeTarget {
+        capabilities: caps,
+        knobs,
+        cooperative: tile.coop_config(),
+    };
+    if let Some(code) = crate::kernels::matmul::Code::from_dispatch(&selected, caps) {
+        return crate::kernels::matmul::module(&code, &target)
+            .expect("legal dense product tile")
+            .0;
+    }
+    if let Some(code) = crate::kernels::gemv::Code::from_dispatch(&selected) {
+        return crate::kernels::gemv::module(&code, knobs.integer_dot)
+            .expect("legal GEMV tile")
+            .0;
+    }
+    if let Some(code) = crate::kernels::conv::Code::from_dispatch(&selected) {
+        return crate::kernels::conv::module(&code, &target)
+            .expect("legal convolution tile")
+            .0;
+    }
+    if let Some(code) = crate::kernels::winograd::Code::from_dispatch(&selected) {
+        return crate::kernels::winograd::module(&code, &target)
+            .expect("legal winograd tile")
+            .0;
+    }
     if let MatmulTile::Register(tile) = tile {
-        // A 1×1 convolution's product: Co rows over Ci, one column per pixel.
-        let (m, n, k) = dispatch.mnk().unwrap_or_else(|| {
-            let p = crate::kernels::conv::Params::from(dispatch);
-            (p.out_channels, p.out_h * p.out_w, p.in_channels)
-        });
-        let layout = crate::kernels::matmul::Layout::from_entry(&dispatch.shader)
-            .unwrap_or(crate::kernels::matmul::Layout::Plain);
-        let bindings = match dispatch.shader.shader_group() {
-            crate::codegen::ShaderGroup::MatMul
-            | crate::codegen::ShaderGroup::MatMulAT
-            | crate::codegen::ShaderGroup::MatMulBT
-            | crate::codegen::ShaderGroup::BatchMatMul => crate::codegen::ProductBindings::Matmul,
-            _ => crate::codegen::ProductBindings::Conv,
-        };
-        return crate::codegen::generate_register_matmul([m, n, k], tile, layout, bindings);
-    }
-    if crate::kernels::matmul::Layout::from_entry(&dispatch.shader).is_some() {
-        let mut selected = dispatch.clone();
-        tile.configure(&mut selected);
-        let code = crate::kernels::matmul::Code::from_dispatch(&selected, caps)
-            .expect("dense product code");
-        return crate::kernels::matmul::module(
-            &code,
-            &crate::kernels::matmul::CodeTarget {
-                capabilities: caps,
-                knobs,
-                cooperative: tile.coop_config(),
-            },
-        )
-        .expect("legal dense product tile")
-        .0;
-    }
-    let entry = &dispatch.shader;
-    if let MatmulTile::RegisterConv(block) = tile {
-        return crate::codegen::generate_register_conv(&dispatch.params, block);
-    }
-    if let MatmulTile::Scalar(shape) = tile {
-        let options = crate::codegen::MatMulOptions {
-            format: dispatch.weight_format,
-            tile: shape.geometry(),
-            knobs: crate::codegen::MatmulKnobs {
-                k_stage: shape.k_stage,
-                interleave_columns: shape.interleave_columns,
-                unroll_k: shape.unroll_k,
-                vector_fragments: shape.vector_fragments,
-                ..knobs
-            },
-        };
-        assert_eq!(
-            *entry,
-            ShaderEntry::WinogradBatchedMatMul,
-            "dense products route through kernels::matmul::module"
-        );
-        return crate::codegen::gen_block_matmul(entry.shader_group(), options);
-    }
-    if let MatmulTile::Gemv(shape) = tile {
-        // The int-dot kernel is a different computation, not a different
-        // route to the same one, so a shape candidate has to stay inside it.
-        // Generating the ordinary GEMV here would quietly swap the
-        // activation back to f32 and change what the plan computes.
-        let group = crate::tune::gemv_group(entry).expect("GEMV candidate on a GEMV entry");
-        if dispatch.gemv_int_dot() {
-            return crate::codegen::generate_module_gemv_int_dot(
-                group,
-                dispatch.weight_format,
-                shape,
-                knobs.integer_dot,
-                dispatch.gemv_rmsnorm.is_some(),
-            );
-        }
-        if dispatch.gemv_rmsnorm.is_some() {
-            return crate::codegen::generate_module_gemv_rmsnorm(
-                group,
-                shape,
-                dispatch.weight_format,
-            );
-        }
-        return crate::codegen::generate_module_gemv(group, dispatch.weight_format, shape);
-    }
-    let selected_entry = tile.shader(entry);
-    if let MatmulTile::SpecializedConv {
-        k_tile,
-        interleave_columns,
-        ..
-    } = tile
-    {
-        let params = super::Conv2dParams::from(dispatch);
-        return crate::codegen::generate_conv_module(
-            selected_entry.shader_group(),
-            k_tile,
-            interleave_columns,
-            Some(bytemuck::cast_slice(std::slice::from_ref(&params))),
+        let (m, n, k) = selected.mnk().expect("batch register product dimensions");
+        return crate::codegen::generate_register_matmul(
+            [m, n, k],
+            tile,
+            crate::kernels::matmul::Layout::Plain,
+            crate::codegen::ProductBindings::Matmul,
+            selected.matmul_prologue.as_ref(),
+            selected.matmul_epilogue.as_ref(),
         );
     }
-    if selected_entry != *entry {
-        crate::codegen::generate_module(selected_entry.shader_group(), knobs)
-    } else {
-        match tile {
-            MatmulTile::Tile32 => {
-                crate::codegen::generate_module_small(entry.shader_group(), knobs)
-            }
-            // Tile16's shader entry already names the 16-wide conv group.
-            MatmulTile::Tile16 | MatmulTile::Tile64 => {
-                crate::codegen::generate_module(entry.shader_group(), knobs)
-            }
-            _ => unreachable!("dense products route through kernels::matmul::module"),
-        }
-    }
+    unreachable!(
+        "unexpected tuning candidate {tile:?} for {:?}",
+        selected.shader
+    )
 }
 
 pub(super) fn tile_variant(
@@ -698,6 +639,123 @@ fn selection_swaps(
     Ok(swaps)
 }
 
+/// Enumerate a tunable dispatch's storage bindings in canonical order, with
+/// `output_buffer` strictly last. Base inputs (`input_buffers` + optional
+/// `gemv_rmsnorm.weight`) are preserved without deduplication so aliasing
+/// between primary operands is still rejected; extra modifier bindings
+/// deduplicate against earlier inputs (e.g. shared `kv_pos` between RoPE and
+/// `CacheWriteRow`, or a residual epilogue reading `A`). Returns `None` if an
+/// input aliases `output_buffer`.
+fn dispatch_tune_bindings(dispatch: &Dispatch) -> Option<Vec<BufferRef>> {
+    let mut bindings = Vec::new();
+    for &b in &dispatch.input_buffers {
+        if b == dispatch.output_buffer {
+            return None;
+        }
+        bindings.push(b);
+    }
+    if let Some(ref rn) = dispatch.gemv_rmsnorm {
+        if rn.weight == dispatch.output_buffer {
+            return None;
+        }
+        bindings.push(rn.weight);
+    }
+    let mut push_extra = |buf: BufferRef| -> bool {
+        if buf == dispatch.output_buffer {
+            return false;
+        }
+        if !bindings.contains(&buf) {
+            bindings.push(buf);
+        }
+        true
+    };
+    if let Some(ref pro) = dispatch.matmul_prologue {
+        for inp in &pro.inputs {
+            if !push_extra(inp.buf) {
+                return None;
+            }
+        }
+    }
+    if let Some(ref epi) = dispatch.matmul_epilogue {
+        for inp in &epi.inputs {
+            if !push_extra(inp.buf) {
+                return None;
+            }
+        }
+        if let Some(pos) = epi.neighbour_pos_buf()
+            && !push_extra(pos)
+        {
+            return None;
+        }
+        if let Some(pos) = epi.scatter_pos_buf()
+            && !push_extra(pos)
+        {
+            return None;
+        }
+    }
+    bindings.push(dispatch.output_buffer);
+    Some(bindings)
+}
+
+/// Rewire `dispatch` onto synthetic tuning buffers `0..=output_index`, matching
+/// [`dispatch_tune_bindings`], and return every `(binding_index, upper_bound)`
+/// pair that carries `u32` gather/position indices.
+fn rewire_tune_bindings(dispatch: &mut Dispatch, output_index: usize) -> Vec<(usize, u32)> {
+    use crate::compile::IndexBound;
+
+    let original = dispatch_tune_bindings(dispatch).expect("collected class bindings");
+    assert_eq!(original.len(), output_index + 1);
+    let mut map = HashMap::<BufferRef, BufferRef>::with_capacity(original.len());
+    for (i, &buf) in original.iter().enumerate() {
+        map.entry(buf).or_insert(BufferRef(i as u32));
+    }
+    let remap = |b: BufferRef| map[&b];
+    for b in &mut dispatch.input_buffers {
+        *b = remap(*b);
+    }
+    if let Some(ref mut norm) = dispatch.gemv_rmsnorm {
+        norm.weight = remap(norm.weight);
+    }
+    let mut u32_bounds = HashMap::<usize, u32>::new();
+    let mut record_u32 = |buf: BufferRef, bound: u32| {
+        let idx = buf.0 as usize;
+        let bound = bound.max(1);
+        u32_bounds
+            .entry(idx)
+            .and_modify(|cur| *cur = (*cur).min(bound))
+            .or_insert(bound);
+    };
+    if let Some(ref mut pro) = dispatch.matmul_prologue {
+        for inp in &mut pro.inputs {
+            inp.buf = remap(inp.buf);
+        }
+    }
+    if let Some(ref mut epi) = dispatch.matmul_epilogue {
+        for inp in &mut epi.inputs {
+            inp.buf = remap(inp.buf);
+        }
+        if let Some(ref mut neighbour) = epi.neighbour {
+            *neighbour = neighbour.map_buf(|&b| remap(b));
+            if let Some(buf) = neighbour.pos_buf() {
+                record_u32(buf, 16);
+            }
+        }
+        if let Some(ref mut scatter) = epi.scatter {
+            let bound = scatter.indirection.as_ref().map(|ind| match ind.bound {
+                IndexBound::Guard(n) => n,
+            });
+            *scatter = scatter.map_buf(|&b| remap(b));
+            if let (Some(buf), Some(bound)) = (scatter.indirect_buf(), bound) {
+                record_u32(*buf, bound);
+            }
+        }
+    }
+    dispatch.output_buffer = BufferRef(output_index as u32);
+    let mut out: Vec<(usize, u32)> = u32_bounds.into_iter().collect();
+    out.sort_unstable_by_key(|&(idx, _)| idx);
+    out
+}
+
 fn collect_classes(
     plan: &crate::compile::ExecutionPlan,
     alias: &crate::memplan::AliasPlan,
@@ -712,11 +770,10 @@ fn collect_classes(
             excluded += 1;
             continue;
         };
-        let mut binding_refs: Vec<BufferRef> = dispatch.input_buffers.clone();
-        if let Some(ref rn) = dispatch.gemv_rmsnorm {
-            binding_refs.push(rn.weight);
-        }
-        binding_refs.push(dispatch.output_buffer);
+        let Some(binding_refs) = dispatch_tune_bindings(dispatch) else {
+            excluded += 1;
+            continue;
+        };
         let bindings: Vec<_> = binding_refs.iter().collect();
         let physical: Vec<_> = bindings.iter().map(|b| alias.map[b.0 as usize]).collect();
         // Do not transfer isolated timings to overlapping bindings, even if
@@ -729,9 +786,16 @@ fn collect_classes(
             excluded += 1;
             continue;
         }
+        key.extra_device_local.clear();
         for (i, &p) in physical.iter().enumerate() {
-            let slot = if i + 1 == physical.len() { 3 } else { i };
-            key.device_local[slot] = alias.device_local[p];
+            let is_local = alias.device_local[p];
+            if i + 1 == physical.len() {
+                key.device_local[3] = is_local;
+            } else if i < 3 {
+                key.device_local[i] = is_local;
+            } else {
+                key.extra_device_local.push(is_local);
+            }
         }
         key.binding_bytes = bindings
             .iter()
@@ -1337,6 +1401,7 @@ impl Session {
             sizes,
             output_index,
             device_local,
+            u32_bindings,
             sequences: variants,
         } = prepare_comparison(
             class,
@@ -1460,7 +1525,14 @@ impl Session {
             }
             {
                 let _timer = PhaseTimer::new(&mut details.input_preparation);
-                class_inputs(&mut inputs, class, &logical_sizes, &sizes, pattern as u32);
+                class_inputs(
+                    &mut inputs,
+                    class,
+                    &logical_sizes,
+                    &sizes,
+                    &u32_bindings,
+                    pattern as u32,
+                );
             }
             for (index, data) in inputs.iter().enumerate() {
                 // B is identical across this class, both patterns and warmup.
@@ -1561,6 +1633,9 @@ struct PreparedComparison {
     output_index: usize,
     /// Scratch placement per binding; split partials are device-local.
     device_local: Vec<bool>,
+    /// Synthetic input binding indices that carry `u32` gather/position indices
+    /// along with their exclusive upper bound.
+    u32_bindings: Vec<(usize, u32)>,
     sequences: Vec<Vec<Dispatch>>,
 }
 
@@ -1586,15 +1661,7 @@ fn prepare_comparison(
     }
     let output_index = sizes.len() - 1;
     let mut template = template.clone();
-    template.input_buffers = (0..output_index).map(|i| BufferRef(i as u32)).collect();
-    template.output_buffer = BufferRef(output_index as u32);
-    if let Some(ref mut norm) = template.gemv_rmsnorm {
-        // A, B, norm_w, C. bind_dispatch reads A/B from input_buffers
-        // and the norm vector from the fusion record.
-        template.input_buffers = vec![BufferRef(0), BufferRef(1)];
-        norm.weight = BufferRef(2);
-        template.output_buffer = BufferRef(3);
-    }
+    let u32_bindings = rewire_tune_bindings(&mut template, output_index);
     let mut sequences: Vec<Vec<Dispatch>> = tiles
         .iter()
         .map(|&tile| {
@@ -1621,13 +1688,14 @@ fn prepare_comparison(
         }
     }
     let device_local = (0..sizes.len())
-        .map(|i| i > output_index || class.key.device_local[if i == output_index { 3 } else { i }])
+        .map(|i| i > output_index || class.key.binding_device_local(i, output_index))
         .collect();
     PreparedComparison {
         logical_sizes,
         sizes,
         output_index,
         device_local,
+        u32_bindings,
         sequences,
     }
 }
@@ -1640,6 +1708,7 @@ fn class_inputs(
     class: &SearchClass,
     logical_sizes: &[usize],
     sizes: &[usize],
+    u32_bindings: &[(usize, u32)],
     pattern: u32,
 ) {
     if let Some(types) = class.key.effective_matrix_types() {
@@ -1648,6 +1717,15 @@ fn class_inputs(
         *inputs = prepared_inputs(logical_sizes, sizes, pattern, class.key.weight_format);
     } else {
         update_input_pattern(inputs, logical_sizes, pattern);
+    }
+    for &(operand, bound) in u32_bindings {
+        if let Some(words) = inputs.get_mut(operand) {
+            let bound = bound.max(1);
+            for (i, slot) in words.iter_mut().enumerate() {
+                let idx = (i as u32).wrapping_add(pattern) % bound;
+                *slot = f32::from_bits(idx);
+            }
+        }
     }
 }
 
@@ -2028,12 +2106,19 @@ impl<'gpu, 'trial> Scratch<'gpu, 'trial> {
 
     fn poison_outputs(&mut self, sizes: &[usize], times: &mut TuneQualificationTimes) {
         let _timer = PhaseTimer::new(&mut times.output_clear);
+        // Partial-write scatters (CacheWriteRow) leave untouched cache rows in
+        // place, so fill them with a deterministic finite sentinel instead of
+        // NaN; full-write outputs still use 0xff (NaN) to catch unwritten lanes.
+        let fill = if self.class.writes_partial_output() {
+            0x3e
+        } else {
+            0xff
+        };
         self.encoder.start();
         {
             let mut transfer = self.encoder.transfer("tune_poison");
             for (index, &bytes) in sizes.iter().enumerate().skip(self.output_index) {
-                // Repeating 0xff produces an f32 NaN at every output element.
-                transfer.fill_buffer(self.buffers[index].into(), bytes as u64, 0xff);
+                transfer.fill_buffer(self.buffers[index].into(), bytes as u64, fill);
             }
         }
         self.submit_wait();
@@ -2251,9 +2336,10 @@ fn typed_inputs(
 ) -> Vec<Vec<f32>> {
     let (m, n, k) = (class.m as usize, class.n as usize, class.k as usize);
     let elements = [m * k, k * n, m * n];
-    [types.a, types.b, crate::DType::F32]
+    let base_count = if class.has_addend() { 3 } else { 2 };
+    let mut out: Vec<Vec<f32>> = [types.a, types.b, crate::DType::F32]
         .into_iter()
-        .take(if class.has_addend() { 3 } else { 2 })
+        .take(base_count)
         .enumerate()
         .map(|(operand, ty)| {
             let scale = if operand == 1 || pattern == 0 {
@@ -2278,7 +2364,26 @@ fn typed_inputs(
             }
             words
         })
-        .collect()
+        .collect();
+    // Extra fused modifier inputs (norm factors, bias, residual, etc.) are F32.
+    let extra_scale = if pattern == 0 {
+        1.0
+    } else {
+        small_pattern_scale(class) as f32
+    };
+    for (operand, &bytes) in sizes
+        .iter()
+        .enumerate()
+        .skip(base_count)
+        .take(sizes.len().saturating_sub(base_count + 1))
+    {
+        out.push(
+            (0..bytes / 4)
+                .map(|index| test_input_value(index, operand) * extra_scale)
+                .collect(),
+        );
+    }
+    out
 }
 
 fn update_input_pattern(inputs: &mut [Vec<f32>], logical_sizes: &[usize], pattern: u32) {
@@ -2485,12 +2590,11 @@ fn qualify_output(class: &TuneClass, inputs: &[Vec<f32>], output: &[f32], scale:
     if output.len() != class.output_elements() || output.iter().any(|x| !x.is_finite()) {
         return false;
     }
-    // A packed B's logical values are whatever its decoder makes of the bytes.
-    // Reconstructing them here to form a reference dot would mean writing a
-    // second decoder and trusting it, so the cross-variant comparison in the
-    // caller carries the qualification instead. The finiteness and extent
-    // checks above still apply.
-    if class.weight_format.uses_reduced_storage() {
+    // A packed B or general fused load/store slot (multi-input DAG, gather,
+    // scatter, or neighbour stage) relies on the full-buffer cross-variant
+    // agreement against the qualified incumbent on both input patterns, while
+    // retaining the finiteness and exact-extent checks above.
+    if class.weight_format.uses_reduced_storage() || class.has_modifiers() {
         return true;
     }
     let (m, n) = (class.m as usize, class.n as usize);
@@ -3688,11 +3792,14 @@ mod tests {
         };
         assert!(matches!(
             Pipelines::key(&dispatch, &bg::Capabilities::default()),
-            Variant::GemvIntDot(..)
+            Variant::Gemv(ref code) if code.int_dot
         ));
         assert!(matches!(
             tile_variant(&dispatch, MatmulTile::Gemv(shape), &bg::Capabilities::default()),
-            Variant::GemvIntDot(_, format, selected) if format == crate::compile::WeightFormat::Q40 && selected == shape
+            Variant::Gemv(ref code)
+                if code.int_dot
+                    && code.weights == crate::compile::WeightFormat::Q40
+                    && code.shape == shape
         ));
         assert!(
             tile_module(
@@ -3711,7 +3818,8 @@ mod tests {
         };
         assert!(matches!(
             Pipelines::key(&ordinary, &bg::Capabilities::default()),
-            Variant::Weight(_, crate::compile::WeightFormat::Q40)
+            Variant::Gemv(ref code)
+                if !code.int_dot && code.weights == crate::compile::WeightFormat::Q40
         ));
         // Activation quantization splits the tuning class.
         let a = TuneClass::from_dispatch(&ordinary, None).expect("ordinary Q4_0 GEMV");
@@ -4521,10 +4629,15 @@ mod tests {
                     ..Default::default()
                 };
                 if convolution && !specialized {
-                    assert_eq!(
+                    assert!(matches!(
                         tile_variant(&dispatch, tile, &bg::Capabilities::default()),
-                        Variant::Scalar(tile.shader(&entry))
-                    );
+                        Variant::Conv(ref code)
+                            if code.entry == tile.shader(&entry)
+                                && matches!(
+                                    code.implementation,
+                                    crate::kernels::conv::CodeImpl::Scalar { params: None, .. }
+                                )
+                    ));
                 }
                 let mut module = tile_module(
                     &dispatch,
@@ -5137,6 +5250,7 @@ mod tests {
             [8, 16, 16],
             16,
             false,
+            None,
             None,
         );
         let req = m_pinned

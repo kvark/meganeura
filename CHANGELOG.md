@@ -1,5 +1,21 @@
 # Unreleased
 
+- Contraction fusion attachments have one representation. `LoadSlot` and
+  `StoreSlot` (still aliased as `MatMulPrologue` and `MatMulEpilogue`) address
+  their extra inputs through a canonical `IndexMap`, and each kernel family
+  declares the slots it can run with `SlotCapabilities`. Dense matmuls, GEMV,
+  convolutions and Winograd transforms derive a pipeline key (`Code`) from a
+  dispatch and generate WGSL from that key alone, through typed load and store
+  hooks. `Dispatch::read_buffers` and `write_buffers` give scheduling, memory
+  planning and the search one list of the buffers a dispatch touches, and debug
+  builds run `ExecutionPlan::validate` after every compiler pass. Plans keep
+  their dispatches and kernels. A horizontal batch of scalar products now runs
+  the 32-wide small tile when lowering chose it for its members, where it used
+  to run the 64-wide tile; SmolVLA training is 1.3% faster on the RTX 5070 and
+  2.4% on the Arc B570. The RmsNorm prologue no longer attaches to a product
+  whose A is transposed, and lowering a scheduled plan again clears its barrier
+  groups.
+
 - The ONNX importer ranks `TopK` rows instead of taking the maximum k times
   when every row's pairwise comparisons fit in 2^22 elements (16 MB),
   through existing kernels only:
