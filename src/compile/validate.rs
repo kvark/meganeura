@@ -700,6 +700,35 @@ mod tests {
     }
 
     #[test]
+    fn rejects_out_of_order_epilogue_read_and_unproduced_output() {
+        // Reproduces #401: fused matmul scheduled before its epilogue input producer.
+        let mut g = Graph::new();
+        let x1 = g.input("x1", &[32, 32]);
+        let w1 = g.parameter("w1", &[32, 32]);
+        let x2 = g.input("x2", &[32, 32]);
+        let w2 = g.parameter("w2", &[32, 32]);
+        let mm1 = g.matmul(x1, w1);
+        let mm2 = g.matmul(x2, w2);
+        let y = g.add(mm1, mm2);
+        g.set_outputs(vec![y]);
+        let mut plan = compile(&g);
+        plan.validate().expect("valid plan");
+        assert_eq!(plan.dispatches.len(), 2);
+        plan.dispatches.swap(0, 1);
+        let err = plan.validate().unwrap_err();
+        assert!(
+            err.contains("before any producer writes it"),
+            "expected RAW error, got: {err}"
+        );
+
+        // Restoring order and deleting the final producer must fail on output check.
+        plan.dispatches.swap(0, 1);
+        plan.dispatches.pop();
+        let err = plan.validate().unwrap_err();
+        assert!(err.contains("never produced"), "unexpected error: {err}");
+    }
+
+    #[test]
     fn rejects_same_group_raw_war_and_waw_hazards() {
         let mut g = Graph::new();
         let x = g.input("x", &[32, 32]);
@@ -1131,5 +1160,189 @@ mod tests {
             eps_bits: 1e-5f32.to_bits(),
         });
         assert!(p_rms.validate().unwrap_err().contains("horizontal batch"));
+    }
+
+    #[test]
+    fn non_coop_quest_proxy_retains_register_kernels_on_fused_workload() {
+        // Non-coop (Quest / Adreno 740 proxy) kernel census: fused Conv2d + Bias +
+        // ReLU, 1x1 Conv2d + Bias + Residual, and MatMul + Bias + Transpose must
+        // retain RegisterConv and RegisterMatmul rather than falling back to
+        // slow shared-memory scalar tiles.
+        let mut g = Graph::new();
+        let img = g.input("img", &[32 * 16 * 16]);
+        let w_conv3 = g.parameter("w_conv3", &[64 * 32 * 9]);
+        let b_conv3 = g.parameter("b_conv3", &[64]);
+        let c1 = g.conv2d(img, w_conv3, 1, 32, 16, 16, 64, 3, 3, 2, 1);
+        let c1_b = g.add_per_channel(c1, b_conv3, 64, 64);
+        let c1_act = g.relu(c1_b);
+
+        let w_conv1 = g.parameter("w_conv1", &[64 * 64]);
+        let b_conv1 = g.parameter("b_conv1", &[64]);
+        let c2 = g.conv2d(c1_act, w_conv1, 1, 64, 8, 8, 64, 1, 1, 1, 0);
+        let c2_b = g.add_per_channel(c2, b_conv1, 64, 64);
+        let c2_res = g.add(c2_b, c1_act);
+
+        let flat = g.reshape(c2_res, &[64, 64]);
+        let w_mm = g.parameter("w_mm", &[64, 64]);
+        let b_mm = g.parameter("b_mm", &[64]);
+        let mm = g.matmul(flat, w_mm);
+        let mm_b = g.bias_add(mm, b_mm);
+        let out = g.transpose(mm_b);
+        g.set_outputs(vec![out]);
+
+        let mut plan = compile(&g);
+        // Simulate a GPU without cooperative matrices (e.g. Adreno 740 / Quest).
+        crate::compile::lower::select_variants(&mut plan, None, true, false);
+        plan.validate().expect("non-coop lowered plan is valid");
+
+        let census = plan.kernel_census();
+        assert_eq!(
+            plan.dispatches.len(),
+            3,
+            "expected all bias/relu/residual/transpose ops fused into 3 contractions, got {} dispatches: census={census:?}",
+            plan.dispatches.len()
+        );
+        assert_eq!(
+            census
+                .get(&KernelFamily::RegisterConv)
+                .copied()
+                .unwrap_or(0),
+            1,
+            "expected RegisterConv retained for fused 3x3 Conv+Bias+ReLU, census={census:?}"
+        );
+        assert_eq!(
+            census
+                .get(&KernelFamily::RegisterMatmul)
+                .copied()
+                .unwrap_or(0),
+            2,
+            "expected RegisterMatmul retained for fused 1x1 Conv+Bias+Add and MatMul+Bias+Transpose, census={census:?}"
+        );
+        assert_eq!(
+            census.get(&KernelFamily::Pointwise).copied().unwrap_or(0)
+                + census.get(&KernelFamily::Default).copied().unwrap_or(0)
+                + census.get(&KernelFamily::SmallTile).copied().unwrap_or(0),
+            0,
+            "fused contractions fell back or left unfused pointwise dispatches: census={census:?}"
+        );
+        for (i, d) in plan.dispatches.iter().enumerate() {
+            assert!(
+                d.matmul_epilogue.is_some(),
+                "dispatch {i} ({:?}) lost its fused epilogue",
+                d.kernel
+            );
+        }
+        assert!(
+            plan.dispatches[2]
+                .matmul_epilogue
+                .as_ref()
+                .and_then(|e| e.scatter.as_ref())
+                .is_some_and(IndexMap::is_row_contiguous_transpose)
+        );
+    }
+
+    #[test]
+    fn rejects_gemv_int_dot_with_rope_epilogue() {
+        // Reproduces #412 inline finding: GEMV integer-dot quantized activations
+        // must be rejected when paired with a RoPE neighbour epilogue at both
+        // plan validation and gemv::module boundaries.
+        let mut g = Graph::new();
+        let x = g.input("x", &[1, 64]);
+        let w = g.parameter("w", &[64, 64]);
+        let pos = g.input_u32("pos", &[1]);
+        let proj = g.matmul(x, w);
+        let y = g.rope_dynamic_offset(proj, 10000.0, pos, 64);
+        g.set_outputs(vec![y]);
+        let mut plan = compile(&g);
+        plan.validate().expect("baseline GEMV+RoPE plan is valid");
+        let gemv_idx = plan
+            .dispatches
+            .iter()
+            .position(|d| {
+                d.shader == ShaderEntry::MatMulGemv
+                    && d.matmul_epilogue
+                        .as_ref()
+                        .is_some_and(|e| e.neighbour.is_some())
+            })
+            .expect("fused GEMV + RoPE dispatch");
+        plan.dispatches[gemv_idx].weight_format = WeightFormat::Q40;
+        plan.dispatches[gemv_idx].kernel = Kernel::Gemv {
+            shape: crate::codegen::GemvShape::initial(crate::codegen::ShaderGroup::MatMulGemv),
+            integer_dot: true,
+        };
+        let err = plan
+            .validate()
+            .expect_err("int_dot + RoPE GEMV must fail plan validation");
+        assert!(
+            err.contains("integer-dot") && err.contains("RoPE"),
+            "unexpected validation error: {err}"
+        );
+        let code = crate::kernels::gemv::Code::from_dispatch(&plan.dispatches[gemv_idx])
+            .expect("gemv::Code");
+        let mod_err = match crate::kernels::gemv::module(&code, true) {
+            Err(err) => err,
+            Ok(_) => panic!("int_dot + RoPE GEMV must fail codegen"),
+        };
+        assert!(
+            mod_err.contains("integer-dot") && mod_err.contains("RoPE"),
+            "unexpected module error: {mod_err}"
+        );
+    }
+
+    #[test]
+    fn rejects_out_of_site_index_map_coords_and_non_canonical_gemv_scatter() {
+        use crate::compile::Coord;
+
+        // 1. StoreSlot input referencing Coord::K (load-only) fails validation.
+        let mut plan = simple_matmul_plan();
+        let extra = BufferRef(plan.buffers.len() as u32);
+        plan.buffers.push(64 * 4);
+        plan.constant_buffers.push((extra, vec![1.0; 64]));
+        plan.dispatches[0].matmul_epilogue = Some(StoreSlot {
+            dag: PointwiseDAG {
+                n_inputs: 2,
+                ops: vec![Pw::LoadInput(0), Pw::LoadInput(1), Pw::Add(0, 1)],
+                output: 2,
+            },
+            inputs: vec![SlotInput {
+                buf: extra,
+                map: IndexMap::axis(Coord::K),
+            }],
+            neighbour: None,
+            scatter: None,
+            paired: None,
+        });
+        let err = plan
+            .validate()
+            .expect_err("store slot referencing Coord::K must fail validation");
+        assert!(err.contains("Coord::K") || err.contains("K"), "got: {err}");
+
+        // 2. Non-canonical GEMV CacheWriteRow (base = 4) fails both plan validation and gemv::module.
+        let mut g = Graph::new();
+        let x = g.input("x", &[1, 64]);
+        let w = g.parameter("w", &[64, 64]);
+        let cache = g.parameter("cache", &[16, 64]);
+        let pos = g.input_u32("pos", &[1]);
+        let proj = g.matmul(x, w);
+        let out = g.cache_write(proj, cache, pos);
+        g.set_outputs(vec![out]);
+        let mut gemv_plan = compile(&g);
+        let gi = gemv_plan
+            .dispatches
+            .iter()
+            .position(|d| d.shader == ShaderEntry::MatMulGemv)
+            .expect("GEMV dispatch");
+        gemv_plan.dispatches[gi]
+            .matmul_epilogue
+            .as_mut()
+            .unwrap()
+            .scatter
+            .as_mut()
+            .unwrap()
+            .base = 4;
+        let err = gemv_plan
+            .validate()
+            .expect_err("shifted GEMV CacheWriteRow must fail validation");
+        assert!(err.contains("CacheWriteRow"), "got: {err}");
     }
 }

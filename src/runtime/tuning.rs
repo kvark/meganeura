@@ -5311,4 +5311,126 @@ mod tests {
             "64-lane pinned shader must be rejected on a [16, 32] variable-width device"
         );
     }
+
+    #[test]
+    fn fused_tuning_candidates_rewire_and_validate_with_naga() {
+        use crate::Graph;
+        use crate::compile::{compile, lower};
+
+        let validate_wgsl = |source: &str, label: &str| {
+            let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| {
+                panic!("{label}: WGSL parse error:\n{}", e.emit_to_string(source))
+            });
+            let mut validator = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all() ^ naga::valid::ValidationFlags::BINDINGS,
+                naga::valid::Capabilities::all(),
+            );
+            validator
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{label}: WGSL validation error: {e}"));
+        };
+
+        let caps = bg::Capabilities {
+            subgroup_size: 32,
+            max_compute_shared_memory_size: 32 * 1024,
+            ..Default::default()
+        };
+
+        // 1. Decode RmsNorm -> GEMV + dynamic RoPE + CacheWriteRow (shared kv_pos).
+        let mut g_gemv = Graph::new();
+        let x = g_gemv.input("x", &[1, 64]);
+        let wn = g_gemv.parameter("wn", &[64]);
+        let w = g_gemv.parameter("w", &[64, 128]);
+        let cache = g_gemv.parameter("cache", &[16, 128]);
+        let pos = g_gemv.input_u32("pos", &[1]);
+        let norm = g_gemv.rms_norm(x, wn, 1e-5);
+        let proj = g_gemv.matmul(norm, w);
+        let rot = g_gemv.rope_dynamic_offset(proj, 10_000.0, pos, 64);
+        let updated = g_gemv.cache_write(rot, cache, pos);
+        g_gemv.set_outputs(vec![updated]);
+
+        // 2. Decode SwiGLUConcat -> GEMV + residual Add.
+        let mut g_swiglu = Graph::new();
+        let x2 = g_swiglu.input("x", &[1, 128]);
+        let w2 = g_swiglu.parameter("w", &[64, 64]);
+        let res = g_swiglu.input("res", &[1, 64]);
+        let gate = g_swiglu.swiglu_concat(x2);
+        let down = g_swiglu.matmul(gate, w2);
+        let out2 = g_swiglu.add(down, res);
+        g_swiglu.set_outputs(vec![out2]);
+
+        // 3. Forward Conv2d + Bias + ReLU.
+        let mut g_conv = Graph::new();
+        let img = g_conv.input("img", &[16 * 16 * 16]);
+        let filt = g_conv.parameter("filt", &[32 * 16 * 9]);
+        let bias = g_conv.parameter("bias", &[32]);
+        let c = g_conv.conv2d(img, filt, 1, 16, 16, 16, 32, 3, 3, 1, 1);
+        let cb = g_conv.add_per_channel(c, bias, 32, 16 * 16);
+        let ca = g_conv.relu(cb);
+        g_conv.set_outputs(vec![ca]);
+
+        // 4. Dense MatMul + Bias + ReLU.
+        let mut g_mm = Graph::new();
+        let a = g_mm.input("a", &[128, 64]);
+        let b = g_mm.parameter("b", &[64, 128]);
+        let bm = g_mm.parameter("bm", &[128]);
+        let mm = g_mm.matmul(a, b);
+        let mmb = g_mm.bias_add(mm, bm);
+        let mma = g_mm.relu(mmb);
+        g_mm.set_outputs(vec![mma]);
+
+        for (name, graph) in [
+            ("gemv_rmsnorm_rope_cache", g_gemv),
+            ("gemv_swiglu_residual", g_swiglu),
+            ("conv_bias_relu", g_conv),
+            ("matmul_bias_relu", g_mm),
+        ] {
+            let mut plan = compile(&graph);
+            lower::select_variants(&mut plan, None, true, false);
+            let alias = crate::memplan::AliasPlan::identity(&plan.buffers);
+            let (classes, _) = collect_classes(&plan, &alias, None, &caps);
+            assert!(
+                !classes.is_empty(),
+                "{name}: expected fused dispatch to produce a tunable class"
+            );
+            for class in &classes {
+                assert!(
+                    class.key.has_modifiers(),
+                    "{name}: expected fused modifier slot on TuneClass"
+                );
+                assert!(
+                    !class.challengers.is_empty(),
+                    "{name}: expected at least one legal challenger"
+                );
+                let sample_tiles: Vec<MatmulTile> = std::iter::once(class.initial)
+                    .chain(class.challengers.iter().copied().take(8))
+                    .collect();
+                let prepared =
+                    prepare_comparison(class, &plan.dispatches[class.members[0]], &sample_tiles);
+                if name == "gemv_rmsnorm_rope_cache" {
+                    assert_eq!(
+                        prepared.u32_bindings.len(),
+                        1,
+                        "shared kv_pos between RoPE and CacheWriteRow must deduplicate to one u32 binding"
+                    );
+                    assert_eq!(prepared.u32_bindings[0].1, 16);
+                }
+                let mut inputs = Vec::new();
+                class_inputs(
+                    &mut inputs,
+                    class,
+                    &prepared.logical_sizes,
+                    &prepared.sizes,
+                    &prepared.u32_bindings,
+                    0,
+                );
+                assert_eq!(inputs.len(), prepared.output_index);
+                for (seq, &tile) in prepared.sequences.iter().zip(&sample_tiles) {
+                    let module =
+                        tile_module(&seq[0], tile, crate::codegen::MatmulKnobs::default(), &caps);
+                    validate_wgsl(&module.source, &format!("{name}:{tile:?}"));
+                }
+            }
+        }
+    }
 }

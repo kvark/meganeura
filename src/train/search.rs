@@ -277,7 +277,9 @@ pub fn build_measured_with_inputs(
         {
             let source = super::recognize(forward_graph, cfg.mode, &cfg.optimize).into_toposort();
             let limit = max_graphs - 1;
-            let space = optimize::search::candidates(&source, cfg.optimize, limit, target);
+            let uses = optimize::GraphUseInfo::of(&source);
+            let space =
+                optimize::search::candidates_with_uses(&source, &uses, cfg.optimize, limit, target);
             let spaces = if space.is_ok()
                 || source.nodes().len()
                     <= cfg
@@ -297,9 +299,10 @@ pub fn build_measured_with_inputs(
                     .into_iter()
                     .take(1)
                     .map(|region| {
-                        optimize::search::repeated_candidates(
+                        optimize::search::repeated_candidates_with_uses(
                             &source,
                             region,
+                            &uses,
                             cfg.optimize,
                             limit,
                             target,
@@ -888,6 +891,7 @@ fn implementations(
         max_partial_bytes,
         split_plans,
         queued_splits: false,
+        tried_conv_stores: Default::default(),
         replace_extracted_matrices: false,
         replace_extracted_attention: false,
         attention_subgroup_size: 0,
@@ -909,6 +913,7 @@ struct Implementations {
     max_partial_bytes: usize,
     split_plans: Vec<measure::Program>,
     queued_splits: bool,
+    tried_conv_stores: collections::HashSet<(usize, usize)>,
     replace_extracted_matrices: bool,
     replace_extracted_attention: bool,
     attention_subgroup_size: u32,
@@ -1346,16 +1351,50 @@ fn plan_gathered_k_split(
     total_cols: Option<u32>,
     remaining_budget: usize,
     parallel_width: Option<u32>,
+    has_epilogue: bool,
 ) -> Option<(u32, [u32; 3], u32, usize)> {
     let policy = crate::kernels::occupancy::gathered_conv_splits(parallel_width);
     let workgroups = grid[0].saturating_mul(grid[1]).saturating_mul(batch);
     let chunks = policy.multi_splits(workgroups, stages)?;
     let total_cols = total_cols?;
-    let bytes = compile::plan_k_split(total_cols, chunks, chunks <= 16, remaining_budget).ok()?;
+    let bytes = compile::plan_k_split(
+        total_cols,
+        chunks,
+        chunks <= 16 || has_epilogue,
+        remaining_budget,
+    )
+    .ok()?;
     let z = batch.checked_mul(chunks)?;
     let split_grid = [grid[0], grid[1], z];
     compile::workgroups_within_portable_limits(split_grid)
         .then_some((chunks, split_grid, total_cols, bytes))
+}
+
+/// Split recorded convolution store epilogues before choosing typed kernels.
+fn separate_conv_stores(plan: &mut ExecutionPlan) -> bool {
+    let mut changed = false;
+    for i in (0..plan.dispatches.len()).rev() {
+        let d = &mut plan.dispatches[i];
+        if (d.shader.is_conv2d_gemm()
+            || matches!(
+                d.shader,
+                compile::ShaderEntry::Conv2dGradInputGemm
+                    | compile::ShaderEntry::Conv2dGradInputGemmSmall
+                    | compile::ShaderEntry::Conv2dGradInputGemm16
+            ))
+            && d.matmul_epilogue.is_some()
+            && !d.schedule_locked
+            && d.extra_outputs.is_empty()
+            && d.unfused_epilogue
+                .first()
+                .is_some_and(|s| s.prev_epilogue.is_none())
+        {
+            let consumers = d.pop_epilogues(0);
+            plan.dispatches.splice(i + 1..i + 1, consumers);
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Checked typed products preserve the existing F32 or F16 weight bindings,
@@ -1387,19 +1426,25 @@ fn fill_matrix_candidates_with_width(
     parallel_width: Option<u32>,
 ) -> usize {
     const MAX_SPLIT_PARTIAL_BYTES: usize = 256 << 20;
+    // The typed product kernel runs no store slot, and the typed convolution
+    // only a simple one. A product whose whole epilogue came from consumers
+    // it absorbed gives them back where the reduced kernel would take it
+    // only without them, as the product stood before fusion. Whisper-tiny
+    // inference on RTX 5070 reaches 1.29 ms through F16 this way, as on main.
+    // With its products and convolutions keeping their stores, F16 gains 2%
+    // instead of 7%, the search leaves it out, and the step stays at 1.47 ms.
+    separate_typed_products(plan, |d| {
+        if d.shader.is_conv2d_gemm() {
+            typed_convolution(d, vector_convolutions_only, subgroup_tiles)
+        } else {
+            !d.full_precision() && fill_dense_product(&mut d.clone(), multiply, replace_extracted)
+        }
+    });
     let mut count = 0;
     let mut remaining_budget = MAX_SPLIT_PARTIAL_BYTES;
     let mut splits_to_add = Vec::new();
     for (index, d) in plan.dispatches.iter_mut().enumerate() {
-        if d.shader.is_conv2d_gemm()
-            && (!vector_convolutions_only
-                || crate::kernels::conv::Params::from(&*d).vectorized_forward())
-            && !d.full_precision()
-            && !d.schedule_locked
-            && d.matmul_epilogue.is_none()
-            && d.extra_outputs.is_empty()
-            && d.weight_format == compile::WeightFormat::F32
-        {
+        if typed_convolution(d, vector_convolutions_only, subgroup_tiles) {
             let p = &d.params;
             let Some(positions) = p[9].checked_mul(p[10]) else {
                 continue;
@@ -1422,7 +1467,7 @@ fn fill_matrix_candidates_with_width(
                 subgroup_tiles && !crate::kernels::conv::Params::from(&*d).vectorized_forward();
             let mut chunks = 1;
             let mut split_info = None;
-            if gathered {
+            if gathered && compile::epilogue_fits_sum_rows(d.matmul_epilogue.as_ref(), positions) {
                 let total_cols = batch
                     .checked_mul(p[4])
                     .and_then(|v| v.checked_mul(positions));
@@ -1433,18 +1478,19 @@ fn fill_matrix_candidates_with_width(
                     total_cols,
                     remaining_budget,
                     parallel_width,
+                    d.matmul_epilogue.is_some(),
                 ) {
                     chunks = candidate_chunks;
                     grid = split_grid;
-                    split_info = Some((cols, bytes));
+                    split_info = Some((cols, bytes, p[4], positions));
                 }
             }
             if !compile::workgroups_within_portable_limits(grid) {
                 continue;
             }
-            if let Some((total_cols, bytes)) = split_info {
+            if let Some((total_cols, bytes, mat_m, mat_n)) = split_info {
                 remaining_budget -= bytes;
-                splits_to_add.push((index, chunks, total_cols, bytes));
+                splits_to_add.push((index, chunks, total_cols, bytes, mat_m, mat_n));
             }
             d.shader = compile::ShaderEntry::Conv2dGemmCoopGen(p[5], p[6], p[7]);
             d.kernel = compile::Kernel::CooperativeTyped {
@@ -1464,12 +1510,44 @@ fn fill_matrix_candidates_with_width(
             count += 1;
         }
     }
-    // Each split convolution writes partials, and a SumRows adds its chunks.
-    for &(index, chunks, columns, bytes) in splits_to_add.iter().rev() {
-        plan.splice_k_split(index, columns, chunks, chunks <= 16, bytes)
-            .expect("pre-validated split-K reduction");
+    // Each split convolution writes partials, and a SumRows adds its chunks
+    // (carrying any fused store epilogue off the split producer).
+    for &(index, chunks, columns, bytes, mat_m, mat_n) in splits_to_add.iter().rev() {
+        plan.splice_k_split(
+            index,
+            columns,
+            chunks,
+            chunks <= 16,
+            bytes,
+            Some((mat_m, mat_n)),
+        )
+        .expect("pre-validated split-K reduction");
     }
     count
+}
+
+/// Whether the typed convolution takes `d` as it stands. With `subgroup_tiles`
+/// it runs a store epilogue that keeps to its own elements, except an erf:
+/// the F16 program of Whisper-tiny inference takes 1.76 ms on RTX 5070 with
+/// the GELU in its two convolutions' stores and 1.68 ms with it apart.
+fn typed_convolution(
+    d: &compile::Dispatch,
+    vector_convolutions_only: bool,
+    subgroup_tiles: bool,
+) -> bool {
+    d.shader.is_conv2d_gemm()
+        && (!vector_convolutions_only || crate::kernels::conv::Params::from(d).vectorized_forward())
+        && !d.full_precision()
+        && !d.schedule_locked
+        && d.matmul_epilogue.as_ref().is_none_or(|e| {
+            subgroup_tiles
+                && e.neighbour.is_none()
+                && e.scatter.is_none()
+                && e.paired.is_none()
+                && !e.dag.uses_erf()
+        })
+        && d.extra_outputs.is_empty()
+        && d.weight_format == compile::WeightFormat::F32
 }
 
 /// Whether reduced `multiply` products on this device run the gathered
@@ -1513,6 +1591,9 @@ fn fill_conv_gradient_candidates_with_width(
     let mut splits_to_add = Vec::new();
     let mut transposes_to_add = Vec::new();
     for (index, dispatch) in plan.dispatches.iter_mut().enumerate() {
+        let grad_epi_ok = dispatch.matmul_epilogue.as_ref().is_none_or(|e| {
+            gathered && e.neighbour.is_none() && e.scatter.is_none() && e.paired.is_none()
+        });
         if !matches!(
             dispatch.shader,
             compile::ShaderEntry::Conv2dGradInputGemm
@@ -1521,7 +1602,7 @@ fn fill_conv_gradient_candidates_with_width(
         ) || !dispatch.is_derivative
             || dispatch.requires_full_precision
             || (dispatch.schedule_locked && !replace_extracted)
-            || dispatch.matmul_epilogue.is_some()
+            || !grad_epi_ok
             || !dispatch.extra_outputs.is_empty()
             || dispatch.input_buffers.len() != 2
             || dispatch.weight_format != compile::WeightFormat::F32
@@ -1555,7 +1636,10 @@ fn fill_conv_gradient_candidates_with_width(
             let mut grid = [p[1].div_ceil(rows), columns.div_ceil(cols), p[0]];
             // A gathered one with few workgroups over a long K (a 7×7
             // stage's over 2048 channels) splits K over workgroup Z.
-            if gathered && !params.vectorized_forward() {
+            if gathered
+                && !params.vectorized_forward()
+                && compile::epilogue_fits_sum_rows(dispatch.matmul_epilogue.as_ref(), columns)
+            {
                 let total_cols = batch.checked_mul(p[1]).and_then(|v| v.checked_mul(columns));
                 if let Some((candidate_chunks, split_grid, cols, bytes)) = plan_gathered_k_split(
                     grid,
@@ -1564,10 +1648,11 @@ fn fill_conv_gradient_candidates_with_width(
                     total_cols,
                     remaining_budget,
                     parallel_width,
+                    dispatch.matmul_epilogue.is_some(),
                 ) {
                     chunks = candidate_chunks;
                     grid = split_grid;
-                    split_info = Some((cols, bytes));
+                    split_info = Some((cols, bytes, p[1], columns));
                 }
             }
             grid
@@ -1606,9 +1691,9 @@ fn fill_conv_gradient_candidates_with_width(
             }
             transposes_to_add.push((index, p[4], k));
         }
-        if let Some((total_cols, bytes)) = split_info {
+        if let Some((total_cols, bytes, mat_m, mat_n)) = split_info {
             remaining_budget -= bytes;
-            splits_to_add.push((index, chunks, total_cols, bytes));
+            splits_to_add.push((index, chunks, total_cols, bytes, mat_m, mat_n));
         }
         dispatch.shader = compile::ShaderEntry::Conv2dGradInputGemmCoopGen(p[5], p[6], p[7]);
         dispatch.kernel = compile::Kernel::CooperativeTyped {
@@ -1623,10 +1708,18 @@ fn fill_conv_gradient_candidates_with_width(
         dispatch.workgroups = grid;
         count += 1;
     }
-    // Each split input gradient writes partials, and a SumRows adds its chunks.
-    for &(index, chunks, columns, bytes) in splits_to_add.iter().rev() {
-        plan.splice_k_split(index, columns, chunks, chunks <= 16, bytes)
-            .expect("pre-validated split-K reduction");
+    // Each split input gradient writes partials, and a SumRows adds its chunks
+    // (carrying any fused store epilogue off the split producer).
+    for &(index, chunks, columns, bytes, mat_m, mat_n) in splits_to_add.iter().rev() {
+        plan.splice_k_split(
+            index,
+            columns,
+            chunks,
+            chunks <= 16,
+            bytes,
+            Some((mat_m, mat_n)),
+        )
+        .expect("pre-validated split-K reduction");
     }
     // Phased input gradients read W[co, (ci, ky, kx)] transposed, from a
     // tiled Transpose just before them (after the reductions shifted them).
@@ -1634,7 +1727,7 @@ fn fill_conv_gradient_candidates_with_width(
         let index = index
             + splits_to_add
                 .iter()
-                .filter(|&&(i, _, _, _)| i < index)
+                .filter(|&&(i, _, _, _, _, _)| i < index)
                 .count();
         let d = &plan.dispatches[index];
         let transposed = compile::BufferRef(plan.buffers.len() as u32);
@@ -1830,33 +1923,44 @@ fn fill_gradient_candidates_with_width(
     replace_extracted: bool,
     parallel_width: Option<u32>,
 ) -> usize {
+    separate_typed_products(plan, |product| {
+        product.is_derivative && typed_gradient(&mut product.clone(), multiply, replace_extracted)
+    });
     split_long_weight_gradients(plan, replace_extracted, parallel_width);
     let mut count = 0;
     for d in &mut plan.dispatches {
-        if d.is_derivative
-            && !d.requires_full_precision
-            && match d.shader {
-                compile::ShaderEntry::MatMulAT | compile::ShaderEntry::MatMulBT => {
-                    d.input_buffers.len() == 2
-                }
-                compile::ShaderEntry::FusedMatMulATAdd | compile::ShaderEntry::FusedMatMulBTAdd => {
-                    d.input_buffers.len() == 3
-                }
-                _ => false,
-            }
-            && matches!(
-                d.kernel,
-                compile::Kernel::Default
-                    | compile::Kernel::ScalarMatmul(_)
-                    | compile::Kernel::SplitMatmul { .. }
-            )
-            && d.extra_outputs.is_empty()
-            && fill_dense_product(d, multiply, replace_extracted)
-        {
+        if typed_gradient(d, multiply, replace_extracted) {
             count += 1;
         }
     }
     count
+}
+
+/// Put one derivative product on the typed kernel, if it qualifies.
+fn typed_gradient(
+    d: &mut compile::Dispatch,
+    multiply: crate::DType,
+    replace_extracted: bool,
+) -> bool {
+    d.is_derivative
+        && !d.requires_full_precision
+        && match d.shader {
+            compile::ShaderEntry::MatMulAT | compile::ShaderEntry::MatMulBT => {
+                d.input_buffers.len() == 2
+            }
+            compile::ShaderEntry::FusedMatMulATAdd | compile::ShaderEntry::FusedMatMulBTAdd => {
+                d.input_buffers.len() == 3
+            }
+            _ => false,
+        }
+        && matches!(
+            d.kernel,
+            compile::Kernel::Default
+                | compile::Kernel::ScalarMatmul(_)
+                | compile::Kernel::SplitMatmul { .. }
+        )
+        && d.extra_outputs.is_empty()
+        && fill_dense_product(d, multiply, replace_extracted)
 }
 
 /// Weight gradients over many positions (Whisper's 384×384 products with
@@ -1917,6 +2021,53 @@ fn split_long_weight_gradients(
         }
     }
     count
+}
+
+/// Give the absorbed consumers of each product that `typed` would put on the
+/// typed kernel only without them back to the plan, right after the product.
+fn separate_typed_products(plan: &mut ExecutionPlan, typed: impl Fn(&compile::Dispatch) -> bool) {
+    for index in (0..plan.dispatches.len()).rev() {
+        let Some((product, consumers)) = separated_product(&plan.dispatches[index]) else {
+            continue;
+        };
+        if !typed(&plan.dispatches[index]) && typed(&product) {
+            plan.dispatches[index] = product;
+            plan.dispatches.splice(index + 1..index + 1, consumers);
+        }
+    }
+}
+
+/// `d` without the store stages it absorbed, followed by those stages as
+/// the dispatches they were, when its whole epilogue came from them.
+fn separated_product(d: &compile::Dispatch) -> Option<(compile::Dispatch, Vec<compile::Dispatch>)> {
+    let first = d.unfused_epilogue.first()?;
+    if !(d.shader.is_matmul() || d.shader.is_conv2d_gemm())
+        || d.matmul_epilogue.is_none()
+        || first.prev_epilogue.is_some()
+        || d.schedule_locked
+        || d.horizontal_batch > 1
+        || !d.extra_outputs.is_empty()
+    {
+        return None;
+    }
+    // A requirement set after fusion outlives the stages, as in lowering.
+    let requires_full_precision = first.orig_requires_full_precision
+        || (d.requires_full_precision
+            && !d
+                .unfused_epilogue
+                .iter()
+                .any(|stage| stage.displaced.requires_full_precision));
+    let is_derivative = first.orig_is_derivative
+        || (d.is_derivative
+            && !d
+                .unfused_epilogue
+                .iter()
+                .any(|stage| stage.displaced.is_derivative));
+    let mut product = d.clone();
+    let consumers = product.pop_epilogues(0);
+    product.requires_full_precision = requires_full_precision;
+    product.is_derivative = is_derivative;
+    Some((product, consumers))
 }
 
 fn fill_dense_product(
@@ -2204,6 +2355,9 @@ impl measure::Frontier for Implementations {
                     self.choices.iter().position(|&c| c == choice)
                 })
                 .collect();
+            let pending_combination = combined
+                .iter()
+                .any(|&i| self.order.available((incumbent.0, i)));
             for index in combined.into_iter().rev() {
                 if self.order.available((incumbent.0, index)) && !self.order.has_priority(index) {
                     self.order.priority_choices.push_front(index);
@@ -2252,7 +2406,19 @@ impl measure::Frontier for Implementations {
                     ..active
                 };
             }
-            let (seed_index, choice_index) = self.order.next(incumbent)?;
+            // Compare store placement on a winning convolution arithmetic choice,
+            // for inference and training alike. The compiled graph retains all
+            // its other fusions in both programs.
+            let separate_stores = !pending_combination
+                && active.fuse_dispatches
+                && active.matrix_inputs.is_some()
+                && !active.vector_convolutions_only
+                && self.tried_conv_stores.insert(incumbent);
+            let (seed_index, choice_index) = if separate_stores {
+                incumbent
+            } else {
+                self.order.next(incumbent)?
+            };
             let seed = &self.seeds[seed_index];
             let AxisChoice {
                 attention: (splits, flash),
@@ -2388,6 +2554,9 @@ impl measure::Frontier for Implementations {
             {
                 continue;
             }
+            if separate_stores && !separate_conv_stores(&mut plan) {
+                continue;
+            }
             if let Some(multiply) = matrix_inputs {
                 let (shape, subgroup) = self.matrix_shapes[&multiply];
                 if fill_matrix_candidates_with_width(
@@ -2459,6 +2628,9 @@ impl measure::Frontier for Implementations {
                 "{}, dispatch_fusion={fuse_dispatches}, attention_splits={splits}, flash={flash:?}",
                 seed.description
             );
+            if separate_stores {
+                description.push_str(", separate_conv_stores=true");
+            }
             if block_attention {
                 description.push_str(", block_attention=true");
             }
@@ -2499,7 +2671,9 @@ impl measure::Frontier for Implementations {
                 description,
                 plan,
                 submission_chunks: None,
-                origin: Some(measure::Origin {
+                // A store-placement trial keeps the incumbent coordinate, just
+                // like a submission trial. Its qualification applies only to itself.
+                origin: (!separate_stores).then_some(measure::Origin {
                     form: seed_index,
                     choice: choice_index,
                 }),
@@ -5378,6 +5552,325 @@ mod tests {
                     .iter()
                     .all(|value| (value - 1.0).abs() < 1e-5),
                 "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn fused_epilogue_convs_enter_subgroup_typed_search_candidates() {
+        let mut g = Graph::new();
+        let x = g.input("x", &[2 * 128 * 28 * 28]);
+        let w1 = g.parameter("w1", &[128 * 128 * 9]);
+        let b1 = g.parameter("b1", &[128]);
+        let c1 = g.conv2d(x, w1, 2, 128, 28, 28, 128, 3, 3, 1, 1);
+        let c1b = g.add_per_channel(c1, b1, 128, 28 * 28);
+        let c1a = g.relu(c1b);
+        let w2 = g.parameter("w2", &[128 * 128]);
+        let b2 = g.parameter("b2", &[128]);
+        let c2 = g.conv2d(c1a, w2, 2, 128, 28, 28, 128, 1, 1, 1, 0);
+        let c2b = g.add_per_channel(c2, b2, 128, 28 * 28);
+        let c2r = g.add(c2b, c1a);
+        let sq = g.mul(c2r, c2r);
+        let loss = g.mean_all(sq);
+        g.set_outputs(vec![loss]);
+
+        let train_g = crate::autodiff::differentiate(&g);
+        let mut plan = compile::compile(&train_g);
+        let fused_fwd_before = plan
+            .dispatches
+            .iter()
+            .filter(|d| d.shader.is_conv2d_gemm() && d.matmul_epilogue.is_some())
+            .count();
+        let fused_dx_before = plan
+            .dispatches
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.shader,
+                    compile::ShaderEntry::Conv2dGradInputGemm
+                        | compile::ShaderEntry::Conv2dGradInputGemmSmall
+                        | compile::ShaderEntry::Conv2dGradInputGemm16
+                ) && d.matmul_epilogue.is_some()
+            })
+            .count();
+        assert!(fused_fwd_before >= 2, "expected fused forward convs");
+        assert!(fused_dx_before >= 1, "expected fused grad-input convs");
+
+        let mut separate = plan.clone();
+        assert!(separate_conv_stores(&mut separate));
+        assert!(!separate_conv_stores(&mut separate));
+        assert_eq!(separate.output_buffers, plan.output_buffers);
+        assert!(
+            separate.dispatches.len() >= plan.dispatches.len() + fused_fwd_before + fused_dx_before
+        );
+        separate.validate().unwrap();
+
+        // Subgroup-tiled candidates upgrade fused-epilogue forward & grad-input convs.
+        let mut with_sg = plan.clone();
+        let fwd_upgraded = fill_matrix_candidates_with_width(
+            &mut with_sg,
+            crate::DType::F16,
+            false,
+            false,
+            true,
+            None,
+        );
+        let dx_upgraded = fill_conv_gradient_candidates_with_width(
+            &mut with_sg,
+            crate::DType::F16,
+            true,
+            true,
+            None,
+        );
+        assert!(fwd_upgraded >= fused_fwd_before);
+        assert!(dx_upgraded >= fused_dx_before);
+        assert!(with_sg.dispatches.iter().any(|d| {
+            matches!(d.shader, compile::ShaderEntry::Conv2dGemmCoopGen(..))
+                && matches!(
+                    d.kernel,
+                    compile::Kernel::CooperativeTyped { splits: 1, .. }
+                )
+                && d.matmul_epilogue.is_some()
+        }));
+        assert!(
+            with_sg.dispatches.iter().any(|d| {
+                matches!(
+                    d.shader,
+                    compile::ShaderEntry::Conv2dGradInputGemmCoopGen(..)
+                ) && matches!(
+                    d.kernel,
+                    compile::Kernel::CooperativeTyped { splits: 1, .. }
+                ) && d.matmul_epilogue.is_some()
+            }),
+            "expected fused Conv2dGradInputGemmCoopGen, dispatches: {:?}",
+            with_sg
+                .dispatches
+                .iter()
+                .map(|d| (
+                    &d.shader,
+                    &d.kernel,
+                    d.is_derivative,
+                    d.requires_full_precision,
+                    d.matmul_epilogue.is_some(),
+                    &d.params
+                ))
+                .collect::<Vec<_>>()
+        );
+        with_sg
+            .validate()
+            .expect("fused subgroup-typed conv search plan is valid");
+
+        // The checked 32x32 convolution runs no store: its candidates give the
+        // absorbed stores back and run the convolutions without them.
+        let fwd_no_sg = fill_matrix_candidates_with_width(
+            &mut plan,
+            crate::DType::F16,
+            false,
+            false,
+            false,
+            None,
+        );
+        assert!(fwd_no_sg >= fused_fwd_before);
+        assert!(plan.dispatches.iter().all(|d| {
+            !matches!(d.shader, compile::ShaderEntry::Conv2dGemmCoopGen(..))
+                || d.matmul_epilogue.is_none()
+        }));
+        plan.validate().unwrap();
+    }
+
+    #[test]
+    fn typed_convolution_gives_back_an_erf_store() {
+        let mut g = Graph::new();
+        let x = g.input("x", &[128 * 28 * 28]);
+        let w = g.parameter("w", &[128 * 128 * 9]);
+        let b = g.parameter("b", &[128]);
+        let c = g.conv2d(x, w, 1, 128, 28, 28, 128, 3, 3, 1, 1);
+        let biased = g.add_per_channel(c, b, 128, 28 * 28);
+        let y = g.gelu_erf(biased);
+        g.set_outputs(vec![y]);
+        let mut plan = compile::compile(&g);
+        assert!(plan.dispatches.iter().any(|d| {
+            d.shader.is_conv2d_gemm()
+                && d.matmul_epilogue.as_ref().is_some_and(|e| e.dag.uses_erf())
+        }));
+        let dispatches = plan.dispatches.len();
+        assert_eq!(
+            fill_matrix_candidates_with_width(
+                &mut plan,
+                crate::DType::F16,
+                false,
+                false,
+                true,
+                None
+            ),
+            1
+        );
+        assert!(plan.dispatches.len() > dispatches);
+        assert!(plan.dispatches.iter().any(|d| {
+            matches!(d.shader, compile::ShaderEntry::Conv2dGemmCoopGen(..))
+                && d.matmul_epilogue.is_none()
+        }));
+        plan.validate().unwrap();
+    }
+
+    #[test]
+    fn fused_gathered_conv_splits_k_with_epilogue_on_sum_rows() {
+        // ResNet-50 batch-1 stage-5 1x1 conv (2048 -> 512 @ 7x7): 7*7=49 is not
+        // divisible by 4, so it uses the gathered subgroup path and splits K
+        // onto SumRows while carrying Bias + Residual + ReLU on the reduction.
+        let (batch, ci, co, hw) = (1usize, 2048usize, 512usize, 7usize);
+        let mut g = Graph::new();
+        let x = g.input("x", &[batch * ci * hw * hw]);
+        let w = g.parameter("w", &[co * ci]);
+        let b = g.parameter("b", &[co]);
+        let res = g.input("res", &[batch * co * hw * hw]);
+        let c = g.conv2d(
+            x,
+            w,
+            batch as u32,
+            ci as u32,
+            hw as u32,
+            hw as u32,
+            co as u32,
+            1,
+            1,
+            1,
+            0,
+        );
+        let cb = g.add_per_channel(c, b, co as u32, (hw * hw) as u32);
+        let cr = g.add(cb, res);
+        let y = g.relu(cr);
+        g.set_outputs(vec![y]);
+
+        let mut plan = compile::compile(&g);
+        assert_eq!(plan.dispatches.len(), 1);
+        assert!(plan.dispatches[0].matmul_epilogue.is_some());
+
+        let upgraded = fill_matrix_candidates_with_width(
+            &mut plan,
+            crate::DType::F16,
+            false,
+            false,
+            true,
+            Some(84),
+        );
+        assert_eq!(upgraded, 1);
+        assert_eq!(plan.dispatches.len(), 2);
+        assert!(matches!(
+            plan.dispatches[0].shader,
+            compile::ShaderEntry::Conv2dGemmCoopGen(1, 1, 1)
+        ));
+        assert!(matches!(
+            plan.dispatches[0].kernel,
+            compile::Kernel::CooperativeTyped { splits, .. } if splits >= 2
+        ));
+        assert!(
+            plan.dispatches[0].matmul_epilogue.is_none(),
+            "split producer should transfer its epilogue onto SumRows"
+        );
+        assert_eq!(plan.dispatches[1].shader, compile::ShaderEntry::SumRows);
+        assert!(plan.dispatches[1].matmul_epilogue.is_some());
+        assert_eq!(plan.dispatches[1].params[1], (batch * co * hw * hw) as u32);
+        assert_eq!(plan.dispatches[1].params[2], co as u32);
+        assert_eq!(plan.dispatches[1].params[3], (hw * hw) as u32);
+        plan.validate()
+            .expect("K-split gathered conv with SumRows epilogue is valid");
+        let sum_epi = plan.dispatches[1].matmul_epilogue.as_ref().unwrap();
+        let sum_module = crate::codegen::generate_sum_rows_with_epilogue(sum_epi);
+        assert!(
+            sum_module
+                .source
+                .contains("let batch_row = idx / params.mat_n;")
+                && sum_module
+                    .source
+                    .contains("let row = batch_row % params.mat_m;"),
+            "SumRows epilogue must wrap row modulo mat_m for batched NCHW convs"
+        );
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all() ^ naga::valid::ValidationFlags::BINDINGS,
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&sum_module.module)
+        .expect("SumRows batched conv epilogue WGSL validates with Naga");
+
+        // End-to-end GPU check on batched (batch=2) K-split gathered conv + SumRows
+        // epilogue when the active device supports F16 gathered subgroup convs.
+        let gpu = crate::reference::gpu::shared_context();
+        let caps = gpu.capabilities();
+        let f16_shape =
+            crate::codegen::checked_cooperative_shape(&caps.cooperative_matrix.f16_f32_shapes);
+        if runtime::typed_matrix_supported(&gpu, crate::DType::F16)
+            && f16_shape.is_some_and(|shape| gathered(crate::DType::F16, shape, caps.subgroup_size))
+        {
+            let (b2, ci2, co2, hw2) = (2usize, 1024usize, 128usize, 7usize);
+            let mut g2 = Graph::new();
+            let x2 = g2.input("x", &[b2 * ci2 * hw2 * hw2]);
+            let w2 = g2.parameter("w", &[co2 * ci2]);
+            let bias2 = g2.parameter("b", &[co2]);
+            let res2 = g2.input("res", &[b2 * co2 * hw2 * hw2]);
+            let c2 = g2.conv2d(
+                x2, w2, b2 as u32, ci2 as u32, hw2 as u32, hw2 as u32, co2 as u32, 1, 1, 1, 0,
+            );
+            let cb2 = g2.add_per_channel(c2, bias2, co2 as u32, (hw2 * hw2) as u32);
+            let cr2 = g2.add(cb2, res2);
+            let y2 = g2.relu(cr2);
+            g2.set_outputs(vec![y2]);
+
+            let mut split_plan = compile::compile(&g2);
+            let n_up = fill_matrix_candidates_with_width(
+                &mut split_plan,
+                crate::DType::F16,
+                false,
+                false,
+                true,
+                Some(84),
+            );
+            assert_eq!(n_up, 1);
+            assert_eq!(split_plan.dispatches.len(), 2);
+            assert_eq!(
+                split_plan.dispatches[1].shader,
+                compile::ShaderEntry::SumRows
+            );
+            assert!(split_plan.dispatches[1].matmul_epilogue.is_some());
+
+            let unfused_plan = compile::compile_with(
+                &g2,
+                &compile::CompileOptions {
+                    fuse_dispatches: false,
+                    ..Default::default()
+                },
+            );
+            let x_data: Vec<f32> = (0..b2 * ci2 * hw2 * hw2)
+                .map(|i| ((i as f32) * 0.013).sin() * 0.15)
+                .collect();
+            let w_data: Vec<f32> = (0..co2 * ci2)
+                .map(|i| ((i as f32) * 0.029).cos() * 0.05)
+                .collect();
+            let b_data: Vec<f32> = (0..co2).map(|i| (i as f32) * 0.01 - 0.5).collect();
+            let res_data: Vec<f32> = (0..b2 * co2 * hw2 * hw2)
+                .map(|i| ((i as f32) * 0.019).sin() * 0.25)
+                .collect();
+
+            let run = |p: compile::ExecutionPlan| {
+                let mut s = Session::with_context(p, gpu.clone());
+                s.set_input("x", &x_data);
+                s.set_input("res", &res_data);
+                s.set_parameter("w", &w_data);
+                s.set_parameter("b", &b_data);
+                s.step();
+                s.wait();
+                s.read_output(b2 * co2 * hw2 * hw2)
+            };
+            let expected = run(unfused_plan);
+            let actual = run(split_plan);
+            let max_err = expected
+                .iter()
+                .zip(&actual)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err <= 2e-2,
+                "batched K-split gathered conv + SumRows epilogue mismatch: max_err={max_err}"
             );
         }
     }

@@ -178,4 +178,56 @@ mod tests {
         p.dispatches.push(p.dispatches[0].clone());
         schedule(&mut p, &[1], false, true);
     }
+
+    #[test]
+    fn epilogue_input_producer_joins_prepared_prefix() {
+        // y = matmul(x1, w1) + matmul(x2, w2); z = y + late; prepare_outputs = [0].
+        // When the second matmul absorbs the Add epilogue reading MM1's output,
+        // stages::schedule must still pull MM1 and x1 into the prefix.
+        let mut g = crate::Graph::new();
+        let x1 = g.input("x1", &[32, 32]);
+        let w1 = g.parameter("w1", &[32, 32]);
+        let x2 = g.input("x2", &[32, 32]);
+        let w2 = g.parameter("w2", &[32, 32]);
+        let late = g.input("late", &[32, 32]);
+        let mm1 = g.matmul(x1, w1);
+        let mm2 = g.matmul(x2, w2);
+        let y = g.add(mm1, mm2);
+        let z = g.add(y, late);
+        g.set_outputs(vec![y, z]);
+
+        let mut p = crate::compile::compile(&g);
+        let fused_idx = p
+            .dispatches
+            .iter()
+            .position(|d| d.matmul_epilogue.is_some())
+            .expect("expected matmul with fused Add epilogue");
+        let epi_input = p.dispatches[fused_idx]
+            .matmul_epilogue
+            .as_ref()
+            .unwrap()
+            .inputs[0]
+            .buf;
+
+        let prep = schedule(&mut p, &[0], false, true);
+        let prefix_end = p.groups[prep.groups - 1].end;
+        let producer_pos = p
+            .dispatches
+            .iter()
+            .position(|d| d.output_buffer == epi_input)
+            .expect("epilogue input producer");
+        let consumer_pos = p
+            .dispatches
+            .iter()
+            .position(|d| d.matmul_epilogue.is_some())
+            .expect("fused matmul");
+        assert!(
+            producer_pos < consumer_pos && consumer_pos < prefix_end,
+            "epilogue input producer ({producer_pos}) must precede consumer ({consumer_pos}) in prefix (< {prefix_end})"
+        );
+        let x1_buf = p.input_buffers.iter().find(|e| e.0 == "x1").unwrap().1;
+        let late_buf = p.input_buffers.iter().find(|e| e.0 == "late").unwrap().1;
+        assert!(prep.inputs.contains(&x1_buf));
+        assert!(!prep.inputs.contains(&late_buf));
+    }
 }
