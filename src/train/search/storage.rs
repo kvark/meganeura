@@ -40,27 +40,13 @@ pub(super) fn fill(plan: &mut ExecutionPlan) -> usize {
     let mut reads = HashMap::<_, usize>::new();
     let mut requested = HashMap::<_, (usize, usize)>::new();
     for (index, d) in plan.dispatches.iter().enumerate() {
-        for buffer in std::iter::once(d.output_buffer).chain(d.extra_outputs.iter().copied()) {
+        for buffer in d.write_buffers() {
             writers
                 .entry(buffer)
                 .and_modify(|writer| *writer = None)
                 .or_insert(Some(index));
         }
-        for &buffer in &d.input_buffers {
-            *reads.entry(buffer).or_default() += 1;
-        }
-        // Fused auxiliary bindings can observe an F32 producer too.
-        for buffer in d
-            .matmul_epilogue
-            .iter()
-            .flat_map(|e| e.inputs.iter().map(|x| x.0))
-            .chain(
-                d.matmul_prologue
-                    .iter()
-                    .flat_map(|p| p.factors.iter().map(|x| x.0)),
-            )
-            .chain(d.gemv_rmsnorm.iter().map(|n| n.weight))
-        {
+        for buffer in d.read_buffers() {
             *reads.entry(buffer).or_default() += 1;
         }
         let Some(types) = reader_types(d) else {
