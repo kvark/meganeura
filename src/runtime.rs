@@ -289,18 +289,6 @@ struct MatMulData {
     params: MatMulParams,
 }
 
-// MatMul coop with 2-factor prologue — bindings match `matmul_prologue_to_wgsl`
-// generated names (`prologue_buf_0`, `prologue_buf_1`).
-#[derive(blade_macros::ShaderData)]
-struct MatMulPrologue2Data {
-    matrix_a: blade_graphics::BufferPiece,
-    matrix_b: blade_graphics::BufferPiece,
-    matrix_c: blade_graphics::BufferPiece,
-    prologue_buf_0: blade_graphics::BufferPiece,
-    prologue_buf_1: blade_graphics::BufferPiece,
-    params: MatMulParams,
-}
-
 // fused_matmul_add: var matrix_a, matrix_b, matrix_c, src (addend), params
 #[derive(blade_macros::ShaderData)]
 struct FusedMatMulAddData {
@@ -910,26 +898,22 @@ enum Variant {
     /// Dense matrix product (`MatMul*` / `FusedMatMul*Add`), keyed by its
     /// codegen input [`crate::kernels::matmul::Code`].
     Product(crate::kernels::matmul::Code),
+    /// K-split GEMV (`MatMulGemv*`), keyed by its codegen input
+    /// [`crate::kernels::gemv::Code`].
+    Gemv(crate::kernels::gemv::Code),
+    /// Implicit-GEMM convolution (forward, input gradient, weight gradient,
+    /// scalar/specialized/register/cooperative/BF16), keyed by
+    /// [`crate::kernels::conv::Code`].
+    Conv(crate::kernels::conv::Code),
+    /// Winograd transform or batched product, keyed by
+    /// [`crate::kernels::winograd::Code`].
+    Winograd(crate::kernels::winograd::Code),
+    /// Split-K `SumRows` reduction with a fused store-slot epilogue/scatter
+    /// (keyed solely by `StoreSlot<()>`).
+    SumRowsEpilogue(crate::compile::StoreSlot<()>),
     StoredGate(ShaderEntry, crate::DType),
-    WinogradTransform(ShaderEntry, crate::DType),
-    WinogradMatmul(ShaderEntry, crate::DType, [u32; 2]),
-    /// Entry, types, parameters, whether a forward/pointwise convolution splits
-    /// K over workgroup Z, and whether a phased input gradient reads transposed weights.
-    CoopConv(
-        ShaderEntry,
-        crate::codegen::MatrixTypes,
-        Conv2dParams,
-        bool,
-        bool,
-    ),
-    SpecializedConv(ShaderEntry, Vec<u32>, u32, bool),
-    RegisterConv(ShaderEntry, Vec<u32>, crate::kernels::conv::RegisterBlock),
-    RegisterMatmul(ShaderEntry, [u32; 3], crate::kernels::matmul::RegisterTile),
-    ScalarMatmul(
-        ShaderEntry,
-        crate::compile::WeightFormat,
-        crate::codegen::ScalarMatmulShape,
-    ),
+    /// Batch-major direct register product (`BatchMatMul` with `Kernel::RegisterMatmul`).
+    RegisterBatchMatmul(ShaderEntry, [u32; 3], crate::kernels::matmul::RegisterTile),
     /// Schedule-template kernels, keyed by kernel content hash plus codegen
     /// flags. These are generated from a DAG rather than a shader group, so no
     /// `ShaderEntry` identifies them.
@@ -949,44 +933,19 @@ enum Variant {
     /// strict bound. Causal and unmasked forward share that rule.
     Attention(ShaderEntry, u32, Option<u32>, bool),
     BlockAttention(ShaderEntry, AttentionParams),
-    /// GEMV with a RmsNorm folded into its A operand, at a weight format
-    /// and measured shape. Packing and width are part of the key so a Q4_0
-    /// winner cannot be installed on an f32 fused GEMV of the same extents.
-    GemvRmsNorm(
-        ShaderEntry,
-        crate::compile::WeightFormat,
-        crate::codegen::GemvShape,
-    ),
-    /// The Q8_1-activation, integer-dot K-split GEMV at a measured shape,
-    /// with the weight format selecting between the GGML Q4_0 and Meganeura
-    /// Q8 kernels.
-    GemvIntDot(
-        ShaderEntry,
-        crate::compile::WeightFormat,
-        crate::codegen::GemvShape,
-    ),
-    /// Same, with the source RmsNorm folded into the prologue.
-    GemvRmsNormIntDot(
-        ShaderEntry,
-        crate::compile::WeightFormat,
-        crate::codegen::GemvShape,
-    ),
-    /// A K-split GEMV at a measured workgroup width and reduction, for the
-    /// weight format it reads. Every other axis of the GEMV family — fused
-    /// add, transposed B, f16, block-packed — is already in the entry and
-    /// the format, so the shape is the only thing this adds.
-    Gemv(
-        ShaderEntry,
-        crate::compile::WeightFormat,
-        crate::codegen::GemvShape,
-    ),
-    /// Non-f32 weight storage (f16, Q4, Q8) on non-product kernels (GEMV).
+    /// Non-f32 weight storage on non-contraction entries (F16 Embedding).
     Weight(ShaderEntry, crate::compile::WeightFormat),
-    /// Cooperative-matrix implementation for non-product kernels (convolutions).
-    Coop(ShaderEntry, crate::compile::WeightFormat),
-    /// Same-A matmul pack (D1). The kind is part of the key so scalar and
-    /// cooperative packs of the same arity cannot share a pipeline.
-    Horizontal(ShaderEntry, u32, HorizMatMulKind),
+    /// Same-A matmul pack (D1). Carries arity, kernel kind, and canonical
+    /// shared-prologue / per-slice-epilogue slot keys so codegen depends only
+    /// on the pipeline key.
+    Horizontal {
+        entry: ShaderEntry,
+        count: u32,
+        kind: HorizMatMulKind,
+        prologue: Option<crate::compile::LoadSlot<()>>,
+        epilogue: Option<crate::compile::StoreSlot<()>>,
+        epilogue_slices: u32,
+    },
     SmallTile(ShaderEntry),
     /// The unmodified pipeline.
     Scalar(ShaderEntry),
@@ -995,12 +954,15 @@ enum Variant {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum HorizMatMulKind {
     Scalar,
+    SmallScalar,
     Coop,
 }
 
 fn horiz_kind(dispatch: &Dispatch) -> HorizMatMulKind {
     if dispatch.use_coop() {
         HorizMatMulKind::Coop
+    } else if dispatch.use_small_tiles() {
+        HorizMatMulKind::SmallScalar
     } else {
         HorizMatMulKind::Scalar
     }
@@ -1009,29 +971,22 @@ fn horiz_kind(dispatch: &Dispatch) -> HorizMatMulKind {
 impl Variant {
     /// The shader entry this pipeline was generated from. `None` for the
     /// schedule-template kernels, which have no entry of their own.
-    fn entry(&self) -> Option<&ShaderEntry> {
+    fn entry(&self) -> Option<ShaderEntry> {
         match *self {
             Variant::Reduction { .. } | Variant::Pointwise { .. } => None,
-            Variant::Product(ref code) => Some(code.layout.entry_ref()),
+            Variant::Product(ref code) => Some(code.layout.entry_ref().clone()),
+            Variant::Gemv(ref code) => Some(code.entry.clone()),
+            Variant::Conv(ref code) => Some(code.entry.clone()),
+            Variant::Winograd(ref code) => Some(code.entry()),
+            Variant::SumRowsEpilogue(_) => Some(ShaderEntry::SumRows),
+            Variant::Horizontal { ref entry, .. } => Some(entry.clone()),
             Variant::StoredGate(ref e, _)
-            | Variant::WinogradTransform(ref e, _)
-            | Variant::WinogradMatmul(ref e, _, _)
             | Variant::BlockAttention(ref e, _)
             | Variant::Attention(ref e, _, _, _)
-            | Variant::CoopConv(ref e, _, _, _, _)
-            | Variant::SpecializedConv(ref e, _, _, _)
-            | Variant::RegisterConv(ref e, _, _)
-            | Variant::RegisterMatmul(ref e, _, _)
-            | Variant::ScalarMatmul(ref e, _, _)
-            | Variant::GemvRmsNorm(ref e, _, _)
-            | Variant::Gemv(ref e, _, _)
-            | Variant::GemvIntDot(ref e, _, _)
-            | Variant::GemvRmsNormIntDot(ref e, _, _)
+            | Variant::RegisterBatchMatmul(ref e, _, _)
             | Variant::Weight(ref e, _)
-            | Variant::Coop(ref e, _)
-            | Variant::Horizontal(ref e, _, _)
             | Variant::SmallTile(ref e)
-            | Variant::Scalar(ref e) => Some(e),
+            | Variant::Scalar(ref e) => Some(e.clone()),
         }
     }
 
@@ -1039,30 +994,18 @@ impl Variant {
     fn label(&self) -> String {
         match *self {
             Variant::Product(ref code) => code.label(),
-            Variant::CoopConv(ref e, types, ref params, split, transposed) => {
-                let split = if split { ":split-k" } else { "" };
-                let wt = if transposed { ":wt" } else { "" };
-                format!("{e:?}:checked-{types:?}-fixed-{params:?}{split}{wt}")
+            Variant::Gemv(ref code) => code.label(),
+            Variant::Conv(ref code) => code.label(),
+            Variant::Winograd(ref code) => code.label(),
+            Variant::SumRowsEpilogue(ref epi) => {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                epi.hash(&mut h);
+                format!("SumRows:epilogue:{:016x}", h.finish())
             }
             Variant::StoredGate(ref entry, storage) => format!("{entry:?}:store-{storage:?}"),
-            Variant::WinogradTransform(ref entry, storage) => format!("{entry:?}:{storage:?}"),
-            Variant::WinogradMatmul(ref entry, storage, tile) => {
-                format!("{entry:?}:{storage:?}-{tile:?}")
-            }
-            Variant::ScalarMatmul(ref e, format, shape) => {
-                format!("{e:?}:scalar-{format:?}-{shape:?}")
-            }
-            Variant::SpecializedConv(ref e, ref params, k_tile, interleave) => {
-                format!("{e:?}:fixed-native-div-k{k_tile}-interleave{interleave}-{params:?}")
-            }
-            Variant::RegisterMatmul(ref e, mnk, tile) => {
+            Variant::RegisterBatchMatmul(ref e, mnk, tile) => {
                 format!("{e:?}:register-r{}-t{}-{mnk:?}", tile.rows, tile.threads)
-            }
-            Variant::RegisterConv(ref e, ref params, block) => {
-                format!(
-                    "{e:?}:register-c{}-p{}-t{}-{params:?}",
-                    block.channels, block.pixels, block.threads
-                )
             }
             Variant::Reduction {
                 hash,
@@ -1082,20 +1025,28 @@ impl Variant {
                 let tiles = if f16_tiles { ":f16-tiles" } else { "" };
                 format!("{e:?}:head-dim-{head_dim}:ept-{ept:?}{tiles}")
             }
-            Variant::GemvRmsNorm(ref e, format, shape) => {
-                format!("{e:?}:rmsnorm-{format:?}-{shape:?}")
-            }
-            Variant::GemvIntDot(ref e, format, shape) => {
-                format!("{e:?}:gemv-intdot-{format:?}-{shape:?}")
-            }
-            Variant::GemvRmsNormIntDot(ref e, format, shape) => {
-                format!("{e:?}:gemv-rmsnorm-intdot-{format:?}-{shape:?}")
-            }
-            Variant::Gemv(ref e, format, shape) => format!("{e:?}:gemv-{format:?}-{shape:?}"),
             Variant::Weight(ref e, format) => format!("{e:?}:weight-{format:?}"),
-            Variant::Coop(ref e, crate::compile::WeightFormat::F32) => format!("{e:?}:cooperative"),
-            Variant::Coop(ref e, format) => format!("{e:?}:cooperative-{format:?}-weights"),
-            Variant::Horizontal(ref e, n, kind) => format!("{e:?}:horizontal-{n}-{kind:?}"),
+            Variant::Horizontal {
+                ref entry,
+                count,
+                kind,
+                ref prologue,
+                ref epilogue,
+                epilogue_slices,
+            } => {
+                let mut label = format!("{entry:?}:horizontal-{count}-{kind:?}");
+                if prologue.is_some() {
+                    label.push_str(":prologue");
+                }
+                if epilogue.is_some() {
+                    if epilogue_slices < count {
+                        label.push_str(&format!(":epilogue-{epilogue_slices}"));
+                    } else {
+                        label.push_str(":epilogue");
+                    }
+                }
+                label
+            }
             Variant::SmallTile(ref e) => format!("{e:?}:small-tile"),
             Variant::Scalar(ref e) => format!("{e:?}:scalar"),
         }
@@ -2130,116 +2081,55 @@ impl Pipelines {
             unroll_k: false,
             vector_fragments: false,
         };
-        if let Variant::Product(ref code) = *key {
-            crate::kernels::matmul::validate_dispatch(dispatch, code, &capabilities)?;
-            return crate::kernels::matmul::module(
-                code,
-                &crate::kernels::matmul::CodeTarget {
-                    capabilities: &capabilities,
-                    knobs: base_matmul_knobs,
-                    cooperative: coop_config.copied(),
-                },
-            );
-        }
-        let mut matmul_knobs = base_matmul_knobs;
-        if let Some(shape) = dispatch.scalar_matmul() {
-            let limit = capabilities.max_compute_shared_memory_size;
-            if limit != 0 && shape.shared_bytes() > limit {
-                return Err(format!(
-                    "scalar tile requires {} shared bytes, device limit is {limit}",
-                    shape.shared_bytes()
-                ));
-            }
-            matmul_knobs.k_stage = shape.k_stage;
-            matmul_knobs.interleave_columns = shape.interleave_columns;
-            matmul_knobs.unroll_k = shape.unroll_k;
-            matmul_knobs.vector_fragments = shape.vector_fragments;
-        }
-        let group = dispatch.shader.shader_group();
-        let typed_shape = |multiply| {
-            crate::codegen::checked_cooperative_shape(cooperative_shapes(
-                &capabilities.cooperative_matrix,
-                multiply,
-            ))
-            .ok_or_else(|| checked_matrix_unsupported(multiply))
+        let code_target = crate::kernels::matmul::CodeTarget {
+            capabilities: &capabilities,
+            knobs: base_matmul_knobs,
+            cooperative: coop_config.copied(),
         };
+        match *key {
+            Variant::Product(ref code) => {
+                crate::kernels::matmul::validate_dispatch(dispatch, code, &capabilities)?;
+                return crate::kernels::matmul::module(code, &code_target);
+            }
+            Variant::Gemv(ref code) => {
+                return crate::kernels::gemv::module(code, capabilities.shader_integer_dot_product);
+            }
+            Variant::Conv(ref code) => {
+                crate::kernels::conv::validate_dispatch(dispatch, code)?;
+                return crate::kernels::conv::module(code, &code_target);
+            }
+            Variant::Winograd(ref code) => {
+                crate::kernels::winograd::validate_dispatch(dispatch, code)?;
+                return crate::kernels::winograd::module(code, &code_target);
+            }
+            Variant::SumRowsEpilogue(ref epi) => {
+                let layout = crate::kernels::matmul::layout_for_modifiers(
+                    shader_data_layout(&ShaderEntry::SumRows),
+                    None,
+                    Some(epi),
+                );
+                let placeholder = epi.to_placeholder();
+                let sm = crate::codegen::generate_sum_rows_with_epilogue(&placeholder);
+                return Ok((sm, layout, ShaderEntry::SumRows.entry_point()));
+            }
+            _ => {}
+        }
+        let matmul_knobs = base_matmul_knobs;
+        let group = dispatch.shader.shader_group();
         let mut layout = shader_data_layout(&dispatch.shader);
         let mut entry_point = dispatch.shader.entry_point();
         let cooperative =
             || *coop_config.expect("cooperative dispatch needs a qualified device configuration");
         let module = match *key {
-            Variant::Product(_) => unreachable!(),
+            Variant::Product(_)
+            | Variant::Gemv(_)
+            | Variant::Conv(_)
+            | Variant::Winograd(_)
+            | Variant::SumRowsEpilogue(_) => {
+                unreachable!()
+            }
             Variant::StoredGate(_, output) => crate::codegen::generate_gated_module(output),
-            Variant::WinogradTransform(_, storage) => {
-                crate::codegen::winograd::transform(group, storage)
-            }
-            Variant::WinogradMatmul(_, storage, tile) => crate::codegen::winograd::matmul(
-                storage,
-                typed_shape(storage)?,
-                tile,
-                capabilities.subgroup_size,
-            ),
-            Variant::CoopConv(
-                ShaderEntry::Conv2dGradWeightGemm | ShaderEntry::Conv2dGradWeightGemmSplit,
-                types,
-                ref params,
-                _,
-                _,
-            ) => crate::codegen::generate_subgroup_weight_grad(
-                types,
-                typed_shape(types.multiply)?,
-                capabilities.subgroup_size,
-                params,
-            )
-            .ok_or("subgroup-tiled weight gradients need supported cooperative matrices")?,
-            Variant::CoopConv(
-                ShaderEntry::Conv2dGradInputGemmCoopGen(_, _, stride),
-                types,
-                ref params,
-                _,
-                transposed,
-            ) if stride > 1 => crate::codegen::generate_subgroup_phased_grad_input(
-                types,
-                typed_shape(types.multiply)?,
-                capabilities.subgroup_size,
-                params,
-                transposed,
-            )
-            .ok_or("phased input gradients need supported cooperative matrices and whole phases")?,
-            Variant::CoopConv(ref entry, types, ref params, split, _) => {
-                let group = match *entry {
-                    ShaderEntry::Conv2dGemmCoopGen(kernel_h, kernel_w, stride) => {
-                        ShaderGroup::Conv2dChecked {
-                            kernel_h,
-                            kernel_w,
-                            stride,
-                        }
-                    }
-                    ShaderEntry::Conv2dGradInputGemmCoopGen(1, 1, 1) => {
-                        ShaderGroup::Conv2dPointwiseGradInput
-                    }
-                    _ => unreachable!(),
-                };
-                crate::codegen::generate_checked_conv(
-                    group,
-                    types,
-                    typed_shape(types.multiply)?,
-                    params,
-                    capabilities.subgroup_size,
-                    split,
-                )
-            }
             Variant::Scalar(_) => match group {
-                ShaderGroup::Conv2dBF16 { .. } => {
-                    let types = checked_matrix_types(dispatch).expect("BF16 convolution types");
-                    crate::codegen::generate_module_coop_typed_with_subgroup(
-                        group,
-                        types,
-                        typed_shape(types.multiply)?,
-                        Default::default(),
-                        capabilities.subgroup_size,
-                    )
-                }
                 // Subgroup sums where the device has subgroups: two barriers
                 // a reduction where the shared-memory tree takes eight.
                 crate::codegen::ShaderGroup::LayerNorm if capabilities.subgroup_size > 0 => {
@@ -2251,76 +2141,24 @@ impl Pipelines {
             Variant::Weight(_, format) => {
                 crate::codegen::generate_module_weighted(group, format, matmul_knobs)
             }
-            Variant::ScalarMatmul(_, _, shape) => tuning::tile_module(
-                dispatch,
-                crate::tune::MatmulTile::Scalar(shape),
-                matmul_knobs,
-                &capabilities,
-            ),
-            Variant::RegisterConv(_, ref params, block) => {
-                crate::codegen::generate_register_conv(params, block)
-            }
-            Variant::RegisterMatmul(ref entry, mnk, tile) => {
-                let layout = crate::kernels::matmul::Layout::from_entry(entry)
-                    .unwrap_or(crate::kernels::matmul::Layout::Plain);
-                let bindings = if matches!(
-                    entry.shader_group(),
-                    crate::codegen::ShaderGroup::MatMul
-                        | crate::codegen::ShaderGroup::MatMulAT
-                        | crate::codegen::ShaderGroup::MatMulBT
-                        | crate::codegen::ShaderGroup::BatchMatMul
-                ) {
-                    crate::codegen::ProductBindings::Matmul
-                } else {
-                    crate::codegen::ProductBindings::Conv
-                };
-                crate::codegen::generate_register_matmul(mnk, tile, layout, bindings)
-            }
-            Variant::SpecializedConv(..) => {
-                let tile = crate::tune::MatmulTile::selected(dispatch, None)
-                    .expect("specialized convolution");
-                tuning::tile_module(dispatch, tile, matmul_knobs, &capabilities)
-            }
-            Variant::Gemv(_, _, shape)
-            | Variant::GemvIntDot(_, _, shape)
-            | Variant::GemvRmsNorm(_, _, shape)
-            | Variant::GemvRmsNormIntDot(_, _, shape) => {
-                if dispatch.gemv_rmsnorm.is_some() {
-                    layout = <MatMulRmsNormData as blade_graphics::ShaderData>::layout();
+            Variant::RegisterBatchMatmul(_, mnk, tile) => {
+                if dispatch.matmul_prologue.is_some()
+                    || dispatch.matmul_epilogue.is_some()
+                    || dispatch.gemv_rmsnorm.is_some()
+                {
+                    return Err(
+                        "RegisterBatchMatmul does not support fused prologue, epilogue, or rmsnorm attachments"
+                            .to_owned(),
+                    );
                 }
-                tuning::tile_module(
-                    dispatch,
-                    crate::tune::MatmulTile::Gemv(shape),
-                    matmul_knobs,
-                    &capabilities,
+                crate::codegen::generate_register_matmul(
+                    mnk,
+                    tile,
+                    crate::kernels::matmul::Layout::Plain,
+                    crate::codegen::ProductBindings::Matmul,
+                    None,
+                    None,
                 )
-            }
-            Variant::Coop(..) => {
-                let config = cooperative();
-                use crate::codegen::Conv2dCoopDirection;
-                match dispatch.shader {
-                    ShaderEntry::Conv2dGemmCoopGen(kh, kw, stride) => {
-                        crate::codegen::generate_conv2d_coop_module(
-                            kh,
-                            kw,
-                            stride,
-                            Conv2dCoopDirection::Forward,
-                            &config,
-                            gpu.capabilities().subgroup_size,
-                        )
-                    }
-                    ShaderEntry::Conv2dGradInputGemmCoopGen(kh, kw, stride) => {
-                        crate::codegen::generate_conv2d_coop_module(
-                            kh,
-                            kw,
-                            stride,
-                            Conv2dCoopDirection::GradInput,
-                            &config,
-                            gpu.capabilities().subgroup_size,
-                        )
-                    }
-                    _ => unreachable!("dense products route through Variant::Product"),
-                }
             }
             Variant::BlockAttention(ref entry, p) => {
                 let caps = gpu.capabilities();
@@ -2462,17 +2300,40 @@ impl Pipelines {
                 entry_point = crate::schedule::REDUCTION_ENTRY;
                 kernel.lower_with_options(dispatch.pointwise_storage, use_subgroups, vec4)
             }
-            Variant::Horizontal(_, count, kind) => {
-                let coop = match kind {
-                    HorizMatMulKind::Scalar => None,
-                    HorizMatMulKind::Coop => Some(cooperative()),
+            Variant::Horizontal {
+                count,
+                kind,
+                ref prologue,
+                ref epilogue,
+                epilogue_slices,
+                ..
+            } => {
+                let (coop, small_tile) = match kind {
+                    HorizMatMulKind::Scalar => (None, false),
+                    HorizMatMulKind::SmallScalar => (None, true),
+                    HorizMatMulKind::Coop => (Some(cooperative()), false),
                 };
-                layout = horizontal_matmul_layout(count);
+                layout = horizontal_matmul_layout_with_modifiers(
+                    count,
+                    prologue.as_ref(),
+                    epilogue.as_ref(),
+                    epilogue_slices,
+                );
                 entry_point = "main";
-                crate::codegen::generate_horizontal_matmul(
+                let pro = prologue
+                    .as_ref()
+                    .map(crate::compile::LoadSlot::to_placeholder);
+                let epi = epilogue
+                    .as_ref()
+                    .map(crate::compile::StoreSlot::to_placeholder);
+                crate::codegen::generate_horizontal_matmul_with_modifiers(
                     group,
                     count,
                     coop.as_ref(),
+                    small_tile,
+                    pro.as_ref(),
+                    epi.as_ref(),
+                    epilogue_slices,
                     gpu.capabilities().subgroup_size,
                 )
             }
@@ -2542,6 +2403,23 @@ impl Pipelines {
     /// Resolve one implementation. Geometry and arithmetic must not depend on
     /// which unrelated pipelines happen to have been compiled.
     fn key(dispatch: &Dispatch, caps: &blade_graphics::Capabilities) -> Variant {
+        if let Some(code) = crate::kernels::matmul::Code::from_dispatch(dispatch, caps) {
+            return Variant::Product(code);
+        }
+        if let Some(code) = crate::kernels::gemv::Code::from_dispatch(dispatch) {
+            return Variant::Gemv(code);
+        }
+        if let Some(code) = crate::kernels::conv::Code::from_dispatch(dispatch) {
+            return Variant::Conv(code);
+        }
+        if let Some(code) = crate::kernels::winograd::Code::from_dispatch(dispatch) {
+            return Variant::Winograd(code);
+        }
+        if dispatch.shader == ShaderEntry::SumRows
+            && let Some(ref epi) = dispatch.matmul_epilogue
+        {
+            return Variant::SumRowsEpilogue(epi.key());
+        }
         let entry = dispatch.shader.clone();
         if matches!(entry, ShaderEntry::SwiGLUConcat | ShaderEntry::GeGLUConcat) {
             let storage = dispatch.pointwise_storage;
@@ -2557,86 +2435,18 @@ impl Pipelines {
                 );
             }
         }
-        match dispatch.kernel {
-            crate::compile::Kernel::WinogradTransform(storage) => {
-                return Variant::WinogradTransform(entry, storage);
-            }
-            crate::compile::Kernel::WinogradMatmul { storage, tile } => {
-                return Variant::WinogradMatmul(entry, storage, tile);
-            }
-            _ => {}
-        }
-        if let Some(code) = crate::kernels::matmul::Code::from_dispatch(dispatch, caps) {
-            return Variant::Product(code);
-        }
-        if let crate::compile::Kernel::CooperativeTyped { types, splits, .. } = dispatch.kernel {
-            let split = matches!(
-                entry,
-                ShaderEntry::Conv2dGemmCoopGen(..)
-                    | ShaderEntry::Conv2dGradInputGemmCoopGen(1, 1, 1)
-            ) && splits > 1;
-            return Variant::CoopConv(
-                entry,
-                types,
-                Conv2dParams::from(dispatch),
-                split,
-                dispatch.conv_transposed_weights,
-            );
-        }
-        // Register kernels ignore the scalar tile size, so the Small and 16
-        // forward entries name the same code; key them as `Conv2dGemm`.
-        let entry = match dispatch.kernel {
-            crate::compile::Kernel::RegisterConv(_) | crate::compile::Kernel::RegisterMatmul(_)
-                if matches!(
-                    entry,
-                    ShaderEntry::Conv2dGemmSmall | ShaderEntry::Conv2dGemm16
-                ) =>
-            {
-                ShaderEntry::Conv2dGemm
-            }
-            _ => entry,
-        };
         if let crate::compile::Kernel::RegisterMatmul(tile) = dispatch.kernel {
-            // A 1×1 convolution's product: Co rows over Ci, one column per pixel.
-            let (m, n, k) = dispatch.mnk().unwrap_or_else(|| {
-                let p = crate::kernels::conv::Params::from(dispatch);
-                (p.out_channels, p.out_h * p.out_w, p.in_channels)
-            });
-            return Variant::RegisterMatmul(entry, [m, n, k], tile);
-        }
-        if let crate::compile::Kernel::RegisterConv(block) = dispatch.kernel {
-            // The image comes from the grid, so the batch is not baked in and
-            // convolutions differing only in it share a pipeline.
-            let mut params = dispatch.params.clone();
-            params[0] = 0;
-            return Variant::RegisterConv(entry, params, block);
-        }
-        if let Some(k_tile) = dispatch.conv_k_tile() {
-            return Variant::SpecializedConv(
-                entry,
-                dispatch.params.clone(),
-                k_tile,
-                dispatch.conv_interleave_columns(),
-            );
+            let (m, n, k) = dispatch.mnk().expect("batch register product dimensions");
+            return Variant::RegisterBatchMatmul(entry, [m, n, k], tile);
         }
         if dispatch.horizontal_batch >= 2 {
-            return Variant::Horizontal(entry, dispatch.horizontal_batch, horiz_kind(dispatch));
-        }
-        if let Some(shape) = dispatch.scalar_matmul() {
-            return Variant::ScalarMatmul(entry, dispatch.weight_format, shape);
-        }
-        if dispatch.gemv_int_dot() || dispatch.gemv_rmsnorm.is_some() {
-            let shape = dispatch
-                .gemv_shape()
-                .unwrap_or_else(|| crate::codegen::GemvShape::initial(entry.shader_group()));
-            return if dispatch.gemv_int_dot() {
-                if dispatch.gemv_rmsnorm.is_some() {
-                    Variant::GemvRmsNormIntDot(entry, dispatch.weight_format, shape)
-                } else {
-                    Variant::GemvIntDot(entry, dispatch.weight_format, shape)
-                }
-            } else {
-                Variant::GemvRmsNorm(entry, dispatch.weight_format, shape)
+            return Variant::Horizontal {
+                entry,
+                count: dispatch.horizontal_batch,
+                kind: horiz_kind(dispatch),
+                prologue: dispatch.matmul_prologue.as_ref().map(|p| p.key()),
+                epilogue: dispatch.matmul_epilogue.as_ref().map(|e| e.key()),
+                epilogue_slices: dispatch.effective_horizontal_epilogue_slices(),
             };
         }
         if let Some(kernel) = dispatch.reduction() {
@@ -2690,14 +2500,8 @@ impl Pipelines {
             let f16_tiles = dispatch.attention_f16_tiles && caps.shader_float16;
             return Variant::Attention(entry, dim, ept, f16_tiles);
         }
-        if let Some(shape) = dispatch.gemv_shape() {
-            return Variant::Gemv(entry, dispatch.weight_format, shape);
-        }
         if dispatch.weight_format.uses_reduced_storage() {
             return Variant::Weight(entry, dispatch.weight_format);
-        }
-        if dispatch.use_coop() {
-            return Variant::Coop(entry, dispatch.weight_format);
         }
         if dispatch.use_small_tiles() {
             return Variant::SmallTile(entry);
@@ -2772,7 +2576,17 @@ impl Pipelines {
     }
 }
 
-fn horizontal_matmul_layout(count: u32) -> blade_graphics::ShaderDataLayout {
+fn horizontal_matmul_layout_with_modifiers(
+    count: u32,
+    prologue: Option<&crate::compile::LoadSlot<()>>,
+    epilogue: Option<&crate::compile::StoreSlot<()>>,
+    epilogue_slices: u32,
+) -> blade_graphics::ShaderDataLayout {
+    const HORIZ_EPI_NAMES: [[&str; 3]; 3] = [
+        ["epi_buf_0_s0", "epi_buf_1_s0", "epi_buf_2_s0"],
+        ["epi_buf_0_s1", "epi_buf_1_s1", "epi_buf_2_s1"],
+        ["epi_buf_0_s2", "epi_buf_1_s2", "epi_buf_2_s2"],
+    ];
     let mut bindings: Vec<(&'static str, blade_graphics::ShaderBinding)> =
         vec![("matrix_a", blade_graphics::ShaderBinding::Buffer)];
     for i in 0..count {
@@ -2794,6 +2608,37 @@ fn horizontal_matmul_layout(count: u32) -> blade_graphics::ShaderDataLayout {
             },
             blade_graphics::ShaderBinding::Buffer,
         ));
+    }
+    if let Some(pro) = prologue {
+        const PRO_NAMES: [&str; 4] = [
+            "prologue_buf_0",
+            "prologue_buf_1",
+            "prologue_buf_2",
+            "prologue_buf_3",
+        ];
+        for name in PRO_NAMES.iter().take(pro.inputs.len()) {
+            bindings.push((name, blade_graphics::ShaderBinding::Buffer));
+        }
+    }
+    if let Some(epi) = epilogue {
+        for copy in 0..epilogue_slices as usize {
+            for j in 0..epi.inputs.len() {
+                bindings.push((
+                    HORIZ_EPI_NAMES[copy][j],
+                    blade_graphics::ShaderBinding::Buffer,
+                ));
+            }
+        }
+        if epi.neighbour.as_ref().is_some_and(|n| n.has_pos_buf()) {
+            bindings.push(("pairwise_pos_buf", blade_graphics::ShaderBinding::Buffer));
+        }
+        if epi
+            .scatter
+            .as_ref()
+            .is_some_and(|s| s.indirect_buf().is_some())
+        {
+            bindings.push(("scatter_pos_buf", blade_graphics::ShaderBinding::Buffer));
+        }
     }
     bindings.push((
         "params",
@@ -2993,13 +2838,74 @@ fn pointwise_data_layout(n_inputs: u8) -> blade_graphics::ShaderDataLayout {
     blade_graphics::ShaderDataLayout { bindings }
 }
 
-/// Get the ShaderDataLayout for a coop matmul with an N-factor prologue.
-pub fn matmul_with_prologue_layout(n_factors: usize) -> blade_graphics::ShaderDataLayout {
-    use blade_graphics::ShaderData;
-    match n_factors {
-        2 => MatMulPrologue2Data::layout(),
-        n => panic!("matmul prologue arity {} has no runtime data layout", n),
+/// Binding names for extra prologue storage buffers, matching
+/// `matmul_prologue_body_wgsl`.
+const PROLOGUE_BUFFER_NAMES: [&str; crate::compile::MAX_PROLOGUE_INPUTS] = [
+    "prologue_buf_0",
+    "prologue_buf_1",
+    "prologue_buf_2",
+    "prologue_buf_3",
+];
+
+/// Binding names for extra epilogue storage buffers, matching
+/// [`crate::codegen::matmul_epilogue_to_wgsl`].
+const EPILOGUE_BUFFER_NAMES: [&str; crate::compile::MAX_EPILOGUE_INPUTS] =
+    ["epi_buf_0", "epi_buf_1", "epi_buf_2", "epi_buf_3"];
+
+/// Extend a contraction's base `ShaderDataLayout` with optional prologue,
+/// epilogue, and scatter-position storage buffers, placing all
+/// storage buffers first and `params` last so [`BufferListData`] binds every
+/// modified contraction uniformly.
+pub(crate) fn layout_with_modifiers(
+    base: blade_graphics::ShaderDataLayout,
+    n_prologue: usize,
+    n_epilogue: usize,
+    has_pairwise_pos: bool,
+    has_scatter_pos: bool,
+) -> blade_graphics::ShaderDataLayout {
+    assert!(
+        n_prologue <= PROLOGUE_BUFFER_NAMES.len(),
+        "prologue arity {n_prologue} exceeds MAX_PROLOGUE_INPUTS ({})",
+        PROLOGUE_BUFFER_NAMES.len()
+    );
+    assert!(
+        n_epilogue <= EPILOGUE_BUFFER_NAMES.len(),
+        "epilogue arity {n_epilogue} exceeds MAX_EPILOGUE_INPUTS ({})",
+        EPILOGUE_BUFFER_NAMES.len()
+    );
+    let mut buffers = Vec::with_capacity(
+        base.bindings.len()
+            + n_prologue
+            + n_epilogue
+            + usize::from(has_pairwise_pos)
+            + usize::from(has_scatter_pos),
+    );
+    let mut plains = Vec::new();
+    for binding in base.bindings {
+        match binding.1 {
+            blade_graphics::ShaderBinding::Plain { .. } => plains.push(binding),
+            _ => buffers.push(binding),
+        }
     }
+    for &name in &PROLOGUE_BUFFER_NAMES[..n_prologue] {
+        buffers.push((name, blade_graphics::ShaderBinding::Buffer));
+    }
+    for &name in &EPILOGUE_BUFFER_NAMES[..n_epilogue] {
+        buffers.push((name, blade_graphics::ShaderBinding::Buffer));
+    }
+    if has_pairwise_pos {
+        buffers.push(("pairwise_pos_buf", blade_graphics::ShaderBinding::Buffer));
+    }
+    if has_scatter_pos {
+        buffers.push(("scatter_pos_buf", blade_graphics::ShaderBinding::Buffer));
+    }
+    buffers.extend(plains);
+    blade_graphics::ShaderDataLayout { bindings: buffers }
+}
+
+/// Base `ShaderDataLayout` for an RmsNorm-folded K-split GEMV dispatch.
+pub(crate) fn rmsnorm_gemv_data_layout() -> blade_graphics::ShaderDataLayout {
+    <MatMulRmsNormData as blade_graphics::ShaderData>::layout()
 }
 
 /// Get the ShaderDataLayout for a given shader entry.
@@ -3971,7 +3877,7 @@ pub(crate) fn shared_parameters(
         }
         plan.dispatches
             .iter()
-            .flat_map(|d| std::iter::once(d.output_buffer).chain(d.extra_outputs.iter().copied()))
+            .flat_map(|d| d.write_buffers())
             .collect()
     };
     let (target_writes, source_writes) = (writes(plan), writes(source));
@@ -4673,8 +4579,7 @@ impl Session {
         // zeros that look like data.
         let mut written = vec![false; plan.buffers.len()];
         for d in &plan.dispatches {
-            written[d.output_buffer.0 as usize] = true;
-            for b in &d.extra_outputs {
+            for b in d.write_buffers() {
                 written[b.0 as usize] = true;
             }
         }
@@ -4919,7 +4824,7 @@ impl Session {
         self.plan
             .dispatches
             .iter()
-            .any(|d| d.parameter_invariant && d.input_buffers.contains(&buffer))
+            .any(|d| d.parameter_invariant && d.read_buffers().any(|b| b == buffer))
     }
 
     /// Note a host write of `bytes` at `destination`: a write that touches
@@ -4935,8 +4840,8 @@ impl Session {
             .dispatches
             .iter()
             .filter(|d| d.parameter_invariant)
-            .flat_map(|d| &d.input_buffers)
-            .any(|&input| {
+            .flat_map(|d| d.read_buffers())
+            .any(|input| {
                 let piece = self.buffers[input.0 as usize];
                 let size = self.plan.buffers[input.0 as usize] as u64;
                 piece.buffer == destination.buffer
@@ -5478,6 +5383,9 @@ mod variant_tests {
                 output: 1,
             },
             inputs: Vec::new(),
+            neighbour: None,
+            scatter: None,
+            paired: None,
         }
     }
 
@@ -5534,17 +5442,23 @@ mod variant_tests {
 
     #[test]
     fn cooperative_prologues_keep_weight_storage_in_the_key() {
-        use crate::compile::{BufferRef, Kernel, MatMulPrologue, PrologueLoadKind, WeightFormat};
+        use crate::compile::{BufferRef, IndexMap, Kernel, LoadSlot, SlotInput, WeightFormat};
         use crate::kernels::matmul::CodeImpl;
 
         let key = |format| {
             matmul(|dispatch| {
                 dispatch.kernel = Kernel::Cooperative;
                 dispatch.weight_format = format;
-                dispatch.matmul_prologue = Some(MatMulPrologue {
-                    factors: vec![
-                        (BufferRef(3), PrologueLoadKind::PerRow),
-                        (BufferRef(4), PrologueLoadKind::PerKCol),
+                dispatch.matmul_prologue = Some(LoadSlot {
+                    inputs: vec![
+                        SlotInput {
+                            buf: BufferRef(3),
+                            map: IndexMap::per_row(),
+                        },
+                        SlotInput {
+                            buf: BufferRef(4),
+                            map: IndexMap::per_k_col(),
+                        },
                     ],
                 });
             })
@@ -5553,12 +5467,14 @@ mod variant_tests {
         assert!(matches!(
             f32,
             Variant::Product(ref code)
-                if code.implementation == CodeImpl::Cooperative && code.prologue.len() == 2
+                if code.implementation == CodeImpl::Cooperative
+                    && code.prologue.as_ref().is_some_and(|p| p.inputs.len() == 2)
         ));
         assert!(matches!(
             f16,
             Variant::Product(ref code)
-                if code.implementation == CodeImpl::Cooperative && code.prologue.len() == 2
+                if code.implementation == CodeImpl::Cooperative
+                    && code.prologue.as_ref().is_some_and(|p| p.inputs.len() == 2)
         ));
         assert_ne!(f32, f16, "mixed-storage prologues must not reuse a shader");
         assert_ne!(f32.label(), f16.label());
@@ -5837,11 +5753,11 @@ mod variant_tests {
     fn epilogue_dispatch_compiles_no_unreachable_pipeline() {
         let gpu = std::sync::Arc::new(crate::init_gpu_context().unwrap());
 
-        // 64×64 f32 matmul: demoted to 32×32 by the occupancy pass.
+        // 64×63×64 f32 matmul (non-vec4 K keeps it off Path::Register): demoted to 32×32.
         let mut demoted = {
             let mut g = crate::graph::Graph::new();
-            let x = g.input("x", &[64, 64]);
-            let w = g.parameter("w", &[64, 64]);
+            let x = g.input("x", &[64, 63]);
+            let w = g.parameter("w", &[63, 64]);
             let mm = g.matmul(x, w);
             let out = g.relu(mm);
             g.set_outputs(vec![out]);
@@ -5904,8 +5820,8 @@ mod variant_tests {
     fn small_tile_demotion_survives_epilogue_fusion() {
         let mut plan = {
             let mut g = crate::graph::Graph::new();
-            let x = g.input("x", &[64, 64]);
-            let w = g.parameter("w", &[64, 64]);
+            let x = g.input("x", &[64, 63]);
+            let w = g.parameter("w", &[63, 64]);
             let mm = g.matmul(x, w);
             let out = g.relu(mm);
             g.set_outputs(vec![out]);
@@ -6015,11 +5931,25 @@ mod variant_tests {
         });
         assert_eq!(
             scalar,
-            Variant::Horizontal(ShaderEntry::MatMul, 3, HorizMatMulKind::Scalar)
+            Variant::Horizontal {
+                entry: ShaderEntry::MatMul,
+                count: 3,
+                kind: HorizMatMulKind::Scalar,
+                prologue: None,
+                epilogue: None,
+                epilogue_slices: 0,
+            }
         );
         assert_eq!(
             coop,
-            Variant::Horizontal(ShaderEntry::MatMul, 3, HorizMatMulKind::Coop)
+            Variant::Horizontal {
+                entry: ShaderEntry::MatMul,
+                count: 3,
+                kind: HorizMatMulKind::Coop,
+                prologue: None,
+                epilogue: None,
+                epilogue_slices: 0,
+            }
         );
     }
 

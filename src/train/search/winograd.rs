@@ -60,12 +60,14 @@ fn fill_scoped(
         // buffer would change every producer's storage contract. Dispatch
         // outputs and input lists stay fixed throughout this pass, so this
         // index remains valid while kernels and buffer sizes change below.
-        writers
-            .entry(d.output_buffer)
-            .and_modify(|writer| *writer = None)
-            .or_insert(Some(index));
-        for buffer in &d.input_buffers {
-            *uses.entry(*buffer).or_insert(0) += 1;
+        for buffer in d.write_buffers() {
+            writers
+                .entry(buffer)
+                .and_modify(|writer| *writer = None)
+                .or_insert(Some(index));
+        }
+        for buffer in d.read_buffers() {
+            *uses.entry(buffer).or_insert(0) += 1;
         }
     }
     let mut count = 0;

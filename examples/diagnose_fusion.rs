@@ -13,9 +13,12 @@
 use std::collections::{BTreeMap, HashMap};
 
 use meganeura::{
-    compile::{BufferRef, Dispatch, ExecutionPlan, ShaderEntry},
+    Mode,
+    compile::{BufferRef, CompileOptions, Dispatch, ExecutionPlan, ShaderEntry},
     compile_training_graph,
-    models::{smollm2, smolvla},
+    models::{resnet, sd_unet, smollm2, smolvla, whisper},
+    optimize::OptimizeConfig,
+    train,
 };
 
 #[derive(Debug)]
@@ -61,8 +64,30 @@ fn absorbable_into_matmul(d: &Dispatch) -> Option<&'static str> {
 fn count_consumers(plan: &ExecutionPlan) -> HashMap<BufferRef, Vec<usize>> {
     let mut m: HashMap<BufferRef, Vec<usize>> = HashMap::new();
     for (i, d) in plan.dispatches.iter().enumerate() {
-        for b in &d.input_buffers {
-            m.entry(*b).or_default().push(i);
+        for &b in &d.input_buffers {
+            m.entry(b).or_default().push(i);
+        }
+        if let Some(ref pro) = d.matmul_prologue {
+            for inp in &pro.inputs {
+                m.entry(inp.buf).or_default().push(i);
+            }
+        }
+        if let Some(ref epi) = d.matmul_epilogue {
+            for inp in &epi.inputs {
+                m.entry(inp.buf).or_default().push(i);
+            }
+            if let Some(b) = epi.neighbour_pos_buf() {
+                m.entry(b).or_default().push(i);
+            }
+            if let Some(b) = epi.scatter_pos_buf() {
+                m.entry(b).or_default().push(i);
+            }
+        }
+        for &b in &d.horizontal_epilogue_inputs {
+            m.entry(b).or_default().push(i);
+        }
+        if let Some(ref norm) = d.gemv_rmsnorm {
+            m.entry(norm.weight).or_default().push(i);
         }
     }
     m
@@ -231,6 +256,39 @@ fn dispatch_histogram(plan: &ExecutionPlan) -> Vec<(String, usize)> {
 fn analyze(label: &str, plan: &ExecutionPlan) {
     let findings = diagnose(plan);
     print_report(label, plan, &findings);
+    let epilogue_dispatches = plan
+        .dispatches
+        .iter()
+        .filter(|d| d.matmul_epilogue.is_some())
+        .count();
+    let multi_input_epilogues = plan
+        .dispatches
+        .iter()
+        .filter(|d| {
+            d.matmul_epilogue
+                .as_ref()
+                .is_some_and(|e| !e.inputs.is_empty())
+        })
+        .count();
+    let scattered_epilogues = plan
+        .dispatches
+        .iter()
+        .filter(|d| {
+            d.matmul_epilogue
+                .as_ref()
+                .is_some_and(|e| e.scatter.is_some())
+        })
+        .count();
+    println!(
+        "\n  fused epilogues: {} ({} with extra inputs/broadcasts, {} with output scatter)",
+        epilogue_dispatches, multi_input_epilogues, scattered_epilogues
+    );
+    let prologue_dispatches = plan
+        .dispatches
+        .iter()
+        .filter(|d| d.matmul_prologue.is_some())
+        .count();
+    println!("  fused prologues: {prologue_dispatches}");
     println!("\n  dispatch histogram:");
     for (name, count) in dispatch_histogram(plan).iter().take(12) {
         println!("    {:>6}  {}", count, name);
@@ -314,6 +372,63 @@ fn main() {
                 let optimized = meganeura::optimize::optimize(&g);
                 let plan = meganeura::compile::compile(&optimized);
                 analyze("SmolLM2-135M decode", &plan);
+            }
+            "resnet50" => {
+                let mut g = meganeura::Graph::new();
+                let logits = resnet::build_resnet50(&mut g, 1);
+                g.set_outputs(vec![logits]);
+                let plan = train::compile_plan(
+                    &g,
+                    Mode::Inference,
+                    OptimizeConfig::default(),
+                    &CompileOptions::default(),
+                );
+                analyze("ResNet-50 inference", &plan);
+            }
+            "resnet50-train" => {
+                let g = resnet::build_resnet50_training(1);
+                let (plan, _) = compile_training_graph(&g);
+                analyze("ResNet-50 training", &plan);
+            }
+            "sd-unet" => {
+                let cfg = sd_unet::Config::small();
+                let mut g = meganeura::Graph::new();
+                let pred = sd_unet::build_unet(&mut g, &cfg);
+                g.set_outputs(vec![pred]);
+                let plan = train::compile_plan(
+                    &g,
+                    Mode::Inference,
+                    OptimizeConfig::default(),
+                    &CompileOptions::default(),
+                );
+                analyze("SD U-Net inference", &plan);
+            }
+            "sd-unet-train" => {
+                let cfg = sd_unet::Config::small();
+                let mut g = meganeura::Graph::new();
+                let loss = sd_unet::build_training_graph(&mut g, &cfg);
+                g.set_outputs(vec![loss]);
+                let (plan, _) = compile_training_graph(&g);
+                analyze("SD U-Net training", &plan);
+            }
+            "whisper" => {
+                let cfg = whisper::Config::whisper_tiny();
+                let mut g = meganeura::Graph::new();
+                let out = whisper::build_encoder(&mut g, &cfg, 1, 3000);
+                g.set_outputs(vec![out]);
+                let plan = train::compile_plan(
+                    &g,
+                    Mode::Inference,
+                    OptimizeConfig::default(),
+                    &CompileOptions::default(),
+                );
+                analyze("Whisper-tiny inference", &plan);
+            }
+            "whisper-train" => {
+                let cfg = whisper::Config::whisper_tiny();
+                let g = whisper::build_training_graph(&cfg, 1, 3000);
+                let (plan, _) = compile_training_graph(&g);
+                analyze("Whisper-tiny training", &plan);
             }
             other => eprintln!("unknown model: {}", other),
         }

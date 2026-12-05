@@ -8,7 +8,7 @@ use super::workgroup::{
 use super::{CoopConfig, MatMulCoopVariant, MatrixTypes, ShaderModule};
 
 /// Conv2d cooperative-matrix GEMM direction.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Conv2dCoopDirection {
     /// Forward: C[Co, oH*oW] = A[Co, K] * B[K, oH*oW], K = Ci*kH*kW
     Forward,
@@ -32,6 +32,7 @@ pub fn generate_conv2d_coop_module(
     direction: Conv2dCoopDirection,
     config: &CoopConfig,
     subgroup: u32,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     let output_tile = config.output_tile();
     let subgroup = checked_subgroup_kernel_width(subgroup);
@@ -291,7 +292,7 @@ pub fn generate_conv2d_coop_module(
             c: "dst",
             addend: None,
             prologue: None,
-            epilogue: None,
+            epilogue,
             images: Some(Images {
                 a: "0u".into(),
                 b: "0u".into(),
@@ -301,10 +302,12 @@ pub fn generate_conv2d_coop_module(
             fixed_splits: None,
             unaligned_loads: false,
             copies: 1,
+            epilogue_slices: 0,
             row_bounds: true,
             column_bounds: true,
             gather,
             scatter: None,
+            scatter_spatial: None,
         },
     )
 }

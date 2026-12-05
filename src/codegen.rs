@@ -172,7 +172,7 @@ impl GemvShape {
 ///
 /// Derived from `blade_graphics::CooperativeMatrix` capabilities at runtime.
 /// Determines which shader variant is generated for coop matmul.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug)]
 pub struct CoopConfig {
     /// Cooperative matrix tile column/K dimension (`8` for Apple Silicon /
     /// lavapipe `8×8×8`, `16` for NVIDIA / RDNA3 `16×16×16` and Intel Xe2
@@ -183,6 +183,24 @@ pub struct CoopConfig {
     pub tile_rows: u32,
     /// Use f16 input with f32 accumulators when true, or all-f32 when false.
     pub use_f16_input: bool,
+}
+
+impl PartialEq for CoopConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.tile_size == other.tile_size
+            && self.tile_rows() == other.tile_rows()
+            && self.use_f16_input == other.use_f16_input
+    }
+}
+
+impl Eq for CoopConfig {}
+
+impl std::hash::Hash for CoopConfig {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.tile_size.hash(state);
+        self.tile_rows().hash(state);
+        self.use_f16_input.hash(state);
+    }
 }
 
 impl CoopConfig {
@@ -197,7 +215,17 @@ impl CoopConfig {
 
     /// Construct from a native hardware cooperative matrix shape `[m, n, k]`
     /// (with `n == k`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `shape[0] == 0`, `shape[1] == 0`, or `shape[1] != shape[2]`.
     pub const fn from_shape(shape: [u32; 3], use_f16_input: bool) -> Self {
+        assert!(shape[0] > 0, "cooperative tile rows must be non-zero");
+        assert!(shape[1] > 0, "cooperative tile size must be non-zero");
+        assert!(
+            shape[1] == shape[2],
+            "CoopConfig::from_shape requires square N == K hardware tile dimensions"
+        );
         Self {
             tile_size: shape[1],
             tile_rows: shape[0],
@@ -234,6 +262,23 @@ impl CoopConfig {
             32
         } else {
             self.output_tile()
+        }
+    }
+
+    /// Column tile width for dense cooperative matmul. Widens from 32 to 64
+    /// on `subgroup_kernel` targets (`16×16` / `8×16×16`) when a fused
+    /// `PairwiseStage::RoPE` has `head_dim == 64`, keeping standard 64-dim
+    /// Transformer Q/K prefill projections on the cooperative path while
+    /// staying under the 16 KiB portable workgroup-memory limit.
+    pub fn matmul_output_tile_cols(&self, pairwise_head_dim: Option<u32>) -> u32 {
+        let base = self.matmul_output_tile();
+        if pairwise_head_dim == Some(64)
+            && base == 32
+            && !(self.tile_size == 8 && !self.use_f16_input)
+        {
+            64
+        } else {
+            base
         }
     }
 }
@@ -322,6 +367,45 @@ impl ShaderModule {
 }
 
 pub(crate) fn generate_winograd_output(add: bool) -> ShaderModule {
+    generate_winograd_output_with_epilogue(add, None)
+}
+
+pub(crate) fn generate_winograd_output_with_epilogue(
+    add: bool,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
+) -> ShaderModule {
+    let hooks = include_str!("shaders/hook_defaults.wgsl");
+    let add_expr = if add { " + residual[index]" } else { "" };
+    let epi_decl = if let Some(epi) = epilogue {
+        let (decls, body) = matmul_epilogue_to_wgsl(epi);
+        let out_idx_expr = output_scatter_expr(
+            epi.scatter.as_ref(),
+            "idx",
+            "n * params.out_channels * params.out_h * params.out_w",
+            "row",
+            "col",
+            "params.out_channels",
+        );
+        format!(
+            "{decls}\n\
+             fn store_pixel(n: u32, co: u32, oh: u32, ow: u32, index: u32, val_in: f32) {{\n\
+                 let col = oh * params.out_w + ow;\n\
+                 let idx = index;\n\
+                 let row = co;\n\
+                 let batch_row = n * params.out_channels + co;\n\
+                 let out_idx = {out_idx_expr};\n\
+                 var val = val_in{add_expr};\n\
+                 {body}\n\
+                 dst[out_idx] = val;\n\
+             }}"
+        )
+    } else if add {
+        template_section(hooks, "winograd_store_add")
+            .trim()
+            .to_string()
+    } else {
+        template_section(hooks, "winograd_store").trim().to_string()
+    };
     ShaderModule::new(&preprocess(
         include_str!("shaders/winograd_output_transform.wgsl"),
         &[
@@ -333,7 +417,7 @@ pub(crate) fn generate_winograd_output(add: bool) -> ShaderModule {
                     ""
                 },
             ),
-            ("$ADD", if add { " + residual[index]" } else { "" }),
+            ("$EPILOGUE_DECL", &epi_decl),
         ],
     ))
 }
@@ -343,103 +427,466 @@ fn parse_source(source: &str) -> Result<naga::Module, naga::front::wgsl::ParseEr
     naga::front::wgsl::parse_str(source)
 }
 
-/// Generate WGSL for a [`crate::compile::MatMulEpilogue`].
-/// Returns (declarations, body).
-///
-/// The DAG's `LoadInput(0)` maps to `val` (the matmul accumulator).
-/// `LoadInput(1+)` maps to `epi_buf_{n}` indexed by either `idx`
-/// (per-element) or `col` (per-column broadcast) based on `EpilogueLoadKind`.
-pub fn matmul_epilogue_to_wgsl(epi: &crate::compile::MatMulEpilogue) -> (String, String) {
-    use crate::compile::EpilogueLoadKind;
+/// WGSL expression giving the flat destination element offset for an optional
+/// scatter [`crate::compile::IndexMap`].
+pub(crate) fn output_scatter_expr(
+    scatter: Option<&crate::compile::IndexMap>,
+    idx: &str,
+    c_base: &str,
+    row: &str,
+    col: &str,
+    m: &str,
+) -> String {
+    let Some(map) = scatter else {
+        return idx.to_string();
+    };
+    assert!(
+        map.cache_write_rows().is_none(),
+        "CacheWriteRow is handled by GEMV template slots"
+    );
+    let env = crate::compile::slot::CoordEnv {
+        flat: idx,
+        plane_base: c_base,
+        row,
+        col,
+        m,
+        ..crate::compile::slot::CoordEnv::STORE_DEFAULT
+    };
+    map.emit_wgsl(&env)
+}
 
-    let mut decls = Vec::new();
-    for (i, _) in epi.inputs.iter().enumerate() {
-        decls.push(format!("var<storage> epi_buf_{}: array<f32>;", i));
+/// Emit typed WGSL load/store hook functions for K-split GEMV templates:
+///
+/// - `fn load_a(tc: u32) -> f32` (used by forward/int-dot loops and norm prologues)
+/// - `fn load_a4(kk_v4: u32) -> vec4<f32>` (when `transposed` is true)
+/// - `fn store_c4(col4: u32, val_in: vec4<f32>)` (when `transposed` is false)
+/// - `fn store_c(col: u32, val_in: f32)` (when `transposed` is true)
+///
+/// Passing logical coordinates and accumulators explicitly avoids statement
+/// splicing and variable-shadowing bugs (such as `bt_rows > 1` addends).
+fn gemv_hook_decls(
+    transposed: bool,
+    prologue: Option<&crate::compile::MatMulPrologue>,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
+) -> String {
+    let hooks = include_str!("shaders/hook_defaults.wgsl");
+    let mut decls = String::new();
+
+    if let Some(pro) = prologue {
+        let gemv_env = crate::compile::slot::CoordEnv {
+            row: "0u",
+            k: "tc",
+            flat: "tc",
+            k_dim: "params.k",
+            indirection_buf: "gather_idx_buf",
+            ..crate::compile::slot::CoordEnv::STORE_DEFAULT
+        };
+        let mut factor_exprs = Vec::with_capacity(pro.inputs.len());
+        for (i, inp) in pro.inputs.iter().enumerate() {
+            let name = format!("prologue_buf_{i}");
+            decls.push_str(&format!("var<storage> {name}: array<f32>;\n"));
+            factor_exprs.push(format!("{name}[{}]", inp.map.emit_wgsl(&gemv_env)));
+        }
+        let apply_body = if factor_exprs.is_empty() {
+            String::new()
+        } else {
+            format!("a_val = a_val * {};", factor_exprs.join(" * "))
+        };
+        decls.push_str(&format!(
+            "fn load_a(tc: u32) -> f32 {{\n\
+                 var a_val = matrix_a[tc];\n\
+                 {apply_body}\n\
+                 return a_val;\n\
+             }}\n"
+        ));
+        if transposed {
+            decls.push_str(template_section(hooks, "gemv_load_a4_from_scalar"));
+        }
+    } else if transposed {
+        decls.push_str(template_section(hooks, "gemv_load_bt"));
+    } else {
+        decls.push_str(template_section(hooks, "gemv_load_fwd"));
     }
-    if epi.dag.uses_erf() {
+
+    let Some(epi) = epilogue else {
+        if transposed {
+            decls.push_str(template_section(hooks, "gemv_store_bt").trim_end());
+        } else {
+            decls.push_str(template_section(hooks, "gemv_store_fwd").trim_end());
+        }
+        return decls;
+    };
+
+    let cache_rows = epi.scatter.as_ref().map(|scatter| {
+        scatter
+            .cache_write_rows()
+            .unwrap_or_else(|| panic!("unsupported GEMV output scatter: {scatter:?}"))
+    });
+    let is_identity = epi.inputs.is_empty() && epi.is_identity_dag();
+    let (epi_decl, epi_body) = if is_identity {
+        (String::new(), String::new())
+    } else {
+        matmul_epilogue_to_wgsl(epi)
+    };
+
+    if !epi_decl.is_empty() {
+        decls.push_str(&epi_decl);
+        decls.push('\n');
+    }
+    if cache_rows.is_some() {
+        decls.push_str("var<storage> scatter_pos_buf: array<u32>;\n");
+    }
+
+    if transposed {
+        if is_identity {
+            decls.push_str(template_section(hooks, "gemv_store_bt").trim_end());
+        } else {
+            decls.push_str(&format!(
+                "fn store_c(col: u32, val_in: f32) {{\n\
+                     var val = val_in;\n\
+                     let row = 0u;\n\
+                     let batch_row = 0u;\n\
+                     let idx = col;\n\
+                     let out_idx = col;\n\
+                     {epi_body}\n\
+                     matrix_c[col] = val;\n\
+                 }}"
+            ));
+        }
+    } else {
+        let store_stmt = if let Some(rows) = cache_rows {
+            format!(
+                "let scatter_row = scatter_pos_buf[0]; if scatter_row < {rows}u {{ matrix_c[scatter_row * (params.n / 4u) + col4] = gemv_v; }}"
+            )
+        } else {
+            "matrix_c[col4] = gemv_v;".to_string()
+        };
+        if is_identity {
+            decls.push_str(&format!(
+                "fn store_c4(col4: u32, val_in: vec4<f32>) {{\n\
+                     let gemv_v = val_in;\n\
+                     {store_stmt}\n\
+                 }}"
+            ));
+        } else {
+            decls.push_str(&format!(
+                "fn store_c4(col4: u32, val_in: vec4<f32>) {{\n\
+                     var gemv_v = val_in;\n\
+                     for (var epi_lane = 0u; epi_lane < 4u; epi_lane++) {{\n\
+                         let row = 0u;\n\
+                         let batch_row = 0u;\n\
+                         let col = col4 * 4u + epi_lane;\n\
+                         let idx = col;\n\
+                         let out_idx = col;\n\
+                         var val = gemv_v[epi_lane];\n\
+                         {epi_body}\n\
+                         gemv_v[epi_lane] = val;\n\
+                     }}\n\
+                     {store_stmt}\n\
+                 }}"
+            ));
+        }
+    }
+    decls
+}
+
+/// WGSL helper metadata for a [`crate::compile::NeighbourStage::RoPE`]:
+/// returns `(head_dim, theta_wgsl_expr, pos_wgsl_expr, inverse)`.
+pub(crate) fn pairwise_rope_exprs(
+    stage: &crate::compile::NeighbourStage,
+    row_expr: &str,
+) -> (u32, String, String, bool) {
+    use crate::compile::{NeighbourStage, RoPEPosition};
+    match *stage {
+        NeighbourStage::RoPE {
+            head_dim,
+            theta_bits,
+            ref position,
+            inverse,
+        } => {
+            let theta = format!("bitcast<f32>({theta_bits:#x}u)");
+            let pos = match *position {
+                RoPEPosition::Static { pos_offset: 0 } => row_expr.to_string(),
+                RoPEPosition::Static { pos_offset } => {
+                    format!("({row_expr} + {pos_offset}u)")
+                }
+                RoPEPosition::DynamicOffset { pos_offset: 0, .. } => {
+                    format!("({row_expr} + pairwise_pos_buf[0])")
+                }
+                RoPEPosition::DynamicOffset { pos_offset, .. } => {
+                    format!("({row_expr} + {pos_offset}u + pairwise_pos_buf[0])")
+                }
+                RoPEPosition::PerRow { .. } => format!("pairwise_pos_buf[{row_expr}]"),
+            };
+            (head_dim, theta, pos, inverse)
+        }
+    }
+}
+
+/// Emit WGSL declarations and body for a contraction [`crate::compile::StoreSlot`].
+///
+/// The DAG's `LoadInput(0)` maps to `val` (the contraction accumulator).
+/// `LoadInput(1+)` maps to `epi_buf_{n}` indexed by its canonical
+/// [`crate::compile::IndexMap`].
+pub fn matmul_epilogue_to_wgsl(epi: &crate::compile::MatMulEpilogue) -> (String, String) {
+    matmul_epilogue_to_wgsl_with_env(epi, &crate::compile::slot::CoordEnv::STORE_DEFAULT)
+}
+
+pub(crate) fn matmul_epilogue_decls_horizontal(
+    epi: &crate::compile::MatMulEpilogue,
+    horizontal: bool,
+    epilogue_slices: u32,
+) -> String {
+    let mut decls = Vec::new();
+    if !horizontal {
+        for i in 0..epi.inputs.len() {
+            decls.push(format!("var<storage> epi_buf_{i}: array<f32>;"));
+        }
+    } else {
+        for copy in 0..epilogue_slices {
+            for i in 0..epi.inputs.len() {
+                decls.push(format!("var<storage> epi_buf_{i}_s{copy}: array<f32>;"));
+            }
+        }
+    }
+    if epi.neighbour_pos_buf().is_some() {
+        decls.push("var<storage> pairwise_pos_buf: array<u32>;".to_string());
+    }
+    if epi.dag.uses_erf() || epi.paired.as_ref().is_some_and(|p| p.dag.uses_erf()) {
         decls.push(crate::schedule::ERF_WGSL.trim_end().to_string());
     }
+    decls.join("\n")
+}
 
-    let body = epi.dag.emit_body(|idx| {
+pub(crate) fn matmul_epilogue_body_with_suffix(
+    epi: &crate::compile::MatMulEpilogue,
+    env: &crate::compile::slot::CoordEnv<'_>,
+    slice_suffix: &str,
+) -> String {
+    emit_store_dag_body(&epi.dag, &epi.inputs, env, slice_suffix)
+}
+
+pub(crate) fn matmul_epilogue_paired_body_with_suffix(
+    epi: &crate::compile::MatMulEpilogue,
+    env: &crate::compile::slot::CoordEnv<'_>,
+    slice_suffix: &str,
+) -> Option<(String, u32)> {
+    let paired = epi.paired.as_ref()?;
+    Some((
+        emit_store_dag_body(&paired.dag, &epi.inputs, env, slice_suffix),
+        paired.offset,
+    ))
+}
+
+fn emit_store_dag_body(
+    dag: &crate::schedule::PointwiseDAG,
+    inputs: &[crate::compile::SlotInput],
+    env: &crate::compile::slot::CoordEnv<'_>,
+    slice_suffix: &str,
+) -> String {
+    let body = dag.emit_body(|idx| {
         if idx == 0 {
             "val".to_string()
         } else {
-            let (_, ref kind) = epi.inputs[(idx - 1) as usize];
-            let index_var = match *kind {
-                EpilogueLoadKind::PerElement => "idx",
-                EpilogueLoadKind::PerCol => "col",
-            };
-            format!("epi_buf_{}[{}]", idx - 1, index_var)
+            let inp = &inputs[(idx - 1) as usize];
+            format!(
+                "epi_buf_{}{slice_suffix}[{}]",
+                idx - 1,
+                inp.map.emit_wgsl(env)
+            )
         }
     });
-
     // The DAG body emits `let v0 = ...; let v1 = ...; ...`. We need to
     // assign the final value back to `val`.
-    let assign = format!("val = v{};", epi.dag.output);
-    let full_body = format!("{}\n                {}", body.trim_end(), assign);
-
-    (decls.join("\n"), full_body)
+    let assign = format!("val = v{};", dag.output);
+    format!("{}\n                {}", body.trim_end(), assign)
 }
 
-/// Generate WGSL for a [`crate::compile::MatMulPrologue`] — the multiplicative factors
-/// applied during A-tile staging in the coop matmul.
-///
-/// Returns `(declarations, cache_decl, cache_init, transform_expression)`:
-///   - `declarations` — `var<storage>` lines for prologue buffers (global).
-///   - `cache_decl` — `var<workgroup>` lines for per-row caches (if any).
-///   - `cache_init` — WG-entry code that reads PerRow factors into shared
-///     memory, ending with a barrier. Empty when no PerRow factor exists.
-///   - `transform_expression` — expression suffix. PerRow factors read from
-///     shared cache (cheap); PerKCol stay global.
-///
-/// Caching PerRow factors eliminates the per-A-element global read that
-/// caused the previous fused-prologue attempt to regress TTFT ~40%.
-pub fn matmul_prologue_to_wgsl(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoistScope {
+    /// Independent of both row and col (e.g. scalar or batch-only constant).
+    Uniform,
+    /// Depends on row/batch_row only (e.g. per-channel conv bias).
+    PerRow,
+    /// Depends on col only (e.g. per-column matmul bias).
+    PerCol,
+    /// Depends on both row and col (e.g. residual/flat/scattered) or has indirection.
+    PerElement,
+}
+
+fn classify_store_input_hoist<B>(map: &crate::compile::IndexMap<B>) -> HoistScope {
+    use crate::compile::Coord;
+    if map.indirection.is_some() {
+        return HoistScope::PerElement;
+    }
+    let mut uses_row = false;
+    let mut uses_col = false;
+    for t in &map.terms {
+        match t.coord {
+            Coord::Row | Coord::BatchRow => uses_row = true,
+            Coord::Col => uses_col = true,
+            Coord::Flat | Coord::ScatteredFlat | Coord::K => {
+                return HoistScope::PerElement;
+            }
+            Coord::Batch | Coord::PlaneBase => {}
+        }
+    }
+    match (uses_row, uses_col) {
+        (false, false) => HoistScope::Uniform,
+        (true, false) => HoistScope::PerRow,
+        (false, true) => HoistScope::PerCol,
+        (true, true) => HoistScope::PerElement,
+    }
+}
+
+fn emit_store_dag_body_hoisted(
+    dag: &crate::schedule::PointwiseDAG,
+    inputs: &[crate::compile::SlotInput],
+    env: &crate::compile::slot::CoordEnv<'_>,
+    scopes: &[HoistScope],
+) -> String {
+    let body = dag.emit_body(|idx| {
+        if idx == 0 {
+            "val".to_string()
+        } else {
+            let input_idx = (idx - 1) as usize;
+            if scopes[input_idx] != HoistScope::PerElement {
+                format!("h_{input_idx}")
+            } else {
+                let inp = &inputs[input_idx];
+                format!("epi_buf_{input_idx}[{}]", inp.map.emit_wgsl(env))
+            }
+        }
+    });
+    let assign = format!("val = v{};", dag.output);
+    format!("{}\n                {}", body.trim_end(), assign)
+}
+
+fn hoisted_epilogue_params(scopes: &[HoistScope]) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for (idx, &scope) in scopes.iter().enumerate() {
+        if scope != HoistScope::PerElement {
+            let _ = write!(out, ", h_{idx}: f32");
+        }
+    }
+    out
+}
+
+fn hoisted_epilogue_args(scopes: &[HoistScope], col_slot: usize) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for (idx, &scope) in scopes.iter().enumerate() {
+        match scope {
+            HoistScope::Uniform => {
+                let _ = write!(out, ", epi_u_{idx}");
+            }
+            HoistScope::PerRow => {
+                let _ = write!(out, ", epi_r_{idx}");
+            }
+            HoistScope::PerCol => {
+                let _ = write!(out, ", epi_c_{idx}_{col_slot}");
+            }
+            HoistScope::PerElement => {}
+        }
+    }
+    out
+}
+
+pub(crate) fn matmul_epilogue_to_wgsl_with_env(
+    epi: &crate::compile::MatMulEpilogue,
+    env: &crate::compile::slot::CoordEnv<'_>,
+) -> (String, String) {
+    (
+        matmul_epilogue_decls_horizontal(epi, false, 1),
+        matmul_epilogue_body_with_suffix(epi, env, ""),
+    )
+}
+
+fn matmul_epilogue_to_wgsl_horizontal(
+    epi: &crate::compile::MatMulEpilogue,
+    env: &crate::compile::slot::CoordEnv<'_>,
+    horizontal: bool,
+    epilogue_slices: u32,
+) -> (String, String) {
+    let suffix = if !horizontal { "" } else { "$EPI_SLICE" };
+    (
+        matmul_epilogue_decls_horizontal(epi, horizontal, epilogue_slices),
+        matmul_epilogue_body_with_suffix(epi, env, suffix),
+    )
+}
+
+/// Generate WGSL declarations, optional `PerRow` shared-memory cache, and an
+/// in-place transform body operating on `var a_val: f32` (with `gr: u32` and
+/// `tc: u32` in scope) for a [`crate::compile::LoadSlot`].
+pub(crate) fn matmul_prologue_body_wgsl(
     prologue: &crate::compile::MatMulPrologue,
     output_tile: u32,
+    threads: u32,
+    lid_expr: &str,
+    row_base: &str,
+    m_expr: &str,
+    k_expr: &str,
 ) -> (String, String, String, String) {
-    use crate::compile::PrologueLoadKind;
-
     let mut decls = Vec::new();
     let mut cache_decls = Vec::new();
     let mut cache_inits = Vec::new();
-    let mut expr = String::new();
+    let mut factor_exprs = Vec::with_capacity(prologue.inputs.len());
     let mut has_per_row = false;
-    #[allow(clippy::pattern_type_mismatch)]
-    for (i, (_, kind)) in prologue.factors.iter().enumerate() {
-        let buf_name = format!("prologue_buf_{}", i);
-        decls.push(format!("var<storage> {}: array<f32>;", buf_name));
-        match *kind {
-            PrologueLoadKind::PerRow => {
-                has_per_row = true;
-                let cache_name = format!("prologue_cache_{}", i);
-                cache_decls.push(format!(
-                    "var<workgroup> {cache_name}: array<f32, {output_tile}>;"
-                ));
-                // Each thread in 0..output_tile loads one entry. For output_tile
-                // ≤ 64 (wg_size), this is one load per thread max.
-                cache_inits.push(format!(
-                    "    if lid.x < {output_tile}u {{\n\
-                     \x20       let gr = tile_row + lid.x;\n\
-                     \x20       var factor = 0.0;\n\
-                     \x20       if gr < m {{ factor = {buf_name}[gr]; }}\n\
-                     \x20       {cache_name}[lid.x] = factor;\n\
-                     \x20   }}"
-                ));
-                // Access: use shared cache with row index relative to tile_row.
-                expr.push_str(&format!(" * {cache_name}[gr - tile_row]"));
-            }
-            PrologueLoadKind::PerKCol => {
-                expr.push_str(&format!(" * {buf_name}[tc]"));
-            }
-        }
+
+    let per_row = crate::compile::IndexMap::<()>::per_row();
+    let flat_expr = format!("gr * {k_expr} + tc");
+    let env = crate::compile::slot::CoordEnv {
+        row: "gr",
+        k: "tc",
+        flat: &flat_expr,
+        m: m_expr,
+        k_dim: k_expr,
+        indirection_buf: "gather_idx_buf",
+        ..crate::compile::slot::CoordEnv::STORE_DEFAULT
+    };
+
+    for (i, inp) in prologue.inputs.iter().enumerate() {
+        let buf_name = format!("prologue_buf_{i}");
+        decls.push(format!("var<storage> {buf_name}: array<f32>;"));
+        let access = if inp.map == per_row {
+            has_per_row = true;
+            let cache_name = format!("prologue_cache_{i}");
+            cache_decls.push(format!(
+                "var<workgroup> {cache_name}: array<f32, {output_tile}>;"
+            ));
+            cache_inits.push(format!(
+                "for (var pi = {lid_expr}; pi < {output_tile}u; pi += {threads}u) {{\n\
+                     let gr = {row_base} + pi;\n\
+                     var factor = 0.0;\n\
+                     if gr < {m_expr} {{ factor = {buf_name}[gr]; }}\n\
+                     {cache_name}[pi] = factor;\n\
+                 }}"
+            ));
+            format!("{cache_name}[gr - {row_base}]")
+        } else {
+            format!("{buf_name}[{}]", inp.map.emit_wgsl(&env))
+        };
+        factor_exprs.push(access);
     }
+
     let cache_init = if has_per_row {
-        format!("{}\n    workgroupBarrier();", cache_inits.join("\n"))
+        format!("{}\nworkgroupBarrier();", cache_inits.join("\n"))
     } else {
         String::new()
     };
-    (decls.join("\n"), cache_decls.join("\n"), cache_init, expr)
+
+    let apply_body = if factor_exprs.is_empty() {
+        String::new()
+    } else {
+        format!("a_val = a_val * {};", factor_exprs.join(" * "))
+    };
+    (
+        decls.join("\n"),
+        cache_decls.join("\n"),
+        cache_init,
+        apply_body,
+    )
 }
 
 /// Tuning knobs for the register-tiled scalar matmul codegen.
@@ -569,7 +1016,20 @@ pub fn generate_matmul_with_epilogue(
     epilogue: Option<&crate::compile::MatMulEpilogue>,
     options: MatMulOptions,
 ) -> ShaderModule {
-    generate_partitioned_matmul(group, epilogue, options, 1, 1)
+    generate_matmul_with_modifiers(group, None, epilogue, options)
+}
+
+/// Generate a register-tiled scalar matmul with optional fused prologue
+/// (gather + pointwise/multiplicative transform on A) and epilogue (pointwise
+/// DAG + output scatter on C).
+pub fn generate_matmul_with_modifiers(
+    group: ShaderGroup,
+    prologue: Option<&crate::compile::MatMulPrologue>,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
+    options: MatMulOptions,
+) -> ShaderModule {
+    let epilogue_slices = u32::from(epilogue.is_some());
+    generate_partitioned_matmul(group, prologue, epilogue, options, 1, 1, epilogue_slices)
 }
 
 pub(crate) fn generate_split_matmul(
@@ -577,6 +1037,7 @@ pub(crate) fn generate_split_matmul(
     shape: ScalarMatmulShape,
     splits: u32,
     format: WeightFormat,
+    prologue: Option<&crate::compile::MatMulPrologue>,
     knobs: MatmulKnobs,
 ) -> ShaderModule {
     assert!(splits >= 2);
@@ -584,6 +1045,7 @@ pub(crate) fn generate_split_matmul(
     assert!(matches!(format, WeightFormat::F32 | WeightFormat::F16));
     generate_partitioned_matmul(
         group,
+        prologue,
         None,
         MatMulOptions {
             format,
@@ -598,15 +1060,18 @@ pub(crate) fn generate_split_matmul(
         },
         splits,
         1,
+        0,
     )
 }
 
 fn generate_partitioned_matmul(
     group: ShaderGroup,
+    prologue: Option<&crate::compile::MatMulPrologue>,
     epilogue: Option<&crate::compile::MatMulEpilogue>,
     options: MatMulOptions,
     splits: u32,
     copies: u32,
+    epilogue_slices: u32,
 ) -> ShaderModule {
     if matches!(group, ShaderGroup::MatMulBT | ShaderGroup::MatMulBTAdd)
         && options.format.is_quantized()
@@ -616,7 +1081,43 @@ fn generate_partitioned_matmul(
              run along the parameter's first dimension, which is N here, not K"
         );
     }
-    let (epi_decl, epi_body) = epilogue.map(matmul_epilogue_to_wgsl).unwrap_or_default();
+    let epi_slices = if epilogue.is_none() {
+        0
+    } else if epilogue_slices == 0 {
+        copies
+    } else {
+        epilogue_slices
+    };
+    let (epi_decl, epi_body) = epilogue
+        .map(|e| {
+            matmul_epilogue_to_wgsl_horizontal(
+                e,
+                &crate::compile::slot::CoordEnv::STORE_DEFAULT,
+                copies > 1,
+                epi_slices,
+            )
+        })
+        .unwrap_or_default();
+    let epi_paired = epilogue.and_then(|e| {
+        matmul_epilogue_paired_body_with_suffix(
+            e,
+            &crate::compile::slot::CoordEnv::STORE_DEFAULT,
+            if copies <= 1 { "" } else { "$EPI_SLICE" },
+        )
+    });
+    let (pro_decl, pro_cache_decl, pro_cache_init, pro_body) = prologue
+        .map(|p| {
+            matmul_prologue_body_wgsl(
+                p,
+                options.tile.bm(),
+                256,
+                "tid",
+                "tile_row",
+                "params.m",
+                "params.k",
+            )
+        })
+        .unwrap_or_default();
     let (a_idx, b_idx, fused_decl, fused_expr) = match group {
         ShaderGroup::MatMul => (MATMUL_A_FWD, MATMUL_B_FWD, "", ""),
         ShaderGroup::MatMulAdd => (
@@ -647,6 +1148,14 @@ fn generate_partitioned_matmul(
         fused_expr
     };
     let (a_row, a_col, b_row, b_col) = matmul_stage_maps(group);
+    let store_idx = output_scatter_expr(
+        epilogue.and_then(|e| e.scatter.as_ref()),
+        "idx",
+        "0u",
+        "row",
+        "col",
+        "params.m",
+    );
     matmul_vars_tiled(
         MatMulIndexing {
             a_idx,
@@ -660,11 +1169,19 @@ fn generate_partitioned_matmul(
         },
         fused_decl,
         fused_expr,
+        &pro_decl,
+        &pro_cache_decl,
+        &pro_cache_init,
+        &pro_body,
         &epi_decl,
         &epi_body,
+        epi_paired.as_ref().map(|&(ref b, off)| (b.as_str(), off)),
+        epilogue.and_then(|e| e.neighbour.as_ref()),
+        &store_idx,
         options,
         splits,
         copies,
+        epi_slices,
     )
 }
 
@@ -1231,6 +1748,7 @@ pub(crate) fn generate_module_coop_typed_with_subgroup(
             None,
             None,
             1,
+            0,
             WeightFormat::F32,
             Some((types, layout)),
             subgroup,
@@ -1246,7 +1764,8 @@ pub(crate) fn generate_checked_conv(
     params: &crate::kernels::conv::Params,
     subgroup: u32,
     split: bool,
-) -> ShaderModule {
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
+) -> Result<ShaderModule, String> {
     // Keep native C stores inside each channel's spatial row.
     let backward = matches!(group, ShaderGroup::Conv2dPointwiseGradInput);
     let pointwise = backward
@@ -1268,33 +1787,41 @@ pub(crate) fn generate_checked_conv(
         } else {
             ConvProduct::Forward
         };
-        return workgroup::generate_subgroup_pointwise_conv(
+        return Ok(workgroup::generate_subgroup_pointwise_conv(
             backward,
             conv_tile_for(product, params, subgroup),
             types,
             shape,
             subgroup,
             params,
-        );
+            epilogue,
+        ));
     }
     // Pointwise input gradients without whole vectors gather both operands.
     if backward && workgroup::gathered_conv_subgroup_shape(types, shape, subgroup).is_some() {
         let tile = conv_tile_for(ConvProduct::InputGradient, params, subgroup);
-        return workgroup::generate_subgroup_gathered_pointwise_grad_input(
-            tile, types, shape, subgroup, params, split,
-        );
+        return Ok(workgroup::generate_subgroup_gathered_pointwise_grad_input(
+            tile, types, shape, subgroup, params, split, epilogue,
+        ));
     }
     if !backward
         && matches!(group, ShaderGroup::Conv2dChecked { .. })
         && workgroup::gathered_conv_subgroup_shape(types, shape, subgroup).is_some()
     {
-        return workgroup::generate_subgroup_gathered_conv(
+        return Ok(workgroup::generate_subgroup_gathered_conv(
             conv_tile_for(ConvProduct::Forward, params, subgroup),
             types,
             shape,
             subgroup,
             params,
             split,
+            epilogue,
+        ));
+    }
+    if epilogue.is_some() {
+        return Err(
+            "non-subgroup checked cooperative convolution does not support store epilogues"
+                .to_owned(),
         );
     }
     let (rows, columns, contiguous) = if backward {
@@ -1314,7 +1841,7 @@ pub(crate) fn generate_checked_conv(
         && contiguous
         && rows.is_multiple_of(16)
         && columns.is_multiple_of(16);
-    cooperative::generate_with_params(
+    Ok(cooperative::generate_with_params(
         group,
         types,
         shape,
@@ -1325,7 +1852,7 @@ pub(crate) fn generate_checked_conv(
             vectorized: backward && params.vectorized_forward(),
             ..Default::default()
         },
-    )
+    ))
 }
 
 /// A typed input gradient of a strided convolution by stride phases, when
@@ -1337,12 +1864,13 @@ pub(crate) fn generate_subgroup_phased_grad_input(
     subgroup: u32,
     params: &crate::kernels::conv::Params,
     transposed: bool,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> Option<ShaderModule> {
     workgroup::gathered_conv_subgroup_shape(types, shape, subgroup)?;
     let tile = conv_tile_for(ConvProduct::PhasedInputGradient, params, subgroup);
     phased_grad_input(params).then(|| {
         workgroup::generate_subgroup_phased_grad_input(
-            tile, types, shape, subgroup, params, transposed,
+            tile, types, shape, subgroup, params, transposed, epilogue,
         )
     })
 }
@@ -1406,7 +1934,7 @@ pub fn generate_module_coop_weighted(
     let (fused_add, variant) =
         coop_shape(group).unwrap_or_else(|| panic!("no cooperative form for {group:?}"));
     gen_matmul_coop_stored(
-        fused_add, variant, config, None, None, 1, format, None, subgroup,
+        fused_add, variant, config, None, None, 1, 0, format, None, subgroup,
     )
 }
 
@@ -1421,7 +1949,28 @@ pub fn generate_horizontal_matmul(
     coop: Option<&CoopConfig>,
     subgroup: u32,
 ) -> ShaderModule {
+    generate_horizontal_matmul_with_modifiers(group, count, coop, false, None, None, 0, subgroup)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn generate_horizontal_matmul_with_modifiers(
+    group: ShaderGroup,
+    count: u32,
+    coop: Option<&CoopConfig>,
+    small_tile: bool,
+    prologue: Option<&crate::compile::MatMulPrologue>,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
+    epilogue_slices: u32,
+    subgroup: u32,
+) -> ShaderModule {
     assert!((2..=3).contains(&count));
+    let epi_slices = if epilogue.is_none() {
+        0
+    } else if epilogue_slices == 0 {
+        count
+    } else {
+        epilogue_slices
+    };
     match coop {
         Some(config) => {
             let (fused_add, variant) =
@@ -1430,24 +1979,37 @@ pub fn generate_horizontal_matmul(
                 fused_add,
                 variant,
                 config,
-                None,
-                None,
+                prologue,
+                epilogue,
                 count,
+                epi_slices,
                 WeightFormat::F32,
                 None,
                 subgroup,
             )
         }
-        None => generate_partitioned_matmul(group, None, MatMulOptions::default(), 1, count),
+        None => {
+            let options = if small_tile {
+                MatMulOptions {
+                    tile: MatMulTile::Small,
+                    ..MatMulOptions::default()
+                }
+            } else {
+                MatMulOptions::default()
+            };
+            generate_partitioned_matmul(group, prologue, epilogue, options, 1, count, epi_slices)
+        }
     }
 }
 
 /// Compose declarations and kernel functions through named slots, before parsing.
-fn matmul_module(
+fn matmul_module_mixed(
     source: &str,
+    bare_source: Option<&str>,
     b_storage: &str,
     coop_threads: Option<u32>,
     count: u32,
+    epilogue_slices: u32,
 ) -> ShaderModule {
     let interface = include_str!("shaders/matmul_entry.wgsl");
     let workgroup_size = coop_threads.map_or_else(|| "16, 16".to_owned(), |n| n.to_string());
@@ -1502,12 +2064,23 @@ fn matmul_module(
         } else {
             format!("horiz_{i}")
         };
+        let epi_slice = if count == 1 {
+            String::new()
+        } else {
+            format!("_s{i}")
+        };
+        let slice_src = if i < epilogue_slices {
+            source
+        } else {
+            bare_source.unwrap_or(source)
+        };
         kernels.push_str(&preprocess(
-            template_section(source, "kernel"),
+            template_section(slice_src, "kernel"),
             &[
                 ("$ENTRY_SIGNATURE", &entry(&name, count == 1)),
                 ("$B_BUFFER", &b),
                 ("$C_BUFFER", &c),
+                ("$EPI_SLICE", &epi_slice),
             ],
         ));
         if count > 1 {
@@ -1668,23 +2241,196 @@ fn optimizer_module(source: &str) -> ShaderModule {
     ))
 }
 
+/// Generate a split-K `SumRows` reduction shader with a fused [`crate::compile::StoreSlot`]
+/// (pointwise DAG + optional extra inputs + optional neighbour stage +
+/// optional output scatter).
+///
+/// The `Params` uniform uses `[splits, total_elems, mat_m, mat_n]` (`16 bytes`,
+/// matching `UnaryData` layout), always executing the 256-column serial-row
+/// reduction (`1 thread per output element`).
+///
+/// A neighbour stage needs the reduced value of the element's partner in
+/// the same row. The thread sums that column of partials as well, so the
+/// product ahead of it keeps its K partitions: each thread reads `2 * splits`
+/// partial values where the unfused chain read `splits` here and two more in
+/// a separate rotation pass.
+pub(crate) fn generate_sum_rows_with_epilogue(
+    epilogue: &crate::compile::MatMulEpilogue,
+) -> ShaderModule {
+    use std::fmt::Write;
+    assert!(
+        epilogue.neighbour.is_none() || epilogue.paired.is_none(),
+        "SumRows epilogue does not combine a neighbour stage with a paired store"
+    );
+    let env = crate::compile::slot::CoordEnv {
+        m: "params.mat_m",
+        n: "params.mat_n",
+        ..crate::compile::slot::CoordEnv::STORE_DEFAULT
+    };
+    let (epi_decl, epi_body) = matmul_epilogue_to_wgsl_with_env(epilogue, &env);
+    let cache_rows = epilogue
+        .scatter
+        .as_ref()
+        .and_then(crate::compile::IndexMap::cache_write_rows);
+
+    let mut s = String::from(
+        "struct Params {\n\
+             m: u32,\n\
+             n: u32,\n\
+             mat_m: u32,\n\
+             mat_n: u32,\n\
+         }\n\n\
+         var<storage> src: array<f32>;\n\
+         var<storage, read_write> dst: array<f32>;\n\
+         var<uniform> params: Params;\n",
+    );
+    if !epi_decl.is_empty() {
+        let _ = writeln!(s, "{epi_decl}");
+    }
+    if cache_rows.is_some() {
+        s.push_str("var<storage> scatter_pos_buf: array<u32>;\n");
+    }
+    let epi_paired = matmul_epilogue_paired_body_with_suffix(epilogue, &env, "");
+    let _ = writeln!(
+        s,
+        "fn apply_epilogue(val_in: f32, row: u32, col: u32, batch_row: u32, idx: u32, out_idx: u32) -> f32 {{\n    \
+             var val = val_in;\n    \
+             {epi_body}\n    \
+             return val;\n\
+         }}"
+    );
+    if let Some((ref paired_body, _)) = epi_paired {
+        let _ = writeln!(
+            s,
+            "fn apply_epilogue_paired(val_in: f32, row: u32, col: u32, batch_row: u32, idx: u32, out_idx: u32) -> f32 {{\n    \
+                 var val = val_in;\n    \
+                 {paired_body}\n    \
+                 return val;\n\
+             }}"
+        );
+    }
+    // Sum the partials of element `at` into `into`. Split-K products
+    // commonly leave eight partials; a fixed bound lets the driver unroll.
+    let sum = |into: &str, at: &str| {
+        format!(
+            "        var {into} = 0.0;\n        \
+                 if params.m == 8u {{\n            \
+                     for (var s = 0u; s < 8u; s += 1u) {{\n                \
+                         {into} += src[s * params.n + {at}];\n            \
+                     }}\n        \
+                 }} else {{\n            \
+                     for (var s = 0u; s < params.m; s += 1u) {{\n                \
+                         {into} += src[s * params.n + {at}];\n            \
+                     }}\n        \
+                 }}\n"
+        )
+    };
+    let _ = writeln!(
+        s,
+        "\n@compute @workgroup_size(32, 8)\n\
+         fn sum_rows(\n    \
+             @builtin(workgroup_id) wgid: vec3<u32>,\n    \
+             @builtin(local_invocation_id) lid: vec3<u32>,\n\
+         ) {{\n    \
+             let idx = wgid.x * 256u + lid.y * 32u + lid.x;\n    \
+             if idx < params.n {{\n        \
+                 let batch_row = idx / params.mat_n;\n        \
+                 let row = batch_row % params.mat_m;\n        \
+                 let col = idx % params.mat_n;"
+    );
+    s.push_str(&sum("acc", "idx"));
+    // `value(out_idx)` is the WGSL expression stored at `out_idx`.
+    let value: Box<dyn Fn(&str) -> String> = if let Some(ref stage) = epilogue.neighbour {
+        // The stage runs after the pointwise DAG, as in the tiled kernels:
+        // both members of the pair go through the DAG at their own
+        // coordinates, then rotate.
+        let (head_dim, theta_expr, pos_expr, inverse) = pairwise_rope_exprs(stage, "row");
+        let sin_expr = if inverse { "-sin(angle)" } else { "sin(angle)" };
+        let half_head = head_dim / 2;
+        let _ = writeln!(
+            s,
+            "        let in_head = col % {head_dim}u;\n        \
+                 let is_first = in_head < {half_head}u;\n        \
+                 let pair_in_head = select(in_head - {half_head}u, in_head, is_first);\n        \
+                 let partner_col = select(col - {half_head}u, col + {half_head}u, is_first);\n        \
+                 let partner_idx = batch_row * params.mat_n + partner_col;"
+        );
+        s.push_str(&sum("partner_acc", "partner_idx"));
+        let _ = writeln!(
+            s,
+            "        let own = apply_epilogue(acc, row, col, batch_row, idx, idx);\n        \
+                 let partner = apply_epilogue(partner_acc, row, partner_col, batch_row, partner_idx, partner_idx);\n        \
+                 let v0 = select(partner, own, is_first);\n        \
+                 let v1 = select(own, partner, is_first);\n        \
+                 let rope_pos = {pos_expr};\n        \
+                 let angle = f32(rope_pos) * pow({theta_expr}, -2.0 * f32(pair_in_head) / f32({head_dim}u));\n        \
+                 let cos_v = cos(angle);\n        \
+                 let sin_v = {sin_expr};\n        \
+                 let rotated = select(v0 * sin_v + v1 * cos_v, v0 * cos_v - v1 * sin_v, is_first);"
+        );
+        Box::new(|_| "rotated".to_string())
+    } else {
+        Box::new(|out_idx| format!("apply_epilogue(acc, row, col, batch_row, idx, {out_idx})"))
+    };
+    if let Some(limit) = cache_rows {
+        let _ = writeln!(
+            s,
+            "        let cache_pos = scatter_pos_buf[0u];\n        \
+                 if cache_pos < {limit}u {{\n            \
+                     let out_idx = cache_pos * params.mat_n + col;\n            \
+                     dst[out_idx] = {};\n        \
+                 }}",
+            value("out_idx")
+        );
+    } else {
+        let scatter_expr = output_scatter_expr(
+            epilogue.scatter.as_ref(),
+            "idx",
+            "0u",
+            "row",
+            "col",
+            "params.mat_m",
+        );
+        let _ = writeln!(
+            s,
+            "        let out_idx = {scatter_expr};\n        \
+                 dst[out_idx] = {};",
+            value("out_idx")
+        );
+        if let Some((_, offset)) = epi_paired {
+            let _ = writeln!(
+                s,
+                "        dst[out_idx + {offset}u] = apply_epilogue_paired(acc, row, col, batch_row, idx, out_idx);"
+            );
+        }
+    }
+    s.push_str("    }\n}\n");
+    ShaderModule::new(&s)
+}
+
 /// Generate the direct register-tiled product `C[z] = A[z]·B[z]` for row-major
 /// `A` `[m, k]`, `B` `[k, n]` and `C` `[m, n]`, with image `z` on the grid's Z
 /// axis and the dimensions baked in.
 ///
 /// Global thread `g` owns rows `(g / (n/4))·R .. +R` and the vec4 column
 /// `g % (n/4)`. Per four-deep step it reads four vec4 rows of B and one vec4
-/// of A per row, and accumulates `R` vec4s. Rows past `m` read the last row
-/// and are not stored.
+/// of A per row (or through a fused `load_a(gr, tc)` hook when `prologue` is
+/// present), and accumulates `R` vec4s. Rows past `m` read the last row and are
+/// not stored.
 ///
 /// A 1×1 convolution is the same product per image, `out[Co, HW] = W[Co, Ci]
 /// · x[Ci, HW]`: it binds its weight as A, shared by every image, its input
 /// as B and its output as C ([`ProductBindings::Conv`]).
+/// Direct register-blocked matmul (`Kernel::RegisterMatmul`) for `Plain`,
+/// `TransposedA`, and `TransposedB` layouts, with optional `LoadSlot` prologue
+/// (`Plain`/`TransposedB`) and `StoreSlot` epilogue/scatter.
 pub(crate) fn generate_register_matmul(
     [m, n, k]: [u32; 3],
     tile: crate::kernels::matmul::RegisterTile,
     layout: crate::kernels::matmul::Layout,
     bindings: ProductBindings,
+    prologue: Option<&crate::compile::MatMulPrologue>,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     use crate::kernels::matmul::Layout;
     use std::fmt::Write;
@@ -1710,36 +2456,147 @@ pub(crate) fn generate_register_matmul(
             ("weight", "src", "dst", 0)
         }
     };
-    let a_storage = if transposed_a {
+    if prologue.is_some() {
+        assert_eq!(
+            bindings,
+            ProductBindings::Matmul,
+            "register matmul prologue requires Matmul bindings"
+        );
+        assert!(
+            !transposed_a,
+            "register matmul prologue is not supported on TransposedA"
+        );
+    }
+    let scatter = epilogue.and_then(|e| e.scatter.as_ref());
+    let m_dim_str = format!("{m}u");
+    let n_dim_str = format!("{n}u");
+    let k_dim_str = format!("{k}u");
+    let epi_env = crate::compile::slot::CoordEnv {
+        m: &m_dim_str,
+        n: &n_dim_str,
+        k_dim: &k_dim_str,
+        ..crate::compile::slot::CoordEnv::STORE_DEFAULT
+    };
+    let epi_scopes: Vec<HoistScope> = epilogue.map_or_else(Vec::new, |e| {
+        e.inputs
+            .iter()
+            .map(|inp| classify_store_input_hoist(&inp.map))
+            .collect()
+    });
+    let epi_hoist_params = hoisted_epilogue_params(&epi_scopes);
+    let epi_decl = epilogue
+        .map(|e| matmul_epilogue_decls_horizontal(e, false, 1))
+        .unwrap_or_default();
+    let epi_body = epilogue
+        .map(|e| emit_store_dag_body_hoisted(&e.dag, &e.inputs, &epi_env, &epi_scopes))
+        .unwrap_or_default();
+    let epi_paired = epilogue.and_then(|e| {
+        let paired = e.paired.as_ref()?;
+        Some((
+            emit_store_dag_body_hoisted(&paired.dag, &e.inputs, &epi_env, &epi_scopes),
+            paired.offset,
+        ))
+    });
+    let a_storage = if prologue.is_some() || transposed_a {
         "array<f32>"
     } else {
         "array<vec4<f32>>"
     };
-    let bbase_expr = if transposed_b {
-        format!("wid.z * {}u + col * {}u", n * k4, 4 * k4)
+    let c_storage = if scatter.is_some() {
+        "array<f32>"
     } else {
-        format!("wid.z * {}u + col", k * n4)
+        "array<vec4<f32>>"
     };
     let mut s = String::new();
     let _ = writeln!(
         s,
         "var<storage> {a}: {a_storage};\n\
          var<storage> {b}: array<vec4<f32>>;\n\
-         var<storage, read_write> {c}: array<vec4<f32>>;\n\n\
-         @compute @workgroup_size({threads})\n\
+         var<storage, read_write> {c}: {c_storage};"
+    );
+    if let Some(pro) = prologue {
+        let m_str = format!("{m}u");
+        let k_str = format!("{k}u");
+        let flat_expr = format!("gr * {k}u + tc");
+        let pro_env = crate::compile::slot::CoordEnv {
+            row: "gr",
+            k: "tc",
+            flat: &flat_expr,
+            m: &m_str,
+            k_dim: &k_str,
+            indirection_buf: "gather_idx_buf",
+            ..crate::compile::slot::CoordEnv::STORE_DEFAULT
+        };
+        let mut factor_exprs = Vec::with_capacity(pro.inputs.len());
+        for (i, inp) in pro.inputs.iter().enumerate() {
+            let name = format!("prologue_buf_{i}");
+            let _ = writeln!(s, "var<storage> {name}: array<f32>;");
+            factor_exprs.push(format!("{name}[{}]", inp.map.emit_wgsl(&pro_env)));
+        }
+        let load_raw = format!("var a_val = matrix_a[gr * {k}u + tc];");
+        let apply_body = if factor_exprs.is_empty() {
+            String::new()
+        } else {
+            format!("a_val = a_val * {};", factor_exprs.join(" * "))
+        };
+        let _ = writeln!(
+            s,
+            "fn load_a(gr: u32, tc: u32) -> f32 {{\n    \
+                 {load_raw}\n    \
+                 {apply_body}\n    \
+                 return a_val;\n\
+             }}"
+        );
+    }
+    if !epi_decl.is_empty() {
+        let _ = writeln!(s, "{epi_decl}");
+    }
+    if epilogue.is_some() {
+        let _ = writeln!(
+            s,
+            "fn apply_epilogue(val_in: f32, row: u32, col: u32, batch_row: u32, idx: u32, out_idx: u32{epi_hoist_params}) -> f32 {{\n    \
+                 var val = val_in;\n    \
+                 {epi_body}\n    \
+                 return val;\n\
+             }}"
+        );
+        if let Some((ref paired_body, _)) = epi_paired {
+            let _ = writeln!(
+                s,
+                "fn apply_epilogue_paired(val_in: f32, row: u32, col: u32, batch_row: u32, idx: u32, out_idx: u32{epi_hoist_params}) -> f32 {{\n    \
+                     var val = val_in;\n    \
+                     {paired_body}\n    \
+                     return val;\n\
+                 }}"
+            );
+        }
+    }
+    let bbase_expr = if transposed_b {
+        format!("wid.z * {}u + col * {}u", n * k4, 4 * k4)
+    } else {
+        format!("wid.z * {}u + col", k * n4)
+    };
+    let _ = writeln!(
+        s,
+        "\n@compute @workgroup_size({threads})\n\
          fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n    \
              let g = wid.x * {threads}u + lid.x;\n    \
              let col = g % {n4}u;\n    \
              let r0 = (g / {n4}u) * {rows}u;\n    \
-             let abase = wid.z * {}u;\n    \
              let bbase = {bbase_expr};\n    \
              let cbase = wid.z * {}u + col;",
-        if transposed_a { k * m } else { a_stride },
         m * n4,
     );
+    if prologue.is_none() {
+        if transposed_a {
+            let _ = writeln!(s, "    let abase = wid.z * {}u;", k * m);
+        } else {
+            let _ = writeln!(s, "    let abase = wid.z * {a_stride}u;");
+        }
+    }
     // Threads past the last row block, and rows past `m`, read the last row.
     for i in 0..rows {
-        if transposed_a {
+        if prologue.is_some() || transposed_a {
             let _ = writeln!(s, "    let ar{i} = min(r0 + {i}u, {}u);", m - 1);
         } else {
             let _ = writeln!(
@@ -1770,12 +2627,21 @@ pub(crate) fn generate_register_matmul(
             let _ = writeln!(s, "        let b{q} = {b}[b + {}u];", q * n4);
         }
     }
+    if prologue.is_some() {
+        s.push_str("        let k0 = t * 4u;\n");
+    } else if transposed_a {
+        let _ = writeln!(s, "        let a_row0 = abase + t * {}u;", 4 * m);
+    }
     for i in 0..rows {
-        if transposed_a {
+        if prologue.is_some() {
             let _ = writeln!(
                 s,
-                "        let a_off{i} = abase + (t * 4u) * {m}u + ar{i};\n        \
-                 let x{i} = vec4<f32>({a}[a_off{i}], {a}[a_off{i} + {m}u], {a}[a_off{i} + {}u], {a}[a_off{i} + {}u]);",
+                "        let x{i} = vec4<f32>(load_a(ar{i}, k0), load_a(ar{i}, k0 + 1u), load_a(ar{i}, k0 + 2u), load_a(ar{i}, k0 + 3u));"
+            );
+        } else if transposed_a {
+            let _ = writeln!(
+                s,
+                "        let x{i} = vec4<f32>({a}[a_row0 + ar{i}], {a}[a_row0 + {m}u + ar{i}], {a}[a_row0 + {}u + ar{i}], {a}[a_row0 + {}u + ar{i}]);",
                 2 * m,
                 3 * m
             );
@@ -1795,11 +2661,137 @@ pub(crate) fn generate_register_matmul(
         }
     }
     s.push_str("    }\n");
-    for i in 0..rows {
-        let _ = writeln!(
-            s,
-            "    if r0 + {i}u < {m}u {{ {c}[cbase + (r0 + {i}u) * {n4}u] = acc{i}; }}"
-        );
+    if let Some(epi) = epilogue {
+        let has_pre_hoist = epi_scopes
+            .iter()
+            .any(|s| matches!(s, HoistScope::Uniform | HoistScope::PerCol));
+        if has_pre_hoist {
+            let _ = writeln!(s, "    if r0 < {m}u {{\n        let ecol0 = col * 4u;");
+            for (idx, &scope) in epi_scopes.iter().enumerate() {
+                match scope {
+                    HoistScope::Uniform => {
+                        let expr = epi.inputs[idx].map.emit_wgsl(&epi_env);
+                        let _ = writeln!(s, "        let epi_u_{idx} = epi_buf_{idx}[{expr}];");
+                    }
+                    HoistScope::PerCol => {
+                        for lane in 0..4usize {
+                            let col_expr = if lane == 0 {
+                                "ecol0".to_string()
+                            } else {
+                                format!("(ecol0 + {lane}u)")
+                            };
+                            let col_env = crate::compile::slot::CoordEnv {
+                                col: &col_expr,
+                                ..epi_env
+                            };
+                            let expr = epi.inputs[idx].map.emit_wgsl(&col_env);
+                            let _ = writeln!(
+                                s,
+                                "        let epi_c_{idx}_{lane} = epi_buf_{idx}[{expr}];"
+                            );
+                        }
+                    }
+                    HoistScope::PerRow | HoistScope::PerElement => {}
+                }
+            }
+        }
+        let row_env = crate::compile::slot::CoordEnv {
+            row: "erow",
+            batch_row: "ebr",
+            ..epi_env
+        };
+        let emit_row_hoists = |s: &mut String| {
+            for (idx, &scope) in epi_scopes.iter().enumerate() {
+                if scope == HoistScope::PerRow {
+                    let expr = epi.inputs[idx].map.emit_wgsl(&row_env);
+                    let _ = writeln!(s, "        let epi_r_{idx} = epi_buf_{idx}[{expr}];");
+                }
+            }
+        };
+        let lane_args: [String; 4] = std::array::from_fn(|l| hoisted_epilogue_args(&epi_scopes, l));
+        if scatter.is_some() {
+            let c_base_expr = format!("wid.z * {}u", m * n);
+            let m_expr = format!("{m}u");
+            let scatter_expr =
+                output_scatter_expr(scatter, "eidx", &c_base_expr, "erow", "ecol", &m_expr);
+            for i in 0..rows {
+                let ecol0_decl = if has_pre_hoist {
+                    ""
+                } else {
+                    "\n        let ecol0 = col * 4u;"
+                };
+                let _ = writeln!(
+                    s,
+                    "    if r0 + {i}u < {m}u {{\n        \
+                         let erow = r0 + {i}u;\n        \
+                         let ebr = wid.z * {m}u + erow;{ecol0_decl}\n        \
+                         let eidx0 = wid.z * {}u + erow * {n}u + ecol0;",
+                    m * n,
+                );
+                emit_row_hoists(&mut s);
+                for (lane, comp) in ["x", "y", "z", "w"].iter().enumerate() {
+                    let hargs = &lane_args[lane];
+                    let paired_store = if let Some((_, offset)) = epi_paired {
+                        format!(
+                            "\n            {c}[out_idx + {offset}u] = apply_epilogue_paired(acc{i}.{comp}, erow, ecol, ebr, eidx, out_idx{hargs});"
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let _ = writeln!(
+                        s,
+                        "        {{\n            \
+                             let ecol = ecol0 + {lane}u;\n            \
+                             let eidx = eidx0 + {lane}u;\n            \
+                             let out_idx = {scatter_expr};\n            \
+                             {c}[out_idx] = apply_epilogue(acc{i}.{comp}, erow, ecol, ebr, eidx, out_idx{hargs});{paired_store}\n        \
+                         }}"
+                    );
+                }
+                s.push_str("    }\n");
+            }
+        } else {
+            for i in 0..rows {
+                let ecol0_decl = if has_pre_hoist {
+                    ""
+                } else {
+                    "\n        let ecol0 = col * 4u;"
+                };
+                let _ = writeln!(
+                    s,
+                    "    if r0 + {i}u < {m}u {{\n        \
+                         let erow = r0 + {i}u;\n        \
+                         let ebr = wid.z * {m}u + erow;{ecol0_decl}\n        \
+                         let eidx0 = wid.z * {}u + erow * {n}u + ecol0;",
+                    m * n,
+                );
+                emit_row_hoists(&mut s);
+                let _ = writeln!(
+                    s,
+                    "        {c}[cbase + erow * {n4}u] = vec4<f32>(\n            \
+                         apply_epilogue(acc{i}.x, erow, ecol0, ebr, eidx0, eidx0{h0}),\n            \
+                         apply_epilogue(acc{i}.y, erow, ecol0 + 1u, ebr, eidx0 + 1u, eidx0 + 1u{h1}),\n            \
+                         apply_epilogue(acc{i}.z, erow, ecol0 + 2u, ebr, eidx0 + 2u, eidx0 + 2u{h2}),\n            \
+                         apply_epilogue(acc{i}.w, erow, ecol0 + 3u, ebr, eidx0 + 3u, eidx0 + 3u{h3}),\n        \
+                     );\n    \
+                 }}",
+                    h0 = lane_args[0],
+                    h1 = lane_args[1],
+                    h2 = lane_args[2],
+                    h3 = lane_args[3],
+                );
+            }
+        }
+        if has_pre_hoist {
+            s.push_str("    }\n");
+        }
+    } else {
+        for i in 0..rows {
+            let _ = writeln!(
+                s,
+                "    if r0 + {i}u < {m}u {{ {c}[cbase + (r0 + {i}u) * {n4}u] = acc{i}; }}"
+            );
+        }
     }
     s.push_str("}\n");
     ShaderModule::new(&s)
@@ -1828,6 +2820,7 @@ pub(crate) enum ProductBindings {
 pub(crate) fn generate_register_conv(
     params: &[u32],
     block: crate::kernels::conv::RegisterBlock,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     use std::fmt::Write;
     let &[_, ci, h, w, co, kh, kw, stride, pad_h, oh, ow, pad_w] = params else {
@@ -1841,13 +2834,52 @@ pub(crate) fn generate_register_conv(
     let spatial = oh * ow;
     let window = kh * kw;
     let reduction = ci * window;
+    let scatter = epilogue.and_then(|e| e.scatter.as_ref());
+    let co_dim_str = format!("{co}u");
+    let sp_dim_str = format!("{spatial}u");
+    let red_dim_str = format!("{reduction}u");
+    let epi_env = crate::compile::slot::CoordEnv {
+        m: &co_dim_str,
+        n: &sp_dim_str,
+        k_dim: &red_dim_str,
+        ..crate::compile::slot::CoordEnv::STORE_DEFAULT
+    };
+    let epi_scopes: Vec<HoistScope> = epilogue.map_or_else(Vec::new, |e| {
+        e.inputs
+            .iter()
+            .map(|inp| classify_store_input_hoist(&inp.map))
+            .collect()
+    });
+    let epi_hoist_params = hoisted_epilogue_params(&epi_scopes);
+    let epi_decl = epilogue
+        .map(|e| matmul_epilogue_decls_horizontal(e, false, 1))
+        .unwrap_or_default();
+    let epi_body = epilogue
+        .map(|e| emit_store_dag_body_hoisted(&e.dag, &e.inputs, &epi_env, &epi_scopes))
+        .unwrap_or_default();
     let mut s = String::new();
     let _ = writeln!(
         s,
         "var<storage> src: array<f32>;\n\
          var<storage> weight: array<f32>;\n\
-         var<storage, read_write> dst: array<f32>;\n\n\
-         @compute @workgroup_size({threads})\n\
+         var<storage, read_write> dst: array<f32>;"
+    );
+    if !epi_decl.is_empty() {
+        let _ = writeln!(s, "{epi_decl}");
+    }
+    if epilogue.is_some() {
+        let _ = writeln!(
+            s,
+            "fn apply_epilogue(val_in: f32, row: u32, col: u32, batch_row: u32, idx: u32, out_idx: u32{epi_hoist_params}) -> f32 {{\n    \
+                 var val = val_in;\n    \
+                 {epi_body}\n    \
+                 return val;\n\
+             }}"
+        );
+    }
+    let _ = writeln!(
+        s,
+        "\n@compute @workgroup_size({threads})\n\
          fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n    \
              let first = (wid.x * {threads}u + lid.x) * {pixels}u;\n    \
              let co0 = wid.y * {channels}u;\n    \
@@ -1925,13 +2957,108 @@ pub(crate) fn generate_register_conv(
         }
     }
     s.push_str("    }\n    }\n    }\n");
-    for i in 0..channels {
-        for j in 0..pixels {
+    if let Some(epi) = epilogue {
+        let spatial_aligned = spatial.is_multiple_of(pixels);
+        let co_expr = format!("{co}u");
+        let scatter_expr = output_scatter_expr(scatter, "eidx", "output", "erow", "ecol", &co_expr);
+        // When `spatial` is a multiple of `pixels`, `first` is a multiple of
+        // `pixels` too, so either all `pixels` lanes are in-bounds or none are.
+        if spatial_aligned {
+            let _ = writeln!(s, "    if first < {spatial}u {{");
+        }
+        // Hoist uniform and per-pixel inputs once before the channel loop so
+        // they do not repeat once per accumulator (which caused Intel's shader
+        // compiler to serialize K-loop scoreboard tokens on register convs).
+        for (idx, &scope) in epi_scopes.iter().enumerate() {
+            match scope {
+                HoistScope::Uniform => {
+                    let expr = epi.inputs[idx].map.emit_wgsl(&epi_env);
+                    if spatial_aligned {
+                        let _ = writeln!(s, "        let epi_u_{idx} = epi_buf_{idx}[{expr}];");
+                    } else {
+                        let _ = writeln!(
+                            s,
+                            "    var epi_u_{idx} = 0.0;\n    if first < {spatial}u {{ epi_u_{idx} = epi_buf_{idx}[{expr}]; }}"
+                        );
+                    }
+                }
+                HoistScope::PerCol => {
+                    for j in 0..pixels {
+                        let col_expr = format!("(first + {j}u)");
+                        let col_env = crate::compile::slot::CoordEnv {
+                            col: &col_expr,
+                            ..epi_env
+                        };
+                        let expr = epi.inputs[idx].map.emit_wgsl(&col_env);
+                        if spatial_aligned {
+                            let _ =
+                                writeln!(s, "        let epi_c_{idx}_{j} = epi_buf_{idx}[{expr}];");
+                        } else {
+                            let _ = writeln!(
+                                s,
+                                "    var epi_c_{idx}_{j} = 0.0;\n    if first + {j}u < {spatial}u {{ epi_c_{idx}_{j} = epi_buf_{idx}[{expr}]; }}"
+                            );
+                        }
+                    }
+                }
+                HoistScope::PerRow | HoistScope::PerElement => {}
+            }
+        }
+        let row_env = crate::compile::slot::CoordEnv {
+            row: "erow",
+            batch_row: "ebr",
+            ..epi_env
+        };
+        let pixel_args: Vec<String> = (0..pixels as usize)
+            .map(|j| hoisted_epilogue_args(&epi_scopes, j))
+            .collect();
+        for i in 0..channels {
+            if partial {
+                let _ = writeln!(s, "    if co0 + {i}u < {co}u {{");
+            } else {
+                s.push_str("    {\n");
+            }
             let _ = writeln!(
                 s,
-                "    if co0 + {i}u < {co}u && first + {j}u < {spatial}u {{ \
-                 dst[output + (co0 + {i}u) * {spatial}u + first + {j}u] = acc{i}_{j}; }}"
+                "        let erow = co0 + {i}u;\n        \
+                         let ebr = wid.z * {co}u + erow;"
             );
+            for (idx, &scope) in epi_scopes.iter().enumerate() {
+                if scope == HoistScope::PerRow {
+                    let expr = epi.inputs[idx].map.emit_wgsl(&row_env);
+                    let _ = writeln!(s, "        let epi_r_{idx} = epi_buf_{idx}[{expr}];");
+                }
+            }
+            for j in 0..pixels {
+                let hargs = &pixel_args[j as usize];
+                if !spatial_aligned {
+                    let _ = writeln!(s, "        if first + {j}u < {spatial}u {{");
+                } else {
+                    s.push_str("        {\n");
+                }
+                let _ = writeln!(
+                    s,
+                    "            let ecol = first + {j}u;\n            \
+                                 let eidx = output + erow * {spatial}u + ecol;\n            \
+                                 let out_idx = {scatter_expr};\n            \
+                                 dst[out_idx] = apply_epilogue(acc{i}_{j}, erow, ecol, ebr, eidx, out_idx{hargs});\n        \
+                             }}"
+                );
+            }
+            s.push_str("    }\n");
+        }
+        if spatial_aligned {
+            s.push_str("    }\n");
+        }
+    } else {
+        for i in 0..channels {
+            for j in 0..pixels {
+                let _ = writeln!(
+                    s,
+                    "    if co0 + {i}u < {co}u && first + {j}u < {spatial}u {{ \
+                     dst[output + (co0 + {i}u) * {spatial}u + first + {j}u] = acc{i}_{j}; }}"
+                );
+            }
         }
     }
     s.push_str("}\n");
@@ -1945,15 +3072,45 @@ pub(crate) fn generate_conv_module(
     interleave_columns: bool,
     params: Option<&[u32]>,
 ) -> ShaderModule {
+    generate_conv_module_with_epilogue(group, k_tile, interleave_columns, params, None)
+}
+
+/// Generate a scalar convolution with an optional fused epilogue (supported
+/// on forward implicit-GEMM convolutions).
+pub(crate) fn generate_conv_module_with_epilogue(
+    group: ShaderGroup,
+    k_tile: u32,
+    interleave_columns: bool,
+    params: Option<&[u32]>,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
+) -> ShaderModule {
     let (source, tile) = match group {
         ShaderGroup::Conv2dGemm => {
-            return conv_forward_tiled(MatMulTile::Large, k_tile, interleave_columns, params);
+            return conv_forward_tiled(
+                MatMulTile::Large,
+                k_tile,
+                interleave_columns,
+                params,
+                epilogue,
+            );
         }
         ShaderGroup::Conv2dGemmSmall => {
-            return conv_forward_tiled(MatMulTile::Small, k_tile, interleave_columns, params);
+            return conv_forward_tiled(
+                MatMulTile::Small,
+                k_tile,
+                interleave_columns,
+                params,
+                epilogue,
+            );
         }
         ShaderGroup::Conv2dGemm16 => {
-            return conv_forward_tiled(MatMulTile::Occupancy, k_tile, interleave_columns, params);
+            return conv_forward_tiled(
+                MatMulTile::Occupancy,
+                k_tile,
+                interleave_columns,
+                params,
+                epilogue,
+            );
         }
         ShaderGroup::Conv2dGradInputGemm => (
             include_str!("shaders/conv2d_grad_input_gemm.wgsl"),
@@ -2023,7 +3180,37 @@ pub(crate) fn generate_conv_module(
         }
         _ => panic!("not an ordinary scalar convolution: {group:?}"),
     };
-    conv_gemm_tiled(source, tile, k_tile, interleave_columns, params)
+    conv_gemm_tiled(source, tile, k_tile, interleave_columns, params, epilogue)
+}
+
+/// Emit typed WGSL `fn store_c(...)` hook for scalar implicit-GEMM conv
+/// templates (`conv2d_gemm.wgsl` and `conv2d_grad_input_gemm.wgsl`).
+fn conv_store_hook_decl(epilogue: Option<&crate::compile::MatMulEpilogue>) -> String {
+    if let Some(epi) = epilogue {
+        let (decls, body) = matmul_epilogue_to_wgsl(epi);
+        let store_idx = output_scatter_expr(
+            epi.scatter.as_ref(),
+            "idx",
+            "n * output_stride",
+            "row",
+            "col",
+            "m_total",
+        );
+        format!(
+            "{decls}\n\
+             fn store_c(n: u32, row: u32, col: u32, m_total: u32, output_stride: u32, idx: u32, val_in: f32) {{\n\
+                 let batch_row = n * m_total + row;\n\
+                 let out_idx = {store_idx};\n\
+                 var val = val_in;\n\
+                 {body}\n\
+                 dst[out_idx] = val;\n\
+             }}"
+        )
+    } else {
+        template_section(include_str!("shaders/hook_defaults.wgsl"), "conv_store")
+            .trim()
+            .to_string()
+    }
 }
 
 /// All three implicit-GEMM conv skeletons stage A at stride K and B at
@@ -2034,6 +3221,7 @@ fn conv_gemm_tiled(
     k_tile: u32,
     interleave_columns: bool,
     params: Option<&[u32]>,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     assert!(matches!(k_tile, 16 | 32));
     let bm = tile.bm();
@@ -2066,12 +3254,14 @@ fn conv_gemm_tiled(
             crate::divisor::SHADER,
         )
     };
+    let epi_decl = conv_store_hook_decl(epilogue);
     let helpers = format!("{divisor}\n{}", include_str!("shaders/digits.wgsl"));
     let src = preprocess(
         src,
         &[
             ("$DIVISOR", &helpers),
             ("$PARAMS_TYPE", include_str!("shaders/conv2d_params.wgsl")),
+            ("$EPILOGUE_DECL", &epi_decl),
             ("$PARAMS_DECL", &declaration),
             ("$BM_U", &format!("{bm}u")),
             ("$TM_U", &format!("{tm}u")),
@@ -2099,6 +3289,7 @@ fn conv_forward_tiled(
     k_tile: u32,
     interleave_columns: bool,
     params: Option<&[u32]>,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     let split = |start: &str| {
         format!(
@@ -2114,7 +3305,7 @@ fn conv_forward_tiled(
         include_str!("shaders/conv2d_gemm.wgsl"),
         &[("$B_DIGITS_ONCE", &once), ("$B_DIGITS_STAGE", &per_stage)],
     );
-    conv_gemm_tiled(&source, tile, k_tile, interleave_columns, params)
+    conv_gemm_tiled(&source, tile, k_tile, interleave_columns, params, epilogue)
 }
 
 fn conv_grad_weight_tiled(
@@ -2151,7 +3342,7 @@ fn conv_grad_weight_tiled(
             ("$OUTPUT_OFFSET", offset),
         ],
     );
-    conv_gemm_tiled(&source, tile, k_tile, interleave_columns, params)
+    conv_gemm_tiled(&source, tile, k_tile, interleave_columns, params, None)
 }
 
 /// Shared unroll generator for every register-tiled GEMM skeleton
@@ -2228,15 +3419,24 @@ struct MatMulIndexing<'a> {
     c_idx: &'a str,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn matmul_vars_tiled(
     indexing: MatMulIndexing<'_>,
     fused_decl: &str,
     fused_expr: &str,
+    prologue_decl: &str,
+    prologue_cache_decl: &str,
+    prologue_cache_init: &str,
+    prologue_body: &str,
     epilogue_decl: &str,
     epilogue_body: &str,
+    epilogue_paired: Option<(&str, u32)>,
+    pairwise: Option<&crate::compile::NeighbourStage>,
+    store_idx: &str,
     options: MatMulOptions,
     splits: u32,
     copies: u32,
+    epilogue_slices: u32,
 ) -> ShaderModule {
     let MatMulIndexing {
         a_idx,
@@ -2259,13 +3459,99 @@ fn matmul_vars_tiled(
     } else {
         format!("{}\n{}", fused_decl, epilogue_decl)
     };
-    let store_body = if epilogue_body.is_empty() {
-        format!("$C_BUFFER[idx] = s[i * $TN_U + j]{};", fused_expr)
+    let (pairwise_cache_decl, store_section) = if let Some(stage) = pairwise {
+        let (head_dim, theta_expr, pos_expr, inverse) = pairwise_rope_exprs(stage, "row");
+        let sin_expr = if inverse { "-sin(angle)" } else { "sin(angle)" };
+        let bn = tile.bn();
+        assert!(
+            bn >= head_dim && bn.is_multiple_of(head_dim),
+            "scalar matmul tile width {bn} must be a multiple of RoPE head_dim {head_dim}"
+        );
+        let half_head = head_dim / 2;
+        let pre_epi = if epilogue_body.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "let batch_row = row;\n\
+                 let out_idx = idx;\n\
+                 {epilogue_body}"
+            )
+        };
+        let extra_decl = if prologue_cache_decl.is_empty() {
+            format!("var<workgroup> pairwise_row: array<f32, {}>;", 16 * bn)
+        } else {
+            format!(
+                "{prologue_cache_decl}\nvar<workgroup> pairwise_row: array<f32, {}>;",
+                16 * bn
+            )
+        };
+        let section = format!(
+            "let s = $ACC_ARRAY;\n\
+             for (var i = 0u; i < $TM_U; i++) {{\n\
+                 let row = tile_row + ty * $TM_U + i;\n\
+                 for (var j = 0u; j < $TN_U; j++) {{\n\
+                     let lc = $OUTPUT_COLUMN;\n\
+                     let col = tile_col + lc;\n\
+                     var val = 0.0;\n\
+                     if row < params.m && col < params.n {{\n\
+                         let idx = ($C_INDEX) + split_id * params.m * params.n;\n\
+                         val = s[i * $TN_U + j]{fused_expr};\n\
+                         {pre_epi}\n\
+                     }}\n\
+                     pairwise_row[ty * $BN_U + lc] = val;\n\
+                 }}\n\
+                 workgroupBarrier();\n\
+                 for (var j = 0u; j < $TN_U; j++) {{\n\
+                     let lc = $OUTPUT_COLUMN;\n\
+                     let col = tile_col + lc;\n\
+                     if row < params.m && col < params.n {{\n\
+                         let idx = ($C_INDEX) + split_id * params.m * params.n;\n\
+                         let in_head = lc % {head_dim}u;\n\
+                         let is_first = in_head < {half_head}u;\n\
+                         let pair_in_head = select(in_head - {half_head}u, in_head, is_first);\n\
+                         let partner_lc = select(lc - {half_head}u, lc + {half_head}u, is_first);\n\
+                         let v0 = pairwise_row[ty * $BN_U + select(partner_lc, lc, is_first)];\n\
+                         let v1 = pairwise_row[ty * $BN_U + select(lc, partner_lc, is_first)];\n\
+                         let rope_pos = {pos_expr};\n\
+                         let angle = f32(rope_pos) * pow({theta_expr}, -2.0 * f32(pair_in_head) / f32({head_dim}u));\n\
+                         let cos_v = cos(angle);\n\
+                         let sin_v = {sin_expr};\n\
+                         let val = select(v0 * sin_v + v1 * cos_v, v0 * cos_v - v1 * sin_v, is_first);\n\
+                         let out_idx = {store_idx};\n\
+                         $C_BUFFER[out_idx] = val;\n\
+                     }}\n\
+                 }}\n\
+                 workgroupBarrier();\n\
+             }}"
+        );
+        (extra_decl, section)
     } else {
-        format!(
-            "var val = s[i * $TN_U + j]{};\n                {}\n                $C_BUFFER[idx] = val;",
-            fused_expr, epilogue_body
-        )
+        let store_body = if let Some((paired_body, offset)) = epilogue_paired {
+            format!(
+                "let batch_row = row;\n                let out_idx = {store_idx};\n                let acc_val = s[i * $TN_U + j]{fused_expr};\n                {{\n                    var val = acc_val;\n                    {epilogue_body}\n                    $C_BUFFER[out_idx] = val;\n                }}\n                {{\n                    var val = acc_val;\n                    {paired_body}\n                    $C_BUFFER[out_idx + {offset}u] = val;\n                }}"
+            )
+        } else if epilogue_body.is_empty() && store_idx == "idx" {
+            format!("$C_BUFFER[idx] = s[i * $TN_U + j]{};", fused_expr)
+        } else {
+            format!(
+                "let batch_row = row;\n                let out_idx = {store_idx};\n                var val = s[i * $TN_U + j]{};\n                {}\n                $C_BUFFER[out_idx] = val;",
+                fused_expr, epilogue_body
+            )
+        };
+        let section = format!(
+            "let s = $ACC_ARRAY;\n\
+             for (var i = 0u; i < $TM_U; i++) {{\n\
+                 for (var j = 0u; j < $TN_U; j++) {{\n\
+                     let row = tile_row + ty * $TM_U + i;\n\
+                     let col = tile_col + $OUTPUT_COLUMN;\n\
+                     if row < params.m && col < params.n {{\n\
+                         let idx = ($C_INDEX) + split_id * params.m * params.n;\n\
+                         {store_body}\n\
+                     }}\n\
+                 }}\n\
+             }}"
+        );
+        (prologue_cache_decl.to_string(), section)
     };
     let (enable_f16, b_storage, b_load_expr, b_dequant_fn) = match b_mode {
         WeightFormat::F32 => (
@@ -2338,7 +3624,31 @@ fn matmul_vars_tiled(
         WeightFormat::Q3K if tile == MatMulTile::Large => Some("dequant_q3k_pack8"),
         _ => None,
     };
-    let a_stage_body = r"for (var e = 0u; e < $A_STAGE_EPT_U; e++) {
+    let a_stage_body = if !prologue_body.is_empty() {
+        let a_load = "matrix_a[$A_INDEX]";
+        let transform = if prologue_body.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n                let gr = a_row;\n                let tc = a_col;\n                {prologue_body}"
+            )
+        };
+        format!(
+            "for (var e = 0u; e < $A_STAGE_EPT_U; e++) {{\n\
+                let flat = tid + e * 256u;\n\
+                let row_local = $A_ROW;\n\
+                let col_local = $A_COL;\n\
+                let a_row = tile_row + row_local;\n\
+                let a_col = t + col_local;\n\
+                var a_val = 0.0;\n\
+                if (a_row < params.m) && (a_col < params.k) {{\n\
+                    a_val = {a_load};{transform}\n\
+                }}\n\
+                shared_a[row_local * $A_STRIDE_U + col_local] = a_val;\n\
+            }}"
+        )
+    } else {
+        r"for (var e = 0u; e < $A_STAGE_EPT_U; e++) {
             let flat = tid + e * 256u;
             let row_local = $A_ROW;
             let col_local = $A_COL;
@@ -2347,7 +3657,9 @@ fn matmul_vars_tiled(
             let in_bounds = (a_row < params.m) && (a_col < params.k);
             // `select` evaluates both arms: an index past the end reads element 0.
             shared_a[row_local * $A_STRIDE_U + col_local] = select(0.0, matrix_a[select(0u, $A_INDEX, in_bounds)], in_bounds);
-        }";
+        }"
+        .to_string()
+    };
     let b_stage_body = if let Some(pack8) = pack8 {
         format!(
             "\
@@ -2415,7 +3727,8 @@ fn matmul_vars_tiled(
     // vec4 fragments: A stored transposed ([K][BM + 4]) and B as [K][BN + 4],
     // so a thread's TM values of A and TN values of B for one k are aligned
     // vec4s. One invocation stages all four components of each shared vector.
-    let fragments = knobs.vector_fragments
+    let fragments = prologue_body.is_empty()
+        && knobs.vector_fragments
         && pack8.is_none()
         && !interleave_columns
         && tm.is_multiple_of(4)
@@ -2496,7 +3809,13 @@ fn matmul_vars_tiled(
         } else {
             body
         };
-        (shared_a, shared_b, a_stage, b_stage.to_owned(), math)
+        (
+            shared_a,
+            shared_b,
+            a_stage.to_owned(),
+            b_stage.to_owned(),
+            math,
+        )
     } else {
         (
             format!(
@@ -2517,47 +3836,77 @@ fn matmul_vars_tiled(
     } else {
         format!("tx * {tn}u + j")
     };
-    let src = preprocess(
-        src,
-        &[
-            ("$COMPUTE_BODY", &k_math),
-            (
-                "$K_UNROLL_U",
-                &format!("{}u", if knobs.unroll_k { k_tile } else { 1 }),
-            ),
-            ("$A_STAGE_BODY", a_stage_body),
-            ("$B_STAGE_BODY", &b_stage_body),
-            ("$ENABLE_F16", enable_f16),
-            ("$B_LOAD_EXPR", &b_load_expr),
-            ("$B_DEQUANT_FN", &b_dequant_fn),
-            ("$A_INDEX", a_idx),
-            ("$B_INDEX", b_idx),
-            ("$TILE_ROW", tile_row),
-            ("$C_INDEX", c_idx),
-            ("$SPLITS_U", &format!("{splits}u")),
-            ("$A_ROW", a_row),
-            ("$A_COL", a_col),
-            ("$B_ROW", b_row),
-            ("$B_COL", b_col),
-            ("$FUSED_ADD_DECL", &full_decl),
-            ("$STORE_BODY", &store_body),
-            ("$OUTPUT_COLUMN", &output_column),
-            ("$BM_U", &format!("{bm}u")),
-            ("$BN_U", &format!("{bn}u")),
-            ("$TM_U", &format!("{tm}u")),
-            ("$TN_U", &format!("{tn}u")),
-            ("$B_STRIDE_U", &format!("{}u", bn + 1)),
-            ("$A_STRIDE_U", &format!("{}u", k_tile + 1)),
-            ("$K_TILE_U", &format!("{k_tile}u")),
-            ("$A_STAGE_EPT_U", &format!("{}u", bm * k_tile / 256)),
-            ("$B_STAGE_EPT_U", &format!("{}u", bn * k_tile / 256)),
-            ("$SHARED_A_DECL", &shared_a_decl),
-            ("$SHARED_B_DECL", &shared_b_decl),
-            ("$ACC_DECL", &acc_decl),
-            ("$ACC_ARRAY", &acc_array),
-        ],
-    );
-    matmul_module(&src, b_storage, None, copies)
+    let render_with_store = |store_sec: &str| {
+        preprocess(
+            src,
+            &[
+                ("$STORE_SECTION", store_sec),
+                ("$COMPUTE_BODY", &k_math),
+                (
+                    "$K_UNROLL_U",
+                    &format!("{}u", if knobs.unroll_k { k_tile } else { 1 }),
+                ),
+                ("$A_STAGE_BODY", &a_stage_body),
+                ("$B_STAGE_BODY", &b_stage_body),
+                ("$ENABLE_F16", enable_f16),
+                ("$B_LOAD_EXPR", &b_load_expr),
+                ("$B_DEQUANT_FN", &b_dequant_fn),
+                ("$A_INDEX", a_idx),
+                ("$B_INDEX", b_idx),
+                ("$TILE_ROW", tile_row),
+                ("$C_INDEX", c_idx),
+                ("$SPLITS_U", &format!("{splits}u")),
+                ("$A_ROW", a_row),
+                ("$A_COL", a_col),
+                ("$B_ROW", b_row),
+                ("$B_COL", b_col),
+                ("$FUSED_ADD_DECL", &full_decl),
+                ("$PROLOGUE_DECL", prologue_decl),
+                ("$PROLOGUE_CACHE_DECL", &pairwise_cache_decl),
+                ("$PROLOGUE_CACHE_INIT", prologue_cache_init),
+                ("$OUTPUT_COLUMN", &output_column),
+                ("$BM_U", &format!("{bm}u")),
+                ("$BN_U", &format!("{bn}u")),
+                ("$TM_U", &format!("{tm}u")),
+                ("$TN_U", &format!("{tn}u")),
+                ("$B_STRIDE_U", &format!("{}u", bn + 1)),
+                ("$A_STRIDE_U", &format!("{}u", k_tile + 1)),
+                ("$K_TILE_U", &format!("{k_tile}u")),
+                ("$A_STAGE_EPT_U", &format!("{}u", bm * k_tile / 256)),
+                ("$B_STAGE_EPT_U", &format!("{}u", bn * k_tile / 256)),
+                ("$SHARED_A_DECL", &shared_a_decl),
+                ("$SHARED_B_DECL", &shared_b_decl),
+                ("$ACC_DECL", &acc_decl),
+                ("$ACC_ARRAY", &acc_array),
+            ],
+        )
+    };
+    let rendered = render_with_store(&store_section);
+    let bare_rendered =
+        (copies > 1 && epilogue_slices > 0 && epilogue_slices < copies).then(|| {
+            let bare_store = format!(
+                "let s = $ACC_ARRAY;\n\
+             for (var i = 0u; i < $TM_U; i++) {{\n\
+                 for (var j = 0u; j < $TN_U; j++) {{\n\
+                     let row = tile_row + ty * $TM_U + i;\n\
+                     let col = tile_col + $OUTPUT_COLUMN;\n\
+                     if row < params.m && col < params.n {{\n\
+                         let idx = ($C_INDEX) + split_id * params.m * params.n;\n\
+                         $C_BUFFER[idx] = s[i * $TN_U + j]{fused_expr};\n\
+                     }}\n\
+                 }}\n\
+             }}"
+            );
+            render_with_store(&bare_store)
+        });
+    matmul_module_mixed(
+        &rendered,
+        bare_rendered.as_deref(),
+        b_storage,
+        None,
+        copies,
+        epilogue_slices,
+    )
 }
 
 /// f16 → f32 for the packed-weight kernels' block scales.
@@ -2750,9 +4099,17 @@ pub(crate) fn gen_block_matmul(group: ShaderGroup, options: MatMulOptions) -> Sh
         "",
         "",
         "",
+        "",
+        "",
+        "",
+        "",
+        None,
+        None,
+        "idx",
         options,
         1,
         1,
+        0,
     )
 }
 
@@ -2874,11 +4231,21 @@ pub fn generate_module_gemv_rmsnorm(
     shape: GemvShape,
     format: WeightFormat,
 ) -> ShaderModule {
+    generate_module_gemv_rmsnorm_with_modifiers(group, shape, format, None, None)
+}
+
+pub(crate) fn generate_module_gemv_rmsnorm_with_modifiers(
+    group: ShaderGroup,
+    shape: GemvShape,
+    format: WeightFormat,
+    prologue: Option<&crate::compile::MatMulPrologue>,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
+) -> ShaderModule {
     assert!(matches!(
         group,
         ShaderGroup::MatMulGemv | ShaderGroup::MatMulGemvBT
     ));
-    generate_gemv(group, format, shape, true)
+    generate_gemv(group, format, shape, true, prologue, epilogue)
 }
 
 pub(crate) fn generate_module_gemv(
@@ -2886,7 +4253,17 @@ pub(crate) fn generate_module_gemv(
     format: WeightFormat,
     shape: GemvShape,
 ) -> ShaderModule {
-    generate_gemv(group, format, shape, false)
+    generate_gemv(group, format, shape, false, None, None)
+}
+
+pub(crate) fn generate_module_gemv_with_modifiers(
+    group: ShaderGroup,
+    format: WeightFormat,
+    shape: GemvShape,
+    prologue: Option<&crate::compile::MatMulPrologue>,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
+) -> ShaderModule {
+    generate_gemv(group, format, shape, false, prologue, epilogue)
 }
 
 fn generate_gemv(
@@ -2894,6 +4271,8 @@ fn generate_gemv(
     format: WeightFormat,
     shape: GemvShape,
     norm: bool,
+    prologue: Option<&crate::compile::MatMulPrologue>,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     let (transposed, add) = match group {
         ShaderGroup::MatMulGemv => (false, false),
@@ -2951,6 +4330,11 @@ fn generate_gemv(
             ),
         ),
     };
+    assert!(
+        !transposed || epilogue.is_none_or(|e| e.scatter.is_none()),
+        "CacheWriteRow scatter requires a forward vec4 GEMV shader"
+    );
+    let hooks = gemv_hook_decls(transposed, prologue, epilogue);
     let (accumulate, store) = if rows == 1 {
         (
             preprocess(
@@ -2983,19 +4367,9 @@ fn generate_gemv(
         (accumulate, store)
     };
     let norm_prologue = if norm {
-        let prologue = preprocess(
-            include_str!("shaders/matmul_gemv_norm_prologue.wgsl"),
-            &[(
-                "$NORM_VALUE",
-                if transposed {
-                    "matrix_a[si / 4u][si % 4u]"
-                } else {
-                    "matrix_a[si]"
-                },
-            )],
-        );
+        let norm_src = include_str!("shaders/matmul_gemv_norm_prologue.wgsl");
         format!(
-            "{prologue}{}",
+            "{norm_src}{}",
             if transposed {
                 fragment("bt_norm_end")
             } else {
@@ -3010,9 +4384,19 @@ fn generate_gemv(
     } else {
         format!("vec{rows}<f32>")
     };
+    let bt_a_load = fragment(if norm { "bt_norm_a" } else { "bt_a" });
     let source = preprocess(
         fragment(if transposed { "transposed" } else { "forward" }),
         &[
+            ("$GEMV_HOOKS", &hooks),
+            (
+                "$A_STORAGE",
+                if prologue.is_some() {
+                    "array<f32>"
+                } else {
+                    "array<vec4<f32>>"
+                },
+            ),
             ("$ACCUMULATE", &accumulate),
             ("$STORE", &store),
             ("$WEIGHT_LOAD", &weight_load),
@@ -3043,7 +4427,7 @@ fn generate_gemv(
                     ""
                 },
             ),
-            ("$A_LOAD", fragment(if norm { "bt_norm_a" } else { "bt_a" })),
+            ("$A_LOAD", bt_a_load),
             ("$A_SCALE", if norm { " * rs * norm_w[kk]" } else { "" }),
             ("$B_STORAGE", b_storage),
             (
@@ -3084,6 +4468,310 @@ fn generate_gemv(
     }
 }
 
+/// Forward K-split GEMV (`MatMulGemv` / `MatMulGemvAdd`) with a fused
+/// [`crate::compile::PairwiseStage::RoPE`] epilogue (plus optional folded
+/// `RmsNorm`, pre-RoPE `PointwiseDAG`, and trailing `CacheWriteRow` scatter).
+///
+/// Each pair-unit computes TWO partner vec4 columns `(col4_lo, col4_hi = col4_lo + head_dim/8)`
+/// in the same workgroup so `matrix_a` (and any `RmsNorm`) is read ONCE and
+/// both RoPE halves live in registers for zero-barrier rotation + direct store.
+pub(crate) fn generate_gemv_rope(
+    group: ShaderGroup,
+    format: WeightFormat,
+    shape: GemvShape,
+    norm: bool,
+    epi: &crate::compile::MatMulEpilogue,
+) -> ShaderModule {
+    use std::fmt::Write as _;
+
+    let add = match group {
+        ShaderGroup::MatMulGemv => false,
+        ShaderGroup::MatMulGemvAdd => true,
+        _ => panic!("generate_gemv_rope only supports forward GEMV groups, got {group:?}"),
+    };
+    let stage = epi
+        .neighbour
+        .as_ref()
+        .expect("generate_gemv_rope requires NeighbourStage");
+    let (head_dim, theta_wgsl, pos_expr, inverse) = pairwise_rope_exprs(stage, "0u");
+    let sin_expr = if inverse { "-sin(angle)" } else { "sin(angle)" };
+    assert!(
+        head_dim >= 8 && head_dim.is_multiple_of(8),
+        "GEMV RoPE requires head_dim >= 8 and divisible by 8, got {head_dim}"
+    );
+    let half_head_v4 = head_dim / 8;
+
+    let shape = shape.for_group(group);
+    let cols = shape.column_groups.max(1);
+    let lanes = shape.threads;
+    let wg_size = lanes * cols;
+    let b_storage = match format {
+        WeightFormat::F32 => "array<vec4<f32>>",
+        WeightFormat::F16 => "array<vec2<u32>>",
+        _ => "array<u32>",
+    };
+    let load_b = |col4_var: &str| -> String {
+        let idx = if cols == 1 && !norm {
+            format!("kk * n_v4 + {col4_var}")
+        } else {
+            format!("select(0u, kk * n_v4 + {col4_var}, pair4 < n_v8)")
+        };
+        if format == WeightFormat::F16 {
+            format!(
+                "vec4<f32>(unpack2x16float(matrix_b[{idx}].x), unpack2x16float(matrix_b[{idx}].y))"
+            )
+        } else {
+            format!("matrix_b[{idx}]")
+        }
+    };
+    let (helpers, load_b0_b1) = match packed_decoder(format) {
+        Some((helpers, call)) => (
+            format!("{F16_DECODE_FN}{helpers}"),
+            format!(
+                "let c_lo = select(0u, col4_lo, pair4 < n_v8) * 4u;\n\
+                 let c_hi = select(0u, col4_hi, pair4 < n_v8) * 4u;\n\
+                 let b0 = vec4<f32>({call}(kk, c_lo), {call}(kk, c_lo + 1u), {call}(kk, c_lo + 2u), {call}(kk, c_lo + 3u));\n\
+                 let b1 = vec4<f32>({call}(kk, c_hi), {call}(kk, c_hi + 1u), {call}(kk, c_hi + 2u), {call}(kk, c_hi + 3u));"
+            ),
+        ),
+        None => (
+            String::new(),
+            format!(
+                "let b0 = {};\n        let b1 = {};",
+                load_b("col4_lo"),
+                load_b("col4_hi")
+            ),
+        ),
+    };
+
+    let (epi_decl, epi_body) = if epi.is_identity_dag() {
+        let pos_decl = if epi.neighbour_pos_buf().is_some() {
+            "var<storage> pairwise_pos_buf: array<u32>;".to_string()
+        } else {
+            String::new()
+        };
+        (pos_decl, String::new())
+    } else {
+        matmul_epilogue_to_wgsl(epi)
+    };
+    let cache_rows = epi.scatter.as_ref().map(|scatter| {
+        scatter
+            .cache_write_rows()
+            .unwrap_or_else(|| panic!("unsupported GEMV RoPE output scatter: {scatter:?}"))
+    });
+
+    let mut extra_decls = String::new();
+    if !epi_decl.is_empty() {
+        extra_decls.push_str(&epi_decl);
+        extra_decls.push('\n');
+    }
+    if cache_rows.is_some() {
+        extra_decls.push_str("var<storage> scatter_pos_buf: array<u32>;\n");
+    }
+    if norm {
+        extra_decls.push_str(template_section(
+            include_str!("shaders/hook_defaults.wgsl"),
+            "gemv_load_fwd",
+        ));
+    }
+    let norm_prologue = if norm {
+        let prologue = include_str!("shaders/matmul_gemv_norm_prologue.wgsl");
+        format!("{prologue}    let rs = inv_rms;\n")
+    } else {
+        String::new()
+    };
+
+    let (ext, sg_args, reduce_code, total0, total1) = match shape.reduction {
+        GemvReduction::Tree => {
+            let mut red = String::new();
+            for (acc_name, tot_name, sep_barrier) in
+                [("acc0", "total0", true), ("acc1", "total1", false)]
+            {
+                let _ = writeln!(red, "    reduce_buf[lid.x] = {acc_name};");
+                red.push_str("    workgroupBarrier();\n");
+                let mut stride = lanes / 2;
+                while stride >= 1 {
+                    let _ = writeln!(
+                        red,
+                        "    if lane < {stride}u {{ reduce_buf[lid.x] += reduce_buf[lid.x + {}u]; }}",
+                        stride * cols
+                    );
+                    red.push_str("    workgroupBarrier();\n");
+                    stride /= 2;
+                }
+                let _ = writeln!(red, "    let {tot_name} = reduce_buf[lid.x];");
+                if sep_barrier {
+                    red.push_str("    workgroupBarrier();\n");
+                }
+            }
+            ("", "", red, "total0", "total1")
+        }
+        GemvReduction::Subgroup => {
+            assert_eq!(
+                cols, 1,
+                "subgroup GEMV reduction requires column_groups == 1"
+            );
+            let red = format!(
+                "    let wave_count = ({lanes}u + wave_size - 1u) / wave_size;\n\
+                 var group_total0 = subgroupAdd(acc0);\n\
+                 var group_total1 = subgroupAdd(acc1);\n\
+                 if wave_count > 1u {{\n\
+                     if sg_id == subgroupBroadcastFirst(sg_id) {{\n\
+                         reduce_buf[wave_id] = group_total0;\n\
+                     }}\n\
+                     workgroupBarrier();\n\
+                     if lane == 0u {{\n\
+                         group_total0 = reduce_buf[0];\n\
+                         for (var g = 1u; g < wave_count; g += 1u) {{\n\
+                             group_total0 += reduce_buf[g];\n\
+                         }}\n\
+                     }}\n\
+                     workgroupBarrier();\n\
+                     if sg_id == subgroupBroadcastFirst(sg_id) {{\n\
+                         reduce_buf[wave_id] = group_total1;\n\
+                     }}\n\
+                     workgroupBarrier();\n\
+                     if lane == 0u {{\n\
+                         group_total1 = reduce_buf[0];\n\
+                         for (var g = 1u; g < wave_count; g += 1u) {{\n\
+                             group_total1 += reduce_buf[g];\n\
+                         }}\n\
+                     }}\n\
+                 }}"
+            );
+            (
+                "",
+                ", @builtin(subgroup_invocation_id) sg_id: u32, @builtin(subgroup_id) wave_id: u32, @builtin(subgroup_size) wave_size: u32",
+                red,
+                "group_total0",
+                "group_total1",
+            )
+        }
+    };
+
+    let pre_rope_dag = if epi_body.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "for (var epi_lane = 0u; epi_lane < 4u; epi_lane++) {{\n\
+                 let row = 0u;\n\
+                 let batch_row = 0u;\n\
+                 {{ let col = col4_lo * 4u + epi_lane; let idx = col; let out_idx = col; var val = gemv_v0[epi_lane]; {epi_body} gemv_v0[epi_lane] = val; }}\n\
+                 {{ let col = col4_hi * 4u + epi_lane; let idx = col; let out_idx = col; var val = gemv_v1[epi_lane]; {epi_body} gemv_v1[epi_lane] = val; }}\n\
+             }}\n"
+        )
+    };
+    let store_code = if let Some(rows) = cache_rows {
+        format!(
+            "let scatter_row = scatter_pos_buf[0];\n\
+             if scatter_row < {rows}u {{\n\
+                 let row_base = scatter_row * n_v4;\n\
+                 matrix_c[row_base + col4_lo] = gemv_v0;\n\
+                 matrix_c[row_base + col4_hi] = gemv_v1;\n\
+             }}"
+        )
+    } else {
+        "matrix_c[col4_lo] = gemv_v0;\n        matrix_c[col4_hi] = gemv_v1;".to_string()
+    };
+
+    let eps_field = if norm { "eps_bits" } else { "_pad" };
+    let norm_weight_decl = if norm {
+        "var<storage> norm_w: array<f32>;\n"
+    } else {
+        ""
+    };
+    let norm_scratch_decl = if norm {
+        format!("var<workgroup> scale_buf: array<f32, {wg_size}u>;\nvar<workgroup> inv_rms: f32;\n")
+    } else {
+        String::new()
+    };
+    let addend_decl = if add {
+        "var<storage> src: array<vec4<f32>>;\n"
+    } else {
+        ""
+    };
+    let addend_lo = if add { " + src[col4_lo]" } else { "" };
+    let addend_hi = if add { " + src[col4_hi]" } else { "" };
+    let a_scale = if norm { " * rs * norm_w[kk]" } else { "" };
+    let early_return = if !norm && cols == 1 {
+        "    if pair4 >= n_v8 { return; }\n"
+    } else {
+        ""
+    };
+
+    let source = format!(
+        "{ext}struct Params {{\n\
+             m: u32,\n\
+             n: u32,\n\
+             k: u32,\n\
+             {eps_field}: u32,\n\
+         }}\n\
+         var<storage> matrix_a: array<f32>;\n\
+         {norm_weight_decl}\
+         var<storage> matrix_b: {b_storage};\n\
+         var<storage, read_write> matrix_c: array<vec4<f32>>;\n\
+         {addend_decl}\
+         {extra_decls}\
+         var<uniform> params: Params;\n\
+         const LANES: u32 = {lanes}u;\n\
+         const COLUMNS: u32 = {cols}u;\n\
+         {norm_scratch_decl}\
+         var<workgroup> reduce_buf: array<vec4<f32>, {wg_size}u>;\n\
+         {helpers}\n\
+         @compute @workgroup_size({wg_size})\n\
+         fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>{sg_args}) {{\n\
+             let pair4 = wgid.x * COLUMNS + lid.x % COLUMNS;\n\
+             let lane = lid.x / COLUMNS;\n\
+             let n_v4 = params.n / 4u;\n\
+             let n_v8 = params.n / 8u;\n\
+         {early_return}\
+             let head = pair4 / {half_head_v4}u;\n\
+             let off_v4 = pair4 % {half_head_v4}u;\n\
+             let col4_lo = head * {}u + off_v4;\n\
+             let col4_hi = col4_lo + {half_head_v4}u;\n\
+             let k = params.k;\n\
+         {norm_prologue}\
+             var acc0 = vec4<f32>(0.0);\n\
+             var acc1 = vec4<f32>(0.0);\n\
+             var kk = lane;\n\
+             loop {{\n\
+                 if kk >= k {{ break; }}\n\
+                 let a = matrix_a[kk]{a_scale};\n\
+                 {load_b0_b1}\n\
+                 acc0 = acc0 + vec4<f32>(a) * b0;\n\
+                 acc1 = acc1 + vec4<f32>(a) * b1;\n\
+                 kk += LANES;\n\
+             }}\n\
+         {reduce_code}\n\
+             if lane == 0u && pair4 < n_v8 {{\n\
+                 var gemv_v0 = {total0}{addend_lo};\n\
+                 var gemv_v1 = {total1}{addend_hi};\n\
+                 {pre_rope_dag}\
+                 let rope_pos = {pos_expr};\n\
+                 for (var epi_lane = 0u; epi_lane < 4u; epi_lane++) {{\n\
+                     let pair_in_head = off_v4 * 4u + epi_lane;\n\
+                     let angle = f32(rope_pos) * pow({theta_wgsl}, -2.0 * f32(pair_in_head) / f32({head_dim}u));\n\
+                     let cos_v = cos(angle);\n\
+                     let sin_v = {sin_expr};\n\
+                     let v0 = gemv_v0[epi_lane];\n\
+                     let v1 = gemv_v1[epi_lane];\n\
+                     gemv_v0[epi_lane] = v0 * cos_v - v1 * sin_v;\n\
+                     gemv_v1[epi_lane] = v0 * sin_v + v1 * cos_v;\n\
+                 }}\n\
+                 {store_code}\n\
+             }}\n\
+         }}\n",
+        half_head_v4 * 2,
+    );
+    let source = preprocess(&source, &[("$WORKGROUP_SIZE", &wg_size.to_string())]);
+    let module = ShaderModule::new(&source);
+    if shape.reduction == GemvReduction::Subgroup {
+        module.with_subgroup(0, [wg_size, 1, 1])
+    } else {
+        module
+    }
+}
+
 /// The Q8_1-activation, integer-dot GEMV at an explicit shape.
 ///
 /// The weight format selects the kernel: GGML Q4_0 feeds
@@ -3096,12 +4784,14 @@ fn generate_gemv(
 /// the device reports `shader_integer_dot_product`; other devices run the
 /// exact scalar expansion of the same integer arithmetic. `norm` folds an
 /// RmsNorm prologue in, matching the non-integer fused form.
-pub(crate) fn generate_module_gemv_int_dot(
+pub(crate) fn generate_module_gemv_int_dot_with_modifiers(
     group: ShaderGroup,
     format: WeightFormat,
     shape: GemvShape,
     packed_dot: bool,
     norm: bool,
+    prologue: Option<&crate::compile::MatMulPrologue>,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     assert!(
         shape.column_groups == 1 || format == WeightFormat::Q8,
@@ -3158,14 +4848,15 @@ pub(crate) fn generate_module_gemv_int_dot(
     } else {
         ("", include_str!("shaders/matmul_gemv_int_dot_a.wgsl"), "")
     };
+    let hooks = gemv_hook_decls(false, prologue, epilogue);
     let source = preprocess(
         base,
         &[
+            ("$GEMV_HOOKS", &hooks),
             ("$PACKED_DOT_HELPER", dot_helpers),
             ("$A_FN_DECL", a_fn),
             ("$NORM_DECL", norm_decl),
             ("$NORM_PROLOGUE", norm_prologue),
-            ("$NORM_VALUE", "matrix_a[si]"),
             ("$ADDEND_DECL", addend_decl),
             ("$ADDEND", addend),
             ("$WEIGHT_HELPERS", weight_helpers.as_str()),
@@ -3180,6 +4871,33 @@ pub(crate) fn generate_module_gemv_int_dot(
     }
 }
 
+/// Generate coop matmul with optional [`crate::compile::MatMulPrologue`] and
+/// [`crate::compile::MatMulEpilogue`], specialized to `subgroup`-wide
+/// subgroups (8, 16, 32, or 64; `0` defaults to 32).
+pub fn gen_matmul_coop_with_modifiers(
+    fused_add: bool,
+    variant: MatMulCoopVariant,
+    config: &CoopConfig,
+    prologue: Option<&crate::compile::MatMulPrologue>,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
+    format: WeightFormat,
+    subgroup: u32,
+) -> ShaderModule {
+    let epilogue_slices = u32::from(epilogue.is_some());
+    gen_matmul_coop_stored(
+        fused_add,
+        variant,
+        config,
+        prologue,
+        epilogue,
+        1,
+        epilogue_slices,
+        format,
+        None,
+        subgroup,
+    )
+}
+
 /// Generate coop matmul with an optional [`crate::compile::MatMulPrologue`],
 /// specialized to `subgroup`-wide subgroups (8, 16, 32, or 64; `0` defaults to 32).
 pub fn gen_matmul_coop_with_prologue(
@@ -3190,15 +4908,13 @@ pub fn gen_matmul_coop_with_prologue(
     format: WeightFormat,
     subgroup: u32,
 ) -> ShaderModule {
-    gen_matmul_coop_stored(
+    gen_matmul_coop_with_modifiers(
         fused_add,
         variant,
         config,
         Some(prologue),
         None,
-        1,
         format,
-        None,
         subgroup,
     )
 }
@@ -3209,9 +4925,7 @@ pub fn gen_matmul_coop_with_prologue(
 ///
 /// Cooperative matrix stores do not expose individual accumulator lanes.
 /// The workgroup staging step is therefore the portable bridge between the
-/// matrix operation and arbitrary per-element WGSL. Extra epilogue buffers
-/// are intentionally rejected until the runtime has a dynamic binding layout;
-/// unary chains (the current compiler fusion set) need no extra bindings.
+/// matrix operation and arbitrary per-element WGSL (unary or multi-input DAGs).
 pub fn generate_coop_matmul_with_dag_epilogue(
     group: ShaderGroup,
     config: &CoopConfig,
@@ -3219,10 +4933,6 @@ pub fn generate_coop_matmul_with_dag_epilogue(
     format: WeightFormat,
     subgroup: u32,
 ) -> ShaderModule {
-    assert!(
-        epilogue.inputs.is_empty(),
-        "cooperative matmul epilogues with extra buffers are not supported"
-    );
     let (fused_add, variant) = coop_shape(group)
         .unwrap_or_else(|| panic!("cooperative epilogue not supported for {group:?}"));
     gen_matmul_coop_stored(
@@ -3231,6 +4941,7 @@ pub fn generate_coop_matmul_with_dag_epilogue(
         config,
         None,
         Some(epilogue),
+        1,
         1,
         format,
         None,
@@ -3248,6 +4959,7 @@ fn gen_matmul_coop_wgsl_full(
     copies: u32,
     b_format: WeightFormat,
 ) -> ShaderModule {
+    let epilogue_slices = if epilogue.is_some() { copies } else { 0 };
     gen_matmul_coop_stored(
         fused_add,
         variant,
@@ -3255,6 +4967,7 @@ fn gen_matmul_coop_wgsl_full(
         prologue,
         epilogue,
         copies,
+        epilogue_slices,
         b_format,
         None,
         workgroup::SUBGROUP_WIDTH,
@@ -3271,6 +4984,7 @@ fn gen_matmul_coop_stored(
     prologue: Option<&crate::compile::MatMulPrologue>,
     epilogue: Option<&crate::compile::MatMulEpilogue>,
     copies: u32,
+    epilogue_slices: u32,
     b_format: WeightFormat,
     typed: Option<(MatrixTypes, TypedMatmulLayout)>,
     subgroup: u32,
@@ -3298,7 +5012,14 @@ fn gen_matmul_coop_stored(
         "f16 weights need plain f16-input cooperative tiles"
     );
     if config.tile_size == 8 && !config.use_f16_input {
-        return gen_matmul_coop_f32_8x8(fused_add, variant, prologue, epilogue, copies);
+        return gen_matmul_coop_f32_8x8(
+            fused_add,
+            variant,
+            prologue,
+            epilogue,
+            copies,
+            epilogue_slices,
+        );
     }
     let output_tile = config.output_tile();
     let subgroup = workgroup::checked_subgroup_kernel_width(subgroup);
@@ -3316,9 +5037,13 @@ fn gen_matmul_coop_stored(
         },
     };
     let k_stage = if types.multiply == DType::F32 { 16 } else { 32 };
+    let pairwise_hd = epilogue
+        .and_then(|e| e.neighbour.as_ref())
+        .map(crate::compile::NeighbourStage::head_dim);
+    let tile_cols = config.matmul_output_tile_cols(pairwise_hd);
     let shape = workgroup::WorkgroupMatmulShape {
         rows: output_tile,
-        columns: output_tile,
+        columns: tile_cols,
         k_stage,
         threads: 4 * subgroup,
         stage_operands: false,
@@ -3329,9 +5054,10 @@ fn gen_matmul_coop_stored(
     let a_type = MatrixTypes::name(types.a);
     let b_type = MatrixTypes::name(types.b);
     let out_type = MatrixTypes::name(types.output);
+    let a_array = format!("array<vec4<{a_type}>>");
     let mut header = format!(
         "struct Params {{ m: u32, n: u32, k: u32, {partition_field}: u32 }}
-         var<storage> matrix_a: array<vec4<{a_type}>>;
+         var<storage> matrix_a: {a_array};
 "
     );
     if copies == 1 {
@@ -3377,10 +5103,12 @@ let k = params.k;"
             fixed_splits: if typed.is_some() { None } else { Some(1) },
             unaligned_loads: true,
             copies,
+            epilogue_slices,
             row_bounds: true,
             column_bounds: true,
             gather: [None, None],
             scatter: None,
+            scatter_spatial: None,
         },
     )
 }
@@ -3393,11 +5121,35 @@ fn gen_matmul_coop_f32_8x8(
     prologue: Option<&crate::compile::MatMulPrologue>,
     epilogue: Option<&crate::compile::MatMulEpilogue>,
     copies: u32,
+    epilogue_slices: u32,
 ) -> ShaderModule {
+    let epi_paired = epilogue.and_then(|e| {
+        matmul_epilogue_paired_body_with_suffix(
+            e,
+            &crate::compile::slot::CoordEnv::STORE_DEFAULT,
+            "",
+        )
+    });
     let (prologue_decl, cache_decl, cache_init, a_transform) = prologue
-        .map(|p| matmul_prologue_to_wgsl(p, 32))
+        .map(|p| matmul_prologue_body_wgsl(p, 32, 128, "lid.x", "tile_row", "m", "k"))
         .unwrap_or_default();
-    let (epilogue_decl, epilogue_body) = epilogue.map(matmul_epilogue_to_wgsl).unwrap_or_default();
+    let epi_slices = if epilogue.is_none() {
+        0
+    } else if epilogue_slices == 0 {
+        copies
+    } else {
+        epilogue_slices
+    };
+    let (epilogue_decl, epilogue_body) = epilogue
+        .map(|e| {
+            matmul_epilogue_to_wgsl_horizontal(
+                e,
+                &crate::compile::slot::CoordEnv::STORE_DEFAULT,
+                copies > 1,
+                epi_slices,
+            )
+        })
+        .unwrap_or_default();
     // Always load along the contiguous global axis. Transposed variants
     // scatter the four components into the shared tile after the load.
     // Keep scalar storage elements: a trailing partial vec4 must not extend
@@ -3417,7 +5169,8 @@ fn gen_matmul_coop_f32_8x8(
             } else {
                 format!("local_row * 32u + local_col + {lane}u")
             };
-            let coordinates = if is_a && !a_transform.is_empty() {
+            let apply_prologue = is_a && !a_transform.is_empty();
+            let coordinates = if apply_prologue {
                 if transposed {
                     format!("let gr = gc + {lane}u; let tc = gr_global;\n")
                 } else {
@@ -3426,21 +5179,37 @@ fn gen_matmul_coop_f32_8x8(
             } else {
                 String::new()
             };
-            let transform = if is_a { a_transform.as_str() } else { "" };
-            fast.push_str(&format!(
-                "{{ {coordinates} {shared}[{shared_index}] = v.{component}{transform}; }}\n"
-            ));
-            edge.push_str(&format!(
-                "{{\n\
-                    var value = 0.0;\n\
-                    if gr_global < {rows} && gc + {lane}u < {stride} {{\n\
-                        let address = gr_global * {stride} + gc + {lane}u;\n\
-                        {coordinates}\
-                        value = {buffer}[address]{transform};\n\
-                    }}\n\
-                    {shared}[{shared_index}] = value;\n\
-                }}\n"
-            ));
+            if apply_prologue {
+                fast.push_str(&format!(
+                    "{{ {coordinates} var a_val = v.{component}; {a_transform} {shared}[{shared_index}] = a_val; }}\n"
+                ));
+                edge.push_str(&format!(
+                    "{{\n\
+                        var a_val = 0.0;\n\
+                        if gr_global < {rows} && gc + {lane}u < {stride} {{\n\
+                            let address = gr_global * {stride} + gc + {lane}u;\n\
+                            {coordinates}\
+                            a_val = {buffer}[address];\n\
+                            {a_transform}\n\
+                        }}\n\
+                        {shared}[{shared_index}] = a_val;\n\
+                    }}\n"
+                ));
+            } else {
+                fast.push_str(&format!(
+                    "{{ {shared}[{shared_index}] = v.{component}; }}\n"
+                ));
+                edge.push_str(&format!(
+                    "{{\n\
+                        var value = 0.0;\n\
+                        if gr_global < {rows} && gc + {lane}u < {stride} {{\n\
+                            let address = gr_global * {stride} + gc + {lane}u;\n\
+                            value = {buffer}[address];\n\
+                        }}\n\
+                        {shared}[{shared_index}] = value;\n\
+                    }}\n"
+                ));
+            }
         }
         format!(
             "for (var flat = lid.x; flat < 256u; flat += 128u) {{\n\
@@ -3462,6 +5231,7 @@ fn gen_matmul_coop_f32_8x8(
     let b_stage = stage(false, variant == MatMulCoopVariant::BT);
     let mut acc_init = String::new();
     let mut result_store = String::new();
+    let mut bare_result_store = String::new();
     for (name, row, col) in [("00", 0, 0), ("01", 0, 8), ("10", 8, 0), ("11", 8, 8)] {
         let offset = format!("(tile_row + sg_row + {row}u) * n + tile_col + sg_col + {col}u");
         // Hoist pointer indices before the cooperative store statement.
@@ -3476,6 +5246,11 @@ fn gen_matmul_coop_f32_8x8(
             "coop_mat8x8<f32,C>()".to_owned()
         };
         acc_init.push_str(&format!("var acc{name} = {init};\n"));
+        let bare_stmt = format!(
+            "if tile_sg < 4u && tile_row + sg_row + {row}u < m && tile_col + sg_col + {col}u < n {{\n\
+             coopStoreT(acc{name}, &$C_BUFFER[c{name}], n);\n}}\n"
+        );
+        bare_result_store.push_str(&bare_stmt);
         if epilogue.is_some() {
             acc_init.push_str(&format!(
                 "let s{name} = (sg_row + {row}u) * 32u + sg_col + {col}u;\n"
@@ -3484,77 +5259,183 @@ fn gen_matmul_coop_f32_8x8(
                 "if tile_sg < 4u {{ coopStoreT(acc{name}, &shared_c[s{name}], 32u); }}\n"
             ));
         } else {
+            result_store.push_str(&bare_stmt);
+        }
+    }
+    if let Some(epi) = epilogue {
+        let out_idx_expr =
+            output_scatter_expr(epi.scatter.as_ref(), "idx", "0u", "row", "col", "m");
+        if let Some(ref stage) = epi.neighbour {
+            let (head_dim, theta_expr, pos_expr, inverse) = pairwise_rope_exprs(stage, "row");
+            let sin_expr = if inverse { "-sin(angle)" } else { "sin(angle)" };
+            assert!(
+                head_dim <= 32 && 32u32.is_multiple_of(head_dim),
+                "Apple 8x8 F32 coop matmul tile width 32 must be a multiple of RoPE head_dim {head_dim}"
+            );
+            let half_head = head_dim / 2;
+            result_store.push_str("workgroupBarrier();\n");
+            if !epi.is_identity_dag() {
+                result_store.push_str(&format!(
+                    "for (var local_idx = lid.x; local_idx < 1024u; local_idx += 128u) {{\n\
+                         let lr = local_idx / 32u;\n\
+                         let lc = local_idx % 32u;\n\
+                         let row = tile_row + lr;\n\
+                         let col = tile_col + lc;\n\
+                         let owner = (lr / 16u) * 2u + (lc / 16u);\n\
+                         if row < m && col < n && owner >= group_base && owner < group_base + 128u / sg_size {{\n\
+                             let idx = row * n + col;\n\
+                             let batch_row = row;\n\
+                             let out_idx = idx;\n\
+                             var val = shared_c[local_idx];\n\
+                             {epilogue_body}\n\
+                             shared_c[local_idx] = val;\n\
+                         }}\n\
+                     }}\n\
+                     workgroupBarrier();\n"
+                ));
+            }
             result_store.push_str(&format!(
-                "if tile_sg < 4u && tile_row + sg_row + {row}u < m && tile_col + sg_col + {col}u < n {{\n\
-                 coopStoreT(acc{name}, &$C_BUFFER[c{name}], n);\n}}\n"
+                "for (var local_idx = lid.x; local_idx < 1024u; local_idx += 128u) {{\n\
+                     let lr = local_idx / 32u;\n\
+                     let lc = local_idx % 32u;\n\
+                     let row = tile_row + lr;\n\
+                     let col = tile_col + lc;\n\
+                     let owner = (lr / 16u) * 2u + (lc / 16u);\n\
+                     if row < m && col < n && owner >= group_base && owner < group_base + 128u / sg_size {{\n\
+                         let idx = row * n + col;\n\
+                         let in_head = lc % {head_dim}u;\n\
+                         let is_first = in_head < {half_head}u;\n\
+                         let pair_in_head = select(in_head - {half_head}u, in_head, is_first);\n\
+                         let partner_lc = select(lc - {half_head}u, lc + {half_head}u, is_first);\n\
+                         let v0 = shared_c[lr * 32u + select(partner_lc, lc, is_first)];\n\
+                         let v1 = shared_c[lr * 32u + select(lc, partner_lc, is_first)];\n\
+                         let rope_pos = {pos_expr};\n\
+                         let angle = f32(rope_pos) * pow({theta_expr}, -2.0 * f32(pair_in_head) / f32({head_dim}u));\n\
+                         let cos_v = cos(angle);\n\
+                         let sin_v = {sin_expr};\n\
+                         let val = select(v0 * sin_v + v1 * cos_v, v0 * cos_v - v1 * sin_v, is_first);\n\
+                         let out_idx = {out_idx_expr};\n\
+                         $C_BUFFER[out_idx] = val;\n\
+                     }}\n\
+                 }}"
+            ));
+        } else {
+            let transpose_scratch = epi
+                .scatter
+                .as_ref()
+                .is_some_and(crate::compile::IndexMap::is_row_contiguous_transpose);
+            let (coords, read_shared) = if transpose_scratch {
+                (
+                    "let lc = local_idx / 32u;\n\
+                     let lr = local_idx % 32u;",
+                    "shared_c[lr * 32u + lc]",
+                )
+            } else {
+                (
+                    "let lr = local_idx / 32u;\n\
+                     let lc = local_idx % 32u;",
+                    "shared_c[local_idx]",
+                )
+            };
+            let store_ops = if let Some((ref paired_body, offset)) = epi_paired {
+                format!(
+                    "let acc_val = {read_shared};\n\
+                     {{\n\
+                         var val = acc_val;\n\
+                         {epilogue_body}\n\
+                         $C_BUFFER[out_idx] = val;\n\
+                     }}\n\
+                     {{\n\
+                         var val = acc_val;\n\
+                         {paired_body}\n\
+                         $C_BUFFER[out_idx + {offset}u] = val;\n\
+                     }}"
+                )
+            } else {
+                format!(
+                    "var val = {read_shared};\n\
+                     {epilogue_body}\n\
+                     $C_BUFFER[out_idx] = val;"
+                )
+            };
+            result_store.push_str(&format!(
+                "workgroupBarrier();\n\
+                 for (var local_idx = lid.x; local_idx < 1024u; local_idx += 128u) {{\n\
+                     {coords}\n\
+                     let row = tile_row + lr;\n\
+                     let col = tile_col + lc;\n\
+                     let owner = (lr / 16u) * 2u + (lc / 16u);\n\
+                     if row < m && col < n && owner >= group_base && owner < group_base + 128u / sg_size {{\n\
+                         let idx = row * n + col;\n\
+                         let batch_row = row;\n\
+                         let out_idx = {out_idx_expr};\n\
+                         {store_ops}\n\
+                     }}\n\
+                 }}"
             ));
         }
     }
-    if epilogue.is_some() {
-        result_store.push_str(&format!(
-            "workgroupBarrier();\n\
-             for (var local_idx = lid.x; local_idx < 1024u; local_idx += 128u) {{\n\
-                 let row = tile_row + local_idx / 32u;\n\
-                 let col = tile_col + local_idx % 32u;\n\
-                 let owner = (local_idx / 512u) * 2u + (local_idx % 32u) / 16u;\n\
-                 if row < m && col < n && owner >= group_base && owner < group_base + 128u / sg_size {{\n\
-                     let idx = row * n + col;\n\
-                     var val = shared_c[local_idx];\n\
-                     {epilogue_body}\n\
-                     $C_BUFFER[idx] = val;\n\
-                 }}\n\
-             }}"
-        ));
-    }
-    let src = preprocess(
-        include_str!("shaders/matmul_coop_f32_8x8.wgsl"),
-        &[
-            ("$PROLOGUE_DECL", &prologue_decl),
-            ("$PROLOGUE_CACHE_DECL", &cache_decl),
-            ("$PROLOGUE_CACHE_INIT", &cache_init),
-            ("$EPILOGUE_DECL", &epilogue_decl),
-            ("$A_STAGE", &a_stage),
-            ("$B_STAGE", &b_stage),
-            ("$ACC_INIT", &acc_init),
-            (
-                "$ADDEND_STAGE",
-                if fused_add {
-                    "for (var flat = lid.x; flat < 1024u; flat += 128u) {\n\
-                        let row = tile_row + flat / 32u;\n\
-                        let col = tile_col + flat % 32u;\n\
-                        var value = 0.0;\n\
-                        if row < m && col < n { value = src[row * n + col]; }\n\
-                        shared_a[flat] = value;\n\
-                    }\n\
-                    workgroupBarrier();"
-                } else {
-                    ""
-                },
-            ),
-            (
-                "$ACC_READY",
-                if fused_add { "workgroupBarrier();" } else { "" },
-            ),
-            ("$RESULT_STORE", &result_store),
-            (
-                "$FUSED_ADD_DECL",
-                if fused_add {
-                    "var<storage> src: array<f32>;"
-                } else {
-                    ""
-                },
-            ),
-            (
-                "$RESULT_SHARED_DECL",
-                if epilogue.is_some() {
-                    "var<workgroup> shared_c: array<f32, 1024>;"
-                } else {
-                    ""
-                },
-            ),
-        ],
-    );
-    matmul_module(&src, "array<f32>", Some(128), copies)
+    let render_coop8 = |store: &str| {
+        preprocess(
+            include_str!("shaders/matmul_coop_f32_8x8.wgsl"),
+            &[
+                ("$PROLOGUE_DECL", &prologue_decl),
+                ("$PROLOGUE_CACHE_DECL", &cache_decl),
+                ("$PROLOGUE_CACHE_INIT", &cache_init),
+                ("$EPILOGUE_DECL", &epilogue_decl),
+                ("$A_STAGE", &a_stage),
+                ("$B_STAGE", &b_stage),
+                ("$ACC_INIT", &acc_init),
+                (
+                    "$ADDEND_STAGE",
+                    if fused_add {
+                        "for (var flat = lid.x; flat < 1024u; flat += 128u) {\n\
+                            let row = tile_row + flat / 32u;\n\
+                            let col = tile_col + flat % 32u;\n\
+                            var value = 0.0;\n\
+                            if row < m && col < n { value = src[row * n + col]; }\n\
+                            shared_a[flat] = value;\n\
+                        }\n\
+                        workgroupBarrier();"
+                    } else {
+                        ""
+                    },
+                ),
+                (
+                    "$ACC_READY",
+                    if fused_add { "workgroupBarrier();" } else { "" },
+                ),
+                ("$RESULT_STORE", store),
+                (
+                    "$FUSED_ADD_DECL",
+                    if fused_add {
+                        "var<storage> src: array<f32>;"
+                    } else {
+                        ""
+                    },
+                ),
+                (
+                    "$RESULT_SHARED_DECL",
+                    if epilogue.is_some() {
+                        "var<workgroup> shared_c: array<f32, 1024>;"
+                    } else {
+                        ""
+                    },
+                ),
+            ],
+        )
+    };
+    let src = render_coop8(&result_store);
+    let bare_src = (copies > 1 && epilogue.is_some() && epi_slices < copies)
+        .then(|| render_coop8(&bare_result_store));
+    matmul_module_mixed(
+        &src,
+        bare_src.as_deref(),
+        "array<f32>",
+        Some(128),
+        copies,
+        epi_slices,
+    )
 }
 
 /// Variant selector for gen_matmul_coop_inner.
@@ -3683,6 +5564,36 @@ mod coop_caps_tests {
             assert_eq!(f16_only.f16_tile, caps.f16_tile);
             assert_eq!(f16_only.f16_attention_rows, caps.f16_attention_rows);
         }
+    }
+
+    #[test]
+    fn coop_config_canonicalizes_zero_tile_rows_for_eq_and_hash() {
+        use super::CoopConfig;
+        use std::hash::{Hash, Hasher};
+
+        let explicit = CoopConfig::square(16, true);
+        let legacy_zero = CoopConfig {
+            tile_size: 16,
+            tile_rows: 0,
+            use_f16_input: true,
+        };
+        assert_eq!(explicit, legacy_zero);
+        let hash_of = |c: CoopConfig| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            c.hash(&mut h);
+            h.finish()
+        };
+        assert_eq!(hash_of(explicit), hash_of(legacy_zero));
+        assert_eq!(
+            CoopConfig::from_shape([8, 16, 16], true).native_shape(),
+            [8, 16, 16]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "N == K")]
+    fn coop_config_from_shape_rejects_mismatched_n_and_k() {
+        let _ = super::CoopConfig::from_shape([16, 16, 32], true);
     }
 }
 
@@ -4341,7 +6252,7 @@ mod tests {
 
     #[test]
     fn coop_f32_multi_simd_matmul_modules_validate() {
-        use crate::compile::{BufferRef, MatMulEpilogue, MatMulPrologue, PrologueLoadKind};
+        use crate::compile::{BufferRef, IndexMap, MatMulEpilogue, MatMulPrologue, SlotInput};
         use crate::schedule::{PointwiseDAG, Pw};
         use naga::valid::{Capabilities, ValidationFlags, Validator};
         let config = CoopConfig::square(8, false);
@@ -4352,9 +6263,15 @@ mod tests {
             "convolution geometry is unchanged"
         );
         let prologue = MatMulPrologue {
-            factors: vec![
-                (BufferRef(3), PrologueLoadKind::PerRow),
-                (BufferRef(4), PrologueLoadKind::PerKCol),
+            inputs: vec![
+                SlotInput {
+                    buf: BufferRef(3),
+                    map: IndexMap::per_row(),
+                },
+                SlotInput {
+                    buf: BufferRef(4),
+                    map: IndexMap::per_k_col(),
+                },
             ],
         };
         let epilogue = MatMulEpilogue {
@@ -4364,6 +6281,9 @@ mod tests {
                 output: 1,
             },
             inputs: Vec::new(),
+            neighbour: None,
+            scatter: None,
+            paired: None,
         };
         for group in [
             ShaderGroup::MatMul,
@@ -4416,6 +6336,9 @@ mod tests {
                 output: 2,
             },
             inputs: Vec::new(),
+            neighbour: None,
+            scatter: None,
+            paired: None,
         };
         let config = CoopConfig::square(16, true);
         let capabilities = Capabilities::COOPERATIVE_MATRIX
@@ -4450,7 +6373,7 @@ mod tests {
     /// directly in every layout, with and without a fused epilogue.
     #[test]
     fn cooperative_matmul_reads_f16_weights() {
-        use crate::compile::{BufferRef, MatMulEpilogue, MatMulPrologue, PrologueLoadKind};
+        use crate::compile::{BufferRef, IndexMap, MatMulEpilogue, MatMulPrologue, SlotInput};
         use crate::schedule::{PointwiseDAG, Pw};
         use naga::valid::{Capabilities, ValidationFlags, Validator};
 
@@ -4461,11 +6384,20 @@ mod tests {
                 output: 1,
             },
             inputs: Vec::new(),
+            neighbour: None,
+            scatter: None,
+            paired: None,
         };
         let prologue = MatMulPrologue {
-            factors: vec![
-                (BufferRef(3), PrologueLoadKind::PerRow),
-                (BufferRef(4), PrologueLoadKind::PerKCol),
+            inputs: vec![
+                SlotInput {
+                    buf: BufferRef(3),
+                    map: IndexMap::per_row(),
+                },
+                SlotInput {
+                    buf: BufferRef(4),
+                    map: IndexMap::per_k_col(),
+                },
             ],
         };
         let capabilities = Capabilities::COOPERATIVE_MATRIX
@@ -5134,6 +7066,7 @@ mod tests {
                     direction,
                     &config,
                     workgroup::SUBGROUP_WIDTH,
+                    None,
                 );
                 let mut validator = Validator::new(flags, coop_caps);
                 let result = validator.validate(&sm.module);
@@ -5153,6 +7086,715 @@ mod tests {
                 );
                 assert!(sm.source.contains("var<workgroup> scratch: array<f32,"));
             }
+        }
+    }
+
+    #[test]
+    fn multi_input_epilogues_validate_across_contractions() {
+        use crate::compile::{BufferRef, IndexMap, MatMulEpilogue, SlotInput};
+        use crate::schedule::{PointwiseDAG, Pw};
+        use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+        let flags = ValidationFlags::all() ^ ValidationFlags::BINDINGS;
+        let coop_caps = Capabilities::COOPERATIVE_MATRIX
+            | Capabilities::SHADER_FLOAT16
+            | Capabilities::SUBGROUP;
+
+        // val + epi_buf_0[col] + epi_buf_1[row] + epi_buf_2[batch_row] + epi_buf_3[idx] → relu
+        let epi = MatMulEpilogue {
+            dag: PointwiseDAG {
+                n_inputs: 5,
+                ops: vec![
+                    Pw::LoadInput(0),
+                    Pw::LoadInput(1),
+                    Pw::LoadInput(2),
+                    Pw::LoadInput(3),
+                    Pw::LoadInput(4),
+                    Pw::Add(0, 1),
+                    Pw::Add(5, 2),
+                    Pw::Add(6, 3),
+                    Pw::Add(7, 4),
+                    Pw::Relu(8),
+                ],
+                output: 9,
+            },
+            inputs: vec![
+                SlotInput {
+                    buf: BufferRef(10),
+                    map: IndexMap::per_col(),
+                },
+                SlotInput {
+                    buf: BufferRef(11),
+                    map: IndexMap::per_row(),
+                },
+                SlotInput {
+                    buf: BufferRef(12),
+                    map: IndexMap::per_batch_row(),
+                },
+                SlotInput {
+                    buf: BufferRef(13),
+                    map: IndexMap::per_element(),
+                },
+            ],
+            neighbour: None,
+            scatter: None,
+            paired: None,
+        };
+
+        let scalar_mm = generate_matmul_with_epilogue(
+            ShaderGroup::MatMul,
+            Some(&epi),
+            MatMulOptions::default(),
+        );
+        Validator::new(flags, Capabilities::empty())
+            .validate(&scalar_mm.module)
+            .expect("scalar matmul multi-input epilogue should validate");
+
+        let coop_cfg = CoopConfig::square(16, true);
+        let coop_mm = generate_coop_matmul_with_dag_epilogue(
+            ShaderGroup::MatMul,
+            &coop_cfg,
+            &epi,
+            WeightFormat::F32,
+            workgroup::SUBGROUP_WIDTH,
+        );
+        Validator::new(flags, coop_caps)
+            .validate(&coop_mm.module)
+            .expect("coop matmul multi-input epilogue should validate");
+
+        let scalar_conv = generate_conv_module_with_epilogue(
+            ShaderGroup::Conv2dGemm,
+            16,
+            false,
+            None,
+            Some(&epi),
+        );
+        Validator::new(flags, Capabilities::empty())
+            .validate(&scalar_conv.module)
+            .expect("scalar conv2d multi-input epilogue should validate");
+
+        let coop_conv = generate_conv2d_coop_module(
+            1,
+            1,
+            1,
+            Conv2dCoopDirection::Forward,
+            &coop_cfg,
+            workgroup::SUBGROUP_WIDTH,
+            Some(&epi),
+        );
+        Validator::new(flags, coop_caps)
+            .validate(&coop_conv.module)
+            .expect("coop conv2d multi-input epilogue should validate");
+
+        for fused in [false, true] {
+            let winograd = generate_winograd_output_with_epilogue(fused, Some(&epi));
+            Validator::new(flags, Capabilities::empty())
+                .validate(&winograd.module)
+                .expect("winograd output multi-input epilogue should validate");
+        }
+    }
+
+    #[test]
+    fn output_scatter_epilogues_validate_across_contractions() {
+        use crate::compile::{BufferRef, IndexMap, MatMulEpilogue, SlotInput};
+        use crate::schedule::{PointwiseDAG, Pw};
+        use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+        let flags = ValidationFlags::all() ^ ValidationFlags::BINDINGS;
+        let coop_caps = Capabilities::COOPERATIVE_MATRIX
+            | Capabilities::SHADER_FLOAT16
+            | Capabilities::SUBGROUP;
+        let coop_cfg = CoopConfig::square(16, true);
+
+        for scatter in [
+            IndexMap::transpose_2d(),
+            IndexMap::permute(&[16, 4, 64], &[64, 1024, 1]),
+        ] {
+            // val + pre_bias[col] → relu + post_pos[out_idx] → scatter store
+            let epi = MatMulEpilogue {
+                dag: PointwiseDAG {
+                    n_inputs: 3,
+                    ops: vec![
+                        Pw::LoadInput(0),
+                        Pw::LoadInput(1),
+                        Pw::Add(0, 1),
+                        Pw::Relu(2),
+                        Pw::LoadInput(2),
+                        Pw::Add(3, 4),
+                    ],
+                    output: 5,
+                },
+                inputs: vec![
+                    SlotInput {
+                        buf: BufferRef(10),
+                        map: IndexMap::per_col(),
+                    },
+                    SlotInput {
+                        buf: BufferRef(11),
+                        map: IndexMap::per_scattered_element(),
+                    },
+                ],
+                neighbour: None,
+                scatter: Some(scatter.clone()),
+                paired: None,
+            };
+
+            let scalar_mm = generate_matmul_with_epilogue(
+                ShaderGroup::MatMul,
+                Some(&epi),
+                MatMulOptions::default(),
+            );
+            Validator::new(flags, Capabilities::empty())
+                .validate(&scalar_mm.module)
+                .expect("scalar matmul scatter epilogue should validate");
+
+            for cfg in [coop_cfg, CoopConfig::square(8, false)] {
+                let coop_mm = generate_coop_matmul_with_dag_epilogue(
+                    ShaderGroup::MatMul,
+                    &cfg,
+                    &epi,
+                    WeightFormat::F32,
+                    workgroup::SUBGROUP_WIDTH,
+                );
+                if scatter == IndexMap::transpose_2d() {
+                    assert!(
+                        coop_mm.source.contains("let lc = e /")
+                            || coop_mm.source.contains("let lc = local_idx / 32u;"),
+                        "Transpose2D should read scratch column-major for coalesced stores"
+                    );
+                    assert!(
+                        coop_mm.source.contains("[out_idx] = val;"),
+                        "Transpose2D must store at out_idx"
+                    );
+                }
+                Validator::new(flags, coop_caps)
+                    .validate(&coop_mm.module)
+                    .expect("coop matmul scatter epilogue should validate");
+            }
+
+            let scalar_conv = generate_conv_module_with_epilogue(
+                ShaderGroup::Conv2dGemm,
+                16,
+                false,
+                None,
+                Some(&epi),
+            );
+            Validator::new(flags, Capabilities::empty())
+                .validate(&scalar_conv.module)
+                .expect("scalar conv2d scatter epilogue should validate");
+
+            let coop_conv = generate_conv2d_coop_module(
+                1,
+                1,
+                1,
+                Conv2dCoopDirection::Forward,
+                &coop_cfg,
+                workgroup::SUBGROUP_WIDTH,
+                Some(&epi),
+            );
+            Validator::new(flags, coop_caps)
+                .validate(&coop_conv.module)
+                .expect("coop conv2d scatter epilogue should validate");
+
+            let winograd = generate_winograd_output_with_epilogue(false, Some(&epi));
+            Validator::new(flags, Capabilities::empty())
+                .validate(&winograd.module)
+                .expect("winograd output scatter epilogue should validate");
+
+            let reg_mm = generate_register_matmul(
+                [64, 64, 64],
+                crate::kernels::matmul::RegisterTile {
+                    rows: 4,
+                    threads: 64,
+                },
+                crate::kernels::matmul::Layout::Plain,
+                ProductBindings::Conv,
+                None,
+                Some(&epi),
+            );
+            Validator::new(flags, Capabilities::empty())
+                .validate(&reg_mm.module)
+                .expect("register matmul scatter epilogue should validate");
+
+            let reg_conv = generate_register_conv(
+                &[1, 32, 16, 16, 64, 3, 3, 1, 1, 16, 16, 1],
+                crate::kernels::conv::RegisterBlock {
+                    channels: 8,
+                    pixels: 2,
+                    threads: 64,
+                },
+                Some(&epi),
+            );
+            Validator::new(flags, Capabilities::empty())
+                .validate(&reg_conv.module)
+                .expect("register conv scatter epilogue should validate");
+        }
+
+        // GEMV + CacheWriteRow across plain, RmsNorm, quantized, and int-dot variants.
+        let shape = GemvShape::initial(ShaderGroup::MatMulGemv);
+        let gemv_caps = Capabilities::SHADER_FLOAT16
+            | Capabilities::SHADER_FLOAT16_IN_FLOAT32
+            | Capabilities::SUBGROUP;
+        let cache_epi = MatMulEpilogue {
+            dag: PointwiseDAG {
+                n_inputs: 1,
+                ops: vec![Pw::LoadInput(0)],
+                output: 0,
+            },
+            inputs: Vec::new(),
+            neighbour: None,
+            scatter: Some(IndexMap::cache_write_row(BufferRef(12), 256)),
+            paired: None,
+        };
+        for (format, norm) in [
+            (WeightFormat::F32, false),
+            (WeightFormat::F32, true),
+            (WeightFormat::F16, false),
+            (WeightFormat::Q40, true),
+        ] {
+            let sm = if norm {
+                generate_module_gemv_rmsnorm_with_modifiers(
+                    ShaderGroup::MatMulGemv,
+                    shape,
+                    format,
+                    None,
+                    Some(&cache_epi),
+                )
+            } else {
+                generate_module_gemv_with_modifiers(
+                    ShaderGroup::MatMulGemv,
+                    format,
+                    shape,
+                    None,
+                    Some(&cache_epi),
+                )
+            };
+            Validator::new(flags, gemv_caps)
+                .validate(&sm.module)
+                .expect("GEMV CacheWriteRow should validate");
+        }
+        let int_dot_cw = generate_module_gemv_int_dot_with_modifiers(
+            ShaderGroup::MatMulGemv,
+            WeightFormat::Q40,
+            shape,
+            false,
+            true,
+            None,
+            Some(&cache_epi),
+        );
+        Validator::new(flags, gemv_caps)
+            .validate(&int_dot_cw.module)
+            .expect("int-dot GEMV RmsNorm CacheWriteRow should validate");
+    }
+
+    #[test]
+    fn gemv_and_conv2d_grad_input_epilogues_validate() {
+        use crate::compile::{BufferRef, IndexMap, MatMulEpilogue, SlotInput};
+        use crate::schedule::{PointwiseDAG, Pw};
+        use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+        let flags = ValidationFlags::all() ^ ValidationFlags::BINDINGS;
+        let gemv_caps = Capabilities::SHADER_FLOAT16
+            | Capabilities::SHADER_FLOAT16_IN_FLOAT32
+            | Capabilities::SUBGROUP;
+        let coop_caps = Capabilities::SHADER_FLOAT16
+            | Capabilities::SHADER_FLOAT16_IN_FLOAT32
+            | Capabilities::COOPERATIVE_MATRIX
+            | Capabilities::SUBGROUP;
+
+        // Multi-input DAG: silu(val + bias[col]) + residual[idx]
+        let multi_dag = PointwiseDAG {
+            n_inputs: 3,
+            ops: vec![
+                Pw::LoadInput(0),
+                Pw::LoadInput(1),
+                Pw::Add(0, 1),
+                Pw::Silu(2),
+                Pw::LoadInput(2),
+                Pw::Add(3, 4),
+            ],
+            output: 5,
+        };
+        let epi_plain = MatMulEpilogue {
+            dag: multi_dag.clone(),
+            inputs: vec![
+                SlotInput {
+                    buf: BufferRef(10),
+                    map: IndexMap::per_col(),
+                },
+                SlotInput {
+                    buf: BufferRef(11),
+                    map: IndexMap::per_element(),
+                },
+            ],
+            neighbour: None,
+            scatter: None,
+            paired: None,
+        };
+        let epi_cache = MatMulEpilogue {
+            dag: multi_dag,
+            inputs: vec![
+                SlotInput {
+                    buf: BufferRef(10),
+                    map: IndexMap::per_col(),
+                },
+                SlotInput {
+                    buf: BufferRef(11),
+                    map: IndexMap::per_element(),
+                },
+            ],
+            neighbour: None,
+            scatter: Some(IndexMap::cache_write_row(BufferRef(12), 256)),
+            paired: None,
+        };
+
+        // 1. Forward vec4 GEMV (F32, F16, Q40, RmsNorm, int-dot, Add) with & without CacheWriteRow.
+        let fwd_shape = GemvShape::initial(ShaderGroup::MatMulGemv);
+        for (group, format, norm, epi) in [
+            (
+                ShaderGroup::MatMulGemv,
+                WeightFormat::F32,
+                false,
+                &epi_plain,
+            ),
+            (ShaderGroup::MatMulGemv, WeightFormat::F32, true, &epi_plain),
+            (
+                ShaderGroup::MatMulGemv,
+                WeightFormat::F16,
+                false,
+                &epi_plain,
+            ),
+            (ShaderGroup::MatMulGemv, WeightFormat::Q40, true, &epi_plain),
+            (
+                ShaderGroup::MatMulGemvAdd,
+                WeightFormat::F32,
+                false,
+                &epi_plain,
+            ),
+            (ShaderGroup::MatMulGemv, WeightFormat::F32, true, &epi_cache),
+            (
+                ShaderGroup::MatMulGemvAdd,
+                WeightFormat::F32,
+                false,
+                &epi_cache,
+            ),
+        ] {
+            let sm = if norm {
+                generate_module_gemv_rmsnorm_with_modifiers(
+                    group,
+                    fwd_shape,
+                    format,
+                    None,
+                    Some(epi),
+                )
+            } else {
+                generate_module_gemv_with_modifiers(group, format, fwd_shape, None, Some(epi))
+            };
+            Validator::new(flags, gemv_caps)
+                .validate(&sm.module)
+                .unwrap_or_else(|e| {
+                    panic!("GEMV {group:?} ({format:?}, norm={norm}) epilogue failed: {e}")
+                });
+        }
+        for epi in [&epi_plain, &epi_cache] {
+            let sm = generate_module_gemv_int_dot_with_modifiers(
+                ShaderGroup::MatMulGemv,
+                WeightFormat::Q40,
+                fwd_shape,
+                false,
+                true,
+                None,
+                Some(epi),
+            );
+            Validator::new(flags, gemv_caps)
+                .validate(&sm.module)
+                .expect("int-dot GEMV RmsNorm epilogue should validate");
+        }
+
+        // 2. BT GEMV: 1-row (`matrix_c[col]`) and 4-row (`matrix_c[col + Ru]`), plain + Add + RmsNorm.
+        for bt_rows in [1u32, 4u32] {
+            let mut bt_shape = GemvShape::initial(ShaderGroup::MatMulGemvBT);
+            bt_shape.bt_rows = bt_rows;
+            for (group, norm) in [
+                (ShaderGroup::MatMulGemvBT, false),
+                (ShaderGroup::MatMulGemvBT, true),
+                (ShaderGroup::MatMulGemvBTAdd, false),
+            ] {
+                let sm = if norm {
+                    generate_module_gemv_rmsnorm_with_modifiers(
+                        group,
+                        bt_shape,
+                        WeightFormat::F32,
+                        None,
+                        Some(&epi_plain),
+                    )
+                } else {
+                    generate_module_gemv_with_modifiers(
+                        group,
+                        WeightFormat::F32,
+                        bt_shape,
+                        None,
+                        Some(&epi_plain),
+                    )
+                };
+                Validator::new(flags, gemv_caps)
+                    .validate(&sm.module)
+                    .unwrap_or_else(|e| {
+                        panic!("BT GEMV {group:?} (bt_rows={bt_rows}, norm={norm}) failed: {e}")
+                    });
+            }
+        }
+
+        // 3. Conv2dGradInputGemm scalar (64/32/16 tiles) + cooperative (16x16 F16 and Apple 8x8 F32,
+        //    stride 1 and stride 2) with ReluGrad + Add epilogue.
+        let grad_epi = MatMulEpilogue {
+            dag: PointwiseDAG {
+                n_inputs: 3,
+                ops: vec![
+                    Pw::LoadInput(0),
+                    Pw::LoadInput(1),
+                    Pw::const_f32(0.0),
+                    Pw::Greater(1, 2),
+                    Pw::Mul(0, 3),
+                    Pw::LoadInput(2),
+                    Pw::Add(4, 5),
+                ],
+                output: 6,
+            },
+            inputs: vec![
+                SlotInput {
+                    buf: BufferRef(20),
+                    map: IndexMap::per_element(),
+                },
+                SlotInput {
+                    buf: BufferRef(21),
+                    map: IndexMap::per_element(),
+                },
+            ],
+            neighbour: None,
+            scatter: None,
+            paired: None,
+        };
+        for group in [
+            ShaderGroup::Conv2dGradInputGemm,
+            ShaderGroup::Conv2dGradInputGemmSmall,
+            ShaderGroup::Conv2dGradInputGemm16,
+        ] {
+            let sm = generate_conv_module_with_epilogue(group, 16, false, None, Some(&grad_epi));
+            Validator::new(flags, Capabilities::empty())
+                .validate(&sm.module)
+                .unwrap_or_else(|e| panic!("scalar {group:?} epilogue failed: {e}"));
+        }
+        for stride in [1u32, 2u32] {
+            for cfg in [CoopConfig::square(16, true), CoopConfig::square(8, false)] {
+                let sm = generate_conv2d_coop_module(
+                    3,
+                    3,
+                    stride,
+                    Conv2dCoopDirection::GradInput,
+                    &cfg,
+                    workgroup::SUBGROUP_WIDTH,
+                    Some(&grad_epi),
+                );
+                Validator::new(flags, coop_caps)
+                    .validate(&sm.module)
+                    .unwrap_or_else(|e| {
+                        panic!("coop Conv2dGradInput (stride={stride}, cfg={cfg:?}) failed: {e}")
+                    });
+            }
+        }
+    }
+
+    #[test]
+    fn pairwise_rope_epilogues_validate() {
+        use crate::compile::{
+            BufferRef, IndexMap, MatMulEpilogue, NeighbourStage, RoPEPosition, SlotInput,
+        };
+        use crate::schedule::{PointwiseDAG, Pw};
+        use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+        let flags = ValidationFlags::all() ^ ValidationFlags::BINDINGS;
+        let gemv_caps = Capabilities::SHADER_FLOAT16
+            | Capabilities::SHADER_FLOAT16_IN_FLOAT32
+            | Capabilities::SUBGROUP;
+        let coop_caps = Capabilities::SHADER_FLOAT16
+            | Capabilities::SHADER_FLOAT16_IN_FLOAT32
+            | Capabilities::COOPERATIVE_MATRIX
+            | Capabilities::SUBGROUP;
+
+        let bias_dag = PointwiseDAG {
+            n_inputs: 2,
+            ops: vec![Pw::LoadInput(0), Pw::LoadInput(1), Pw::Add(0, 1)],
+            output: 2,
+        };
+
+        // 1. Scalar matmul.wgsl (interleaved & plain) + subgroup coop 16x16 F16 (head_dim=64)
+        //    + Apple 8x8 F32 (head_dim=32) across Static, DynamicOffset, PerRow RoPE + scatter.
+        for pos in [
+            RoPEPosition::Static { pos_offset: 3 },
+            RoPEPosition::DynamicOffset {
+                pos_buf: BufferRef(12),
+                pos_offset: 0,
+            },
+            RoPEPosition::PerRow {
+                pos_buf: BufferRef(12),
+            },
+        ] {
+            let epi64 = MatMulEpilogue {
+                dag: bias_dag.clone(),
+                inputs: vec![SlotInput {
+                    buf: BufferRef(10),
+                    map: IndexMap::per_col(),
+                }],
+                neighbour: Some(NeighbourStage::RoPE {
+                    head_dim: 64,
+                    theta_bits: 10000.0f32.to_bits(),
+                    position: pos.clone(),
+                    inverse: false,
+                }),
+                scatter: Some(IndexMap::transpose_2d()),
+                paired: None,
+            };
+            for interleave in [false, true] {
+                let mut opts = MatMulOptions::default();
+                opts.knobs.interleave_columns = interleave;
+                let sm = generate_matmul_with_epilogue(ShaderGroup::MatMulAdd, Some(&epi64), opts);
+                Validator::new(flags, Capabilities::empty())
+                    .validate(&sm.module)
+                    .unwrap_or_else(|e| {
+                        panic!("scalar RoPE ({pos:?}, interleave={interleave}) failed: {e}")
+                    });
+            }
+
+            let wg_shape = workgroup::WorkgroupMatmulShape {
+                rows: 64,
+                columns: 64,
+                k_stage: 32,
+                threads: 4 * workgroup::SUBGROUP_WIDTH,
+                stage_operands: false,
+                subgroup_rows: 2,
+                prefetch: false,
+            };
+            let wg64 = generate_workgroup_matmul_for_device(
+                ShaderGroup::MatMulBT,
+                wg_shape,
+                MatrixTypes::F32_AS_F16,
+                [16, 16, 16],
+                workgroup::SUBGROUP_WIDTH,
+                true,
+                None,
+                Some(&epi64),
+            );
+            Validator::new(flags, coop_caps)
+                .validate(&wg64.module)
+                .unwrap_or_else(|e| panic!("workgroup coop 64x64 RoPE ({pos:?}) failed: {e}"));
+
+            let epi32 = MatMulEpilogue {
+                neighbour: Some(NeighbourStage::RoPE {
+                    head_dim: 32,
+                    theta_bits: 10000.0f32.to_bits(),
+                    position: pos.clone(),
+                    inverse: false,
+                }),
+                ..epi64.clone()
+            };
+            let coop16 = gen_matmul_coop_with_modifiers(
+                false,
+                MatMulCoopVariant::BT,
+                &CoopConfig::square(16, true),
+                None,
+                Some(&epi32),
+                WeightFormat::F32,
+                workgroup::SUBGROUP_WIDTH,
+            );
+            Validator::new(flags, coop_caps)
+                .validate(&coop16.module)
+                .unwrap_or_else(|e| panic!("coop16 32x32 RoPE ({pos:?}) failed: {e}"));
+
+            for cfg in [
+                CoopConfig::square(16, true),
+                CoopConfig::from_shape([8, 16, 16], true),
+            ] {
+                let coop16_64 = gen_matmul_coop_with_modifiers(
+                    false,
+                    MatMulCoopVariant::Normal,
+                    &cfg,
+                    None,
+                    Some(&epi64),
+                    WeightFormat::F32,
+                    workgroup::SUBGROUP_WIDTH,
+                );
+                Validator::new(flags, coop_caps)
+                    .validate(&coop16_64.module)
+                    .unwrap_or_else(|e| {
+                        panic!("coop 32x64 RoPE head_dim=64 ({cfg:?}, {pos:?}) failed: {e}")
+                    });
+            }
+
+            let coop8 = gen_matmul_coop_with_modifiers(
+                false,
+                MatMulCoopVariant::Normal,
+                &CoopConfig::square(8, false),
+                None,
+                Some(&epi32),
+                WeightFormat::F32,
+                workgroup::SUBGROUP_WIDTH,
+            );
+            Validator::new(flags, coop_caps)
+                .validate(&coop8.module)
+                .unwrap_or_else(|e| panic!("Apple 8x8 F32 RoPE ({pos:?}) failed: {e}"));
+        }
+
+        // 2. Paired-column GEMV RoPE across F32/F16/Q40/Q4K, RmsNorm, Add, Tree(cols=1,2), Subgroup, CacheWriteRow.
+        let gemv_epi = MatMulEpilogue {
+            dag: bias_dag,
+            inputs: vec![SlotInput {
+                buf: BufferRef(10),
+                map: IndexMap::per_col(),
+            }],
+            neighbour: Some(NeighbourStage::RoPE {
+                head_dim: 64,
+                theta_bits: 10000.0f32.to_bits(),
+                position: RoPEPosition::DynamicOffset {
+                    pos_buf: BufferRef(11),
+                    pos_offset: 0,
+                },
+                inverse: false,
+            }),
+            scatter: Some(IndexMap::cache_write_row(BufferRef(11), 256)),
+            paired: None,
+        };
+        let mut tree_cols2 = GemvShape::initial(ShaderGroup::MatMulGemv);
+        tree_cols2.reduction = GemvReduction::Tree;
+        tree_cols2.threads = 128;
+        tree_cols2.column_groups = 2;
+        let mut sg_shape = GemvShape::initial(ShaderGroup::MatMulGemv);
+        sg_shape.reduction = GemvReduction::Subgroup;
+        sg_shape.column_groups = 1;
+        for (group, format, shape, norm) in [
+            (
+                ShaderGroup::MatMulGemv,
+                WeightFormat::F32,
+                tree_cols2,
+                false,
+            ),
+            (ShaderGroup::MatMulGemv, WeightFormat::F32, sg_shape, true),
+            (ShaderGroup::MatMulGemv, WeightFormat::F16, sg_shape, true),
+            (ShaderGroup::MatMulGemv, WeightFormat::Q40, sg_shape, true),
+            (ShaderGroup::MatMulGemv, WeightFormat::Q4K, sg_shape, false),
+            (
+                ShaderGroup::MatMulGemvAdd,
+                WeightFormat::F32,
+                sg_shape,
+                false,
+            ),
+        ] {
+            let sm = generate_gemv_rope(group, format, shape, norm, &gemv_epi);
+            Validator::new(flags, gemv_caps)
+                .validate(&sm.module)
+                .unwrap_or_else(|e| {
+                    panic!("GEMV RoPE ({group:?}, {format:?}, {shape:?}, norm={norm}) failed: {e}")
+                });
         }
     }
 
@@ -5389,8 +8031,8 @@ mod tests {
                         }
                         for packed_dot in [true, false] {
                             for norm in [false, true] {
-                                let module = generate_module_gemv_int_dot(
-                                    group, format, shape, packed_dot, norm,
+                                let module = generate_module_gemv_int_dot_with_modifiers(
+                                    group, format, shape, packed_dot, norm, None, None,
                                 );
                                 let caps = naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32
                                     | match reduction {
@@ -5560,6 +8202,9 @@ mod tests {
                 output: 1,
             },
             inputs: vec![],
+            neighbour: None,
+            scatter: None,
+            paired: None,
         };
         let sm = generate_matmul_with_epilogue(
             ShaderGroup::MatMul,
@@ -5819,6 +8464,9 @@ mod tests {
                     output: 1,
                 },
                 inputs: Vec::new(),
+                neighbour: None,
+                scatter: None,
+                paired: None,
             };
             let small = generate_matmul_with_epilogue(
                 group,
@@ -5848,6 +8496,894 @@ mod tests {
                 "{group:?}: small epilogue must not use 64-wide staging maps"
             );
         }
+    }
+
+    #[test]
+    fn register_matmul_and_conv_epilogues_validate() {
+        use crate::compile::{BufferRef, IndexMap, MatMulEpilogue, SlotInput};
+        use crate::schedule::{PointwiseDAG, Pw};
+
+        let epi = MatMulEpilogue {
+            dag: PointwiseDAG {
+                n_inputs: 3,
+                ops: vec![
+                    Pw::LoadInput(0),
+                    Pw::LoadInput(1),
+                    Pw::Add(0, 1),
+                    Pw::LoadInput(2),
+                    Pw::Add(2, 3),
+                    Pw::Relu(4),
+                ],
+                output: 5,
+            },
+            inputs: vec![
+                SlotInput {
+                    buf: BufferRef(10),
+                    map: IndexMap::per_row(),
+                },
+                SlotInput {
+                    buf: BufferRef(11),
+                    map: IndexMap::per_element(),
+                },
+            ],
+            neighbour: None,
+            scatter: None,
+            paired: None,
+        };
+        let tile = crate::kernels::matmul::RegisterTile {
+            rows: 4,
+            threads: 64,
+        };
+        for bindings in [ProductBindings::Matmul, ProductBindings::Conv] {
+            let mut m = generate_register_matmul(
+                [64, 64, 64],
+                tile,
+                crate::kernels::matmul::Layout::Plain,
+                bindings,
+                None,
+                Some(&epi),
+            );
+            validate_shader_for_test(&mut m.module, naga::valid::Capabilities::empty(), (1, 5))
+                .unwrap_or_else(|e| panic!("register matmul {bindings:?}: {e}"));
+        }
+        for layout in [
+            crate::kernels::matmul::Layout::TransposedA,
+            crate::kernels::matmul::Layout::TransposedB,
+        ] {
+            let mut plain_m = generate_register_matmul(
+                [64, 64, 64],
+                tile,
+                layout,
+                ProductBindings::Matmul,
+                None,
+                None,
+            );
+            validate_shader_for_test(
+                &mut plain_m.module,
+                naga::valid::Capabilities::empty(),
+                (1, 5),
+            )
+            .unwrap_or_else(|e| panic!("register matmul {layout:?} plain: {e}"));
+            let mut epi_m = generate_register_matmul(
+                [64, 64, 64],
+                tile,
+                layout,
+                ProductBindings::Matmul,
+                None,
+                Some(&epi),
+            );
+            validate_shader_for_test(
+                &mut epi_m.module,
+                naga::valid::Capabilities::empty(),
+                (1, 5),
+            )
+            .unwrap_or_else(|e| panic!("register matmul {layout:?} epilogue: {e}"));
+        }
+        let params = [1, 32, 16, 16, 64, 3, 3, 1, 1, 16, 16, 1];
+        let block = crate::kernels::conv::RegisterBlock {
+            channels: 8,
+            pixels: 2,
+            threads: 64,
+        };
+        let mut m = generate_register_conv(&params, block, Some(&epi));
+        validate_shader_for_test(&mut m.module, naga::valid::Capabilities::empty(), (1, 5))
+            .expect("register conv epilogue");
+    }
+
+    #[test]
+    fn rectangular_coop_and_split_k_prologues_validate() {
+        use crate::compile::{BufferRef, IndexMap, MatMulEpilogue, MatMulPrologue, SlotInput};
+        use crate::schedule::{PointwiseDAG, Pw};
+        use naga::valid::Capabilities;
+
+        let coop_caps = Capabilities::COOPERATIVE_MATRIX
+            | Capabilities::SHADER_FLOAT16
+            | Capabilities::SUBGROUP;
+        let rect = CoopConfig::from_shape([8, 16, 16], true);
+        assert_eq!(rect.native_shape(), [8, 16, 16]);
+        assert_eq!(rect.output_tile(), 32);
+        assert_eq!(rect.matmul_output_tile(), 32);
+
+        // 1. Plain, F16-weight, horizontal, and modified matmuls on rectangular 8×16×16.
+        let rms_pro = MatMulPrologue {
+            inputs: vec![
+                SlotInput {
+                    buf: BufferRef(10),
+                    map: IndexMap::per_row(),
+                },
+                SlotInput {
+                    buf: BufferRef(11),
+                    map: IndexMap::per_k_col(),
+                },
+            ],
+        };
+        let bias_epi = MatMulEpilogue {
+            dag: PointwiseDAG {
+                n_inputs: 2,
+                ops: vec![Pw::LoadInput(0), Pw::LoadInput(1), Pw::Add(0, 1)],
+                output: 2,
+            },
+            inputs: vec![SlotInput {
+                buf: BufferRef(9),
+                map: IndexMap::per_col(),
+            }],
+            neighbour: None,
+            scatter: None,
+            paired: None,
+        };
+        for group in [
+            ShaderGroup::MatMul,
+            ShaderGroup::MatMulBT,
+            ShaderGroup::MatMulAdd,
+        ] {
+            for format in [WeightFormat::F32, WeightFormat::F16] {
+                let mut m = generate_module_coop_weighted(group, &rect, format, 32);
+                validate_shader_for_test(&mut m.module, coop_caps, (1, 6))
+                    .unwrap_or_else(|e| panic!("rect {group:?} {format:?}: {e}"));
+            }
+        }
+        let mut horiz = generate_horizontal_matmul(ShaderGroup::MatMul, 2, Some(&rect), 32);
+        validate_shader_for_test(&mut horiz.module, coop_caps, (1, 6))
+            .expect("rect horizontal matmul");
+        let mut modded = gen_matmul_coop_with_modifiers(
+            false,
+            MatMulCoopVariant::Normal,
+            &rect,
+            Some(&rms_pro),
+            Some(&bias_epi),
+            WeightFormat::F32,
+            32,
+        );
+        validate_shader_for_test(&mut modded.module, coop_caps, (1, 6))
+            .expect("rect modified matmul");
+
+        // 2. Forward and GradInput Conv2d coop on rectangular 8×16×16 (including epilogue).
+        for direction in [Conv2dCoopDirection::Forward, Conv2dCoopDirection::GradInput] {
+            let mut m = generate_conv2d_coop_module(3, 3, 1, direction, &rect, 32, Some(&bias_epi));
+            validate_shader_for_test(&mut m.module, coop_caps, (1, 6))
+                .unwrap_or_else(|e| panic!("rect conv2d {direction:?}: {e}"));
+        }
+
+        // 3. Scalar split-K matmul with an RmsNorm prologue.
+        let shape = ScalarMatmulShape {
+            tile_size: 32,
+            tile_n: 0,
+            k_stage: 16,
+            interleave_columns: false,
+            unroll_k: false,
+            vector_fragments: false,
+        };
+        for format in [WeightFormat::F32, WeightFormat::F16] {
+            let mut m = generate_split_matmul(
+                ShaderGroup::MatMul,
+                shape,
+                4,
+                format,
+                Some(&rms_pro),
+                MatmulKnobs::default(),
+            );
+            let caps = if format == WeightFormat::F16 {
+                Capabilities::SHADER_FLOAT16 | Capabilities::SHADER_FLOAT16_IN_FLOAT32
+            } else {
+                Capabilities::empty()
+            };
+            validate_shader_for_test(&mut m.module, caps, (1, 5))
+                .unwrap_or_else(|e| panic!("split-K rmsnorm {format:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn register_matmul_prologue_and_sum_rows_epilogue_validate() {
+        use crate::compile::{BufferRef, IndexMap, MatMulEpilogue, MatMulPrologue, SlotInput};
+        use crate::schedule::{PointwiseDAG, Pw};
+        use naga::valid::Capabilities;
+
+        let tile = crate::kernels::matmul::RegisterTile {
+            rows: 4,
+            threads: 64,
+        };
+        // 1. RegisterMatmul with a PerRow/PerKCol prologue AND Bias + Erf + Transpose2D epilogue.
+        let rms_pro = MatMulPrologue {
+            inputs: vec![
+                SlotInput {
+                    buf: BufferRef(10),
+                    map: IndexMap::per_row(),
+                },
+                SlotInput {
+                    buf: BufferRef(11),
+                    map: IndexMap::per_k_col(),
+                },
+            ],
+        };
+        let scatter_epi = MatMulEpilogue {
+            dag: PointwiseDAG {
+                n_inputs: 3,
+                ops: vec![
+                    Pw::LoadInput(0),
+                    Pw::LoadInput(1),
+                    Pw::Add(0, 1),
+                    Pw::Erf(2),
+                    Pw::LoadInput(2),
+                    Pw::Add(3, 4),
+                ],
+                output: 5,
+            },
+            inputs: vec![
+                SlotInput {
+                    buf: BufferRef(20),
+                    map: IndexMap::per_col(),
+                },
+                SlotInput {
+                    buf: BufferRef(21),
+                    map: IndexMap::per_scattered_element(),
+                },
+            ],
+            neighbour: None,
+            scatter: Some(IndexMap::transpose_2d()),
+            paired: None,
+        };
+        for layout in [
+            crate::kernels::matmul::Layout::Plain,
+            crate::kernels::matmul::Layout::TransposedB,
+        ] {
+            let mut m = generate_register_matmul(
+                [64, 64, 64],
+                tile,
+                layout,
+                ProductBindings::Matmul,
+                Some(&rms_pro),
+                Some(&scatter_epi),
+            );
+            validate_shader_for_test(&mut m.module, Capabilities::empty(), (1, 5))
+                .unwrap_or_else(|e| panic!("register matmul {layout:?} prologue+epilogue: {e}"));
+        }
+        let mut at_scatter = generate_register_matmul(
+            [64, 64, 64],
+            tile,
+            crate::kernels::matmul::Layout::TransposedA,
+            ProductBindings::Matmul,
+            None,
+            Some(&scatter_epi),
+        );
+        validate_shader_for_test(&mut at_scatter.module, Capabilities::empty(), (1, 5))
+            .expect("register matmul TransposedA scatter epilogue");
+
+        // 2. Split-K SumRows with multi-input DAG + None, Transpose2D, Permute, and CacheWriteRow scatters.
+        for (label, scatter) in [
+            ("plain", None),
+            ("transpose2d", Some(IndexMap::transpose_2d())),
+            (
+                "permute",
+                Some(IndexMap::permute(&[16, 4, 64], &[64, 1024, 1])),
+            ),
+            (
+                "cache_write_row",
+                Some(IndexMap::cache_write_row(BufferRef(22), 256)),
+            ),
+        ] {
+            let epi = MatMulEpilogue {
+                scatter,
+                ..scatter_epi.clone()
+            };
+            let mut m = generate_sum_rows_with_epilogue(&epi);
+            validate_shader_for_test(&mut m.module, Capabilities::empty(), (1, 5))
+                .unwrap_or_else(|e| panic!("SumRows epilogue ({label}): {e}"));
+        }
+    }
+
+    #[test]
+    fn sum_rows_neighbour_epilogues_validate() {
+        use crate::compile::{
+            BufferRef, IndexMap, NeighbourStage, RoPEPosition, SlotInput, StoreSlot,
+        };
+        use crate::schedule::{PointwiseDAG, Pw};
+        use naga::valid::Capabilities;
+
+        let rope = |position, inverse| NeighbourStage::RoPE {
+            head_dim: 64,
+            theta_bits: 10000.0f32.to_bits(),
+            position,
+            inverse,
+        };
+        let identity = PointwiseDAG {
+            n_inputs: 1,
+            ops: vec![Pw::LoadInput(0)],
+            output: 0,
+        };
+        let bias = PointwiseDAG {
+            n_inputs: 2,
+            ops: vec![Pw::LoadInput(0), Pw::LoadInput(1), Pw::Add(0, 1)],
+            output: 2,
+        };
+        let bias_input = SlotInput {
+            buf: BufferRef(10),
+            map: IndexMap::per_col(),
+        };
+        let cases = [
+            (
+                "static",
+                StoreSlot {
+                    dag: identity.clone(),
+                    inputs: vec![],
+                    neighbour: Some(rope(RoPEPosition::Static { pos_offset: 3 }, false)),
+                    scatter: None,
+                    paired: None,
+                },
+            ),
+            (
+                "bias, dynamic offset, inverse",
+                StoreSlot {
+                    dag: bias.clone(),
+                    inputs: vec![bias_input.clone()],
+                    neighbour: Some(rope(
+                        RoPEPosition::DynamicOffset {
+                            pos_buf: BufferRef(11),
+                            pos_offset: 0,
+                        },
+                        true,
+                    )),
+                    scatter: None,
+                    paired: None,
+                },
+            ),
+            (
+                "bias, per-row positions, cache write",
+                StoreSlot {
+                    dag: bias,
+                    inputs: vec![bias_input],
+                    neighbour: Some(rope(
+                        RoPEPosition::PerRow {
+                            pos_buf: BufferRef(11),
+                        },
+                        false,
+                    )),
+                    scatter: Some(IndexMap::cache_write_row(BufferRef(12), 256)),
+                    paired: None,
+                },
+            ),
+        ];
+        for (label, epilogue) in cases {
+            let mut m = generate_sum_rows_with_epilogue(&epilogue);
+            validate_shader_for_test(&mut m.module, Capabilities::empty(), (1, 5))
+                .unwrap_or_else(|e| panic!("SumRows neighbour epilogue ({label}): {e}"));
+        }
+    }
+
+    #[test]
+    fn horizontal_matmul_with_prologue_and_per_slice_epilogues_validate() {
+        use crate::compile::{BufferRef, IndexMap, LoadSlot, SlotInput, StoreSlot};
+        use crate::schedule::{PointwiseDAG, Pw};
+        use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+        let bias_relu = StoreSlot {
+            dag: PointwiseDAG {
+                n_inputs: 2,
+                ops: vec![
+                    Pw::LoadInput(0),
+                    Pw::LoadInput(1),
+                    Pw::Add(0, 1),
+                    Pw::Relu(2),
+                ],
+                output: 3,
+            },
+            inputs: vec![SlotInput {
+                buf: BufferRef(10),
+                map: IndexMap::per_col(),
+            }],
+            neighbour: None,
+            scatter: None,
+            paired: None,
+        };
+        let unary_scatter = StoreSlot {
+            dag: PointwiseDAG {
+                n_inputs: 1,
+                ops: vec![Pw::LoadInput(0), Pw::Relu(0)],
+                output: 1,
+            },
+            inputs: Vec::new(),
+            neighbour: None,
+            scatter: Some(IndexMap::transpose_2d()),
+            paired: None,
+        };
+        let rmsnorm_pro = LoadSlot {
+            inputs: vec![
+                SlotInput {
+                    buf: BufferRef(11),
+                    map: IndexMap::per_row(),
+                },
+                SlotInput {
+                    buf: BufferRef(12),
+                    map: IndexMap::per_k_col(),
+                },
+            ],
+        };
+
+        let flags = ValidationFlags::all() ^ ValidationFlags::BINDINGS;
+        let coop16 = CoopConfig::square(16, true);
+        let coop8 = CoopConfig::square(8, false);
+        let coop_caps = Capabilities::COOPERATIVE_MATRIX
+            | Capabilities::SUBGROUP
+            | Capabilities::SHADER_FLOAT16;
+
+        for (label, coop, small_tile, caps) in [
+            ("scalar64", None, false, Capabilities::empty()),
+            ("scalar32", None, true, Capabilities::empty()),
+            ("coop16_f16", Some(&coop16), false, coop_caps),
+            ("coop8_f32", Some(&coop8), false, coop_caps),
+        ] {
+            // 2-way with per-slice Bias+ReLU epilogue.
+            let m_epi = generate_horizontal_matmul_with_modifiers(
+                ShaderGroup::MatMul,
+                2,
+                coop,
+                small_tile,
+                None,
+                Some(&bias_relu),
+                2,
+                workgroup::SUBGROUP_WIDTH,
+            );
+            assert!(
+                m_epi.source.contains("epi_buf_0_s0") && m_epi.source.contains("epi_buf_0_s1"),
+                "{label}: expected per-slice epilogue buffer declarations"
+            );
+            Validator::new(flags, caps)
+                .validate(&m_epi.module)
+                .unwrap_or_else(|e| panic!("{label} horiz2 bias+relu: {e}"));
+
+            // 2-way mixed: slice 0 Bias+ReLU, slice 1 bare.
+            let m_mixed = generate_horizontal_matmul_with_modifiers(
+                ShaderGroup::MatMul,
+                2,
+                coop,
+                small_tile,
+                None,
+                Some(&bias_relu),
+                1,
+                workgroup::SUBGROUP_WIDTH,
+            );
+            assert!(
+                m_mixed.source.contains("epi_buf_0_s0") && !m_mixed.source.contains("epi_buf_0_s1"),
+                "{label}: expected only slice 0 epilogue buffer declaration in mixed batch"
+            );
+            Validator::new(flags, caps)
+                .validate(&m_mixed.module)
+                .unwrap_or_else(|e| panic!("{label} horiz2 mixed bias+bare: {e}"));
+
+            // 2-way with shared RmsNorm prologue.
+            let m_pro = generate_horizontal_matmul_with_modifiers(
+                ShaderGroup::MatMul,
+                2,
+                coop,
+                small_tile,
+                Some(&rmsnorm_pro),
+                None,
+                0,
+                workgroup::SUBGROUP_WIDTH,
+            );
+            Validator::new(flags, caps)
+                .validate(&m_pro.module)
+                .unwrap_or_else(|e| panic!("{label} horiz2 rmsnorm prologue: {e}"));
+
+            // 3-way with unary ReLU + Transpose2D scatter.
+            let m_scat = generate_horizontal_matmul_with_modifiers(
+                ShaderGroup::MatMul,
+                3,
+                coop,
+                small_tile,
+                None,
+                Some(&unary_scatter),
+                3,
+                workgroup::SUBGROUP_WIDTH,
+            );
+            Validator::new(flags, caps)
+                .validate(&m_scat.module)
+                .unwrap_or_else(|e| panic!("{label} horiz3 relu+transpose: {e}"));
+
+            // Mixed RoPE + bare horizontal batches (GQA 2-way K+V and MHA 3-way Q+K+V).
+            if !small_tile {
+                let head_dim = if label == "coop8_f32" { 32 } else { 64 };
+                let rope_epi = StoreSlot {
+                    dag: PointwiseDAG {
+                        n_inputs: 1,
+                        ops: vec![Pw::LoadInput(0)],
+                        output: 0,
+                    },
+                    inputs: vec![],
+                    neighbour: Some(crate::compile::NeighbourStage::RoPE {
+                        head_dim,
+                        theta_bits: 10000.0f32.to_bits(),
+                        position: crate::compile::RoPEPosition::Static { pos_offset: 0 },
+                        inverse: false,
+                    }),
+                    scatter: None,
+                    paired: None,
+                };
+                for (count, epi_slices) in [(2, 1), (3, 2)] {
+                    let m_rope = generate_horizontal_matmul_with_modifiers(
+                        ShaderGroup::MatMul,
+                        count,
+                        coop,
+                        false,
+                        None,
+                        Some(&rope_epi),
+                        epi_slices,
+                        workgroup::SUBGROUP_WIDTH,
+                    );
+                    Validator::new(flags, caps)
+                        .validate(&m_rope.module)
+                        .unwrap_or_else(|e| {
+                            panic!("{label} horiz{count} mixed rope({epi_slices}): {e}")
+                        });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn register_conv_and_matmul_hoist_invariant_epilogue_loads() {
+        use crate::compile::{BufferRef, Coord, IndexMap, SlotInput, StoreSlot};
+        use crate::kernels::conv::RegisterBlock;
+        use crate::kernels::matmul::{Layout, RegisterTile};
+        use crate::schedule::{PointwiseDAG, Pw};
+        use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+        let flags = ValidationFlags::all() ^ ValidationFlags::BINDINGS;
+        let caps = Capabilities::empty();
+
+        // Bias (Row) + Residual (Flat) + ReLU epilogue for register conv.
+        let conv_epi = StoreSlot {
+            dag: PointwiseDAG {
+                n_inputs: 3,
+                ops: vec![
+                    Pw::LoadInput(0),
+                    Pw::LoadInput(1),
+                    Pw::Add(0, 1),
+                    Pw::LoadInput(2),
+                    Pw::Add(2, 3),
+                    Pw::Const(0.0f32.to_bits()),
+                    Pw::Max(4, 5),
+                ],
+                output: 6,
+            },
+            inputs: vec![
+                SlotInput {
+                    buf: BufferRef(10),
+                    map: IndexMap::axis(Coord::Row),
+                },
+                SlotInput {
+                    buf: BufferRef(11),
+                    map: IndexMap::axis(Coord::Flat),
+                },
+            ],
+            neighbour: None,
+            scatter: None,
+            paired: None,
+        };
+
+        for (block, co, oh, ow, expected_bias_loads) in [
+            (
+                RegisterBlock {
+                    channels: 16,
+                    pixels: 4,
+                    threads: 32,
+                },
+                128,
+                28,
+                28,
+                16,
+            ),
+            (
+                RegisterBlock {
+                    channels: 8,
+                    pixels: 8,
+                    threads: 32,
+                },
+                128,
+                28,
+                28,
+                8,
+            ),
+            (
+                RegisterBlock {
+                    channels: 8,
+                    pixels: 4,
+                    threads: 32,
+                },
+                35,
+                7,
+                7,
+                8,
+            ),
+        ] {
+            let params = [4, 64, oh, ow, co, 1, 1, 1, 0, oh, ow, 0];
+            let m = generate_register_conv(&params, block, Some(&conv_epi));
+            let bias_loads = m.source.matches("epi_buf_0[").count();
+            assert_eq!(
+                bias_loads, expected_bias_loads,
+                "block={block:?} co={co} {oh}x{ow}: expected {expected_bias_loads} hoisted bias loads, got {bias_loads}"
+            );
+            assert_eq!(
+                m.source.matches("epi_buf_1[").count(),
+                1,
+                "per-element residual should remain inside apply_epilogue"
+            );
+            Validator::new(flags, caps)
+                .validate(&m.module)
+                .unwrap_or_else(|e| panic!("register conv hoisted epilogue {block:?}: {e}"));
+        }
+
+        // Register matmul (rows=8) with per-column bias: 4 loads instead of 32.
+        let mm_bias = StoreSlot {
+            dag: PointwiseDAG {
+                n_inputs: 2,
+                ops: vec![Pw::LoadInput(0), Pw::LoadInput(1), Pw::Add(0, 1)],
+                output: 2,
+            },
+            inputs: vec![SlotInput {
+                buf: BufferRef(10),
+                map: IndexMap::axis(Coord::Col),
+            }],
+            neighbour: None,
+            scatter: None,
+            paired: None,
+        };
+        let tile = RegisterTile {
+            rows: 8,
+            threads: 64,
+        };
+        let mm = generate_register_matmul(
+            [64, 64, 64],
+            tile,
+            Layout::Plain,
+            ProductBindings::Matmul,
+            None,
+            Some(&mm_bias),
+        );
+        assert_eq!(
+            mm.source.matches("epi_buf_0[").count(),
+            4,
+            "register matmul should hoist per-column bias to 4 vec4-lane loads"
+        );
+        Validator::new(flags, caps)
+            .validate(&mm.module)
+            .unwrap_or_else(|e| panic!("register matmul hoisted col bias: {e}"));
+
+        // 1x1 conv via register matmul (`ProductBindings::Conv`) with per-row bias:
+        // 8 loads (one per row) instead of 32 (4 per row).
+        let conv1x1_bias = StoreSlot {
+            dag: mm_bias.dag.clone(),
+            inputs: vec![SlotInput {
+                buf: BufferRef(10),
+                map: IndexMap::axis(Coord::Row),
+            }],
+            neighbour: None,
+            scatter: None,
+            paired: None,
+        };
+        let c1 = generate_register_matmul(
+            [64, 64, 64],
+            tile,
+            Layout::Plain,
+            ProductBindings::Conv,
+            None,
+            Some(&conv1x1_bias),
+        );
+        assert_eq!(
+            c1.source.matches("epi_buf_0[").count(),
+            8,
+            "register 1x1 conv should hoist per-row bias to 8 row loads"
+        );
+        Validator::new(flags, caps)
+            .validate(&c1.module)
+            .unwrap_or_else(|e| panic!("register 1x1 conv hoisted row bias: {e}"));
+    }
+
+    #[test]
+    fn paired_store_and_inverse_rope_validate_with_naga() {
+        use crate::compile::{
+            BufferRef, IndexMap, NeighbourStage, PairedStore, RoPEPosition, SlotInput, StoreSlot,
+        };
+        use crate::schedule::{PointwiseDAG, Pw};
+        use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+        let paired_epi = StoreSlot {
+            dag: PointwiseDAG {
+                n_inputs: 3,
+                ops: vec![
+                    Pw::LoadInput(0),
+                    Pw::LoadInput(1),
+                    Pw::LoadInput(2),
+                    Pw::Sigmoid(1),
+                    Pw::Mul(1, 3),
+                    Pw::Const(1.0f32.to_bits()),
+                    Pw::Sub(5, 3),
+                    Pw::Mul(4, 6),
+                    Pw::Add(3, 7),
+                    Pw::Mul(0, 2),
+                    Pw::Mul(9, 8),
+                ],
+                output: 10,
+            },
+            inputs: vec![
+                SlotInput {
+                    buf: BufferRef(10),
+                    map: IndexMap::row_strided_col(128, 0),
+                },
+                SlotInput {
+                    buf: BufferRef(10),
+                    map: IndexMap::row_strided_col(128, 64),
+                },
+            ],
+            neighbour: None,
+            scatter: Some(IndexMap::row_strided_col(128, 0)),
+            paired: Some(PairedStore {
+                dag: PointwiseDAG {
+                    n_inputs: 3,
+                    ops: vec![
+                        Pw::LoadInput(0),
+                        Pw::LoadInput(1),
+                        Pw::Sigmoid(1),
+                        Pw::Mul(1, 2),
+                        Pw::Mul(0, 3),
+                    ],
+                    output: 4,
+                },
+                offset: 64,
+            }),
+        };
+
+        let inv_rope_epi = StoreSlot {
+            dag: PointwiseDAG {
+                n_inputs: 1,
+                ops: vec![Pw::LoadInput(0)],
+                output: 0,
+            },
+            inputs: Vec::new(),
+            neighbour: Some(NeighbourStage::RoPE {
+                head_dim: 32,
+                theta_bits: 10000.0f32.to_bits(),
+                position: RoPEPosition::Static { pos_offset: 0 },
+                inverse: true,
+            }),
+            scatter: None,
+            paired: None,
+        };
+
+        let flags = ValidationFlags::all() ^ ValidationFlags::BINDINGS;
+        let coop16 = CoopConfig::square(16, true);
+        let coop8 = CoopConfig::square(8, false);
+        let coop_caps = Capabilities::COOPERATIVE_MATRIX
+            | Capabilities::SUBGROUP
+            | Capabilities::SHADER_FLOAT16;
+
+        // 1. PairedStore on Scalar, SmallTile, Register, Cooperative F16, Apple 8x8 F32, SumRows.
+        let m_scalar = generate_matmul_with_modifiers(
+            ShaderGroup::MatMulBT,
+            None,
+            Some(&paired_epi),
+            MatMulOptions::default(),
+        );
+        Validator::new(flags, Capabilities::empty())
+            .validate(&m_scalar.module)
+            .expect("scalar paired store");
+
+        let m_reg = generate_register_matmul(
+            [64, 64, 64],
+            crate::kernels::matmul::RegisterTile {
+                rows: 4,
+                threads: 64,
+            },
+            crate::kernels::matmul::Layout::TransposedB,
+            ProductBindings::Matmul,
+            None,
+            Some(&paired_epi),
+        );
+        Validator::new(flags, Capabilities::empty())
+            .validate(&m_reg.module)
+            .expect("register paired store");
+
+        let m_coop16 = gen_matmul_coop_with_modifiers(
+            false,
+            MatMulCoopVariant::BT,
+            &coop16,
+            None,
+            Some(&paired_epi),
+            WeightFormat::F32,
+            workgroup::SUBGROUP_WIDTH,
+        );
+        Validator::new(flags, coop_caps)
+            .validate(&m_coop16.module)
+            .expect("coop16 paired store");
+
+        let m_coop8 = gen_matmul_coop_with_modifiers(
+            false,
+            MatMulCoopVariant::BT,
+            &coop8,
+            None,
+            Some(&paired_epi),
+            WeightFormat::F32,
+            workgroup::SUBGROUP_WIDTH,
+        );
+        Validator::new(flags, coop_caps)
+            .validate(&m_coop8.module)
+            .expect("coop8 paired store");
+
+        let m_sum = generate_sum_rows_with_epilogue(&paired_epi);
+        Validator::new(flags, Capabilities::empty())
+            .validate(&m_sum.module)
+            .expect("sum_rows paired store");
+
+        // 2. Inverse RoPE (RoPEGrad) on Scalar, Coop16, Coop8, and GEMV.
+        let m_rope_scalar = generate_matmul_with_modifiers(
+            ShaderGroup::MatMulBT,
+            None,
+            Some(&inv_rope_epi),
+            MatMulOptions::default(),
+        );
+        assert!(m_rope_scalar.source.contains("-sin(angle)"));
+        Validator::new(flags, Capabilities::empty())
+            .validate(&m_rope_scalar.module)
+            .expect("scalar inverse rope");
+
+        let m_rope_coop16 = gen_matmul_coop_with_modifiers(
+            false,
+            MatMulCoopVariant::BT,
+            &coop16,
+            None,
+            Some(&inv_rope_epi),
+            WeightFormat::F32,
+            workgroup::SUBGROUP_WIDTH,
+        );
+        assert!(m_rope_coop16.source.contains("-sin(angle)"));
+        Validator::new(flags, coop_caps)
+            .validate(&m_rope_coop16.module)
+            .expect("coop16 inverse rope");
+
+        let m_rope_coop8 = gen_matmul_coop_with_modifiers(
+            false,
+            MatMulCoopVariant::BT,
+            &coop8,
+            None,
+            Some(&inv_rope_epi),
+            WeightFormat::F32,
+            workgroup::SUBGROUP_WIDTH,
+        );
+        assert!(m_rope_coop8.source.contains("-sin(angle)"));
+        Validator::new(flags, coop_caps)
+            .validate(&m_rope_coop8.module)
+            .expect("coop8 inverse rope");
+
+        let m_rope_gemv = generate_gemv_rope(
+            ShaderGroup::MatMulGemv,
+            WeightFormat::F32,
+            GemvShape::initial(ShaderGroup::MatMulGemv),
+            false,
+            &inv_rope_epi,
+        );
+        assert!(m_rope_gemv.source.contains("-sin(angle)"));
+        Validator::new(flags, Capabilities::empty())
+            .validate(&m_rope_gemv.module)
+            .expect("gemv inverse rope");
     }
 }
 

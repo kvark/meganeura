@@ -415,11 +415,13 @@ pub fn generate_workgroup_matmul(
         SUBGROUP_WIDTH,
         row_bounds,
         None,
+        None,
     )
 }
 
 /// [`generate_workgroup_matmul`] specialized to a device's `(native, subgroup)`
-/// and optional unary [`crate::compile::MatMulEpilogue`].
+/// and optional [`crate::compile::MatMulPrologue`] / [`crate::compile::MatMulEpilogue`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn generate_workgroup_matmul_for_device(
     group: ShaderGroup,
     shape: WorkgroupMatmulShape,
@@ -427,6 +429,7 @@ pub(crate) fn generate_workgroup_matmul_for_device(
     native: [u32; 3],
     subgroup: u32,
     row_bounds: bool,
+    prologue: Option<&crate::compile::MatMulPrologue>,
     epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     types.validate();
@@ -436,13 +439,13 @@ pub(crate) fn generate_workgroup_matmul_for_device(
             DType::F32 | DType::F16 | DType::BF16
         ));
         return generate_subgroup_matmul(
-            group, shape, types, native, subgroup, row_bounds, epilogue,
+            group, shape, types, native, subgroup, row_bounds, prologue, epilogue,
         );
     }
     assert!(matches!(types.multiply, DType::F16 | DType::BF16));
     assert!(
-        epilogue.is_none(),
-        "workgroup-scope matmul does not stage fused epilogues"
+        prologue.is_none() && epilogue.is_none(),
+        "workgroup-scope matmul does not stage fused prologues or epilogues"
     );
     let (addend, variant) = coop_shape(group).expect("workgroup matmul group");
     let WorkgroupMatmulShape {
@@ -648,6 +651,7 @@ fn conv_split_images(split: bool, batch: u32) -> Images {
 /// and K may end inside a stage. Partitions own whole K stages and write
 /// compact M*N slices; ragged rows, fused epilogues and reduced outputs leave
 /// through a per-subgroup shared tile.
+#[allow(clippy::too_many_arguments)]
 fn generate_subgroup_matmul(
     group: ShaderGroup,
     shape: WorkgroupMatmulShape,
@@ -655,18 +659,19 @@ fn generate_subgroup_matmul(
     native: [u32; 3],
     subgroup: u32,
     row_bounds: bool,
+    prologue: Option<&crate::compile::MatMulPrologue>,
     epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     let (addend, variant) = coop_shape(group).expect("workgroup matmul group");
     let mut header = String::from(
         "struct Params { m: u32, n: u32, k: u32, splits: u32 }\nvar<uniform> params: Params;\n",
     );
-    for (name, storage) in [("a", types.a), ("b", types.b)] {
-        header += &format!(
-            "var<storage> matrix_{name}: array<vec4<{}>>;\n",
-            MatrixTypes::name(storage)
-        );
-    }
+    let a_array = format!("array<vec4<{}>>", MatrixTypes::name(types.a));
+    header += &format!("var<storage> matrix_a: {a_array};\n");
+    header += &format!(
+        "var<storage> matrix_b: array<vec4<{}>>;\n",
+        MatrixTypes::name(types.b)
+    );
     header += &format!(
         "var<storage, read_write> matrix_c: array<{}>;\n",
         MatrixTypes::name(types.output)
@@ -687,16 +692,18 @@ fn generate_subgroup_matmul(
             b: "matrix_b",
             c: "matrix_c",
             addend: addend.then_some("src"),
-            prologue: None,
+            prologue,
             epilogue,
             images: None,
             fixed_splits: None,
             unaligned_loads: false,
             copies: 1,
+            epilogue_slices: 0,
             row_bounds,
             column_bounds: false,
             gather: [None, None],
             scatter: None,
+            scatter_spatial: None,
         },
     )
 }
@@ -712,6 +719,7 @@ pub(crate) fn generate_subgroup_pointwise_conv(
     native: [u32; 3],
     subgroup: u32,
     params: &crate::kernels::conv::Params,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     assert!(params.vectorized_forward());
     assert_eq!(
@@ -745,7 +753,7 @@ pub(crate) fn generate_subgroup_pointwise_conv(
             c: "dst",
             addend: None,
             prologue: None,
-            epilogue: None,
+            epilogue,
             images: Some(Images {
                 a: "0u".into(),
                 b: "image * k * n".into(),
@@ -755,10 +763,12 @@ pub(crate) fn generate_subgroup_pointwise_conv(
             fixed_splits: None,
             unaligned_loads: false,
             copies: 1,
+            epilogue_slices: 0,
             row_bounds: !m.is_multiple_of(shape.rows),
             column_bounds: !spatial.is_multiple_of(shape.columns),
             gather: [None, None],
             scatter: None,
+            scatter_spatial: None,
         },
     )
 }
@@ -808,10 +818,12 @@ pub(crate) fn generate_subgroup_pointwise_weight_grad(
             fixed_splits: None,
             unaligned_loads: false,
             copies: 1,
+            epilogue_slices: 0,
             row_bounds: !m.is_multiple_of(shape.rows),
             column_bounds: !n.is_multiple_of(shape.columns),
             gather: [None, None],
             scatter: None,
+            scatter_spatial: None,
         },
     )
 }
@@ -977,6 +989,7 @@ fn gather_x4(_chunk: u32, column: u32, kk0: u32, end: u32) -> vec4<f32> {{
             fixed_splits: None,
             unaligned_loads: false,
             copies: 1,
+            epilogue_slices: 0,
             row_bounds: !m.is_multiple_of(shape.rows),
             column_bounds: !n.is_multiple_of(shape.columns),
             gather: [
@@ -990,6 +1003,7 @@ fn gather_x4(_chunk: u32, column: u32, kk0: u32, end: u32) -> vec4<f32> {{
                 }),
             ],
             scatter: None,
+            scatter_spatial: None,
         },
     )
 }
@@ -1006,6 +1020,7 @@ pub(crate) fn generate_subgroup_gathered_conv(
     subgroup: u32,
     params: &crate::kernels::conv::Params,
     split: bool,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     assert_eq!(
         (types.a, types.b, types.output),
@@ -1096,13 +1111,14 @@ fn gather_x4(image: u32, pos: u32, tap0: u32, end: u32) -> vec4<f32> {{
             c: "dst",
             addend: None,
             prologue: None,
-            epilogue: None,
+            epilogue,
             // Split K: workgroup Z is (image, chunk), and each chunk writes its
             // partial at [chunk][image] for the SumRows that follows.
             images: Some(conv_split_images(split, p.batch)),
             fixed_splits: None,
             unaligned_loads: false,
             copies: 1,
+            epilogue_slices: 0,
             row_bounds: !m.is_multiple_of(shape.rows),
             column_bounds: !n.is_multiple_of(shape.columns),
             gather: [
@@ -1116,6 +1132,7 @@ fn gather_x4(image: u32, pos: u32, tap0: u32, end: u32) -> vec4<f32> {{
                 }),
             ],
             scatter: None,
+            scatter_spatial: None,
         },
     )
 }
@@ -1131,6 +1148,7 @@ pub(crate) fn generate_subgroup_gathered_pointwise_grad_input(
     subgroup: u32,
     params: &crate::kernels::conv::Params,
     split: bool,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     assert_eq!(
         (types.a, types.b, types.output),
@@ -1184,11 +1202,12 @@ fn gather_dy4(image: u32, pos: u32, co0: u32, end: u32) -> vec4<f32> {{
             c: "dst",
             addend: None,
             prologue: None,
-            epilogue: None,
+            epilogue,
             images: Some(conv_split_images(split, p.batch)),
             fixed_splits: None,
             unaligned_loads: false,
             copies: 1,
+            epilogue_slices: 0,
             row_bounds: !m.is_multiple_of(shape.rows),
             column_bounds: !n.is_multiple_of(shape.columns),
             gather: [
@@ -1202,6 +1221,7 @@ fn gather_dy4(image: u32, pos: u32, co0: u32, end: u32) -> vec4<f32> {{
                 }),
             ],
             scatter: None,
+            scatter_spatial: None,
         },
     )
 }
@@ -1223,6 +1243,7 @@ pub(crate) fn generate_subgroup_phased_grad_input(
     subgroup: u32,
     params: &crate::kernels::conv::Params,
     transposed: bool,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     use std::fmt::Write as _;
     assert_eq!(
@@ -1496,7 +1517,7 @@ let k = {co_n}u * taps;",
             c: "dst",
             addend: None,
             prologue: None,
-            epilogue: None,
+            epilogue,
             images: Some(Images {
                 a: "0u".into(),
                 b: "0u".into(),
@@ -1506,6 +1527,7 @@ let k = {co_n}u * taps;",
             fixed_splits: None,
             unaligned_loads: false,
             copies: 1,
+            epilogue_slices: 0,
             row_bounds: !m.is_multiple_of(shape.rows),
             // Phase sizes differ; every column tile checks its phase's.
             column_bounds: true,
@@ -1520,6 +1542,7 @@ let k = {co_n}u * taps;",
                 }),
             ],
             scatter: Some(scatter),
+            scatter_spatial: Some(p.in_h * p.in_w),
         },
     )
 }
@@ -1617,12 +1640,14 @@ pub(crate) fn generate_subgroup_winograd(
             fixed_splits: None,
             unaligned_loads: false,
             copies: 1,
+            epilogue_slices: 0,
             // Channels fill whole row tiles; the transform's tile count may end
             // inside a column tile, in whole vectors.
             row_bounds: false,
             column_bounds: true,
             gather: [None, None],
             scatter: None,
+            scatter_spatial: None,
         },
     )
 }
@@ -1775,7 +1800,7 @@ pub(super) struct SubgroupLayout<'a> {
     /// Optional fused A-operand prologue (e.g. RmsNorm scale factors) applied
     /// in registers before staging A into shared memory.
     pub(super) prologue: Option<&'a crate::compile::MatMulPrologue>,
-    /// Optional fused unary elementwise epilogue applied in the store loop.
+    /// Optional fused elementwise epilogue applied in the store loop.
     pub(super) epilogue: Option<&'a crate::compile::MatMulEpilogue>,
     /// Per-image products in place of K partitions over workgroup Z.
     pub(super) images: Option<Images>,
@@ -1788,6 +1813,9 @@ pub(super) struct SubgroupLayout<'a> {
     /// Horizontal batch copies (`1` for ordinary products; `2..=3` to dispatch
     /// `matrix_b{i}` / `matrix_c{i}` by `workgroup_id.z`).
     pub(super) copies: u32,
+    /// Number of leading horizontal slices (`0..epilogue_slices`) that apply
+    /// `epilogue`. `0` defaults to all `copies` when `epilogue.is_some()`.
+    pub(super) epilogue_slices: u32,
     pub(super) row_bounds: bool,
     pub(super) column_bounds: bool,
     /// Gathers for A and B in place of their vector loads: operands with no
@@ -1799,6 +1827,10 @@ pub(super) struct SubgroupLayout<'a> {
     /// positions (one stride phase of an image). Stores pass through shared
     /// memory.
     pub(super) scatter: Option<String>,
+    /// When `scatter` remaps a phase-compressed column to an NCHW spatial pixel
+    /// (`ph_image`, `r`, `ih`, `iw`), `scatter_spatial` is `in_h * in_w` so
+    /// fused store epilogues read the true NCHW coordinates `(idx, row, col, batch_row)`.
+    pub(super) scatter_spatial: Option<u32>,
 }
 
 /// A WGSL function `fn(image, row, k) -> T` in a kernel's header that
@@ -1843,48 +1875,39 @@ pub(super) fn subgroup_kernel(
     let bf16 = types.multiply == DType::BF16;
     let multiply = MatrixTypes::name(types.multiply);
     types.validate();
-    let mut prologue_decls = String::new();
-    let mut prologue_cache_decls = String::new();
-    let mut prologue_cache_init = String::new();
-    let mut prologue_transform = String::new();
-    if let Some(prologue) = layout.prologue {
-        use crate::compile::PrologueLoadKind;
-        let mut has_per_row = false;
-        for (i, factor) in prologue.factors.iter().enumerate() {
-            let buf_name = format!("prologue_buf_{i}");
-            let _ = writeln!(prologue_decls, "var<storage> {buf_name}: array<f32>;");
-            match factor.1 {
-                PrologueLoadKind::PerRow => {
-                    has_per_row = true;
-                    let cache_name = format!("prologue_cache_{i}");
-                    let _ = writeln!(
-                        prologue_cache_decls,
-                        "var<workgroup> {cache_name}: array<f32, {bm}>;"
-                    );
-                    let _ = writeln!(
-                        prologue_cache_init,
-                        "for (var pi = lid; pi < {bm}u; pi += {threads}u) {{ let gr = row + pi; {cache_name}[pi] = select(0.0, {buf_name}[gr], gr < m); }}"
-                    );
-                    let _ = write!(prologue_transform, " * {cache_name}[gr - row]");
-                }
-                PrologueLoadKind::PerKCol => {
-                    let _ = write!(prologue_transform, " * {buf_name}[tc]");
-                }
-            }
-        }
-        if has_per_row {
-            prologue_cache_init += "workgroupBarrier();\n";
-        }
-    }
-    let (epi_decl, epi_body) = match layout.epilogue {
-        Some(epi) => {
-            assert!(
-                epi.inputs.is_empty(),
-                "subgroup_kernel epilogue expects unary DAG without extra buffer bindings"
+    let (prologue_decls, prologue_cache_decls, prologue_cache_init, prologue_transform) =
+        if let Some(prologue) = layout.prologue {
+            assert_eq!(
+                types.a,
+                DType::F32,
+                "fused A prologue requires F32 A storage"
             );
-            super::matmul_epilogue_to_wgsl(epi)
-        }
-        None => (String::new(), String::new()),
+            let (mut d, mut cd, mut ci, body) =
+                super::matmul_prologue_body_wgsl(prologue, bm, threads, "lid", "row", "m", "k");
+            if !d.is_empty() {
+                d.push('\n');
+            }
+            if !cd.is_empty() {
+                cd.push('\n');
+            }
+            if !ci.is_empty() {
+                ci.push('\n');
+            }
+            (d, cd, ci, body)
+        } else {
+            (String::new(), String::new(), String::new(), String::new())
+        };
+    let copies = layout.copies.max(1);
+    let epilogue_slices = if layout.epilogue.is_none() {
+        0
+    } else if layout.epilogue_slices == 0 {
+        copies
+    } else {
+        layout.epilogue_slices
+    };
+    let epi_decl = match layout.epilogue {
+        Some(epi) => super::matmul_epilogue_decls_horizontal(epi, copies > 1, epilogue_slices),
+        None => String::new(),
     };
     let a_t = variant == MatMulCoopVariant::AT;
     let b_t = variant == MatMulCoopVariant::BT;
@@ -1913,7 +1936,6 @@ pub(super) fn subgroup_kernel(
         if b_t { "k" } else { "n" },
         "n",
     );
-    let copies = layout.copies.max(1);
     let split_k = layout.images.is_none() && copies == 1 && layout.fixed_splits != Some(1);
     let (a_off, b_off, c_off) = match layout.images {
         Some(ref images) => (images.a.clone(), images.b.clone(), images.c.clone()),
@@ -1956,12 +1978,14 @@ pub(super) fn subgroup_kernel(
     if !prologue_cache_decls.is_empty() {
         s += &prologue_cache_decls;
     }
+    let epi_pairwise = layout.epilogue.and_then(|e| e.neighbour.as_ref());
     if scratch {
-        let _ = writeln!(
-            s,
-            "var<workgroup> scratch: array<f32, {}>;",
+        let scratch_len = if epi_pairwise.is_some() {
+            wr * nm * bn
+        } else {
             wr * wc * tile_elems
-        );
+        };
+        let _ = writeln!(s, "var<workgroup> scratch: array<f32, {scratch_len}>;");
     }
     let range = if let Some(Images {
         batch: Some(batch), ..
@@ -1996,7 +2020,26 @@ let first = (group.z * base + min(group.z, extra)) * {ks}u;
 let end = min(k, first + (base + select(0u, 1u, group.z < extra)) * {ks}u);"
         )
     };
-    let emit_body = |b_buf: &str, c_buf: &str| -> String {
+    let store_env = crate::compile::slot::CoordEnv {
+        m: "m",
+        n: "n",
+        k_dim: "k",
+        ..crate::compile::slot::CoordEnv::STORE_DEFAULT
+    };
+    let emit_body = |b_buf: &str, c_buf: &str, slice_suffix: &str, has_epilogue: bool| -> String {
+        let slice_epi = if has_epilogue { layout.epilogue } else { None };
+        let slice_pairwise = slice_epi.and_then(|e| e.neighbour.as_ref());
+        let slice_scratch = bounded
+            || types.output != DType::F32
+            || layout.scatter.is_some()
+            || slice_epi.is_some();
+        let epi_body = match slice_epi {
+            Some(epi) => super::matmul_epilogue_body_with_suffix(epi, &store_env, slice_suffix),
+            None => String::new(),
+        };
+        let epi_paired = slice_epi.and_then(|epi| {
+            super::matmul_epilogue_paired_body_with_suffix(epi, &store_env, slice_suffix)
+        });
         let mut body = String::new();
         let _ = writeln!(
             body,
@@ -2030,93 +2073,41 @@ let wcol = (sg % {wc}u) * {}u;",
             lines: u32,
             width: u32,
             pitch: u32,
-            index: &'static str,
-            guard: &'static str,
-            row_coord: &'static str,
-            row_limit: &'static str,
-            col_coord: &'static str,
-            col_limit: &'static str,
+            k_is_row: bool,
+            tile_origin: &'static str,
+            tile_limit: &'static str,
+            check_tile_bounds: bool,
             ld: &'static str,
             base: &'static str,
         }
         let plans = [
-            if a_t {
-                Plan {
-                    name: "a",
-                    buffer: layout.a,
-                    storage: types.a,
-                    lines: ks,
-                    width: bm,
-                    pitch: a_pitch,
-                    index: "(a_base + (T + L) * lda + row + C) / 4u",
-                    guard: "T + L < end && row + C < m",
-                    row_coord: "T + L",
-                    row_limit: "end",
-                    col_coord: "row + C",
-                    col_limit: "m",
-                    ld: "lda",
-                    base: "a_base",
-                }
-            } else {
-                Plan {
-                    name: "a",
-                    buffer: layout.a,
-                    storage: types.a,
-                    lines: bm,
-                    width: ks,
-                    pitch: a_pitch,
-                    index: "(a_base + (row + L) * lda + T + C) / 4u",
-                    guard: "row + L < m && T + C < end",
-                    row_coord: "row + L",
-                    row_limit: "m",
-                    col_coord: "T + C",
-                    col_limit: "end",
-                    ld: "lda",
-                    base: "a_base",
-                }
+            Plan {
+                name: "a",
+                buffer: layout.a,
+                storage: types.a,
+                lines: if a_t { ks } else { bm },
+                width: if a_t { bm } else { ks },
+                pitch: a_pitch,
+                k_is_row: a_t,
+                tile_origin: "row",
+                tile_limit: "m",
+                check_tile_bounds: true,
+                ld: "lda",
+                base: "a_base",
             },
-            if b_t {
-                Plan {
-                    name: "b",
-                    buffer: b_buf,
-                    storage: types.b,
-                    lines: bn,
-                    width: ks,
-                    pitch: b_pitch,
-                    index: "(b_base + (col + L) * ldb + T + C) / 4u",
-                    guard: if layout.column_bounds {
-                        "col + L < n && T + C < end"
-                    } else {
-                        "T + C < end"
-                    },
-                    row_coord: "col + L",
-                    row_limit: "n",
-                    col_coord: "T + C",
-                    col_limit: "end",
-                    ld: "ldb",
-                    base: "b_base",
-                }
-            } else {
-                Plan {
-                    name: "b",
-                    buffer: b_buf,
-                    storage: types.b,
-                    lines: ks,
-                    width: bn,
-                    pitch: b_pitch,
-                    index: "(b_base + (T + L) * ldb + col + C) / 4u",
-                    guard: if layout.column_bounds {
-                        "T + L < end && col + C < n"
-                    } else {
-                        "T + L < end"
-                    },
-                    row_coord: "T + L",
-                    row_limit: "end",
-                    col_coord: "col + C",
-                    col_limit: "n",
-                    ld: "ldb",
-                    base: "b_base",
-                }
+            Plan {
+                name: "b",
+                buffer: b_buf,
+                storage: types.b,
+                lines: if b_t { bn } else { ks },
+                width: if b_t { ks } else { bn },
+                pitch: b_pitch,
+                k_is_row: !b_t,
+                tile_origin: "col",
+                tile_limit: "n",
+                check_tile_bounds: layout.column_bounds,
+                ld: "ldb",
+                base: "b_base",
             },
         ];
         // With double-buffered prefetch, global loads for stage `t + ks` overlap
@@ -2148,94 +2139,126 @@ let wcol = (sg % {wc}u) * {}u;",
                     String::new()
                 };
                 let value = format!("v{}{e}", plan.name);
-                let prologue_stmt = if plan.name == "a" && !prologue_transform.is_empty() {
-                    let mut stmt = String::new();
-                    for (lane_idx, comp) in ["x", "y", "z", "w"].iter().enumerate() {
-                        let (gr, tc) = if a_t {
-                            (
-                                format!("row + {column} + {lane_idx}u"),
-                                format!("T + {line}"),
-                            )
+                let emit_prologue_stmt = {
+                    let prologue_transform = prologue_transform.clone();
+                    let value = value.clone();
+                    let line = line.clone();
+                    let column = column.clone();
+                    let plan_name = plan.name;
+                    move |k_stage: &str| -> String {
+                        if plan_name == "a" && !prologue_transform.is_empty() {
+                            let mut stmt = String::new();
+                            for (lane_idx, comp) in ["x", "y", "z", "w"].iter().enumerate() {
+                                let (gr, tc) = if a_t {
+                                    (
+                                        format!("row + {column} + {lane_idx}u"),
+                                        format!("{k_stage} + {line}"),
+                                    )
+                                } else {
+                                    (
+                                        format!("row + {line}"),
+                                        format!("{k_stage} + {column} + {lane_idx}u"),
+                                    )
+                                };
+                                let _ = write!(
+                                    stmt,
+                                    " {{ let gr = {gr}; let tc = {tc}; if gr < m && tc < end {{ var a_val = {value}.{comp}; {prologue_transform} {value}.{comp} = a_val; }} }}"
+                                );
+                            }
+                            stmt
                         } else {
-                            (
-                                format!("row + {line}"),
-                                format!("T + {column} + {lane_idx}u"),
-                            )
-                        };
-                        let _ = write!(
-                            stmt,
-                            " {{ let gr = {gr}; let tc = {tc}; if gr < m && tc < end {{ {value}.{comp} = {value}.{comp}{prologue_transform}; }} }}"
-                        );
+                            String::new()
+                        }
                     }
-                    stmt
-                } else {
-                    String::new()
                 };
                 let gather = layout.gather[usize::from(plan.name == "b")];
-                let load_block = if gather.is_none() && layout.unaligned_loads {
-                    let rc = plan.row_coord.replace('L', &line).replace('C', &column);
-                    let cc = plan.col_coord.replace('L', &line).replace('C', &column);
-                    let rl = plan.row_limit;
-                    let cl = plan.col_limit;
-                    let ld = plan.ld;
-                    let base = plan.base;
-                    let buf = plan.buffer;
-                    format!(
-                        "if {in_tile}({rc}) < {rl} {{\n\
-                         if ({ld} & 3u) == 0u && ({cc}) + 4u <= {cl} {{\n\
-                         {value} = {buf}[({base} + ({rc}) * {ld} + ({cc})) >> 2u];\n\
-                         }} else {{\n\
-                         for (var u = 0u; u < 4u; u++) {{\n\
-                         if ({cc}) + u < {cl} {{\n\
-                         let flat = {base} + ({rc}) * {ld} + ({cc}) + u;\n\
-                         {value}[u] = {buf}[flat >> 2u][flat & 3u];\n\
-                         }}\n\
-                         }}\n\
-                         }}{prologue_stmt}\n\
-                         }}"
-                    )
-                } else {
-                    let index = plan.index.replace('L', &line).replace('C', &column);
-                    let mut guard = plan.guard.replace('L', &line).replace('C', &column);
-                    let mut loaded = format!("{}[{index}]", plan.buffer);
-                    // `T` stands for the stage's first K index until a stage is chosen.
-                    if let Some(Gather { name: f, vector }) = gather {
-                        let r = match (plan.name, a_t, b_t) {
-                            ("a", false, _) => format!("row + {line}"),
-                            ("b", _, true) => format!("col + {line}"),
-                            _ => panic!("gathers take K-contiguous operands"),
-                        };
-                        let img = if layout.images.is_some() {
-                            "image"
+                let unaligned_loads = gather.is_none() && layout.unaligned_loads;
+                let k_is_row = plan.k_is_row;
+                let tile_origin = plan.tile_origin;
+                let tile_limit = plan.tile_limit;
+                let check_tile_bounds = plan.check_tile_bounds;
+                let ld = plan.ld;
+                let base = plan.base;
+                let buf = plan.buffer.to_owned();
+                let plan_name = plan.name;
+                let has_images = layout.images.is_some();
+                let emit_load = {
+                    let value = value.clone();
+                    let in_tile = in_tile.clone();
+                    let line = line.clone();
+                    let column = column.clone();
+                    let scalar = scalar.to_owned();
+                    move |k_stage: &str| -> String {
+                        let pro_stmt = emit_prologue_stmt(k_stage);
+                        let (rc, rl, cc, cl) = if k_is_row {
+                            (
+                                format!("{k_stage} + {line}"),
+                                "end",
+                                format!("{tile_origin} + {column}"),
+                                tile_limit,
+                            )
                         } else {
-                            "0u"
+                            (
+                                format!("{tile_origin} + {line}"),
+                                tile_limit,
+                                format!("{k_stage} + {column}"),
+                                "end",
+                            )
                         };
-                        loaded = if vector {
-                            format!("{f}4({img}, {r}, T + {column}, end)")
+                        if unaligned_loads {
+                            format!(
+                                "if {in_tile}({rc}) < {rl} {{\n\
+                                 if ({ld} & 3u) == 0u && ({cc}) + 4u <= {cl} {{\n\
+                                 {value} = {buf}[({base} + ({rc}) * {ld} + ({cc})) >> 2u];\n\
+                                 }} else {{\n\
+                                 for (var u = 0u; u < 4u; u++) {{\n\
+                                 if ({cc}) + u < {cl} {{\n\
+                                 let flat = {base} + ({rc}) * {ld} + ({cc}) + u;\n\
+                                 {value}[u] = {buf}[flat >> 2u][flat & 3u];\n\
+                                 }}\n\
+                                 }}\n\
+                                 }}{pro_stmt}\n\
+                                 }}"
+                            )
+                        } else if let Some(Gather { name: f, vector }) = gather {
+                            let r = match (plan_name, a_t, b_t) {
+                                ("a", false, _) => format!("row + {line}"),
+                                ("b", _, true) => format!("col + {line}"),
+                                _ => panic!("gathers take K-contiguous operands"),
+                            };
+                            let img = if has_images { "image" } else { "0u" };
+                            let loaded = if vector {
+                                format!("{f}4({img}, {r}, {k_stage} + {column}, end)")
+                            } else {
+                                let parts: Vec<String> = (0..4)
+                                    .map(|e| format!("select({scalar}(0.0), {f}({img}, {r}, {k_stage} + {column} + {e}u), {k_stage} + {column} + {e}u < end)"))
+                                    .collect();
+                                format!("vec4<{scalar}>({})", parts.join(", "))
+                            };
+                            format!("if {in_tile}true {{ {value} = {loaded};{pro_stmt} }}")
                         } else {
-                            let parts: Vec<String> = (0..4)
-                                .map(|e| format!("select({scalar}(0.0), {f}({img}, {r}, T + {column} + {e}u), T + {column} + {e}u < end)"))
-                                .collect();
-                            format!("vec4<{scalar}>({})", parts.join(", "))
-                        };
-                        guard = "true".into();
+                            let index = format!("({base} + ({rc}) * {ld} + {cc}) / 4u");
+                            let guard = if check_tile_bounds {
+                                format!("{rc} < {rl} && {cc} < {cl}")
+                            } else if k_is_row {
+                                format!("{rc} < {rl}")
+                            } else {
+                                format!("{cc} < {cl}")
+                            };
+                            format!("if {in_tile}{guard} {{ {value} = {buf}[{index}];{pro_stmt} }}")
+                        }
                     }
-                    format!("if {in_tile}{guard} {{ {value} = {loaded};{prologue_stmt} }}")
                 };
                 let _ = writeln!(
                     stage,
                     "var {value} = vec4<{scalar}>(0.0);\n{}",
-                    load_block.replace('T', "t"),
+                    emit_load("t"),
                 );
                 let _ = writeln!(declare, "var {value} = vec4<{scalar}>(0.0);");
                 {
-                    let (value, scalar, load_block) =
-                        (value.clone(), scalar.to_owned(), load_block.clone());
+                    let (value, scalar) = (value.clone(), scalar.to_owned());
                     load_at.push(Box::new(move |k: &str| {
-                        format!(
-                            "{value} = vec4<{scalar}>(0.0);\n{}\n",
-                            load_block.replace('T', k),
-                        )
+                        format!("{value} = vec4<{scalar}>(0.0);\n{}\n", emit_load(k))
                     }));
                 }
                 let at = format!("{line} * {}u + {column}", plan.pitch);
@@ -2392,56 +2415,210 @@ let wcol = (sg % {wc}u) * {}u;",
             }
         }
         let mut staged = String::new();
-        if scratch {
-            for i in 0..tr {
-                for j in 0..tc {
-                    let (r, cc) = tile_origin(i, j);
-                    let stored = format!("scratch[sg * {tile_elems}u + e]");
-                    let base_val = match layout.addend {
-                        Some(src) if split_k => {
-                            format!("{stored} + select(0.0, {src}[r * ldc + c], group.z == 0u)")
-                        }
-                        Some(src) => format!("{stored} + {src}[r * ldc + c]"),
-                        None => stored,
-                    };
-                    let index = layout.scatter.as_deref().unwrap_or("c_base + r * ldc + c");
-                    let apply = if layout.epilogue.is_some() {
-                        let final_val = match types.output {
-                            DType::F32 => "val".to_owned(),
-                            DType::BF16 => "round_bf16(val)".to_owned(),
-                            dtype => format!("{}(val)", MatrixTypes::name(dtype)),
+        if slice_scratch {
+            if let Some(stage) = slice_pairwise {
+                let epi = slice_epi.expect("pairwise requires epilogue");
+                let (head_dim, theta_expr, pos_expr, inverse) =
+                    super::pairwise_rope_exprs(stage, "r");
+                let sin_expr = if inverse { "-sin(angle)" } else { "sin(angle)" };
+                assert!(
+                    bn >= head_dim && bn.is_multiple_of(head_dim),
+                    "subgroup_kernel column tile {bn} must be a multiple of RoPE head_dim {head_dim}"
+                );
+                let half_head = head_dim / 2;
+                let epi_scatter = epi.scatter.as_ref();
+                let band_elems = wr * nm * bn;
+                let final_val = match types.output {
+                    DType::F32 => "val".to_owned(),
+                    DType::BF16 => "round_bf16(val)".to_owned(),
+                    dtype => format!("{}(val)", MatrixTypes::name(dtype)),
+                };
+                let batch_row_expr = if layout.images.is_some() {
+                    "image * m + r"
+                } else {
+                    "r"
+                };
+                let out_idx_expr = if let Some(s) = layout.scatter.as_deref() {
+                    s.to_owned()
+                } else {
+                    super::output_scatter_expr(epi_scatter, "idx", "c_base", "row", "col", "m")
+                };
+                let needs_pre_pass = layout.addend.is_some() || !epi.is_identity_dag();
+                for i in 0..tr {
+                    for j in 0..tc {
+                        let _ = writeln!(
+                            staged,
+                            "coopStoreT(acc{i}_{j}, &scratch[(sg / {wc}u) * {}u + wcol + {}u], {bn}u);",
+                            nm * bn,
+                            j * nn
+                        );
+                    }
+                    staged.push_str("workgroupBarrier();\n");
+                    if needs_pre_pass {
+                        let base_val = match layout.addend {
+                            Some(src) if split_k => {
+                                "scratch[e] + select(0.0, src[r * ldc + c], group.z == 0u)"
+                                    .replace("src", src)
+                            }
+                            Some(src) => format!("scratch[e] + {src}[r * ldc + c]"),
+                            None => "scratch[e]".to_owned(),
                         };
-                        format!(
-                            "if r < m && c < n {{ let idx = r * ldc + c; let col = c; var val = {base_val};\n{epi_body}\n{c_buf}[{index}] = {final_val}; }}"
-                        )
-                    } else {
-                        let value = match types.output {
-                            DType::F32 => base_val,
-                            DType::BF16 => format!("round_bf16({base_val})"),
-                            dtype => format!("{}({base_val})", MatrixTypes::name(dtype)),
+                        let dag_step = if epi.is_identity_dag() {
+                            String::new()
+                        } else {
+                            format!("{epi_body}\n")
                         };
-                        format!("if r < m && c < n {{ {c_buf}[{index}] = {value}; }}")
-                    };
+                        let _ = writeln!(
+                            staged,
+                            "for (var e = lid; e < {band_elems}u; e += {threads}u) {{\n\
+                                 let lr = e / {bn}u;\n\
+                                 let lc = e % {bn}u;\n\
+                                 let r = row + (lr / {nm}u) * {}u + {}u + (lr % {nm}u);\n\
+                                 let c = col + lc;\n\
+                                 if r < m && c < n {{\n\
+                                     let idx = c_base + r * ldc + c;\n\
+                                     let row = r;\n\
+                                     let col = c;\n\
+                                     let batch_row = {batch_row_expr};\n\
+                                     let out_idx = idx;\n\
+                                     var val = {base_val};\n\
+                                     {dag_step}\
+                                     scratch[e] = val;\n\
+                                 }}\n\
+                             }}\n\
+                             workgroupBarrier();",
+                            tr * nm,
+                            i * nm,
+                        );
+                    }
                     let _ = writeln!(
                         staged,
-                        "coopStoreT(acc{i}_{j}, &scratch[sg * {tile_elems}u], {nn}u);
+                        "for (var e = lid; e < {band_elems}u; e += {threads}u) {{\n\
+                             let lr = e / {bn}u;\n\
+                             let lc = e % {bn}u;\n\
+                             let r = row + (lr / {nm}u) * {}u + {}u + (lr % {nm}u);\n\
+                             let c = col + lc;\n\
+                             if r < m && c < n {{\n\
+                                 let idx = c_base + r * ldc + c;\n\
+                                 let row = r;\n\
+                                 let col = c;\n\
+                                 let in_head = lc % {head_dim}u;\n\
+                                 let is_first = in_head < {half_head}u;\n\
+                                 let pair_in_head = select(in_head - {half_head}u, in_head, is_first);\n\
+                                 let partner_lc = select(lc - {half_head}u, lc + {half_head}u, is_first);\n\
+                                 let v0 = scratch[lr * {bn}u + select(partner_lc, lc, is_first)];\n\
+                                 let v1 = scratch[lr * {bn}u + select(lc, partner_lc, is_first)];\n\
+                                 let rope_pos = {pos_expr};\n\
+                                 let angle = f32(rope_pos) * pow({theta_expr}, -2.0 * f32(pair_in_head) / f32({head_dim}u));\n\
+                                 let cos_v = cos(angle);\n\
+                                 let sin_v = {sin_expr};\n\
+                                 let val = select(v0 * sin_v + v1 * cos_v, v0 * cos_v - v1 * sin_v, is_first);\n\
+                                 let out_idx = {out_idx_expr};\n\
+                                 {c_buf}[out_idx] = {final_val};\n\
+                             }}\n\
+                         }}\n\
+                         workgroupBarrier();",
+                        tr * nm,
+                        i * nm,
+                    );
+                }
+            } else {
+                let epi_scatter = slice_epi.and_then(|e| e.scatter.as_ref());
+                let transpose_scratch = layout.scatter.is_none()
+                    && epi_scatter
+                        .is_some_and(crate::compile::IndexMap::is_row_contiguous_transpose);
+                for i in 0..tr {
+                    for j in 0..tc {
+                        let (r, cc) = tile_origin(i, j);
+                        let (coord_init, stored) = if transpose_scratch {
+                            // Read the staged nm×nn tile column-major so adjacent lanes
+                            // walk consecutive destination columns `r` of row `c`,
+                            // keeping transposed global stores coalesced.
+                            (
+                                format!(
+                                    "let lc = e / {nm}u;\nlet lr = e % {nm}u;\nlet r = {r} + lr;\nlet c = {cc} + lc;"
+                                ),
+                                format!("scratch[sg * {tile_elems}u + lr * {nn}u + lc]"),
+                            )
+                        } else {
+                            (
+                                format!("let r = {r} + e / {nn}u;\nlet c = {cc} + e % {nn}u;"),
+                                format!("scratch[sg * {tile_elems}u + e]"),
+                            )
+                        };
+                        let base_val = match layout.addend {
+                            Some(src) if split_k => {
+                                format!("{stored} + select(0.0, {src}[r * ldc + c], group.z == 0u)")
+                            }
+                            Some(src) => format!("{stored} + {src}[r * ldc + c]"),
+                            None => stored,
+                        };
+                        let apply = if slice_epi.is_some() {
+                            let final_val = match types.output {
+                                DType::F32 => "val".to_owned(),
+                                DType::BF16 => "round_bf16(val)".to_owned(),
+                                dtype => format!("{}(val)", MatrixTypes::name(dtype)),
+                            };
+                            let coord_prelude = if let Some(s) = layout.scatter.as_deref() {
+                                let spatial = layout.scatter_spatial.expect(
+                                    "SubgroupLayout::scatter with epilogue requires scatter_spatial",
+                                );
+                                format!(
+                                    "let out_idx = {s}; let idx = out_idx; let row = r; let col = out_idx % {spatial}u; let batch_row = ph_image * m + r;"
+                                )
+                            } else {
+                                let batch_row_expr = if layout.images.is_some() {
+                                    "image * m + r"
+                                } else {
+                                    "r"
+                                };
+                                let out_idx_expr = super::output_scatter_expr(
+                                    epi_scatter,
+                                    "idx",
+                                    "c_base",
+                                    "row",
+                                    "col",
+                                    "m",
+                                );
+                                format!(
+                                    "let idx = c_base + r * ldc + c; let row = r; let col = c; let batch_row = {batch_row_expr}; let out_idx = {out_idx_expr};"
+                                )
+                            };
+                            if let Some((ref paired_body, offset)) = epi_paired {
+                                format!(
+                                    "if r < m && c < n {{ {coord_prelude} let acc_val = {base_val};\n{{ var val = acc_val;\n{epi_body}\n{c_buf}[out_idx] = {final_val}; }}\n{{ var val = acc_val;\n{paired_body}\n{c_buf}[out_idx + {offset}u] = {final_val}; }} }}"
+                                )
+                            } else {
+                                format!(
+                                    "if r < m && c < n {{ {coord_prelude} var val = {base_val};\n{epi_body}\n{c_buf}[out_idx] = {final_val}; }}"
+                                )
+                            }
+                        } else {
+                            let index = layout.scatter.as_deref().unwrap_or("c_base + r * ldc + c");
+                            let value = match types.output {
+                                DType::F32 => base_val,
+                                DType::BF16 => format!("round_bf16({base_val})"),
+                                dtype => format!("{}({base_val})", MatrixTypes::name(dtype)),
+                            };
+                            format!("if r < m && c < n {{ {c_buf}[{index}] = {value}; }}")
+                        };
+                        let _ = writeln!(
+                            staged,
+                            "coopStoreT(acc{i}_{j}, &scratch[sg * {tile_elems}u], {nn}u);
 workgroupBarrier();
 for (var e = lane; e < {tile_elems}u; e += {subgroup}u) {{
-let r = {r} + e / {nn}u;
-let c = {cc} + e % {nn}u;
+{coord_init}
 {apply}
 }}
 workgroupBarrier();"
-                    );
+                        );
+                    }
                 }
             }
         }
-        if !scratch {
+        if !slice_scratch {
             body += &direct;
-        } else if types.output == DType::F32
-            && layout.scatter.is_none()
-            && layout.epilogue.is_none()
-        {
+        } else if types.output == DType::F32 && layout.scatter.is_none() && slice_epi.is_none() {
             // Only the last row and column of workgroups are ragged; the branch
             // is uniform. `&&` would lower through a local variable, which
             // naga's uniformity analysis treats as varying.
@@ -2463,7 +2640,7 @@ workgroupBarrier();"
         body
     };
     if copies == 1 {
-        let body = emit_body(layout.b, layout.c);
+        let body = emit_body(layout.b, layout.c, "", layout.epilogue.is_some());
         let _ = writeln!(
             s,
             "@compute @workgroup_size({threads})
@@ -2475,7 +2652,8 @@ fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(num_workgroups) groups
         for copy in 0..copies {
             let b_buf = format!("{}{copy}", layout.b);
             let c_buf = format!("{}{copy}", layout.c);
-            let body = emit_body(&b_buf, &c_buf);
+            let slice_suffix = format!("_s{copy}");
+            let body = emit_body(&b_buf, &c_buf, &slice_suffix, copy < epilogue_slices);
             let _ = writeln!(
                 s,
                 "fn horiz_{copy}(group: vec3<u32>, groups: vec3<u32>, lid: u32, sg: u32, lane: u32) {{
@@ -2615,6 +2793,7 @@ mod tests {
                         [16, 16, 16],
                         SUBGROUP_WIDTH,
                         &params,
+                        None,
                     );
                     super::super::validate_shader_for_test(
                         &mut module.module,
@@ -2668,6 +2847,9 @@ mod tests {
                 output: 1,
             },
             inputs: Vec::new(),
+            neighbour: None,
+            scatter: None,
+            paired: None,
         };
         for (native, subgroup) in [
             ([16, 16, 16], 32),
@@ -2712,6 +2894,7 @@ mod tests {
                         native,
                         subgroup,
                         idx % 2 == 1,
+                        None,
                         epi,
                     );
                     super::super::validate_shader_for_test(
@@ -2869,14 +3052,20 @@ mod tests {
             Conv2dCoopDirection, CoopConfig, CooperativeMatmulShape, generate_conv2d_coop_module,
             generate_horizontal_matmul, generate_tiled_coop_matmul,
         };
-        use crate::compile::{BufferRef, MatMulPrologue, PrologueLoadKind};
+        use crate::compile::{BufferRef, IndexMap, LoadSlot, SlotInput};
         let capabilities = naga::valid::Capabilities::SHADER_FLOAT16
             | naga::valid::Capabilities::COOPERATIVE_MATRIX
             | naga::valid::Capabilities::SUBGROUP;
-        let prologue = MatMulPrologue {
-            factors: vec![
-                (BufferRef(3), PrologueLoadKind::PerRow),
-                (BufferRef(4), PrologueLoadKind::PerKCol),
+        let prologue = LoadSlot {
+            inputs: vec![
+                SlotInput {
+                    buf: BufferRef(3),
+                    map: IndexMap::per_row(),
+                },
+                SlotInput {
+                    buf: BufferRef(4),
+                    map: IndexMap::per_k_col(),
+                },
             ],
         };
         for subgroup in [8u32, 16, 32, 64] {
@@ -2918,7 +3107,7 @@ mod tests {
                     (7, 7, 2, Conv2dCoopDirection::Forward),
                 ] {
                     let mut module =
-                        generate_conv2d_coop_module(kh, kw, stride, dir, &config, subgroup);
+                        generate_conv2d_coop_module(kh, kw, stride, dir, &config, subgroup, None);
                     super::super::validate_shader_for_test(
                         &mut module.module,
                         capabilities,
@@ -2946,5 +3135,123 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn subgroup_typed_convs_with_store_epilogues_validate() {
+        use crate::compile::{BufferRef, IndexMap, SlotInput, StoreSlot};
+        use crate::schedule::{PointwiseDAG, Pw};
+
+        let capabilities = naga::valid::Capabilities::COOPERATIVE_MATRIX
+            | naga::valid::Capabilities::SUBGROUP
+            | naga::valid::Capabilities::SHADER_FLOAT16;
+        let types = MatrixTypes::F32_AS_F16;
+        let native = [16, 16, 16];
+        let bias_res_relu = StoreSlot {
+            dag: PointwiseDAG {
+                n_inputs: 3,
+                ops: vec![
+                    Pw::LoadInput(0),
+                    Pw::LoadInput(1),
+                    Pw::Add(0, 1),
+                    Pw::LoadInput(2),
+                    Pw::Add(2, 3),
+                    Pw::Relu(4),
+                ],
+                output: 5,
+            },
+            inputs: vec![
+                SlotInput {
+                    buf: BufferRef(10),
+                    map: IndexMap::per_row(),
+                },
+                SlotInput {
+                    buf: BufferRef(11),
+                    map: IndexMap::per_element(),
+                },
+            ],
+            neighbour: None,
+            scatter: None,
+            paired: None,
+        };
+
+        let mk_params =
+            |batch, ci, h, w, co, kh, kw, stride, pad, oh, ow| crate::kernels::conv::Params {
+                batch,
+                in_channels: ci,
+                in_h: h,
+                in_w: w,
+                out_channels: co,
+                kernel_h: kh,
+                kernel_w: kw,
+                stride,
+                padding_h: pad,
+                out_h: oh,
+                out_w: ow,
+                padding_w: pad,
+                kernel_w_multiplier: 0,
+                kernel_hw_multiplier: 0,
+                column_width_multiplier: 0,
+                output_spatial_multiplier: 0,
+            };
+
+        // 1. Pointwise forward & grad-input conv.
+        let p1 = mk_params(2, 64, 16, 16, 64, 1, 1, 1, 0, 16, 16);
+        let s1 = pointwise_conv_subgroup_shape(types, native, SUBGROUP_WIDTH, &p1).expect("shape");
+        for backward in [false, true] {
+            let mut m = generate_subgroup_pointwise_conv(
+                backward,
+                s1,
+                types,
+                native,
+                SUBGROUP_WIDTH,
+                &p1,
+                Some(&bias_res_relu),
+            );
+            super::super::validate_shader_for_test(&mut m.module, capabilities, (1, 6))
+                .unwrap_or_else(|e| panic!("pointwise conv backward={backward}: {e}"));
+        }
+
+        // 2. Gathered forward 3x3 conv and gathered pointwise grad-input conv.
+        let p3 = mk_params(2, 64, 14, 14, 64, 3, 3, 1, 1, 14, 14);
+        let sg = gathered_conv_subgroup_shape(types, native, SUBGROUP_WIDTH).expect("gathered");
+        let mut m_g = generate_subgroup_gathered_conv(
+            sg,
+            types,
+            native,
+            SUBGROUP_WIDTH,
+            &p3,
+            false,
+            Some(&bias_res_relu),
+        );
+        super::super::validate_shader_for_test(&mut m_g.module, capabilities, (1, 6))
+            .expect("gathered conv epilogue");
+
+        let p_pw_odd = mk_params(1, 64, 7, 7, 64, 1, 1, 1, 0, 7, 7);
+        let mut m_gpw = generate_subgroup_gathered_pointwise_grad_input(
+            sg,
+            types,
+            native,
+            SUBGROUP_WIDTH,
+            &p_pw_odd,
+            false,
+            Some(&bias_res_relu),
+        );
+        super::super::validate_shader_for_test(&mut m_gpw.module, capabilities, (1, 6))
+            .expect("gathered pointwise grad input epilogue");
+
+        // 3. Phased strided grad-input conv.
+        let p_strided = mk_params(2, 64, 14, 14, 64, 3, 3, 2, 1, 7, 7);
+        let mut m_ph = generate_subgroup_phased_grad_input(
+            sg,
+            types,
+            native,
+            SUBGROUP_WIDTH,
+            &p_strided,
+            false,
+            Some(&bias_res_relu),
+        );
+        super::super::validate_shader_for_test(&mut m_ph.module, capabilities, (1, 6))
+            .expect("phased grad input epilogue");
     }
 }

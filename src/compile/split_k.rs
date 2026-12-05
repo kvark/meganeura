@@ -93,6 +93,24 @@ fn partial_bytes(
     Ok(bytes)
 }
 
+/// Whether an optional contraction store epilogue can be transferred onto a
+/// split-K `SumRows` reduction of an `[m, n]` product: it fits the
+/// 8-storage-binding budget alongside `src` and `dst`, and a neighbour stage
+/// finds each element's partner in the same row (`n` holds whole column
+/// groups) and does not also write a paired output.
+pub(crate) fn epilogue_fits_sum_rows(epilogue: Option<&super::MatMulEpilogue>, n: u32) -> bool {
+    epilogue.is_none_or(|epi| {
+        2 + epi.storage_buffer_count() <= super::MAX_STORAGE_BINDINGS
+            && epi.neighbour.as_ref().is_none_or(|stage| {
+                let group = stage.footprint().col_group;
+                group >= 2
+                    && group.is_multiple_of(2)
+                    && n.is_multiple_of(group)
+                    && epi.paired.is_none()
+            })
+    })
+}
+
 impl ExecutionPlan {
     /// Short partial sums avoid losing small contributions in long scalar
     /// reductions, notably the vocabulary projection's input gradient.
@@ -223,14 +241,19 @@ impl ExecutionPlan {
                 "tiled native f32 requires an unfused cooperative product",
             ));
         }
-        // The prologue binding layout does not carry an additional addend.
-        if dispatch
-            .matmul_prologue
-            .as_ref()
-            .is_some_and(|p| dispatch.input_buffers.len() > 2 + p.factors.len())
-        {
+        // Tiled native f32 only supports legacy multiplicative PerRow/PerKCol
+        // prologues without an addend.
+        if dispatch.matmul_prologue.as_ref().is_some_and(|p| {
+            !p.is_simple_multiplicative()
+                || matches!(
+                    dispatch.shader,
+                    ShaderEntry::FusedMatMulAdd
+                        | ShaderEntry::FusedMatMulATAdd
+                        | ShaderEntry::FusedMatMulBTAdd
+                )
+        }) {
             return Err(TuneError(
-                "tiled native f32 prologue with addend is unsupported",
+                "tiled native f32 requires a simple multiplicative prologue without addend",
             ));
         }
         let product = dispatch.product().ok_or(TuneError("not a dense product"))?;
@@ -665,7 +688,7 @@ mod tests {
 
     #[test]
     fn tiled_native_f32_covers_transposes_prologues_and_empty_partitions() {
-        use super::super::{Kernel, MatMulPrologue, PrologueLoadKind};
+        use super::super::{IndexMap, Kernel, LoadSlot, SlotInput};
         use crate::codegen::CooperativeMatmulShape;
         let gpu = crate::reference::gpu::shared_context();
         if !gpu
@@ -704,18 +727,18 @@ mod tests {
             base.dispatches[0].kernel = Kernel::Cooperative;
             base.dispatches[0].workgroups = [m as u32 / 32, n as u32 / 32, 1];
             if fusion == 2 {
-                let mut factors = Vec::new();
-                for (name, count, kind) in [
-                    ("row", m, PrologueLoadKind::PerRow),
-                    ("col", k, PrologueLoadKind::PerKCol),
+                let mut inputs = Vec::new();
+                for (name, count, map) in [
+                    ("row", m, IndexMap::per_row()),
+                    ("col", k, IndexMap::per_k_col()),
                 ] {
                     let buffer = BufferRef(base.buffers.len() as u32);
                     base.buffers.push(count * 4);
                     base.input_buffers.push((name.to_owned(), buffer));
                     base.dispatches[0].input_buffers.push(buffer);
-                    factors.push((buffer, kind));
+                    inputs.push(SlotInput { buf: buffer, map });
                 }
-                base.dispatches[0].matmul_prologue = Some(MatMulPrologue { factors });
+                base.dispatches[0].matmul_prologue = Some(LoadSlot { inputs });
             }
             let a: Vec<_> = (0..m * k)
                 .map(|i| ((i * 17 % 101) as f32 - 50.0) * 1e-12)
