@@ -950,7 +950,11 @@ pub enum AttentionImpl {
     Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
 )]
 pub struct ContractionFusion {
-    /// Keep A's producer materialized (skip prologue fusion).
+    /// Allow absorbing a single-consumer pointwise producer on A into
+    /// `MatMulPrologue.dag` (recomputed per output tile).
+    #[serde(default)]
+    pub fuse_pointwise_prologue: bool,
+    /// Keep A's producer materialized (skip input gather / prologue fusion).
     #[serde(default)]
     pub unfuse_prologue: bool,
     /// Keep this contraction's output materialized (skip epilogue / scatter fusion).
@@ -961,7 +965,7 @@ pub struct ContractionFusion {
 impl ContractionFusion {
     /// True when no override is set (default compiler fusion heuristics apply).
     pub const fn is_default(&self) -> bool {
-        !self.unfuse_prologue && !self.unfuse_epilogue
+        !self.fuse_pointwise_prologue && !self.unfuse_prologue && !self.unfuse_epilogue
     }
 }
 

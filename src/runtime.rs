@@ -549,6 +549,24 @@ struct GroupNormStatsData {
     params: GroupNormParams,
 }
 
+/// Per-row LayerNorm statistics pass for fused contraction prologues.
+#[derive(blade_macros::ShaderData)]
+struct LayerNormStatsData {
+    src: blade_graphics::BufferPiece,
+    mean_out: blade_graphics::BufferPiece,
+    rstd_out: blade_graphics::BufferPiece,
+    params: MatMulParams,
+}
+
+/// Per-(batch, group) GroupNorm statistics pass for fused prologues.
+#[derive(blade_macros::ShaderData)]
+struct GroupNormMeanRstdData {
+    src: blade_graphics::BufferPiece,
+    mean_out: blade_graphics::BufferPiece,
+    rstd_out: blade_graphics::BufferPiece,
+    params: GroupNormParams,
+}
+
 /// Normalisation pass: reads the tensor and the partials, writes the result.
 #[derive(blade_macros::ShaderData)]
 struct GroupNormApplyData {
@@ -2610,6 +2628,13 @@ fn horizontal_matmul_layout_with_modifiers(
         ));
     }
     if let Some(pro) = prologue {
+        if pro
+            .gather
+            .as_ref()
+            .is_some_and(|g| g.map.indirect_buf().is_some())
+        {
+            bindings.push(("gather_idx_buf", blade_graphics::ShaderBinding::Buffer));
+        }
         const PRO_NAMES: [&str; 4] = [
             "prologue_buf_0",
             "prologue_buf_1",
@@ -2853,12 +2878,13 @@ const EPILOGUE_BUFFER_NAMES: [&str; crate::compile::MAX_EPILOGUE_INPUTS] =
     ["epi_buf_0", "epi_buf_1", "epi_buf_2", "epi_buf_3"];
 
 /// Extend a contraction's base `ShaderDataLayout` with optional prologue,
-/// epilogue, and scatter-position storage buffers, placing all
+/// gather-index, epilogue, and scatter-position storage buffers, placing all
 /// storage buffers first and `params` last so [`BufferListData`] binds every
 /// modified contraction uniformly.
 pub(crate) fn layout_with_modifiers(
     base: blade_graphics::ShaderDataLayout,
     n_prologue: usize,
+    has_gather_idx: bool,
     n_epilogue: usize,
     has_pairwise_pos: bool,
     has_scatter_pos: bool,
@@ -2876,6 +2902,7 @@ pub(crate) fn layout_with_modifiers(
     let mut buffers = Vec::with_capacity(
         base.bindings.len()
             + n_prologue
+            + usize::from(has_gather_idx)
             + n_epilogue
             + usize::from(has_pairwise_pos)
             + usize::from(has_scatter_pos),
@@ -2889,6 +2916,9 @@ pub(crate) fn layout_with_modifiers(
     }
     for &name in &PROLOGUE_BUFFER_NAMES[..n_prologue] {
         buffers.push((name, blade_graphics::ShaderBinding::Buffer));
+    }
+    if has_gather_idx {
+        buffers.push(("gather_idx_buf", blade_graphics::ShaderBinding::Buffer));
     }
     for &name in &EPILOGUE_BUFFER_NAMES[..n_epilogue] {
         buffers.push((name, blade_graphics::ShaderBinding::Buffer));
@@ -2951,6 +2981,7 @@ pub fn shader_data_layout(entry: &ShaderEntry) -> blade_graphics::ShaderDataLayo
         ShaderEntry::ToF16 | ShaderEntry::ToBF16 | ShaderEntry::FromBF16 => UnaryData::layout(),
         ShaderEntry::RoPE | ShaderEntry::RoPEGrad => RoPEData::layout(),
         ShaderEntry::LayerNorm => LayerNormData::layout(),
+        ShaderEntry::LayerNormStats => LayerNormStatsData::layout(),
         ShaderEntry::RmsNormAdd => RmsNormAddData::layout(),
         ShaderEntry::MultiHeadAttn
         | ShaderEntry::FlashAttention
@@ -2971,6 +3002,9 @@ pub fn shader_data_layout(entry: &ShaderEntry) -> blade_graphics::ShaderDataLayo
         ShaderEntry::GroupNorm | ShaderEntry::GroupNormSilu => GroupNormData::layout(),
         ShaderEntry::GroupNormApply => GroupNormApplyData::layout(),
         ShaderEntry::GroupNormStats => GroupNormStatsData::layout(),
+        ShaderEntry::GroupNormMeanRstd | ShaderEntry::GroupNormCombineStats => {
+            GroupNormMeanRstdData::layout()
+        }
         ShaderEntry::GroupNormGradInput
         | ShaderEntry::GroupNormGradWeightBias
         | ShaderEntry::GroupNormGradStats => GroupNormGradData::layout(),
@@ -5460,6 +5494,8 @@ mod variant_tests {
                             map: IndexMap::per_k_col(),
                         },
                     ],
+                    dag: None,
+                    gather: None,
                 });
             })
         };

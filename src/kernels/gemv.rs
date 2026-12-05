@@ -187,8 +187,8 @@ mod tests {
     use super::*;
     use crate::codegen::GemvReduction;
     use crate::compile::{
-        BufferRef, GemvRmsNorm, IndexMap, Kernel, LoadSlot, NeighbourStage, RoPEPosition,
-        SlotInput, StoreSlot,
+        BufferRef, GemvRmsNorm, IndexMap, Kernel, LoadGather, LoadSlot, NeighbourStage,
+        RoPEPosition, SlotInput, StoreSlot,
     };
     use crate::schedule::{PointwiseDAG, Pw};
 
@@ -239,11 +239,19 @@ mod tests {
             scatter: Some(IndexMap::cache_write_row(BufferRef(0), 128)),
             paired: None,
         };
-        let factor_pro = LoadSlot {
-            inputs: vec![SlotInput {
-                buf: BufferRef(5),
-                map: IndexMap::per_k_col(),
-            }],
+        let paired_pro = LoadSlot {
+            inputs: Vec::new(),
+            dag: Some(PointwiseDAG {
+                n_inputs: 2,
+                ops: vec![
+                    Pw::LoadInput(0),
+                    Pw::LoadInput(1),
+                    Pw::Silu(0),
+                    Pw::Mul(2, 1),
+                ],
+                output: 3,
+            }),
+            gather: Some(LoadGather::paired(128, 64)),
         };
         let bt4_shape = GemvShape {
             threads: 32,
@@ -268,18 +276,18 @@ mod tests {
                 5usize, // A, B, C, src, epi_buf_0
             ),
             (
-                "fwd_factor_pro_bias_epi",
+                "fwd_paired_pro_bias_epi",
                 Dispatch {
                     shader: ShaderEntry::MatMulGemv,
                     kernel: Kernel::Gemv {
                         shape: fwd_shape,
                         integer_dot: false,
                     },
-                    matmul_prologue: Some(factor_pro),
+                    matmul_prologue: Some(paired_pro),
                     matmul_epilogue: Some(bias_epi.clone()),
                     ..Default::default()
                 },
-                5usize, // A, B, C, prologue_buf_0, epi_buf_0
+                4usize, // A, B, C, epi_buf_0
             ),
             (
                 "int_dot_q40_rmsnorm_bias",

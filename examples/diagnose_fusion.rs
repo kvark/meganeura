@@ -71,6 +71,9 @@ fn count_consumers(plan: &ExecutionPlan) -> HashMap<BufferRef, Vec<usize>> {
             for inp in &pro.inputs {
                 m.entry(inp.buf).or_default().push(i);
             }
+            if let Some(b) = pro.gather_indices_buf() {
+                m.entry(b).or_default().push(i);
+            }
         }
         if let Some(ref epi) = d.matmul_epilogue {
             for inp in &epi.inputs {
@@ -288,7 +291,24 @@ fn analyze(label: &str, plan: &ExecutionPlan) {
         .iter()
         .filter(|d| d.matmul_prologue.is_some())
         .count();
-    println!("  fused prologues: {prologue_dispatches}");
+    let gather_prologues = plan
+        .dispatches
+        .iter()
+        .filter(|d| {
+            d.matmul_prologue
+                .as_ref()
+                .is_some_and(|p| p.gather.is_some())
+        })
+        .count();
+    let dag_prologues = plan
+        .dispatches
+        .iter()
+        .filter(|d| d.matmul_prologue.as_ref().is_some_and(|p| p.dag.is_some()))
+        .count();
+    println!(
+        "  fused prologues: {} ({} with input gather, {} with DAG)",
+        prologue_dispatches, gather_prologues, dag_prologues
+    );
     println!("\n  dispatch histogram:");
     for (name, count) in dispatch_histogram(plan).iter().take(12) {
         println!("    {:>6}  {}", count, name);

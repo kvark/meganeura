@@ -11,14 +11,92 @@ fn extension(storage: DType) -> &'static str {
 }
 
 pub(crate) fn transform(group: ShaderGroup, storage: DType) -> ShaderModule {
+    transform_with_prologue(group, storage, None)
+}
+
+pub(crate) fn transform_with_prologue(
+    group: ShaderGroup,
+    storage: DType,
+    prologue: Option<&crate::compile::MatMulPrologue>,
+) -> ShaderModule {
     let source = match group {
         ShaderGroup::WinogradInputTransform => {
             include_str!("../shaders/winograd_input_transform.wgsl")
         }
         ShaderGroup::WinogradWeightTransform => {
+            assert!(
+                prologue.is_none(),
+                "WinogradWeightTransform does not support a prologue"
+            );
             include_str!("../shaders/winograd_weight_transform.wgsl")
         }
         _ => unreachable!(),
+    };
+    let (prologue_decl, load_pixel) = if let Some(pro) = prologue {
+        let env = crate::compile::slot::CoordEnv {
+            row: "ci",
+            k: "ih * params.in_w + iw",
+            flat: "flat",
+            batch_row: "n * params.in_channels + ci",
+            in_h: "ih",
+            in_w: "iw",
+            ..crate::compile::slot::CoordEnv::STORE_DEFAULT
+        };
+        let mut decls = Vec::new();
+        let mut factor_exprs = Vec::with_capacity(pro.inputs.len());
+        for (i, inp) in pro.inputs.iter().enumerate() {
+            let name = format!("prologue_buf_{i}");
+            decls.push(format!("var<storage> {name}: array<f32>;"));
+            factor_exprs.push(format!("{name}[{}]", inp.map.emit_wgsl(&env)));
+        }
+        if pro
+            .dag
+            .as_ref()
+            .is_some_and(crate::schedule::PointwiseDAG::uses_erf)
+        {
+            decls.push(crate::schedule::ERF_WGSL.trim_end().to_string());
+        }
+        let load_raw = match pro.gather {
+            None => "var a_val = src[flat];".to_string(),
+            Some(ref gather) => {
+                assert!(
+                    gather.map.is_winograd_gather(),
+                    "unsupported WinogradInputTransform input gather: {gather:?}"
+                );
+                format!("var a_val = src[{}];", gather.map.emit_wgsl(&env))
+            }
+        };
+        let apply_body = if let Some(ref dag) = pro.dag {
+            let body = dag.emit_body(|idx| {
+                if idx == 0 {
+                    "a_val".to_string()
+                } else {
+                    factor_exprs[(idx - 1) as usize].clone()
+                }
+            });
+            format!("{}\na_val = v{};", body.trim_end(), dag.output)
+        } else if !factor_exprs.is_empty() {
+            format!("a_val = a_val * {};", factor_exprs.join(" * "))
+        } else {
+            String::new()
+        };
+        decls.push(format!(
+            "fn load_winograd_pixel(n: u32, ci: u32, ih: u32, iw: u32, flat: u32) -> f32 {{\n\
+                 {load_raw}\n\
+                 {apply_body}\n\
+                 return a_val;\n\
+             }}"
+        ));
+        (
+            decls.join("\n"),
+            "val = load_winograd_pixel(n, ci, u32(ih), u32(iw), input_base + u32(ih) * params.in_w + u32(iw));"
+                .to_string(),
+        )
+    } else {
+        (
+            String::new(),
+            "val = src[input_base + u32(ih) * params.in_w + u32(iw)];".to_string(),
+        )
     };
     let mut source = preprocess(
         source,
@@ -33,6 +111,8 @@ pub(crate) fn transform(group: ShaderGroup, storage: DType) -> ShaderModule {
                     MatrixTypes::name(storage)
                 },
             ),
+            ("$PROLOGUE_DECL", &prologue_decl),
+            ("$LOAD_PIXEL", &load_pixel),
         ],
     );
     if storage == DType::BF16 {
