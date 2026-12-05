@@ -275,6 +275,12 @@ fn workgroup_shape_admits(
         load_prologue: shape.subgroup_rows > 0
             && types.is_none_or(|t| t.a == crate::DType::F32)
             && !transposed_a,
+        load_dag: shape.subgroup_rows > 0
+            && types.is_none_or(|t| t.a == crate::DType::F32)
+            && !transposed_a,
+        load_gather: shape.subgroup_rows > 0
+            && types.is_none_or(|t| t.a == crate::DType::F32)
+            && !transposed_a,
         load_simple_multiplicative_only: false,
         store_epilogue: shape.subgroup_rows > 0,
         store_scatter: shape.subgroup_rows > 0,
@@ -337,9 +343,9 @@ impl Dispatch {
 /// Decide candidate load/store slot fusions jointly with target kernel
 /// selection before locking in paths.
 ///
-/// For each contraction carrying reversible store-slot rollback stages
-/// (`unfused_epilogue`), compares every reachable kept-stage prefix under the
-/// active target's
+/// For each contraction carrying reversible fusion rollback stages
+/// (`unfused_prologue` / `unfused_epilogue`), compares every reachable
+/// `(kept_prologues, kept_epilogues)` prefix under the active target's
 /// kernel family (`matmul::select` / `conv::select` + optional workgroup
 /// cooperative shape) and hard precision-split constraints (`K >= LONG_SCALAR_K`).
 /// Prefers the best achievable kernel tier (never downgrading Cooperative or
@@ -360,6 +366,13 @@ fn resolve_fusion_with_kernel_selection(
         .flat_map(Dispatch::write_buffers)
         .collect();
 
+    fn prologue_at(d: &Dispatch, kept_p: usize) -> Option<&super::MatMulPrologue> {
+        if kept_p == d.unfused_prologue.len() {
+            d.matmul_prologue.as_ref()
+        } else {
+            d.unfused_prologue[kept_p].prev_prologue.as_ref()
+        }
+    }
     fn epilogue_at(d: &Dispatch, kept_e: usize) -> Option<&super::MatMulEpilogue> {
         if kept_e == d.unfused_epilogue.len() {
             d.matmul_epilogue.as_ref()
@@ -367,11 +380,16 @@ fn resolve_fusion_with_kernel_selection(
             d.unfused_epilogue[kept_e].prev_epilogue.as_ref()
         }
     }
-    fn precision_at(d: &Dispatch, kept_e: usize) -> (bool, bool) {
+    fn precision_at(d: &Dispatch, kept_p: usize, kept_e: usize) -> (bool, bool) {
         let (base_fp, base_deriv) = if let Some(first_e) = d.unfused_epilogue.first() {
             (
                 first_e.orig_requires_full_precision,
                 first_e.orig_is_derivative,
+            )
+        } else if let Some(first_p) = d.unfused_prologue.first() {
+            (
+                first_p.orig_requires_full_precision,
+                first_p.orig_is_derivative,
             )
         } else {
             (d.requires_full_precision, d.is_derivative)
@@ -382,19 +400,30 @@ fn resolve_fusion_with_kernel_selection(
         let extra_fp = d.requires_full_precision
             && !base_fp
             && !d
+                .unfused_prologue
+                .iter()
+                .any(|s| s.displaced.requires_full_precision)
+            && !d
                 .unfused_epilogue
                 .iter()
                 .any(|s| s.displaced.requires_full_precision);
         let extra_deriv = d.is_derivative
             && !base_deriv
+            && !d.unfused_prologue.iter().any(|s| s.displaced.is_derivative)
             && !d.unfused_epilogue.iter().any(|s| s.displaced.is_derivative);
         let fp = base_fp
             || extra_fp
+            || d.unfused_prologue[..kept_p]
+                .iter()
+                .any(|s| s.displaced.requires_full_precision)
             || d.unfused_epilogue[..kept_e]
                 .iter()
                 .any(|s| s.displaced.requires_full_precision);
         let deriv = base_deriv
             || extra_deriv
+            || d.unfused_prologue[..kept_p]
+                .iter()
+                .any(|s| s.displaced.is_derivative)
             || d.unfused_epilogue[..kept_e]
                 .iter()
                 .any(|s| s.displaced.is_derivative);
@@ -408,97 +437,131 @@ fn resolve_fusion_with_kernel_selection(
 
     for index in (0..plan.dispatches.len()).rev() {
         let d = &plan.dispatches[index];
+        let max_p = d.unfused_prologue.len();
         let max_e = d.unfused_epilogue.len();
-        if max_e == 0 {
+        if max_p == 0 && max_e == 0 {
             continue;
         }
-        let pro = d.matmul_prologue.as_ref();
 
-        let best: Option<usize> = if let Some(base_problem) = matmul::Problem::of(d) {
-            // Kernel tier, then a stage the kernel runs badly, then stages popped.
+        let best: Option<(usize, usize)> = if let Some(base_problem) = matmul::Problem::of(d) {
+            // Kernel tier, then a stage the kernel runs badly (repeated load
+            // arithmetic, or erf on the wide scalar tile), then stages popped.
             type Score = (u8, bool, usize);
-            let mut best_choice: Option<(Score, usize)> = None;
-            for kept_e in 0..=max_e {
-                let epi = epilogue_at(d, kept_e);
-                let (req_fp, is_deriv) = precision_at(d, kept_e);
-                let attachments =
-                    super::AttachmentSummary::from_slots(pro, epi, d.gemv_rmsnorm.is_some());
-                let cand_problem = matmul::Problem {
-                    requires_full_precision: req_fp || is_deriv,
-                    attachments,
-                    ..base_problem
-                };
-                let dispatch_target = matmul::Target {
-                    allow_raw_f16: target.allow_raw_f16 && !req_fp,
-                    ..*target
-                };
-                let path = matmul::select(&cand_problem, &dispatch_target);
-                let wg_ok = workgroup_ctx.is_some_and(|(shape, caps)| {
-                    workgroup_shape_admits(d, &attachments, req_fp || is_deriv, shape, caps)
-                });
-                let hard_split_blocked = cand_problem.k >= matmul::LONG_SCALAR_K
-                    && matches!(d.weight_format, WeightFormat::F32 | WeightFormat::F16)
-                    && !wg_ok
-                    && matches!(
-                        path,
-                        matmul::Path::SmallTile | matmul::Path::WideTile | matmul::Path::Compiled
-                    )
-                    && !super::split_k::epilogue_fits_sum_rows(epi, cand_problem.n);
-                let tier = if hard_split_blocked {
-                    u8::MAX
-                } else if target.prefer == Some(path) || (wg_ok && target.prefer.is_none()) {
-                    0
-                } else {
-                    let base = match path {
-                        matmul::Path::Cooperative => 1,
-                        matmul::Path::Register => 2,
-                        matmul::Path::SmallTile
-                        | matmul::Path::WideTile
-                        | matmul::Path::Compiled => 3,
+            let mut best_choice: Option<(Score, (usize, usize))> = None;
+            for kept_p in 0..=max_p {
+                let pro = prologue_at(d, kept_p);
+                for kept_e in 0..=max_e {
+                    let epi = epilogue_at(d, kept_e);
+                    let (req_fp, is_deriv) = precision_at(d, kept_p, kept_e);
+                    let attachments =
+                        super::AttachmentSummary::from_slots(pro, epi, d.gemv_rmsnorm.is_some());
+                    let cand_problem = matmul::Problem {
+                        requires_full_precision: req_fp || is_deriv,
+                        attachments,
+                        ..base_problem
                     };
-                    base + u8::from(target.prefer.is_some())
-                };
-                // An erf stage in the store of the 128x64 scalar tile can slow the
-                // whole product: Whisper-tiny's fc1 input gradient (1500x1536x384)
-                // takes 313 us with the GELU derivative fused against 152 + 18 us
-                // apart on RTX 5070. Arc B570 (449 against 425 + 90 us) and Radeon
-                // RX 7900 XT (129 against 116 + 35 us) run it faster fused; they give
-                // that up here and keep the two passes they ran before fusion.
-                let erf_on_wide_tile =
-                    path == matmul::Path::WideTile && epi.is_some_and(|e| e.dag.uses_erf());
-                let popped = max_e - kept_e;
-                let score = (tier, erf_on_wide_tile, popped);
-                if best_choice.is_none_or(|(best_score, _)| score < best_score) {
-                    best_choice = Some((score, kept_e));
+                    let dispatch_target = matmul::Target {
+                        allow_raw_f16: target.allow_raw_f16 && !req_fp,
+                        ..*target
+                    };
+                    let path = matmul::select(&cand_problem, &dispatch_target);
+                    let wg_ok = workgroup_ctx.is_some_and(|(shape, caps)| {
+                        workgroup_shape_admits(d, &attachments, req_fp || is_deriv, shape, caps)
+                    });
+                    let hard_split_blocked = cand_problem.k >= matmul::LONG_SCALAR_K
+                        && matches!(d.weight_format, WeightFormat::F32 | WeightFormat::F16)
+                        && !wg_ok
+                        && matches!(
+                            path,
+                            matmul::Path::SmallTile
+                                | matmul::Path::WideTile
+                                | matmul::Path::Compiled
+                        )
+                        && !super::split_k::epilogue_fits_sum_rows(epi, cand_problem.n);
+                    let tier = if hard_split_blocked {
+                        u8::MAX
+                    } else if target.prefer == Some(path) || (wg_ok && target.prefer.is_none()) {
+                        0
+                    } else {
+                        let base = match path {
+                            matmul::Path::Cooperative => 1,
+                            matmul::Path::Register => 2,
+                            matmul::Path::SmallTile
+                            | matmul::Path::WideTile
+                            | matmul::Path::Compiled => 3,
+                        };
+                        base + u8::from(target.prefer.is_some())
+                    };
+                    // A pointwise load stage runs once per column tile that
+                    // reads the element, where the pass it replaces ran once.
+                    // From the second tile on that is a loss: a SwiGLU gate
+                    // into 512x1536x576 takes a cooperative product from 47.0
+                    // to 66.9 us on RTX 5070 and from 92.6 to 142.1 us on Arc
+                    // B570, to save a pass of 7 and 15 us. A grid too small to
+                    // occupy the device does not hide it either: SmolLM2-135M's
+                    // down projection at prefill (128x576x1536, 18 workgroups)
+                    // with the gate fused makes the GPU step 5% slower on Arc
+                    // B570 and 25% on Radeon RX 7900 XT, and SmolVLA's split
+                    // one (50x720x2048) 2.5% on RTX 5070.
+                    let tile = if wg_ok {
+                        workgroup_ctx.map(|(shape, _)| [shape.rows, shape.columns])
+                    } else {
+                        <matmul::Path as crate::kernels::Family>::tile(
+                            path,
+                            &cand_problem,
+                            &dispatch_target,
+                        )
+                    };
+                    let column_tiles =
+                        tile.map_or(1, |[_, columns]| cand_problem.n.div_ceil(columns.max(1)));
+                    let repeats_load_arithmetic = attachments.has_load_dag
+                        && column_tiles > 1
+                        && !d.unfused_prologue[..kept_p].iter().any(|s| s.requested);
+                    // An erf stage in the store of the 128x64 scalar tile can slow the
+                    // whole product: Whisper-tiny's fc1 input gradient (1500x1536x384)
+                    // takes 313 us with the GELU derivative fused against 152 + 18 us
+                    // apart on RTX 5070. Arc B570 (449 against 425 + 90 us) and Radeon
+                    // RX 7900 XT (129 against 116 + 35 us) run it faster fused; they give
+                    // that up here and keep the two passes they ran before fusion.
+                    let erf_on_wide_tile =
+                        path == matmul::Path::WideTile && epi.is_some_and(|e| e.dag.uses_erf());
+                    let popped = (max_p - kept_p) + (max_e - kept_e);
+                    let score = (tier, repeats_load_arithmetic || erf_on_wide_tile, popped);
+                    if best_choice.is_none_or(|(best_score, _)| score < best_score) {
+                        best_choice = Some((score, (kept_p, kept_e)));
+                    }
                 }
             }
             best_choice.map(|(_, choice)| choice)
         } else if let Some(base_problem) = conv::Problem::of(d) {
-            let mut best_choice: Option<((u8, usize), usize)> = None;
-            for kept_e in 0..=max_e {
-                let epi = epilogue_at(d, kept_e);
-                let (req_fp, is_deriv) = precision_at(d, kept_e);
-                let attachments =
-                    super::AttachmentSummary::from_slots(pro, epi, d.gemv_rmsnorm.is_some());
-                let cand_problem = conv::Problem {
-                    requires_full_precision: req_fp || is_deriv,
-                    attachments,
-                    ..base_problem
-                };
-                let dispatch_target = conv::Target {
-                    allow_raw_f16: conv_target.allow_raw_f16 && !req_fp,
-                    ..conv_target
-                };
-                let path = conv::select(&cand_problem, &dispatch_target);
-                let tier = match path {
-                    conv::Path::Cooperative => 0,
-                    conv::Path::Product | conv::Path::Register => 1,
-                    conv::Path::Compiled => 2,
-                };
-                let popped = max_e - kept_e;
-                let score = (tier, popped);
-                if best_choice.is_none_or(|(best_score, _)| score < best_score) {
-                    best_choice = Some((score, kept_e));
+            let mut best_choice: Option<((u8, usize), (usize, usize))> = None;
+            for kept_p in 0..=max_p {
+                let pro = prologue_at(d, kept_p);
+                for kept_e in 0..=max_e {
+                    let epi = epilogue_at(d, kept_e);
+                    let (req_fp, is_deriv) = precision_at(d, kept_p, kept_e);
+                    let attachments =
+                        super::AttachmentSummary::from_slots(pro, epi, d.gemv_rmsnorm.is_some());
+                    let cand_problem = conv::Problem {
+                        requires_full_precision: req_fp || is_deriv,
+                        attachments,
+                        ..base_problem
+                    };
+                    let dispatch_target = conv::Target {
+                        allow_raw_f16: conv_target.allow_raw_f16 && !req_fp,
+                        ..conv_target
+                    };
+                    let path = conv::select(&cand_problem, &dispatch_target);
+                    let tier = match path {
+                        conv::Path::Cooperative => 0,
+                        conv::Path::Product | conv::Path::Register => 1,
+                        conv::Path::Compiled => 2,
+                    };
+                    let popped = (max_p - kept_p) + (max_e - kept_e);
+                    let score = (tier, popped);
+                    if best_choice.is_none_or(|(best_score, _)| score < best_score) {
+                        best_choice = Some((score, (kept_p, kept_e)));
+                    }
                 }
             }
             best_choice.map(|(_, choice)| choice)
@@ -506,14 +569,14 @@ fn resolve_fusion_with_kernel_selection(
             None
         };
 
-        let Some(kept_e) = best else {
+        let Some((kept_p, kept_e)) = best else {
             continue;
         };
-        if kept_e == max_e {
+        if kept_p == max_p && kept_e == max_e {
             continue;
         }
 
-        let (new_fp, new_deriv) = precision_at(&plan.dispatches[index], kept_e);
+        let (new_fp, new_deriv) = precision_at(&plan.dispatches[index], kept_p, kept_e);
         let d = &mut plan.dispatches[index];
         let popped_epi = d.pop_epilogues(kept_e);
         if !popped_epi.is_empty() {
@@ -523,17 +586,33 @@ fn resolve_fusion_with_kernel_selection(
             written_buffers.insert(d.output_buffer);
         }
 
+        let mut popped_pro = Vec::with_capacity(max_p - kept_p);
+        if kept_p < max_p {
+            while d.unfused_prologue.len() > kept_p {
+                let stage = d.unfused_prologue.pop().expect("checked length");
+                d.matmul_prologue = stage.prev_prologue;
+                d.input_buffers[0] = stage.orig_input_a;
+                if written_buffers.insert(stage.displaced.output_buffer) {
+                    popped_pro.push(stage.displaced);
+                }
+            }
+        }
         d.requires_full_precision = new_fp;
         d.is_derivative = new_deriv;
         d.unfused_epilogue.clear();
+        d.unfused_prologue.clear();
 
         if !popped_epi.is_empty() {
             plan.dispatches.splice(index + 1..index + 1, popped_epi);
+        }
+        if !popped_pro.is_empty() {
+            plan.dispatches.splice(index..index, popped_pro);
         }
     }
 
     for dispatch in &mut plan.dispatches {
         dispatch.unfused_epilogue.clear();
+        dispatch.unfused_prologue.clear();
     }
     plan.debug_validate("resolve_fusion_with_kernel_selection");
 }
@@ -1271,6 +1350,167 @@ mod tests {
                 .matmul_epilogue
                 .as_ref()
                 .is_some_and(|e| e.neighbour.is_some() && e.inputs.len() == 1)
+        );
+    }
+
+    #[test]
+    fn pointwise_load_stage_fuses_where_it_runs_once() {
+        let scalar_target = matmul::Target {
+            cooperative: None,
+            matrix_hardware: true,
+            allow_raw_f16: false,
+            prefer: None,
+        };
+        // SwiGLU gate into `m x 1536 x n`, optionally asked for by the graph.
+        let lowered = |m: usize, n: usize, asked: bool| {
+            let mut g = Graph::new();
+            let x = g.input("x", &[m, 3072]);
+            let w = g.parameter("w", &[1536, n]);
+            let gate = g.swiglu_concat(x);
+            let y = g.matmul(gate, w);
+            g.set_outputs(vec![y]);
+            g.nodes_mut()[y as usize]
+                .contraction_fusion
+                .fuse_pointwise_prologue = asked;
+            let mut plan = compile::compile(&g);
+            select_target_variants(&mut plan, &scalar_target, false, None);
+            plan.validate().expect("lowered plan is valid");
+            plan
+        };
+        let gates = |plan: &ExecutionPlan| {
+            plan.dispatches
+                .iter()
+                .filter(|d| d.shader == ShaderEntry::SwiGLUConcat)
+                .count()
+        };
+        let fused = |plan: &ExecutionPlan| {
+            plan.dispatches
+                .iter()
+                .any(|d| d.matmul_prologue.as_ref().is_some_and(|p| p.dag.is_some()))
+        };
+
+        // 72 tiles of 128x64 occupy the device, and the gate would run nine
+        // times per element: it stays a pass of its own.
+        let occupied = lowered(1024, 576, false);
+        assert_eq!(gates(&occupied), 1);
+        assert!(!fused(&occupied));
+
+        // The same product keeps the gate when the graph asks for it.
+        let asked = lowered(1024, 576, true);
+        assert_eq!(gates(&asked), 0);
+        assert!(fused(&asked));
+
+        // 18 tiles leave the device idle, but the gate would still run nine
+        // times per element on each one's longer K walk: it stays apart.
+        let idle = lowered(128, 576, false);
+        assert_eq!(gates(&idle), 1);
+        assert!(!fused(&idle));
+
+        // So does the gate of a grid that splits K for want of workgroups.
+        let split = lowered(128, 256, false);
+        assert_eq!(gates(&split), 1);
+        assert!(!fused(&split));
+        assert!(
+            split
+                .dispatches
+                .iter()
+                .any(|d| matches!(d.kernel, Kernel::SplitMatmul { .. }))
+        );
+
+        // One 32-column tile reads each element once.
+        let narrow = lowered(256, 32, false);
+        assert_eq!(gates(&narrow), 0);
+        assert!(fused(&narrow));
+    }
+
+    #[test]
+    fn register_matmul_keeps_load_prologue_and_store_epilogue() {
+        let mut g = Graph::new();
+        let idx = g.input_u32("idx", &[512]);
+        let table = g.parameter("table", &[128, 64]);
+        let w = g.parameter("w", &[64, 512]);
+        let bias = g.parameter("bias", &[512]);
+        let emb = g.embedding(idx, table);
+        let mm = g.matmul(emb, w);
+        let biased = g.bias_add(mm, bias);
+        let out = g.relu(biased);
+        g.set_outputs(vec![out]);
+
+        let mut plan = compile::compile(&g);
+        let bare = matmul::Target {
+            cooperative: None,
+            matrix_hardware: false,
+            allow_raw_f16: false,
+            prefer: None,
+        };
+        select_target_variants(&mut plan, &bare, false, None);
+        plan.validate()
+            .expect("register prologue+epilogue plan is valid");
+        assert_eq!(plan.dispatches.len(), 1);
+        assert!(matches!(
+            plan.dispatches[0].kernel,
+            Kernel::RegisterMatmul(_)
+        ));
+        assert!(plan.dispatches[0].matmul_prologue.is_some());
+        assert!(plan.dispatches[0].matmul_epilogue.is_some());
+    }
+
+    #[test]
+    fn register_pops_pointwise_dag_prologue_and_preserves_post_fusion_precision() {
+        // 1. SwiGLUConcat -> MatMul on a bare (non-coop) target pops its
+        //    UnfusedPrologueStage so RegisterMatmul runs without per-column SiLU recomputation.
+        let mut g = Graph::new();
+        let x = g.input("x", &[128, 128]);
+        let act = g.swiglu_concat(x);
+        let w = g.parameter("w", &[64, 128]);
+        let y = g.matmul(act, w);
+        g.set_outputs(vec![y]);
+        let mut plan = compile::compile(&g);
+        assert_eq!(plan.dispatches.len(), 1);
+        assert!(plan.dispatches[0].matmul_prologue.is_some());
+        let bare = matmul::Target {
+            cooperative: None,
+            matrix_hardware: false,
+            allow_raw_f16: false,
+            prefer: None,
+        };
+        select_target_variants(&mut plan, &bare, false, None);
+        plan.validate().expect("popped prologue plan is valid");
+        assert_eq!(
+            plan.dispatches.len(),
+            2,
+            "SwiGLUConcat should be materialized before RegisterMatmul"
+        );
+        assert_eq!(plan.dispatches[0].shader, ShaderEntry::SwiGLUConcat);
+        assert!(matches!(
+            plan.dispatches[1].kernel,
+            Kernel::RegisterMatmul(_)
+        ));
+        assert!(plan.dispatches[1].matmul_prologue.is_none());
+
+        // 2. Post-fusion requires_full_precision survives when an unrelated epilogue stage is popped.
+        let mut g2 = Graph::new();
+        let x2 = g2.input("x", &[64, 64]);
+        let w2 = g2.parameter("w", &[64, 64]);
+        let h = g2.matmul(x2, w2);
+        let r = g2.rope(h, 10000.0, 64);
+        g2.set_outputs(vec![r]);
+        let mut plan2 = compile::compile(&g2);
+        assert_eq!(plan2.dispatches.len(), 1);
+        plan2.dispatches[0].requires_full_precision = true;
+        let coop16 = matmul::Target {
+            cooperative: Some(crate::codegen::CoopConfig::square(16, true)),
+            matrix_hardware: true,
+            allow_raw_f16: true,
+            prefer: None,
+        };
+        select_target_variants(&mut plan2, &coop16, false, None);
+        plan2
+            .validate()
+            .expect("precision-preserving plan is valid");
+        assert!(
+            plan2.dispatches[0].requires_full_precision,
+            "post-fusion requires_full_precision must not be dropped when RoPE is popped"
         );
     }
 }

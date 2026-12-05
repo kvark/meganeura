@@ -379,6 +379,11 @@ pub(crate) fn layout_for_modifiers(
     epilogue: Option<&StoreSlot<()>>,
 ) -> blade_graphics::ShaderDataLayout {
     let n_prologue = prologue.map_or(0, |p| p.inputs.len());
+    let has_gather_idx = prologue.is_some_and(|p| {
+        p.gather
+            .as_ref()
+            .is_some_and(|g| g.map.indirect_buf().is_some())
+    });
     let n_epilogue = epilogue.map_or(0, |e| e.inputs.len());
     let has_pairwise_pos = epilogue.is_some_and(|e| {
         e.neighbour
@@ -390,10 +395,11 @@ pub(crate) fn layout_for_modifiers(
             .as_ref()
             .is_some_and(|s| s.indirect_buf().is_some())
     });
-    if n_prologue > 0 || n_epilogue > 0 || has_pairwise_pos || has_scatter_pos {
+    if n_prologue > 0 || has_gather_idx || n_epilogue > 0 || has_pairwise_pos || has_scatter_pos {
         crate::runtime::layout_with_modifiers(
             base,
             n_prologue,
+            has_gather_idx,
             n_epilogue,
             has_pairwise_pos,
             has_scatter_pos,
@@ -569,15 +575,19 @@ impl Code {
             CodeImpl::Cooperative => {
                 if self.epilogue.is_some() {
                     format!("{e:?}:cooperative-epilogue:{}", hash_suffix())
-                } else if self.prologue.is_some() {
-                    if self.weights == WeightFormat::F32 {
-                        format!("{e:?}:cooperative-prologue:{}", hash_suffix())
+                } else if let Some(ref pro) = self.prologue {
+                    if pro.dag.is_none() && pro.gather.is_none() {
+                        if self.weights == WeightFormat::F32 {
+                            format!("{e:?}:cooperative-prologue:{}", hash_suffix())
+                        } else {
+                            format!(
+                                "{e:?}:cooperative-prologue-{:?}-weights:{}",
+                                self.weights,
+                                hash_suffix()
+                            )
+                        }
                     } else {
-                        format!(
-                            "{e:?}:cooperative-prologue-{:?}-weights:{}",
-                            self.weights,
-                            hash_suffix()
-                        )
+                        format!("{e:?}:cooperative-prologue:{}", hash_suffix())
                     }
                 } else if self.weights == WeightFormat::F32 {
                     format!("{e:?}:cooperative")
@@ -631,6 +641,8 @@ impl CodeImpl {
             Self::Register { .. } => (
                 SlotCapabilities {
                     load_prologue: !transposed_a,
+                    load_dag: false,
+                    load_gather: !transposed_a,
                     load_simple_multiplicative_only: false,
                     store_epilogue: true,
                     store_scatter: true,
@@ -643,6 +655,8 @@ impl CodeImpl {
             Self::CooperativeTiled { .. } => (
                 SlotCapabilities {
                     load_prologue: !layout.has_addend(),
+                    load_dag: false,
+                    load_gather: false,
                     load_simple_multiplicative_only: true,
                     store_epilogue: false,
                     store_scatter: false,
@@ -654,6 +668,8 @@ impl CodeImpl {
             Self::SplitScalar { .. } => (
                 SlotCapabilities {
                     load_prologue: true,
+                    load_dag: true,
+                    load_gather: !transposed_a,
                     load_simple_multiplicative_only: false,
                     store_epilogue: false,
                     store_scatter: false,
@@ -667,6 +683,12 @@ impl CodeImpl {
                     load_prologue: shape.subgroup_rows > 0
                         && types.a == crate::DType::F32
                         && !transposed_a,
+                    load_dag: shape.subgroup_rows > 0
+                        && types.a == crate::DType::F32
+                        && !transposed_a,
+                    load_gather: shape.subgroup_rows > 0
+                        && types.a == crate::DType::F32
+                        && !transposed_a,
                     load_simple_multiplicative_only: false,
                     store_epilogue: shape.subgroup_rows > 0,
                     store_scatter: shape.subgroup_rows > 0,
@@ -678,7 +700,13 @@ impl CodeImpl {
             Self::Scalar(shape) => (SlotCapabilities::FULL, Some([shape.rows(), shape.cols()])),
             Self::SmallScalar => (SlotCapabilities::FULL, Some([32, 32])),
             Self::DefaultScalar => (SlotCapabilities::FULL, Some([64, 64])),
-            Self::Cooperative => (SlotCapabilities::FULL, None),
+            Self::Cooperative => (
+                SlotCapabilities {
+                    load_gather: !transposed_a,
+                    ..SlotCapabilities::FULL
+                },
+                None,
+            ),
         }
     }
 }
@@ -1033,9 +1061,14 @@ impl Path {
     pub(crate) fn capabilities(self, problem: &Problem) -> SlotCapabilities {
         let transposed_a = matches!(problem.layout, Layout::TransposedA | Layout::TransposedAAdd);
         match self {
-            Path::Cooperative => SlotCapabilities::FULL,
+            Path::Cooperative => SlotCapabilities {
+                load_gather: !transposed_a,
+                ..SlotCapabilities::FULL
+            },
             Path::Register => SlotCapabilities {
                 load_prologue: !transposed_a,
+                load_dag: false,
+                load_gather: !transposed_a,
                 load_simple_multiplicative_only: false,
                 store_epilogue: true,
                 store_scatter: true,
@@ -1660,8 +1693,48 @@ mod tests {
 
     #[test]
     fn canonical_index_map_shares_matmul_pipeline_keys() {
-        use crate::compile::{BufferRef, IndexMap, SlotInput, StoreSlot};
+        use crate::compile::{BufferRef, IndexMap, LoadGather, LoadSlot, SlotInput, StoreSlot};
         use crate::schedule::{PointwiseDAG, Pw};
+
+        // Two batched Permute load gathers differing only in outermost batch dim
+        // (batch=1 vs batch=7 with contiguous outer stride 512) and buffer IDs
+        // must canonicalize (merge outer contiguous runs) to identical pipeline keys,
+        // while a zero-stride broadcast over batch=7 stays distinct.
+        let pro_a = LoadSlot {
+            inputs: vec![SlotInput {
+                buf: BufferRef(1),
+                map: IndexMap::per_row(),
+            }],
+            dag: None,
+            gather: Some(LoadGather::new(IndexMap::permute(
+                &[1, 4, 8, 16],
+                &[512, 128, 1, 8],
+            ))),
+        };
+        let pro_b = LoadSlot {
+            inputs: vec![SlotInput {
+                buf: BufferRef(99),
+                map: IndexMap::per_row(),
+            }],
+            dag: None,
+            gather: Some(LoadGather::new(IndexMap::permute(
+                &[7, 4, 8, 16],
+                &[512, 128, 1, 8],
+            ))),
+        };
+        let pro_bcast = LoadSlot {
+            inputs: vec![SlotInput {
+                buf: BufferRef(99),
+                map: IndexMap::per_row(),
+            }],
+            dag: None,
+            gather: Some(LoadGather::new(IndexMap::permute(
+                &[7, 4, 8, 16],
+                &[0, 128, 1, 8],
+            ))),
+        };
+        assert_eq!(pro_a.key(), pro_b.key());
+        assert_ne!(pro_a.key(), pro_bcast.key());
 
         // Two Permute store scatters differing only in unit axes and buffer IDs
         // must produce identical canonical StoreSlot<()> keys.
@@ -1789,8 +1862,12 @@ mod tests {
         Rope32,
         /// Epilogue: `PairwiseStage::RoPE` (`head_dim = 64`).
         Rope64,
-        /// Epilogue: `OutputScatter::Permute`.
-        PermuteScatter,
+        /// Prologue: `InputGather::Embedding`.
+        EmbeddingPrologue,
+        /// Prologue + Epilogue: `InputGather::PairedSlice` (`SwiGLUConcat`) + `PerCol` bias.
+        PairedSliceBias,
+        /// Prologue + Epilogue: `InputGather::Permute` + `OutputScatter::Permute`.
+        PermuteGatherScatter,
         /// Late 2-phase norm prologue: `RmsNorm` -> `RmsNormRsqrt` + `PerRow`/`PerKCol` factors
         /// (fused on cooperative paths; scalar paths keep RmsNorm materialized by design).
         RmsNormPrologue,
@@ -1806,7 +1883,9 @@ mod tests {
             FusedKind::BiasTranspose2D,
             FusedKind::Rope32,
             FusedKind::Rope64,
-            FusedKind::PermuteScatter,
+            FusedKind::EmbeddingPrologue,
+            FusedKind::PairedSliceBias,
+            FusedKind::PermuteGatherScatter,
             FusedKind::RmsNormPrologue,
         ];
 
@@ -1819,7 +1898,7 @@ mod tests {
             }
         }
 
-        fn admits_extents(kind: FusedKind, [_m, n, _k]: [u32; 3]) -> Result<(), &'static str> {
+        fn admits_extents(kind: FusedKind, [_m, n, k]: [u32; 3]) -> Result<(), &'static str> {
             match kind {
                 FusedKind::Rope32 if !n.is_multiple_of(32) => {
                     Err("N is not a multiple of RoPE head_dim=32")
@@ -1827,8 +1906,8 @@ mod tests {
                 FusedKind::Rope64 if !n.is_multiple_of(64) => {
                     Err("N is not a multiple of RoPE head_dim=64")
                 }
-                FusedKind::PermuteScatter if !n.is_multiple_of(2) => {
-                    Err("N must be even for a 3D Permute scatter")
+                FusedKind::PermuteGatherScatter if !k.is_multiple_of(2) || !n.is_multiple_of(2) => {
+                    Err("K and N must be even for 3D Permute gather/scatter")
                 }
                 _ => Ok(()),
             }
@@ -1841,7 +1920,7 @@ mod tests {
             if variant == Path::WideTile {
                 matches!(
                     kind,
-                    FusedKind::BiasRelu | FusedKind::BiasTranspose2D | FusedKind::PermuteScatter
+                    FusedKind::BiasRelu | FusedKind::BiasTranspose2D | FusedKind::PairedSliceBias
                 )
             } else {
                 true
@@ -1889,8 +1968,31 @@ mod tests {
                     let mm = g.matmul(a, b);
                     g.rope(mm, 10_000.0, 64)
                 }
-                FusedKind::PermuteScatter => {
-                    let a = g.parameter("a", &[m, k]);
+                FusedKind::EmbeddingPrologue => {
+                    let idx = g.input_u32("idx", &[m]);
+                    let table = g.parameter("table", &[16, k]);
+                    let b = g.parameter("b", &[k, n]);
+                    let emb = g.embedding(idx, table);
+                    g.matmul(emb, b)
+                }
+                FusedKind::PairedSliceBias => {
+                    let gate_up = g.parameter("gate_up", &[m, 2 * k]);
+                    let b = g.parameter("b", &[k, n]);
+                    let bias = g.parameter("bias", &[n]);
+                    let act = g.swiglu_concat(gate_up);
+                    let mm = g.matmul(act, b);
+                    // A kernel that occupies the device keeps the gate's
+                    // arithmetic as a pass of its own unless asked; the sweep
+                    // checks the fused form on every path.
+                    g.nodes_mut()[mm as usize]
+                        .contraction_fusion
+                        .fuse_pointwise_prologue = true;
+                    g.bias_add(mm, bias)
+                }
+                FusedKind::PermuteGatherScatter => {
+                    let a3 = g.parameter("a3", &[m, 2, k / 2]);
+                    let a_perm = g.permute(a3, &[0, 2, 1]);
+                    let a = g.reshape(a_perm, &[m, k]);
                     let b = g.parameter("b", &[k, n]);
                     let mm = g.matmul(a, b);
                     let mm3 = g.reshape(mm, &[m, 2, n / 2]);
@@ -1933,9 +2035,15 @@ mod tests {
                         col_group: 64,
                     });
                 }
-                FusedKind::PermuteScatter => {
+                FusedKind::EmbeddingPrologue | FusedKind::PermuteGatherScatter => {
+                    problem.attachments.has_load = true;
+                    problem.attachments.has_load_gather = true;
+                }
+                FusedKind::PairedSliceBias => {
+                    problem.attachments.has_load = true;
+                    problem.attachments.has_load_dag = true;
+                    problem.attachments.has_load_gather = true;
                     problem.attachments.has_store = true;
-                    problem.attachments.has_store_scatter = true;
                 }
                 FusedKind::RmsNormPrologue => {
                     // Late RmsNorm prologue fusion runs after path selection.
@@ -1970,7 +2078,10 @@ mod tests {
             // transcendental prologue (SiLU / RmsNorm) to f16 (~5e-4 ULP).
             if variant == Path::Cooperative
                 && target.cooperative.is_some_and(|c| c.use_f16_input)
-                && matches!(kind, FusedKind::RmsNormPrologue)
+                && matches!(
+                    kind,
+                    FusedKind::PairedSliceBias | FusedKind::RmsNormPrologue
+                )
             {
                 options.tolerance.rtol = 2e-3;
             }
@@ -2116,7 +2227,61 @@ mod tests {
                         ));
                     }
                 }
-                FusedKind::PermuteScatter => {
+                FusedKind::EmbeddingPrologue => {
+                    let pro = dispatch
+                        .matmul_prologue
+                        .as_ref()
+                        .ok_or("expected fused Embedding prologue")?;
+                    if !pro
+                        .gather
+                        .as_ref()
+                        .is_some_and(|g| g.map.indirect_buf().is_some())
+                    {
+                        return Err(format!("expected Embedding gather, got {:?}", pro.gather));
+                    }
+                }
+                FusedKind::PairedSliceBias => {
+                    let pro = dispatch
+                        .matmul_prologue
+                        .as_ref()
+                        .ok_or("expected fused PairedSlice prologue")?;
+                    if !pro
+                        .gather
+                        .as_ref()
+                        .is_some_and(|g| g.paired_offset.is_some())
+                    {
+                        return Err(format!("expected PairedSlice gather, got {:?}", pro.gather));
+                    }
+                    let has_swiglu = pro.dag.as_ref().is_some_and(|dag| {
+                        dag.ops.iter().any(|op| matches!(op, Pw::Silu(_)))
+                            && dag.ops.iter().any(|op| matches!(op, Pw::Mul(_, _)))
+                    });
+                    if !has_swiglu {
+                        return Err(format!(
+                            "expected Silu + Mul in PairedSlice prologue DAG, got {:?}",
+                            pro.dag
+                        ));
+                    }
+                    let epi = dispatch
+                        .matmul_epilogue
+                        .as_ref()
+                        .ok_or("expected BiasAdd epilogue alongside PairedSlice prologue")?;
+                    if epi.inputs.len() != 1
+                        || !epi.dag.ops.iter().any(|op| matches!(op, Pw::Add(_, _)))
+                    {
+                        return Err(format!("expected BiasAdd epilogue, got {epi:?}"));
+                    }
+                }
+                FusedKind::PermuteGatherScatter => {
+                    let pro = dispatch
+                        .matmul_prologue
+                        .as_ref()
+                        .ok_or("expected fused Permute prologue")?;
+                    if !pro.gather.as_ref().is_some_and(|g| {
+                        g.paired_offset.is_none() && g.map.indirect_buf().is_none()
+                    }) {
+                        return Err(format!("expected Permute gather, got {:?}", pro.gather));
+                    }
                     let epi = dispatch
                         .matmul_epilogue
                         .as_ref()
@@ -2149,7 +2314,7 @@ mod tests {
     }
 
     /// Every matmul path the device has, preferred in turn, across fused
-    /// epilogue, scatter, pairwise RoPE, and norm prologue
+    /// epilogue, scatter, pairwise RoPE, gather prologue, and norm prologue
     /// slots, asserting both reference parity and that the fused path ran.
     #[test]
     fn every_fused_path_against_the_reference() {

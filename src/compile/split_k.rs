@@ -520,12 +520,21 @@ impl ExecutionPlan {
             })
             .ok_or(TuneError("split-K requires a scalar matrix product"))?;
         if dispatch.matmul_prologue.is_some() || dispatch.matmul_epilogue.is_some() {
+            let has_gather = dispatch
+                .matmul_prologue
+                .as_ref()
+                .is_some_and(|p| p.gather.is_some());
             if dispatch.use_coop()
                 || !dispatch.epilogue_fits_sum_rows()
                 || dispatch.schedule_locked
                 || dispatch.horizontal_batch >= 2
                 || !dispatch.extra_outputs.is_empty()
                 || dispatch.workgroups[2] != 1
+                || (has_gather
+                    && matches!(
+                        dispatch.shader,
+                        ShaderEntry::MatMulAT | ShaderEntry::FusedMatMulATAdd
+                    ))
             {
                 return Err(TuneError("split-K requires an eligible scalar product"));
             }
@@ -553,15 +562,18 @@ impl ExecutionPlan {
             } else {
                 4
             };
-            if !fits_bytes(
-                dispatch.input_buffers[0],
-                product.m.checked_mul(product.k),
-                4,
-            ) || !fits_bytes(
-                dispatch.input_buffers[1],
-                product.k.checked_mul(product.n),
-                b_elem_bytes,
-            ) || !fits_bytes(dispatch.output_buffer, product.m.checked_mul(product.n), 4)
+            if (!has_gather
+                && !fits_bytes(
+                    dispatch.input_buffers[0],
+                    product.m.checked_mul(product.k),
+                    4,
+                ))
+                || !fits_bytes(
+                    dispatch.input_buffers[1],
+                    product.k.checked_mul(product.n),
+                    b_elem_bytes,
+                )
+                || !fits_bytes(dispatch.output_buffer, product.m.checked_mul(product.n), 4)
                 || (has_addend
                     && !fits_bytes(
                         dispatch.input_buffers[2],
@@ -859,7 +871,11 @@ mod tests {
                     base.dispatches[0].input_buffers.push(buffer);
                     inputs.push(SlotInput { buf: buffer, map });
                 }
-                base.dispatches[0].matmul_prologue = Some(LoadSlot { inputs });
+                base.dispatches[0].matmul_prologue = Some(LoadSlot {
+                    inputs,
+                    dag: None,
+                    gather: None,
+                });
             }
             let a: Vec<_> = (0..m * k)
                 .map(|i| ((i * 17 % 101) as f32 - 50.0) * 1e-12)
@@ -1309,6 +1325,57 @@ mod tests {
             );
             assert_eq!(serde_json::to_value(&plan).unwrap(), before);
         }
+    }
+
+    #[test]
+    fn split_long_scalar_products_preserves_embedding_prologue() {
+        let mut g = crate::Graph::new();
+        let ids = g.input_u32("ids", &[64]);
+        let table = g.parameter("table", &[2, 49_152]);
+        let w = g.parameter("w", &[49_152, 576]);
+        let emb = g.embedding(ids, table);
+        let y = g.matmul(emb, w);
+        g.set_outputs(vec![y]);
+
+        let mut plan = crate::compile::compile(&g);
+        assert_eq!(plan.dispatches.len(), 1);
+        assert!(plan.dispatches[0].matmul_prologue.is_some());
+        plan.split_long_scalar_products();
+        assert_eq!(plan.dispatches.len(), 2);
+        assert!(matches!(
+            plan.dispatches[0].kernel,
+            crate::compile::Kernel::SplitMatmul { splits: 48, .. }
+        ));
+        assert!(
+            plan.dispatches[0].matmul_prologue.is_some(),
+            "split producer must keep its fused Embedding prologue"
+        );
+        assert_eq!(plan.dispatches[1].shader, ShaderEntry::SumRows);
+    }
+
+    #[test]
+    fn split_low_occupancy_scalar_products_preserves_paired_slice_prologue() {
+        let mut g = crate::Graph::new();
+        let x = g.input("x", &[64, 3072]);
+        let act = g.swiglu_concat(x);
+        let w = g.parameter("w", &[1536, 576]);
+        let y = g.matmul(act, w);
+        g.set_outputs(vec![y]);
+
+        let mut plan = crate::compile::compile(&g);
+        assert_eq!(plan.dispatches.len(), 1);
+        assert!(plan.dispatches[0].matmul_prologue.is_some());
+        plan.split_low_occupancy_scalar_products();
+        assert_eq!(plan.dispatches.len(), 2);
+        assert!(matches!(
+            plan.dispatches[0].kernel,
+            crate::compile::Kernel::SplitMatmul { splits, .. } if splits >= 2
+        ));
+        assert!(
+            plan.dispatches[0].matmul_prologue.is_some(),
+            "low-occupancy split producer must keep its fused PairedSlice prologue"
+        );
+        assert_eq!(plan.dispatches[1].shader, ShaderEntry::SumRows);
     }
 
     #[test]

@@ -17,6 +17,7 @@ struct Params {
 
 var<storage> src: array<f32>;              // input [N, Ci, H, W]
 var<storage, read_write> dst: array<$OUTPUT>;  // V [16, Ci, P]
+$PROLOGUE_DECL
 var<uniform> params: Params;
 
 @compute @workgroup_size(256)
@@ -56,7 +57,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let iw = iw_base + i32(c);
             var val = 0.0;
             if ih >= 0 && u32(ih) < params.in_h && iw >= 0 && u32(iw) < params.in_w {
-                val = src[input_base + u32(ih) * params.in_w + u32(iw)];
+                $LOAD_PIXEL
             }
             d[r * 4u + c] = val;
         }

@@ -420,6 +420,15 @@ fn validate_slot_index_maps(index: usize, d: &Dispatch) -> Result<(), String> {
         Coord::Flat,
         Coord::BatchRow,
     ];
+    const WINOGRAD_LOAD_COORDS: &[Coord] = &[
+        Coord::Batch,
+        Coord::Row,
+        Coord::K,
+        Coord::Flat,
+        Coord::BatchRow,
+        Coord::InH,
+        Coord::InW,
+    ];
     const STORE_INPUT_COORDS: &[Coord] = &[
         Coord::Batch,
         Coord::Row,
@@ -439,10 +448,20 @@ fn validate_slot_index_maps(index: usize, d: &Dispatch) -> Result<(), String> {
     ];
 
     if let Some(ref pro) = d.matmul_prologue {
+        let allowed = if d.shader == super::ShaderEntry::WinogradInputTransform {
+            WINOGRAD_LOAD_COORDS
+        } else {
+            MATMUL_LOAD_COORDS
+        };
         for (i, inp) in pro.inputs.iter().enumerate() {
             inp.map
-                .validate_coords(MATMUL_LOAD_COORDS)
+                .validate_coords(allowed)
                 .map_err(|e| format!("dispatch {index} prologue input {i}: {e}"))?;
+        }
+        if let Some(ref g) = pro.gather {
+            g.map
+                .validate_coords(allowed)
+                .map_err(|e| format!("dispatch {index} prologue gather: {e}"))?;
         }
     }
     if let Some(ref epi) = d.matmul_epilogue {
@@ -630,8 +649,8 @@ mod tests {
     use crate::Graph;
     use crate::codegen::{CooperativeMatmulShape, MatrixTypes, ScalarMatmulShape};
     use crate::compile::{
-        GemvRmsNorm, IndexMap, LoadSlot, NeighbourStage, RoPEPosition, ShaderEntry, SlotInput,
-        StoreSlot, WeightFormat, compile, schedule_dispatches, stages,
+        GemvRmsNorm, IndexMap, LoadGather, LoadSlot, NeighbourStage, RoPEPosition, ShaderEntry,
+        SlotInput, StoreSlot, WeightFormat, compile, schedule_dispatches, stages,
     };
     use crate::schedule::{PointwiseDAG, Pw};
 
@@ -849,6 +868,8 @@ mod tests {
                     map: IndexMap::per_k_col(),
                 },
             ],
+            dag: None,
+            gather: None,
         });
         plan.dispatches[0].matmul_epilogue = Some(StoreSlot {
             dag: PointwiseDAG {
@@ -904,6 +925,8 @@ mod tests {
                 buf: extra,
                 map: IndexMap::per_row(),
             }],
+            dag: None,
+            gather: None,
         });
         assert!(p.validate().unwrap_err().contains("CooperativeTyped"));
 
@@ -947,6 +970,8 @@ mod tests {
                 buf: extra,
                 map: IndexMap::per_row(),
             }],
+            dag: None,
+            gather: None,
         });
         p.validate()
             .expect("RegisterMatmul accepts a load prologue");
@@ -1000,10 +1025,9 @@ mod tests {
         let mut p = base.clone();
         p.dispatches[0].shader = ShaderEntry::MatMulGemv;
         p.dispatches[0].matmul_prologue = Some(LoadSlot {
-            inputs: vec![SlotInput {
-                buf: extra,
-                map: IndexMap::per_k_col(),
-            }],
+            inputs: Vec::new(),
+            dag: None,
+            gather: Some(LoadGather::paired(64, 32)),
         });
         p.dispatches[0].matmul_epilogue = Some(StoreSlot {
             dag: PointwiseDAG {
@@ -1031,10 +1055,9 @@ mod tests {
             eps_bits: 1e-5f32.to_bits(),
         });
         p.dispatches[0].matmul_prologue = Some(LoadSlot {
-            inputs: vec![SlotInput {
-                buf: extra,
-                map: IndexMap::per_k_col(),
-            }],
+            inputs: Vec::new(),
+            dag: None,
+            gather: Some(LoadGather::paired(64, 32)),
         });
         assert!(p.validate().unwrap_err().contains("gemv_rmsnorm"));
 
