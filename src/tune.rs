@@ -68,10 +68,22 @@ pub struct TuneClass {
     /// Part of the key so epilogue-fused and plain matmuls never share winners.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epilogue: Option<crate::schedule::PointwiseDAG>,
+    /// General fused load-slot prologue (gather, norm factors, DAG), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prologue: Option<crate::compile::LoadSlot<()>>,
+    /// General fused store-slot epilogue (multi-input DAG, neighbour stage,
+    /// output scatter, or GEMV/Conv epilogue), if any. Plain unary matmul
+    /// epilogues keep [`Self::epilogue`] for tuning-cache compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_slot: Option<crate::compile::StoreSlot<()>>,
     /// Placement of A, B, addend (false if absent), and output, respectively.
     pub device_local: [bool; 4],
-    /// Declared bytes for A, B, optional addend, output, in binding order.
-    /// Candidates cannot borrow unused capacity from an aliased allocation.
+    /// Placement of extra modifier input/index bindings beyond the first three.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_device_local: Vec<bool>,
+    /// Declared bytes for A, B, optional addend/norm/modifiers, and output, in
+    /// binding order (with output always last). Candidates cannot borrow unused
+    /// capacity from an aliased allocation.
     pub binding_bytes: Vec<usize>,
 }
 
@@ -538,6 +550,9 @@ impl MatmulTile {
         let tile = match self {
             Self::Tile16 | Self::SpecializedConv { tile_size: 16, .. } => 16,
             Self::Tile32 | Self::SpecializedConv { tile_size: 32, .. } => 32,
+            // Register forward conv tiles ignore the scalar tile-size entry
+            // (`Conv2dGemmSmall` / `Conv2dGemm16`); normalize to `Conv2dGemm`
+            // so tuning swaps match `conv::Code::from_dispatch`.
             Self::Tile64
             | Self::SpecializedConv { tile_size: 64, .. }
             | Self::Register(_)
@@ -582,10 +597,18 @@ impl MatmulTile {
                     crate::kernels::matmul::Variant::CooperativeTyped { specialize },
                     splits,
                 ),
-                Self::CooperativeF32 { .. } | Self::CooperativeF16 { .. } => (
-                    crate::kernels::matmul::Variant::Cooperative(self.coop_config()?),
-                    1,
-                ),
+                Self::CooperativeF32 { .. } | Self::CooperativeF16 { .. } => {
+                    let config = self.coop_config()?;
+                    let mut problem = crate::kernels::matmul::Problem::plain(
+                        layout,
+                        [class.m, class.n, class.k],
+                        class.weight_format.uses_reduced_storage(),
+                    );
+                    problem.attachments = class.attachments();
+                    return crate::kernels::matmul::cooperative_geometry(&problem, &config)
+                        .ok()
+                        .map(|g| g.grid);
+                }
                 Self::Register(tile) => {
                     return Some(crate::kernels::matmul::register_workgroups(
                         tile, class.m, class.n, 1,
@@ -670,8 +693,24 @@ impl MatmulTile {
     }
 
     pub(crate) fn buffer_sizes(self, class: &TuneClass) -> Option<Vec<usize>> {
+        let attachments = class.attachments();
         if let Self::CooperativeWorkgroup { shape, splits } = self {
             let types = class.effective_matrix_types()?;
+            let transposed_a = matches!(
+                class.shader,
+                ShaderEntry::MatMulAT | ShaderEntry::FusedMatMulATAdd
+            );
+            let wg_caps = crate::compile::SlotCapabilities {
+                load_prologue: shape.subgroup_rows > 0
+                    && types.a == crate::DType::F32
+                    && !transposed_a
+                    && splits == 1,
+                load_simple_multiplicative_only: false,
+                store_epilogue: shape.subgroup_rows > 0 && splits == 1,
+                store_scatter: shape.subgroup_rows > 0 && splits == 1,
+                store_neighbour: shape.subgroup_rows > 0 && splits == 1 && shape.columns <= 64,
+                store_paired: shape.subgroup_rows > 0 && splits == 1,
+            };
             if !matches!(types.multiply, crate::DType::F16 | crate::DType::BF16)
                 || class.conv2d.is_some()
                 || !class.shader.is_matmul()
@@ -681,7 +720,9 @@ impl MatmulTile {
                 || splits > shape.k_blocks(class.k)
                 || (splits > 1) != class.split_k
                 || (splits > 1 && (class.has_addend() || types.output != crate::DType::F32))
-                || (class.epilogue.is_some() && (shape.subgroup_rows == 0 || splits > 1))
+                || wg_caps
+                    .check(&attachments, Some([shape.rows, shape.columns]))
+                    .is_err()
             {
                 return None;
             }
@@ -703,7 +744,10 @@ impl MatmulTile {
             let Self::CooperativeChecked { splits, .. } = self else {
                 return None;
             };
-            if class.epilogue.is_some() {
+            if crate::compile::SlotCapabilities::NONE
+                .check(&attachments, None)
+                .is_err()
+            {
                 return None;
             }
             if splits == 0
@@ -731,24 +775,34 @@ impl MatmulTile {
                 || gemv_group(&class.shader).is_some()
                 || class.weight_format.is_quantized()
                 || !shape.legal()
+                || crate::compile::SlotCapabilities::FULL
+                    .check(&attachments, Some([shape.rows(), shape.cols()]))
+                    .is_err()
             {
                 return None;
             }
         }
         if let Self::Gemv(shape) = self {
+            let forward_gemv = matches!(
+                class.shader,
+                ShaderEntry::MatMulGemv | ShaderEntry::MatMulGemvAdd
+            );
             if gemv_group(&class.shader).is_none()
                 || !matches!(shape.threads, 32 | 64 | 128 | 256)
                 || !matches!(shape.bt_rows, 1 | 2 | 4)
                 || !shape.valid_columns()
+                || (attachments.neighbour_footprint.is_some()
+                    && (!forward_gemv || class.gemv_int_dot || attachments.has_load))
+                || (attachments.has_store_scatter && !forward_gemv)
+                || attachments.has_paired_store
+                || (attachments.has_load && class.gemv_rmsnorm)
                 || (shape.column_groups > 1
-                    && (!matches!(
-                        class.shader,
-                        ShaderEntry::MatMulGemv | ShaderEntry::MatMulGemvAdd
-                    ) || !(matches!(
-                        class.weight_format,
-                        crate::compile::WeightFormat::F32 | crate::compile::WeightFormat::F16
-                    ) || (class.weight_format == crate::compile::WeightFormat::Q8
-                        && class.gemv_int_dot))))
+                    && (!forward_gemv
+                        || !(matches!(
+                            class.weight_format,
+                            crate::compile::WeightFormat::F32 | crate::compile::WeightFormat::F16
+                        ) || (class.weight_format == crate::compile::WeightFormat::Q8
+                            && class.gemv_int_dot))))
             {
                 return None;
             }
@@ -767,8 +821,38 @@ impl MatmulTile {
         if matches!(self, Self::Tile16) && class.conv2d.is_none() {
             return None;
         }
-        if let Self::Register(tile) = self
-            && (!(matches!(
+        if matches!(self, Self::Tile32 | Self::Tile64) && class.conv2d.is_none() {
+            let tile_w = if matches!(self, Self::Tile32) { 32 } else { 64 };
+            crate::compile::SlotCapabilities::FULL
+                .check(&attachments, Some([tile_w, tile_w]))
+                .ok()?;
+        }
+        if class.conv2d.is_some() {
+            let conv_caps = if class.shader == ShaderEntry::Conv2dGradWeightGemm {
+                crate::compile::SlotCapabilities::NONE
+            } else {
+                crate::compile::SlotCapabilities::STORE_ONLY
+            };
+            conv_caps.check(&attachments, None).ok()?;
+        }
+        if let Self::Register(tile) = self {
+            let transposed_a = matches!(
+                class.shader,
+                ShaderEntry::MatMulAT | ShaderEntry::FusedMatMulATAdd
+            );
+            let reg_caps = if class.conv2d.is_some() {
+                crate::compile::SlotCapabilities::STORE_ONLY
+            } else {
+                crate::compile::SlotCapabilities {
+                    load_prologue: !transposed_a,
+                    load_simple_multiplicative_only: false,
+                    store_epilogue: true,
+                    store_scatter: true,
+                    store_neighbour: false,
+                    store_paired: true,
+                }
+            };
+            if !(matches!(
                 class.shader,
                 ShaderEntry::MatMul | ShaderEntry::MatMulAT | ShaderEntry::MatMulBT
             ) && class.conv2d.is_none()
@@ -777,9 +861,11 @@ impl MatmulTile {
                 || class.epilogue.is_some()
                 || crate::kernels::matmul::register_tile(class.m, class.n, class.k).is_none()
                 || !matches!(tile.rows, 2 | 4 | 8)
-                || !matches!(tile.threads, 32 | 64 | 128))
-        {
-            return None;
+                || !matches!(tile.threads, 32 | 64 | 128)
+                || reg_caps.check(&attachments, None).is_err()
+            {
+                return None;
+            }
         }
         if let Self::RegisterConv(block) = self
             && (class.conv2d.is_none()
@@ -805,14 +891,22 @@ impl MatmulTile {
         }
         let mut sizes = class.buffer_sizes()?;
         if let Self::CooperativeTiled { shape, splits } = self {
+            let tiled_caps = crate::compile::SlotCapabilities {
+                load_prologue: !class.has_addend(),
+                load_simple_multiplicative_only: true,
+                store_epilogue: false,
+                store_scatter: false,
+                store_neighbour: false,
+                store_paired: false,
+            };
             if class.conv2d.is_some()
-                || class.epilogue.is_some()
                 || !class.shader.is_matmul()
                 || class.weight_format != crate::compile::WeightFormat::F32
                 || !shape.fits_dimensions(class.m, class.n, class.k)
                 || splits == 0
                 || splits > class.k / shape.k_stage
                 || (splits > 1) != class.split_k
+                || tiled_caps.check(&attachments, None).is_err()
             {
                 return None;
             }
@@ -826,7 +920,8 @@ impl MatmulTile {
         } = self
         {
             use crate::kernels::matmul;
-            let rows = self.coop_config().map_or(tile_size, |c| c.tile_rows());
+            let config = self.coop_config()?;
+            let rows = config.tile_rows();
             if class.conv2d.is_some()
                 || !matches!(tile_size, 8 | 16)
                 || !matches!(rows, 8 | 16)
@@ -834,14 +929,23 @@ impl MatmulTile {
             {
                 return None;
             }
-            let problem = matmul::Problem::plain(
-                matmul::Layout::of(class.shader.shader_group())?,
+            let layout = matmul::Layout::of(class.shader.shader_group())?;
+            let tile_cols = config
+                .matmul_output_tile_cols(attachments.neighbour_footprint.map(|f| f.col_group));
+            crate::compile::SlotCapabilities::FULL
+                .check(&attachments, Some([config.matmul_output_tile(), tile_cols]))
+                .ok()?;
+            let mut problem = matmul::Problem::plain(
+                layout,
                 [class.m, class.n, class.k],
                 class.weight_format.uses_reduced_storage(),
             );
+            problem.attachments = attachments;
             // The same legality session construction applies.
-            let geometry = matmul::cooperative_geometry(&problem, &self.coop_config()?).ok()?;
-            *sizes.last_mut()? = geometry.output_bytes;
+            let geometry = matmul::cooperative_geometry(&problem, &config).ok()?;
+            if !attachments.has_store_scatter {
+                *sizes.last_mut()? = geometry.output_bytes;
+            }
             if geometry.pad_addend {
                 sizes[2] = geometry.output_bytes;
             }
@@ -870,6 +974,62 @@ impl TuneClass {
             self.cooperative_f16
                 .then_some(crate::codegen::MatrixTypes::F32_AS_F16)
         })
+    }
+
+    /// True when the dispatch carries general load/store fusion slots beyond
+    /// plain unary matmul epilogues (so extra binding sizes come from the plan).
+    pub(crate) fn has_modifiers(&self) -> bool {
+        self.prologue.is_some() || self.store_slot.is_some()
+    }
+
+    pub(crate) fn has_neighbour(&self) -> bool {
+        self.store_slot
+            .as_ref()
+            .is_some_and(|s| s.neighbour.is_some())
+    }
+
+    pub(crate) fn writes_partial_output(&self) -> bool {
+        self.store_slot
+            .as_ref()
+            .and_then(|s| s.scatter.as_ref())
+            .is_some_and(|m| m.cache_write_rows().is_some())
+    }
+
+    /// Reconstruct the [`crate::compile::AttachmentSummary`] carried by this class.
+    pub(crate) fn attachments(&self) -> crate::compile::AttachmentSummary {
+        let store_from_unary;
+        let store = if let Some(ref slot) = self.store_slot {
+            Some(slot)
+        } else if let Some(ref dag) = self.epilogue {
+            store_from_unary = crate::compile::StoreSlot {
+                dag: dag.clone(),
+                inputs: Vec::new(),
+                neighbour: None,
+                scatter: None,
+                paired: None,
+            };
+            Some(&store_from_unary)
+        } else {
+            None
+        };
+        crate::compile::AttachmentSummary::from_slots(
+            self.prologue.as_ref(),
+            store,
+            self.gemv_rmsnorm,
+        )
+    }
+
+    pub(crate) fn binding_device_local(&self, index: usize, output_index: usize) -> bool {
+        if index == output_index {
+            self.device_local[3]
+        } else if index < 3 {
+            self.device_local[index]
+        } else {
+            self.extra_device_local
+                .get(index - 3)
+                .copied()
+                .unwrap_or(false)
+        }
     }
 
     /// A forward 1×1 convolution that keeps its extent, with vec4-aligned
@@ -940,6 +1100,11 @@ impl TuneClass {
         {
             return None;
         }
+        if let Some(code) = crate::kernels::gemv::Code::from_dispatch(dispatch)
+            && crate::kernels::gemv::validate_code(&code).is_err()
+        {
+            return None;
+        }
         // Tiled and typed products dispatch one Z layer per K partition.
         let (partitions, matrix_types) = match dispatch.kernel {
             crate::compile::Kernel::CooperativeTiled { splits, .. } => (splits, None),
@@ -957,29 +1122,45 @@ impl TuneClass {
             }
             _ => dispatch.shader.clone(),
         };
-        let conv2d = if matches!(
-            shader,
-            ShaderEntry::Conv2dGemm
-                | ShaderEntry::Conv2dGradInputGemm
-                | ShaderEntry::Conv2dGradWeightGemm
-        ) {
-            if dispatch.use_coop()
-                || dispatch.use_small_tiles()
-                || dispatch.weight_format.uses_reduced_storage()
-            {
-                return None;
-            }
-            Some(TuneConv2d::from_params(&dispatch.params)?)
-        } else {
-            if dispatch.conv_k_tile().is_some()
-                || dispatch.workgroups[2] != partitions
-                || dispatch.params.len() != 4
-                || dispatch.params[3] != 0
-            {
-                return None;
-            }
-            None
-        };
+        let conv2d =
+            if matches!(
+                shader,
+                ShaderEntry::Conv2dGemm
+                    | ShaderEntry::Conv2dGradInputGemm
+                    | ShaderEntry::Conv2dGradWeightGemm
+            ) {
+                if dispatch.use_coop()
+                    || dispatch.use_small_tiles()
+                    || dispatch.weight_format.uses_reduced_storage()
+                    || dispatch.matmul_prologue.is_some()
+                    || dispatch
+                        .matmul_epilogue
+                        .as_ref()
+                        .is_some_and(|e| e.neighbour.is_some())
+                    || (shader == ShaderEntry::Conv2dGradWeightGemm
+                        && dispatch.matmul_epilogue.is_some())
+                {
+                    return None;
+                }
+                Some(TuneConv2d::from_params(&dispatch.params)?)
+            } else {
+                if dispatch.conv_k_tile().is_some()
+                    || dispatch.workgroups[2] != partitions
+                    || dispatch.params.len() != 4
+                    || dispatch.params[3] != 0
+                {
+                    return None;
+                }
+                if matches!(
+                    shader,
+                    ShaderEntry::MatMulGemvBT | ShaderEntry::MatMulGemvBTAdd
+                ) && dispatch.matmul_epilogue.as_ref().is_some_and(|e| {
+                    e.neighbour.is_some() || e.scatter.is_some() || e.paired.is_some()
+                }) {
+                    return None;
+                }
+                None
+            };
         let (m, n, k) = if let Some(s) = conv2d {
             let kernel = s.kernel_h.checked_mul(s.kernel_w)?;
             if shader == ShaderEntry::Conv2dGemm {
@@ -1017,6 +1198,19 @@ impl TuneClass {
         {
             return None;
         }
+        let (epilogue, store_slot) = match dispatch.matmul_epilogue {
+            Some(ref epi)
+                if epi.inputs.is_empty()
+                    && epi.neighbour.is_none()
+                    && epi.scatter.is_none()
+                    && epi.paired.is_none()
+                    && dispatch.shader.is_matmul() =>
+            {
+                (Some(epi.dag.clone()), None)
+            }
+            Some(ref epi) => (None, Some(epi.key())),
+            None => (None, None),
+        };
         let class = Self {
             shader,
             m,
@@ -1039,25 +1233,34 @@ impl TuneClass {
                 crate::compile::Kernel::CooperativeWorkgroup { types: None, .. }
             ) || (dispatch.kernel == crate::compile::Kernel::Cooperative
                 && config.is_some_and(|c| c.use_f16_input)),
-            epilogue: dispatch.matmul_epilogue.as_ref().map(|epi| epi.dag.clone()),
+            epilogue,
+            prologue: dispatch.matmul_prologue.as_ref().map(|p| p.key()),
+            store_slot,
             device_local: [false; 4],
+            extra_device_local: Vec::new(),
             binding_bytes: Vec::new(),
         };
         let initial = MatmulTile::selected(dispatch, config)?;
-        // A packed B's byte count comes from the plan, and the caller fills
-        // `binding_bytes` in after this returns, so its extents cannot be
-        // checked here. `collect_classes` settles them with `fits` once the
-        // bytes are known; the geometry check below still applies to every
-        // class.
-        let extents_derivable = !class.weight_format.uses_reduced_storage();
-        let expected_workgroups = dispatch
-            .product()
-            .and_then(|product| {
-                let (variant, splits) =
-                    crate::kernels::matmul::Variant::from_kernel(&dispatch.kernel, config)?;
-                Some(product.launch(variant, splits).workgroups)
-            })
-            .unwrap_or_else(|| initial.workgroups(&class));
+        // A packed B or fused modifier bindings come from the plan, and the
+        // caller fills `binding_bytes` in after this returns, so their extents
+        // cannot be checked here. `collect_classes` settles them with `fits`
+        // once the bytes are known; the geometry check below still applies to
+        // every class.
+        let extents_derivable =
+            !class.weight_format.uses_reduced_storage() && !class.has_modifiers();
+        let expected_workgroups =
+            if dispatch.kernel == crate::compile::Kernel::Cooperative && class.has_neighbour() {
+                initial.try_workgroups(&class)?
+            } else {
+                dispatch
+                    .product()
+                    .and_then(|product| {
+                        let (variant, splits) =
+                            crate::kernels::matmul::Variant::from_kernel(&dispatch.kernel, config)?;
+                        Some(product.launch(variant, splits).workgroups)
+                    })
+                    .unwrap_or_else(|| initial.workgroups(&class))
+            };
         debug_assert_eq!(expected_workgroups, initial.workgroups(&class));
         ((!extents_derivable || initial.buffer_sizes(&class).is_some())
             && dispatch.workgroups == expected_workgroups)
@@ -1087,6 +1290,11 @@ impl TuneClass {
     }
 
     pub(crate) fn output_elements(&self) -> usize {
+        if self.writes_partial_output()
+            && let Some(&bytes) = self.binding_bytes.last()
+        {
+            return bytes / 4;
+        }
         self.m as usize * self.n as usize * self.batch_dispatches() as usize
     }
 
@@ -1114,10 +1322,34 @@ impl TuneClass {
             .map(|ms| ms * correction)
     }
 
-    /// A, B, optional addend, output sizes. Reject u32 shader-index overflow,
-    /// not just host allocation overflow.
+    /// A, B, optional addend/norm/modifiers, output sizes. Reject u32
+    /// shader-index overflow, not just host allocation overflow.
     pub(crate) fn buffer_sizes(&self) -> Option<Vec<usize>> {
         let bytes = |a: u32, b: u32| usize::try_from(a.checked_mul(b)?).ok()?.checked_mul(4);
+        let append_modifiers = |sizes: &mut Vec<usize>, output: usize| -> Option<()> {
+            if self.has_modifiers() {
+                let base_inputs = sizes.len();
+                if self.binding_bytes.len() < base_inputs + 1 {
+                    return None;
+                }
+                let extras = &self.binding_bytes[base_inputs..self.binding_bytes.len() - 1];
+                if extras.contains(&0) {
+                    return None;
+                }
+                sizes.extend_from_slice(extras);
+            }
+            let out_bytes = if self.writes_partial_output() {
+                let &cache_bytes = self.binding_bytes.last()?;
+                if cache_bytes < output {
+                    return None;
+                }
+                cache_bytes
+            } else {
+                output
+            };
+            sizes.push(out_bytes);
+            Some(())
+        };
         if let Some(types) = self.matrix_types {
             // Logical extents: an odd count of halfwords is not word-padded.
             let typed = |a: u32, b: u32, ty| {
@@ -1125,54 +1357,57 @@ impl TuneClass {
                     .ok()?
                     .checked_mul(crate::codegen::MatrixTypes::bytes(ty))
             };
-            let mut sizes = vec![
-                typed(self.m, self.k, types.a)?,
-                typed(self.k, self.n, types.b)?,
-            ];
+            let a_bytes = typed(self.m, self.k, types.a)?;
+            let mut sizes = vec![a_bytes, typed(self.k, self.n, types.b)?];
             if self.has_addend() {
                 sizes.push(bytes(self.m, self.n)?);
             }
-            sizes.push(typed(self.m, self.n, types.output)?);
+            append_modifiers(&mut sizes, typed(self.m, self.n, types.output)?)?;
             return Some(sizes);
         }
         if let Some(s) = self.conv2d {
             let [input, weight, upstream] = s.elements()?;
-            if self.shader == ShaderEntry::Conv2dGemm {
-                return Some(vec![
-                    bytes(input, 1)?,
-                    bytes(weight, 1)?,
+            let (mut sizes, output) = if self.shader == ShaderEntry::Conv2dGemm {
+                (
+                    vec![bytes(input, 1)?, bytes(weight, 1)?],
                     bytes(upstream, 1)?,
-                ]);
-            }
-            let (b, output) = if self.shader == ShaderEntry::Conv2dGradInputGemm {
-                (weight, input)
+                )
             } else {
-                (input, weight)
+                let (b, output) = if self.shader == ShaderEntry::Conv2dGradInputGemm {
+                    (weight, input)
+                } else {
+                    (input, weight)
+                };
+                (vec![bytes(upstream, 1)?, bytes(b, 1)?], bytes(output, 1)?)
             };
-            return Some(vec![bytes(upstream, 1)?, bytes(b, 1)?, bytes(output, 1)?]);
+            append_modifiers(&mut sizes, output)?;
+            return Some(sizes);
         }
-        // A packed B holds blocks, not a `k * n` f32 grid, so its byte count
-        // comes from the plan rather than the extents. Everything else in the
-        // class is still f32 and still derived.
+        // A packed B holds blocks, not a plain f32 grid, so its byte count
+        // comes from the plan rather than the extents.
+        let a_bytes = bytes(self.m, self.k)?;
         let b_bytes = if self.weight_format.uses_reduced_storage() {
             *self.binding_bytes.get(1)?
         } else {
             bytes(self.k, self.n)?
         };
-        let mut sizes = vec![bytes(self.m, self.k)?, b_bytes];
-        if self.gemv_rmsnorm {
-            sizes.push(bytes(self.m, self.k)?);
-        }
+        let mut sizes = vec![a_bytes, b_bytes];
         if self.has_addend() {
             sizes.push(bytes(self.m, self.n)?);
         }
-        sizes.push(bytes(self.m, self.n)?);
+        if self.gemv_rmsnorm {
+            sizes.push(bytes(self.m, self.k)?);
+        }
+        append_modifiers(&mut sizes, bytes(self.m, self.n)?)?;
         Some(sizes)
     }
 
     /// Workgroups per output vec4, or per group of transposed B rows.
     pub(crate) fn gemv_workgroups(&self, shape: crate::codegen::GemvShape) -> [u32; 3] {
-        if matches!(
+        if self.has_neighbour() {
+            let cols = shape.column_groups.max(1);
+            [(self.n / 8).div_ceil(cols), 1, 1]
+        } else if matches!(
             self.shader,
             ShaderEntry::MatMulGemvBT | ShaderEntry::MatMulGemvBTAdd
         ) {
@@ -3105,6 +3340,9 @@ mod tests {
         d.matmul_epilogue = Some(MatMulEpilogue {
             dag: relu.clone(),
             inputs: vec![],
+            neighbour: None,
+            scatter: None,
+            paired: None,
         });
         let mut class = TuneClass::from_dispatch(&d, None).expect("unary epilogue should tune");
         class.binding_bytes = class.buffer_sizes().unwrap();
@@ -3143,10 +3381,13 @@ mod tests {
         // Non-unary epilogues with extra input bindings remain excluded.
         d.matmul_epilogue = Some(MatMulEpilogue {
             dag: relu,
-            inputs: vec![(
-                crate::compile::BufferRef(9),
-                crate::compile::EpilogueLoadKind::PerElement,
-            )],
+            inputs: vec![crate::compile::SlotInput {
+                buf: crate::compile::BufferRef(9),
+                map: crate::compile::IndexMap::per_element(),
+            }],
+            neighbour: None,
+            scatter: None,
+            paired: None,
         });
         assert!(TuneClass::from_dispatch(&d, None).is_none());
     }

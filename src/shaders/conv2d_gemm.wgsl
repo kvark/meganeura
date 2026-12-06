@@ -14,6 +14,7 @@ $PARAMS_TYPE
 var<storage> src: array<f32>;              // input [N, Ci, H, W]
 var<storage> weight: array<f32>;           // kernel [Co, Ci, kH, kW] = [Co, K]
 var<storage, read_write> dst: array<f32>;  // output [N, Co, oH, oW]
+$EPILOGUE_DECL
 $PARAMS_DECL
 var<workgroup> shared_a: array<f32, $SHARED_A_SIZE>; // A tile: [BM, K], padded stride
 var<workgroup> shared_b: array<f32, $SHARED_B_SIZE>; // B tile: [K, BM], padded stride
@@ -106,7 +107,7 @@ fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) li
             let co = tile_row + ty * $TM_U + i;
             let hw = tile_col + $OUT_COL;
             if co < m_total && hw < n_total {
-                dst[n * output_stride + co * n_total + hw] = s[i][j];
+                store_c(n, co, hw, m_total, output_stride, n * output_stride + co * n_total + hw, s[i][j]);
             }
         }
     }

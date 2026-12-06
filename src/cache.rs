@@ -64,7 +64,10 @@ use std::{io, path::Path};
 // Version 13 reduces loss partials into a scalar, lowers LayerNorm to the
 // two-pass kernel, carries RoPE's static offset into the dynamic kernels, and
 // changes which dispatches fusion may merge.
-const CACHE_FORMAT_VERSION: u32 = 47;
+// Version 54 stores contraction prologues and epilogues as load and store
+// slots with index maps. Versions 48-53 were written by unmerged builds of
+// the fusion stack (#401-#425); skipping them rejects their plans.
+const CACHE_FORMAT_VERSION: u32 = 54;
 
 /// Cached execution plan with a graph fingerprint for invalidation.
 #[derive(Serialize, Deserialize)]
@@ -328,6 +331,99 @@ mod tests {
     use super::*;
     use crate::compile;
     use crate::graph::Graph;
+
+    /// Field paths of a serialized value, with array elements and numeric map
+    /// keys folded together.
+    fn field_paths(value: &serde_json::Value, path: &str, out: &mut Vec<String>) {
+        match *value {
+            serde_json::Value::Object(ref fields) => {
+                for (name, field) in fields {
+                    let name = if name.parse::<u64>().is_ok() {
+                        "#"
+                    } else {
+                        name
+                    };
+                    let path = format!("{path}.{name}");
+                    field_paths(field, &path, out);
+                    out.push(path);
+                }
+            }
+            serde_json::Value::Array(ref items) => {
+                for item in items {
+                    field_paths(item, &format!("{path}[]"), out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A reader ignores fields it does not know, so it would accept a plan
+    /// from a later format with a slot or stage it cannot run. Whoever
+    /// changes the fields of a stored plan updates the digest below, along
+    /// with `CACHE_FORMAT_VERSION`. Fields left out when empty need a value
+    /// here to be counted.
+    #[test]
+    fn plan_fields_match_the_cache_format_version() {
+        use crate::compile::{
+            BufferRef, GemvRmsNorm, IndexMap, LoadSlot, NeighbourStage, PairedStore, RoPEPosition,
+            SlotInput, StoreSlot,
+        };
+        use crate::schedule::{PointwiseDAG, Pw};
+        let mut g = Graph::new();
+        let x = g.input("x", &[16, 32]);
+        let w = g.parameter("w", &[32, 32]);
+        let y = g.matmul(x, w);
+        g.set_outputs(vec![y]);
+        let mut plan = compile::compile(&g);
+        let input = |buf| SlotInput {
+            buf: BufferRef(buf),
+            map: IndexMap::per_row(),
+        };
+        let dag = PointwiseDAG {
+            n_inputs: 1,
+            ops: vec![Pw::Relu(0)],
+            output: 0,
+        };
+        let product = &mut plan.dispatches[0];
+        product.matmul_prologue = Some(LoadSlot {
+            inputs: vec![input(0)],
+        });
+        product.matmul_epilogue = Some(StoreSlot {
+            dag: dag.clone(),
+            inputs: vec![input(1)],
+            neighbour: Some(NeighbourStage::RoPE {
+                head_dim: 32,
+                theta_bits: 10000.0f32.to_bits(),
+                position: RoPEPosition::Static { pos_offset: 0 },
+                inverse: false,
+            }),
+            scatter: Some(IndexMap::cache_write_row(BufferRef(0), 16)),
+            paired: Some(PairedStore { dag, offset: 16 }),
+        });
+        product.horizontal_batch = 2;
+        product.horizontal_epilogue_slices = 2;
+        product.horizontal_epilogue_inputs = vec![BufferRef(1)];
+        product.gemv_rmsnorm = Some(GemvRmsNorm {
+            weight: BufferRef(1),
+            eps_bits: 0,
+        });
+        let mut fields = Vec::new();
+        field_paths(&serde_json::to_value(&plan).unwrap(), "", &mut fields);
+        fields.sort();
+        fields.dedup();
+        // FNV-1a: stable across toolchains, unlike `DefaultHasher`.
+        let digest = fields
+            .iter()
+            .flat_map(|f| f.bytes().chain([0]))
+            .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+            });
+        assert_eq!(
+            (CACHE_FORMAT_VERSION, digest),
+            (54, 0x330d_7016_5ee9_dad9),
+            "stored plan fields changed: {fields:#?}"
+        );
+    }
 
     #[test]
     fn test_cache_round_trip() {

@@ -71,6 +71,16 @@ pub fn shared_context() -> Arc<blade_graphics::Context> {
         .clone()
 }
 
+/// Coordination lock for unit tests sharing [`shared_context`]: heavy GPU
+/// sweeps take a shared `read()` guard per dispatch while wall-clock timing
+/// probes (such as calibration tests) take an exclusive `write()` guard so
+/// software-emulated dispatches do not pollute `submit_round_trip`.
+#[cfg(test)]
+pub(crate) fn timing_gate() -> &'static std::sync::RwLock<()> {
+    static GATE: OnceLock<std::sync::RwLock<()>> = OnceLock::new();
+    GATE.get_or_init(|| std::sync::RwLock::new(()))
+}
+
 fn upload(session: &mut crate::Session, graph: &Graph, feeds: &Feeds) -> Result<(), Error> {
     for node in graph.nodes() {
         match node.op {
