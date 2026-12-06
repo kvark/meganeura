@@ -3518,7 +3518,12 @@ mod tests {
             crate::train::BuildSearchOptions {
                 max_graphs: 1,
                 max_programs: 2,
-                max_time: Duration::from_secs(30),
+                // The search ends after its two programs. Its deadline only
+                // bounds the kernel budget, which keeps about fifteen
+                // incumbent steps for the comparison: on a loaded CI runner,
+                // where every test shares one software GPU, 30 s can leave none,
+                // and the memoized tile was never compiled to be restored.
+                max_time: Duration::from_secs(300),
                 // An intentionally unreachable whole-program gain makes
                 // rejection independent of which valid tile was cached.
                 min_improvement: 0.999999,
