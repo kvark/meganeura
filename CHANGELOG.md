@@ -1,5 +1,17 @@
 # Unreleased
 
+- The ONNX importer ranks `TopK` rows instead of taking the maximum k times
+  when every row's pairwise comparisons fit in 2^22 elements (16 MB),
+  through existing kernels only:
+  - An element's rank counts the larger elements of its row and the equal
+    ones at lower columns, in one row reduction. Ranks are distinct, so each
+    column scatters into its rank's slot; the values are gathered from them.
+  - Any k up to the row length, with ties to the lower index as before.
+  - D-FINE-N's 300 of 1,500 scores and 4 of 33 bins per box take 865
+    dispatches in all instead of 2,052, and the graph builds in a quarter
+    of the time, with bit-identical outputs.
+  - Longer rows keep the k passes, up to k = 512.
+
 - Cooperative dense matrix products (`coop_tiled.rs`, `gen_matmul_coop_stored`,
   horizontal batched cooperative matmuls) and cooperative 2D convolutions
   (`conv_coop.rs`) now all lower through the single subgroup-tiled product
