@@ -1,5 +1,18 @@
 # Unreleased
 
+- When the measured search's queued blocked-attention trial lands on a graph
+  form without attention the blocked kernel takes, it runs on the first form
+  that has some instead of being skipped. Training searches also measure F16
+  flash staging before the three backward tile geometries: Whisper-tiny
+  training on RX 7900 XT gains 12% from it and at most 2% from geometry, and
+  it came last within the 15 s budget.
+
+- A graph form that loses to the incumbent's by less than 3% at the same
+  choice, with a plan of a different size, is measured once more with the
+  incumbent's choice after a win that changes the precision of products, once
+  no queued trial would first reduce another input kind. Forms are compared
+  before precision, which can favour one form far more than another.
+
 - The generic cooperative matmul and convolution paths use rectangular
   hardware shapes. `CoopCaps::f16_shape` picks `16×16×16`, `8×16×16` or
   `8×8×8`, and `CoopConfig` carries the native shape into `subgroup_kernel`

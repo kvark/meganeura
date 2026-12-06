@@ -36,6 +36,9 @@ pub(super) trait Frontier {
     fn next(&mut self, incumbent: Option<Origin>) -> Option<Program>;
     /// Whole-program qualification, including candidates that did not win.
     fn observe(&mut self, _origin: Origin, _qualified: bool) {}
+    /// A qualified program that lost to the incumbent's; `ratio` is its
+    /// median step time over the incumbent's.
+    fn lost(&mut self, _origin: Origin, _incumbent: Origin, _ratio: f64) {}
     /// Whether a later call could still return a program.
     fn may_remain(&self) -> bool;
     /// Arithmetic alternatives that should get a comparison opportunity before
@@ -596,6 +599,16 @@ pub(super) fn select<P: Frontier>(
         );
         if let Some(origin) = program.origin {
             programs.observe(origin, trial.outcome.qualified);
+            if trial.outcome.qualified
+                && trial.outcome.decision == TuneDecision::KeepBaseline
+                && let Some(incumbent) = incumbent_origin
+                && let (Some(baseline), Some(candidate)) = (
+                    trial.outcome.baseline_median_ms,
+                    trial.outcome.candidate_median_ms,
+                )
+            {
+                programs.lost(origin, incumbent, candidate / baseline);
+            }
         }
         report.trials.push(trial);
     }
