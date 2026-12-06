@@ -471,14 +471,8 @@ fn run(
             )
         })
         .expect("the test graph should compile to one GEMV");
-    assert_eq!(
-        dispatch.shader,
-        if addend.is_some() {
-            ShaderEntry::MatMulGemvAdd
-        } else {
-            ShaderEntry::MatMulGemv
-        }
-    );
+    assert_eq!(dispatch.shader, ShaderEntry::MatMulGemv);
+    assert_eq!(dispatch.matmul_epilogue.is_some(), addend.is_some());
     assert_eq!(dispatch.gemv_int_dot(), quantized_activations);
     session.set_input("x", a);
     if let Some(d) = addend {

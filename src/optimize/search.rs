@@ -192,9 +192,13 @@ impl CostModel<Cost> for Excluding {
                     .is_ok(),
             ),
             estimate: self.costs.enode_cost(egraph, func, enode),
-            unscheduled: usize::from(
-                super::implementation_family(func.name()) == Some(func.name()),
-            ),
+            unscheduled: if super::implementation_family(func.name()) == Some(func.name()) {
+                2
+            } else if super::is_fusion_constructor(func.name()) {
+                1
+            } else {
+                0
+            },
         }
     }
 }
@@ -247,8 +251,20 @@ fn edges(
 /// enumeration, not a globally optimal or k-best schedule search. The estimate
 /// orders exploration only; callers must measure complete lowered candidates.
 /// `truncated` reports an unfinished search. No GPU measurement happens here.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn candidates(
     graph: &Graph,
+    config: super::OptimizeConfig,
+    limit: usize,
+    target: Target,
+) -> Result<SearchSpace, String> {
+    let uses = super::GraphUseInfo::of(graph);
+    candidates_with_uses(graph, &uses, config, limit, target)
+}
+
+pub(crate) fn candidates_with_uses(
+    graph: &Graph,
+    uses: &super::GraphUseInfo,
     config: super::OptimizeConfig,
     limit: usize,
     target: Target,
@@ -266,7 +282,7 @@ pub(crate) fn candidates(
                 .collect(),
             shifts: vec![0],
         };
-        return segment_candidates(graph, segment, config, limit, target);
+        return segment_candidates(graph, segment, uses, config, limit, target);
     }
     // Parameters and opaque operators need not consume the saturation bound.
     // Extract the rewritable operators together, including independent
@@ -299,6 +315,7 @@ pub(crate) fn candidates(
             ids,
             shifts: vec![0],
         },
+        uses,
         config,
         limit,
         target,
@@ -309,9 +326,23 @@ pub(crate) fn candidates(
 /// complete model. Parameters and cut-edge placement remain model properties,
 /// not newly introduced host-visible region inputs. `region` must be one that
 /// [`crate::outline::detect_repeated_regions`] found in `graph`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn repeated_candidates(
     graph: &Graph,
     region: crate::outline::Region,
+    config: super::OptimizeConfig,
+    limit: usize,
+    target: Target,
+) -> Result<SearchSpace, String> {
+    let uses = super::GraphUseInfo::of(graph);
+    repeated_candidates_with_uses(graph, region, &uses, config, limit, target)
+}
+
+/// Same as [`repeated_candidates`], reusing precomputed graph-wide [`super::GraphUseInfo`].
+pub(crate) fn repeated_candidates_with_uses(
+    graph: &Graph,
+    region: crate::outline::Region,
+    uses: &super::GraphUseInfo,
     config: super::OptimizeConfig,
     limit: usize,
     target: Target,
@@ -328,6 +359,7 @@ pub(crate) fn repeated_candidates(
                 .collect(),
             shifts: (0..region.count).map(|i| i * region.period).collect(),
         },
+        uses,
         config,
         limit,
         target,
@@ -357,12 +389,14 @@ pub(crate) fn backward_candidates(
     if ids.len() > config.saturation_cutoff.min(super::SATURATION_CUTOFF) {
         return Err("attention gradients exceed a bounded region".into());
     }
+    let uses = super::GraphUseInfo::of(graph);
     segment_candidates(
         graph,
         Segment {
             ids,
             shifts: vec![0],
         },
+        &uses,
         config,
         limit,
         target,
@@ -372,6 +406,7 @@ pub(crate) fn backward_candidates(
 fn segment_candidates(
     graph: &Graph,
     segment: Segment,
+    uses: &super::GraphUseInfo,
     config: super::OptimizeConfig,
     limit: usize,
     target: Target,
@@ -410,7 +445,7 @@ fn segment_candidates(
             return Err("region contains an unsupported operator arity".into());
         }
     }
-    let (body, externals) = super::segment_program(graph, &segment);
+    let (body, externals) = super::segment_program(graph, &segment, uses, true);
     let mut program = String::new();
     for &id in &segment.ids {
         // Every repeated instance must admit the same extracted schedule.
@@ -512,11 +547,42 @@ fn segment_candidates(
             }
             if let Some(logical) = super::implementation_family(&edge.head) {
                 if edge.head != logical {
-                    let axis = super::attention_family(&edge.head).unwrap_or("matrix");
+                    let axis = if let Some(attn) = super::attention_family(&edge.head) {
+                        attn
+                    } else if super::is_fusion_constructor(&edge.head) {
+                        "z_fusion"
+                    } else {
+                        "matrix"
+                    };
                     schedules_by_family
                         .entry(axis)
                         .or_default()
                         .push(edge.clone());
+                    // Excluding all matrix tile schedules together lets
+                    // fusion-policy constructors (`__fuse_pro`, `__unfuse_pro`,
+                    // `__unfuse_epi`) enter the frontier without waiting for
+                    // every scalar tile variant to be exhausted — only when
+                    // this e-class actually has a fusion-policy alternative.
+                    if axis == "matrix"
+                        && super::fusion_specs().iter().any(|spec| {
+                            spec.pair.1 == logical
+                                && super::lookup_value(&egraph, &spec.pair.0, &edge.inputs)
+                                    .is_some()
+                        })
+                    {
+                        let tiles: Vec<_> = super::matrix_constructors()
+                            .iter()
+                            .filter(|entry| entry.1 == logical)
+                            .map(|entry| Edge {
+                                head: entry.0.clone(),
+                                inputs: edge.inputs.clone(),
+                            })
+                            .collect();
+                        schedules_by_family
+                            .entry("z_fusion")
+                            .or_default()
+                            .extend(tiles);
+                    }
                 }
                 let family: Vec<_> = std::iter::once(logical)
                     .chain(
@@ -834,18 +900,21 @@ mod tests {
     }
 
     fn has_fused_schedule(candidate: &super::Candidate, scheduled: bool) -> bool {
-        candidate.graph.nodes().iter().any(|node| {
-            matches!(node.op, Op::FusedMatMulAdd) && node.matmul_impl.is_some() == scheduled
-        })
+        candidate
+            .graph
+            .nodes()
+            .iter()
+            .any(|node| matches!(node.op, Op::MatMulBT) && node.matmul_impl.is_some() == scheduled)
     }
 
     fn has_unfused_schedule(candidate: &super::Candidate, scheduled: bool) -> bool {
         candidate.graph.nodes().iter().any(|node| {
-            matches!(node.op, Op::Add)
-                && node.inputs.iter().any(|&id| {
-                    let child = candidate.graph.node(id);
-                    matches!(child.op, Op::MatMul) && child.matmul_impl.is_some() == scheduled
-                })
+            matches!(node.op, Op::MatMul)
+                && node.matmul_impl.is_some() == scheduled
+                && node
+                    .inputs
+                    .get(1)
+                    .is_some_and(|&id| matches!(candidate.graph.node(id).op, Op::Transpose))
         })
     }
 
@@ -1074,16 +1143,20 @@ mod tests {
         graph.set_outputs(vec![out]);
         let space = candidates(&graph, Default::default(), 8, Default::default()).unwrap();
         let choices = space.candidates;
-        assert!(
-            choices
+        // MatMul+Add is fused at plan level by default (`unfuse_epilogue: false`)
+        // and unfused via `CanUnfuseEpi` (`unfuse_epilogue: true`).
+        assert!(choices.iter().any(|c| {
+            c.graph
+                .nodes()
                 .iter()
-                .any(|c| matches!(c.graph.node(c.graph.outputs()[0]).op, Op::Add))
-        );
-        assert!(
-            choices
+                .any(|n| matches!(n.op, Op::MatMul) && !n.contraction_fusion.unfuse_epilogue)
+        }));
+        assert!(choices.iter().any(|c| {
+            c.graph
+                .nodes()
                 .iter()
-                .any(|c| matches!(c.graph.node(c.graph.outputs()[0]).op, Op::FusedMatMulAdd))
-        );
+                .any(|n| matches!(n.op, Op::MatMul) && n.contraction_fusion.unfuse_epilogue)
+        }));
         assert!(
             choices
                 .iter()
@@ -1093,10 +1166,11 @@ mod tests {
         let optimized = crate::optimize::optimize(&graph);
         let recovered = candidates(&optimized, Default::default(), 8, Default::default()).unwrap();
         assert!(recovered.candidates.iter().any(|candidate| {
-            matches!(
-                candidate.graph.node(candidate.graph.outputs()[0]).op,
-                Op::Add
-            )
+            candidate
+                .graph
+                .nodes()
+                .iter()
+                .any(|n| matches!(n.op, Op::MatMul) && n.contraction_fusion.unfuse_epilogue)
         }));
         graph.set_outputs(vec![product, out]);
         let space = candidates(&graph, Default::default(), 8, Default::default()).unwrap();
@@ -1132,11 +1206,10 @@ mod tests {
     fn explores_inner_choices_without_committing_to_the_cheapest_child() {
         let mut graph = Graph::new();
         let a = graph.input("a", &[3, 7]);
-        let b = graph.parameter("b", &[7, 5]);
-        let c = graph.input("c", &[3, 5]);
-        let mm = graph.matmul(a, b);
-        let add = graph.add(mm, c);
-        let out = graph.neg(add);
+        let b = graph.parameter("b", &[5, 7]);
+        let bt = graph.transpose(b);
+        let mm = graph.matmul(a, bt);
+        let out = graph.neg(mm);
         graph.set_outputs(vec![out]);
         let space = candidates(&graph, Default::default(), 8, Default::default()).unwrap();
         for scheduled in [false, true] {
@@ -1156,11 +1229,10 @@ mod tests {
         }
 
         let d = graph.input("d", &[3, 7]);
-        let e = graph.parameter("e", &[7, 5]);
-        let f = graph.input("f", &[3, 5]);
-        let mm2 = graph.matmul(d, e);
-        let add2 = graph.add(mm2, f);
-        let out = graph.mul(add, add2);
+        let e = graph.parameter("e", &[5, 7]);
+        let et = graph.transpose(e);
+        let mm2 = graph.matmul(d, et);
+        let out = graph.mul(mm, mm2);
         graph.set_outputs(vec![out]);
         let space = candidates(&graph, Default::default(), 16, Default::default()).unwrap();
         assert!(space.candidates.len() > 4);
@@ -1206,12 +1278,19 @@ mod tests {
         // Search only the second pair. External inputs keep their identities,
         // and the first independent pair is not rewritten as a side effect.
         let segment = super::Segment {
-            ids: (mm2 as usize..=add2 as usize).collect(),
+            ids: (et as usize..=mm2 as usize).collect(),
             shifts: vec![0],
         };
-        let region =
-            super::segment_candidates(&graph, segment, Default::default(), 8, Default::default())
-                .unwrap();
+        let uses = super::super::GraphUseInfo::of(&graph);
+        let region = super::segment_candidates(
+            &graph,
+            segment,
+            &uses,
+            Default::default(),
+            8,
+            Default::default(),
+        )
+        .unwrap();
         assert!(region.candidates.len() >= 2);
         assert!(region.candidates.iter().all(|candidate| {
             let untouched = candidate
@@ -1221,11 +1300,11 @@ mod tests {
                 .find(|node| matches!(&node.op, Op::Parameter { name } if name == "b"))
                 .unwrap()
                 .id;
-            candidate.graph.nodes().iter().any(|node| {
-                matches!(node.op, Op::MatMul)
-                    && node.matmul_impl.is_none()
-                    && node.inputs.contains(&untouched)
-            })
+            candidate
+                .graph
+                .nodes()
+                .iter()
+                .any(|node| matches!(node.op, Op::Transpose) && node.inputs.contains(&untouched))
         }));
         assert!(candidates(&Graph::new(), Default::default(), 8, Default::default()).is_err());
 
@@ -1248,7 +1327,7 @@ mod tests {
                 .graph
                 .nodes()
                 .iter()
-                .filter(|node| matches!(node.op, Op::FusedMatMulAdd) && node.matmul_impl.is_some())
+                .filter(|node| matches!(node.op, Op::MatMul) && node.matmul_impl.is_some())
                 .count()
                 == region.count
         }));
@@ -1276,11 +1355,103 @@ mod tests {
             scheduled
                 .nodes()
                 .iter()
-                .filter(|node| matches!(node.op, Op::MatMul | Op::FusedMatMulAdd))
+                .filter(|node| matches!(node.op, Op::MatMul))
                 .all(|node| node.matmul_impl.is_some())
         );
         // A precision split leaves no verified region for the caller to pass.
         graph.nodes_mut()[region.start + region.period + 2].requires_full_precision = true;
         assert!(!crate::outline::detect_repeated_regions(&graph).contains(&region));
+    }
+
+    #[test]
+    fn measured_search_exposes_epilogue_fusion_choices() {
+        // 1. MatMul -> Transpose exposes both fused OutputScatter (1 dispatch)
+        //    and unfuse_epilogue (2 dispatches).
+        {
+            let mut g = Graph::new();
+            let a = g.input("a", &[32, 64]);
+            let b = g.parameter("b", &[64, 64]);
+            let mm = g.matmul(a, b);
+            let out = g.transpose(mm);
+            g.set_outputs(vec![out]);
+            let space = candidates(&g, Default::default(), 8, Default::default()).unwrap();
+            let unfused = space
+                .candidates
+                .iter()
+                .find(|c| {
+                    c.graph
+                        .nodes()
+                        .iter()
+                        .any(|n| n.contraction_fusion.unfuse_epilogue)
+                })
+                .expect("expected unfuse_epilogue candidate");
+            assert_eq!(crate::compile::compile(&unfused.graph).dispatches.len(), 2);
+            let has_fused = space.candidates.iter().any(|c| {
+                let plan = crate::compile::compile(&c.graph);
+                plan.dispatches.len() == 1
+                    && plan.dispatches[0]
+                        .matmul_epilogue
+                        .as_ref()
+                        .is_some_and(|e| e.scatter.is_some())
+            });
+            assert!(
+                has_fused,
+                "expected fused OutputScatter::Transpose2D candidate in search space"
+            );
+        }
+
+        // 2. Binary per-element Mul after a product exposes both 1-dispatch and
+        //    2-dispatch plans (`mul(matmul(x, w), s)`).
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[32, 32]);
+            let w = g.parameter("w", &[32, 32]);
+            let s = g.input("s", &[32, 32]);
+            let mm = g.matmul(x, w);
+            let y = g.mul(mm, s);
+            g.set_outputs(vec![y]);
+            let space = candidates(&g, Default::default(), 32, Default::default()).unwrap();
+            let counts: Vec<usize> = space
+                .candidates
+                .iter()
+                .map(|c| crate::compile::compile(&c.graph).dispatches.len())
+                .collect();
+            assert!(
+                counts.contains(&1) && counts.contains(&2),
+                "expected both 1-dispatch and 2-dispatch plans for mul(matmul(x, w), s), got {counts:?}"
+            );
+        }
+
+        // 3. RmsNorm -> MatMul exposes unfuse_prologue and MatMul -> RoPE
+        //    exposes unfuse_epilogue.
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[32, 64]);
+            let wn = g.parameter("wn", &[64]);
+            let w = g.parameter("w", &[64, 64]);
+            let n = g.rms_norm(x, wn, 1e-5);
+            let y = g.matmul(n, w);
+            let r = g.rope(y, 10000.0, 64);
+            g.set_outputs(vec![r]);
+            let space = candidates(&g, Default::default(), 16, Default::default()).unwrap();
+            assert!(
+                space.candidates.iter().any(|c| {
+                    c.graph
+                        .nodes()
+                        .iter()
+                        .any(|node| node.contraction_fusion.unfuse_prologue)
+                }),
+                "expected unfuse_prologue candidate for RmsNorm -> MatMul"
+            );
+            assert!(
+                space.candidates.iter().any(|c| {
+                    c.graph
+                        .nodes()
+                        .iter()
+                        .any(|node| node.contraction_fusion.unfuse_epilogue)
+                }),
+                "expected unfuse_epilogue candidate for MatMul -> RoPE"
+            );
+        }
     }
 }

@@ -1150,6 +1150,21 @@ impl SlotCapabilities {
     }
 }
 
+/// Which fusion slot a pass attaches to on a contraction dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SlotSite {
+    /// Input-side load hook (`load(operand, coords)`).
+    Load,
+    /// Output-side store hook (`store(coords, value)`).
+    Store,
+}
+
+/// Shared storage-binding budget check used by load-slot, store-slot, and
+/// two-phase norm fusion passes.
+pub(crate) fn slot_fits_binding_budget(dispatch: &Dispatch, extra_storage: usize) -> bool {
+    dispatch.storage_binding_count() + extra_storage <= super::MAX_STORAGE_BINDINGS
+}
+
 /// Attach a prepared two-phase producer's apply-DAG (`LoadSlot`) to every
 /// consumer dispatch's load hook, rewiring each consumer's primary input to
 /// `raw_input` and propagating provenance.

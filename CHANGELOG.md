@@ -1,5 +1,34 @@
 # Unreleased
 
+- Contractions fuse their consumers into the store slot. `fuse_epilogues`
+  attaches pointwise consumers with extra inputs (bias, residual and broadcast
+  adds, gates, SwiGLU and GeGLU concat gradients) to dense and transposed
+  matmuls, GEMV, convolutions, the Winograd output transform and the
+  convolution input-gradient product. A store slot can also apply RoPE to
+  column pairs (static, decode offset or per-row positions, forward and
+  inverse) and scatter its output through a transpose, a permute or a KV-cache
+  row write. egglog no longer rewrites `Add(MatMul*, d)` into
+  `FusedMatMul*Add`; it records which epilogues can be split off, and the
+  measured search can keep a contraction's output materialized. Lowering keeps
+  every fused stage on a rollback stack and pops the stages a target's kernel
+  cannot run, or runs slowly (erf on the 128x64 scalar tile), instead of
+  falling back to a slower kernel. A product that splits K runs its fused
+  epilogue, RoPE included, on the `SumRows` reduction, and a rotated product
+  splits K for occupancy like any other. Fused contractions enter kernel
+  tuning within their `SlotCapabilities`; one whose epilogue is pointwise
+  races the winner recorded for the same product without it first and skips
+  the tiles that winner beat. The search measures whether a cooperative
+  convolution keeps its store fused. A product or convolution the
+  search puts on a typed reduced-precision kernel gives its fused consumers
+  back as separate passes where that kernel cannot run them, or where a
+  convolution's store would evaluate an erf. When the first such program
+  loses, the search measures it once more with the stores kept and those
+  products at full precision. The search computes graph facts
+  once per graph and intersects them across repeated regions. One RmsNorm
+  prologue now serves every prologue-capable consumer of the normalization,
+  including cooperative-workgroup and register kernels; weight-transposed
+  products keep the normalized input.
+
 - Contraction fusion attachments have one representation. `LoadSlot` and
   `StoreSlot` (still aliased as `MatMulPrologue` and `MatMulEpilogue`) address
   their extra inputs through a canonical `IndexMap`, and each kernel family

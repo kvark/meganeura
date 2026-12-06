@@ -64,10 +64,12 @@ use std::{io, path::Path};
 // Version 13 reduces loss partials into a scalar, lowers LayerNorm to the
 // two-pass kernel, carries RoPE's static offset into the dynamic kernels, and
 // changes which dispatches fusion may merge.
+// Version 55 adds store-side contraction fusion: K-split partial sums take
+// the product's store slot, and a plan records `skip_late_fusion`.
 // Version 54 stores contraction prologues and epilogues as load and store
 // slots with index maps. Versions 48-53 were written by unmerged builds of
 // the fusion stack (#401-#425); skipping them rejects their plans.
-const CACHE_FORMAT_VERSION: u32 = 54;
+const CACHE_FORMAT_VERSION: u32 = 55;
 
 /// Cached execution plan with a graph fingerprint for invalidation.
 #[derive(Serialize, Deserialize)]
@@ -420,7 +422,7 @@ mod tests {
             });
         assert_eq!(
             (CACHE_FORMAT_VERSION, digest),
-            (54, 0x330d_7016_5ee9_dad9),
+            (55, 0x0d59_d43b_ff37_ad2e),
             "stored plan fields changed: {fields:#?}"
         );
     }
