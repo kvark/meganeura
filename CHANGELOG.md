@@ -1,5 +1,18 @@
 # Unreleased
 
+- Contractions fuse their producers into the load slot. A `LoadSlot` can
+  evaluate a pointwise DAG over its factors and read A through a gather: an
+  embedding lookup, a permute, the two halves of a SwiGLU or GeGLU concat, or
+  a 2× upsample. `fuse_prologues` folds an exact 2D transpose into
+  `MatMulAT`/`MatMulBT` and moves embeddings, permutes and pointwise producers
+  into the matmuls, GEMV, register kernels and Winograd input transforms that
+  read them. `fuse_norm_prologues` adds LayerNorm (a `LayerNormStats` pass for
+  mean and rstd) and GroupNorm (into the Winograd input transform) next to
+  RmsNorm. Lowering can pop load stages the same way it pops store stages, and
+  keeps a pointwise load stage only where one column tile reads each element
+  or the graph asks for it. egglog records which producers can fuse, and the
+  measured search can try a fused pointwise prologue.
+
 - Contractions fuse their consumers into the store slot. `fuse_epilogues`
   attaches pointwise consumers with extra inputs (bias, residual and broadcast
   adds, gates, SwiGLU and GeGLU concat gradients) to dense and transposed

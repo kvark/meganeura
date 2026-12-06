@@ -7,15 +7,16 @@ use super::{
     ChunkedRelativeAttentionParams, Conv2dData, Conv2dDwData, Conv2dDwParams, Conv2dGradInputData,
     Conv2dGradWeightData, Conv2dParams, CrossEntropyData, DynPointwiseData, DynReductionData,
     EmbeddingData, FourBufData, FusedMatMulAddData, GlobalAvgPoolData, GlobalAvgPoolParams,
-    GroupNormApplyData, GroupNormData, GroupNormGradData, GroupNormParams, GroupNormStatsData,
-    HorizMatMulData, LayerNormData, MatMulData, MatMulParams, MatMulRmsNormData,
-    MatMulRmsNormParams, MaxPool2dData, MaxPool2dGradData, MaxPool2dParams, MulPerChannelData,
-    MulPerChannelParams, MultiHeadAttnData, MultiHeadAttnGradData, MultiHeadAttnGradKVData,
-    PrefixLastData, ReductionParams, ReductionPass1Data, ReductionPass2RowData, RmsNormAddData,
-    RmsNormData, RoPEData, RoPEDynamicData, RoPEDynamicFactorsData, RoPEParams,
-    ScatterAddAtomicData, ScatterAddData, ScatterAddParams, Session, SoftmaxParams, TernaryData,
-    TransposeData, TransposeParams, UnaryData, UnaryParams, WinogradInputData,
-    WinogradOutputAddData, WinogradOutputData, WinogradWeightData, reduction_is_dynamic,
+    GroupNormApplyData, GroupNormData, GroupNormGradData, GroupNormMeanRstdData, GroupNormParams,
+    GroupNormStatsData, HorizMatMulData, LayerNormData, LayerNormStatsData, MatMulData,
+    MatMulParams, MatMulRmsNormData, MatMulRmsNormParams, MaxPool2dData, MaxPool2dGradData,
+    MaxPool2dParams, MulPerChannelData, MulPerChannelParams, MultiHeadAttnData,
+    MultiHeadAttnGradData, MultiHeadAttnGradKVData, PrefixLastData, ReductionParams,
+    ReductionPass1Data, ReductionPass2RowData, RmsNormAddData, RmsNormData, RoPEData,
+    RoPEDynamicData, RoPEDynamicFactorsData, RoPEParams, ScatterAddAtomicData, ScatterAddData,
+    ScatterAddParams, Session, SoftmaxParams, TernaryData, TransposeData, TransposeParams,
+    UnaryData, UnaryParams, WinogradInputData, WinogradOutputAddData, WinogradOutputData,
+    WinogradWeightData, reduction_is_dynamic,
 };
 use crate::compile::{
     BufferRef, CachedBlockAttentionParams, Dispatch, DispatchParams, ShaderEntry,
@@ -54,6 +55,9 @@ impl Session {
             pieces.push(buf(dispatch.output_buffer));
             pieces.extend(dispatch.extra_outputs.iter().map(|&r| buf(r)));
             if let Some(ref pro) = dispatch.matmul_prologue {
+                if let Some(idx_buf) = pro.gather_indices_buf() {
+                    pieces.push(buf(idx_buf));
+                }
                 for inp in &pro.inputs {
                     pieces.push(buf(inp.buf));
                 }
@@ -224,8 +228,9 @@ impl Session {
             );
             return;
         }
-        // Modified contraction (prologue factors, multi-input epilogue, or
-        // CacheWriteRow scatter): bind base buffers, then `prologue_buf_*`, `epi_buf_*`,
+        // Modified contraction (prologue factors, embedding gather index,
+        // multi-input epilogue, or CacheWriteRow scatter): bind base buffers,
+        // then `prologue_buf_*`, optional `gather_idx_buf`, `epi_buf_*`,
         // optional `scatter_pos_buf`, and `params` via `BufferListData`,
         // matching `layout_with_modifiers`.
         let extra_prologue = dispatch
@@ -241,6 +246,9 @@ impl Session {
                 if let Some(ref pro) = dispatch.matmul_prologue {
                     for inp in &pro.inputs {
                         buffers.push(buf(inp.buf));
+                    }
+                    if let Some(idx_buf) = pro.gather_indices_buf() {
+                        buffers.push(buf(idx_buf));
                     }
                 }
                 if let Some(ref epi) = dispatch.matmul_epilogue {
@@ -613,6 +621,22 @@ impl Session {
                     },
                 );
             }
+            ShaderEntry::LayerNormStats => {
+                pc.bind(
+                    0,
+                    &LayerNormStatsData {
+                        src: buf(dispatch.input_buffers[0]),
+                        mean_out: buf(dispatch.output_buffer),
+                        rstd_out: buf(dispatch.extra_outputs[0]),
+                        params: MatMulParams {
+                            m: dispatch.params[0],
+                            n: dispatch.params[1],
+                            k: dispatch.params[2],
+                            _pad: dispatch.params[3],
+                        },
+                    },
+                );
+            }
             ShaderEntry::MultiHeadAttn
             | ShaderEntry::FlashAttention
             | ShaderEntry::FlashAttentionCoop
@@ -857,6 +881,27 @@ impl Session {
                             eps_bits: p[4],
                             chunks: p[5],
                             apply_silu: 0,
+                            _pad2: 0,
+                        },
+                    },
+                );
+            }
+            ShaderEntry::GroupNormMeanRstd | ShaderEntry::GroupNormCombineStats => {
+                let p = &dispatch.params;
+                pc.bind(
+                    0,
+                    &GroupNormMeanRstdData {
+                        src: buf(dispatch.input_buffers[0]),
+                        mean_out: buf(dispatch.output_buffer),
+                        rstd_out: buf(dispatch.extra_outputs[0]),
+                        params: GroupNormParams {
+                            batch: p[0],
+                            channels: p[1],
+                            spatial: p[2],
+                            num_groups: p[3],
+                            eps_bits: p[4],
+                            chunks: p.get(5).copied().unwrap_or(1),
+                            apply_silu: p.get(6).copied().unwrap_or(0),
                             _pad2: 0,
                         },
                     },

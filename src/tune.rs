@@ -705,6 +705,14 @@ impl MatmulTile {
                     && types.a == crate::DType::F32
                     && !transposed_a
                     && splits == 1,
+                load_dag: shape.subgroup_rows > 0
+                    && types.a == crate::DType::F32
+                    && !transposed_a
+                    && splits == 1,
+                load_gather: shape.subgroup_rows > 0
+                    && types.a == crate::DType::F32
+                    && !transposed_a
+                    && splits == 1,
                 load_simple_multiplicative_only: false,
                 store_epilogue: shape.subgroup_rows > 0 && splits == 1,
                 store_scatter: shape.subgroup_rows > 0 && splits == 1,
@@ -844,6 +852,8 @@ impl MatmulTile {
             } else {
                 crate::compile::SlotCapabilities {
                     load_prologue: !transposed_a,
+                    load_dag: false,
+                    load_gather: !transposed_a,
                     load_simple_multiplicative_only: false,
                     store_epilogue: true,
                     store_scatter: true,
@@ -890,6 +900,8 @@ impl MatmulTile {
         if let Self::CooperativeTiled { shape, splits } = self {
             let tiled_caps = crate::compile::SlotCapabilities {
                 load_prologue: !class.has_addend(),
+                load_dag: false,
+                load_gather: false,
                 load_simple_multiplicative_only: true,
                 store_epilogue: false,
                 store_scatter: false,
@@ -927,9 +939,17 @@ impl MatmulTile {
                 return None;
             }
             let layout = matmul::Layout::of(class.shader.shader_group())?;
+            let transposed_a = matches!(
+                layout,
+                matmul::Layout::TransposedA | matmul::Layout::TransposedAAdd
+            );
             let tile_cols = config
                 .matmul_output_tile_cols(attachments.neighbour_footprint.map(|f| f.col_group));
-            crate::compile::SlotCapabilities::FULL
+            let coop_caps = crate::compile::SlotCapabilities {
+                load_gather: !transposed_a,
+                ..crate::compile::SlotCapabilities::FULL
+            };
+            coop_caps
                 .check(&attachments, Some([config.matmul_output_tile(), tile_cols]))
                 .ok()?;
             let mut problem = matmul::Problem::plain(
@@ -977,6 +997,10 @@ impl TuneClass {
     /// plain unary matmul epilogues (so extra binding sizes come from the plan).
     pub(crate) fn has_modifiers(&self) -> bool {
         self.prologue.is_some() || self.store_slot.is_some()
+    }
+
+    pub(crate) fn has_load_gather(&self) -> bool {
+        self.prologue.as_ref().is_some_and(|p| p.gather.is_some())
     }
 
     /// The same product without its fused pointwise epilogue: A, B and the
@@ -1377,7 +1401,11 @@ impl TuneClass {
                     .ok()?
                     .checked_mul(crate::codegen::MatrixTypes::bytes(ty))
             };
-            let a_bytes = typed(self.m, self.k, types.a)?;
+            let a_bytes = if self.has_load_gather() {
+                *self.binding_bytes.first()?
+            } else {
+                typed(self.m, self.k, types.a)?
+            };
             let mut sizes = vec![a_bytes, typed(self.k, self.n, types.b)?];
             if self.has_addend() {
                 sizes.push(bytes(self.m, self.n)?);
@@ -1403,9 +1431,13 @@ impl TuneClass {
             append_modifiers(&mut sizes, output)?;
             return Some(sizes);
         }
-        // A packed B holds blocks, not a plain f32 grid, so its byte count
-        // comes from the plan rather than the extents.
-        let a_bytes = bytes(self.m, self.k)?;
+        // A packed B or gathered A holds blocks/tables, not a plain f32 grid,
+        // so its byte count comes from the plan rather than the extents.
+        let a_bytes = if self.has_load_gather() {
+            *self.binding_bytes.first()?
+        } else {
+            bytes(self.m, self.k)?
+        };
         let b_bytes = if self.weight_format.uses_reduced_storage() {
             *self.binding_bytes.get(1)?
         } else {
@@ -3499,8 +3531,8 @@ mod tests {
     fn fused_gemv_conv_and_matmul_slots_enter_tuning_and_respect_capabilities() {
         use crate::codegen::{GemvReduction, GemvShape};
         use crate::compile::{
-            BufferRef, GemvRmsNorm, IndexMap, Kernel, MatMulEpilogue, NeighbourStage, RoPEPosition,
-            SlotInput, StoreSlot,
+            BufferRef, GemvRmsNorm, IndexMap, Kernel, LoadGather, LoadSlot, MatMulEpilogue,
+            NeighbourStage, RoPEPosition, SlotInput, StoreSlot,
         };
         use crate::schedule::{PointwiseDAG, Pw};
 
@@ -3612,11 +3644,25 @@ mod tests {
         grad_w.matmul_epilogue = conv.matmul_epilogue.clone();
         assert!(TuneClass::from_dispatch(&grad_w, None).is_none());
 
-        // 3. Dense MatMul with RoPE(head_dim=64) filters narrow 32-col tiles
-        //    and Register while keeping 64-col Scalar/Coop.
+        // 3. Dense MatMul with PairedSlice prologue + RoPE(head_dim=64) filters
+        //    narrow 32-col tiles and Register while keeping 64-col Scalar/Coop.
         let mut rope_mm = dispatch();
         rope_mm.params = vec![128, 64, 128, 0];
         rope_mm.workgroups = [2, 2, 1];
+        rope_mm.matmul_prologue = Some(LoadSlot {
+            inputs: Vec::new(),
+            dag: Some(PointwiseDAG {
+                n_inputs: 2,
+                ops: vec![
+                    Pw::LoadInput(0),
+                    Pw::LoadInput(1),
+                    Pw::Silu(0),
+                    Pw::Mul(2, 1),
+                ],
+                output: 3,
+            }),
+            gather: Some(LoadGather::paired(128, 64)),
+        });
         rope_mm.matmul_epilogue = Some(MatMulEpilogue {
             dag: PointwiseDAG {
                 n_inputs: 1,
@@ -3633,7 +3679,8 @@ mod tests {
             scatter: None,
             paired: None,
         });
-        let mut rope_class = TuneClass::from_dispatch(&rope_mm, None).expect("RoPE matmul tunes");
+        let mut rope_class =
+            TuneClass::from_dispatch(&rope_mm, None).expect("prologue+RoPE matmul tunes");
         rope_class.binding_bytes = vec![128 * 128 * 4, 64 * 128 * 4, 128 * 128 * 4];
         assert!(MatmulTile::Tile64.fits(&rope_class));
         assert!(!MatmulTile::Tile32.fits(&rope_class));

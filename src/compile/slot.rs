@@ -41,6 +41,10 @@ pub enum Coord {
     BatchRow,
     /// Per-plane base offset (`c_base`, e.g. `n * output_stride` or `0u`).
     PlaneBase,
+    /// Input spatial height coordinate (`ih` in NCHW / Winograd load hooks).
+    InH,
+    /// Input spatial width coordinate (`iw` in NCHW / Winograd load hooks).
+    InW,
 }
 
 /// Multiplier for an affine term or indirect index: either a compile-time
@@ -71,6 +75,8 @@ pub struct AffineTerm {
 /// Bounds behavior for an indirect index loaded from a `u32` buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum IndexBound {
+    /// Clamp the loaded index to `0..limit` via `min(idx, limit - 1)` (e.g. embedding gather).
+    Clamp(u32),
     /// Guard the memory access on `idx < limit` (e.g. KV-cache row write).
     Guard(u32),
 }
@@ -273,6 +279,28 @@ impl<B> IndexMap<B> {
         Self::affine(terms, 0)
     }
 
+    /// Row-strided slice `Row * stride + K + base` (for `PairedSlice` / SwiGLU
+    /// / GeGLU concatenated inputs).
+    pub fn paired_slice(stride: u32, base: u32) -> Self {
+        Self::affine(
+            vec![
+                AffineTerm {
+                    coord: Coord::Row,
+                    div: 1,
+                    modulus: 0,
+                    stride: Stride::Const(stride),
+                },
+                AffineTerm {
+                    coord: Coord::K,
+                    div: 1,
+                    modulus: 0,
+                    stride: Stride::Const(1),
+                },
+            ],
+            base,
+        )
+    }
+
     /// Row-strided column index `Row * stride + Col + base` (for paired-half
     /// store epilogues such as `SwiGLUConcatGrad` / `GeGLUConcatGrad`).
     pub fn row_strided_col(stride: u32, base: u32) -> Self {
@@ -293,6 +321,56 @@ impl<B> IndexMap<B> {
             ],
             base,
         )
+    }
+
+    /// Nearest-neighbor 2× spatial upsample over NCHW logical coordinates:
+    /// `BatchRow * (in_h * in_w) + (InH / 2) * in_w + (InW / 2)`.
+    pub fn upsample_2x(in_h: u32, in_w: u32) -> Self {
+        Self::affine(
+            vec![
+                AffineTerm {
+                    coord: Coord::BatchRow,
+                    div: 1,
+                    modulus: 0,
+                    stride: Stride::Const(in_h * in_w),
+                },
+                AffineTerm {
+                    coord: Coord::InH,
+                    div: 2,
+                    modulus: 0,
+                    stride: Stride::Const(in_w),
+                },
+                AffineTerm {
+                    coord: Coord::InW,
+                    div: 2,
+                    modulus: 0,
+                    stride: Stride::Const(1),
+                },
+            ],
+            0,
+        )
+    }
+
+    /// Indirect token-ID embedding gather:
+    /// `min(indices_buf[Row], table_rows - 1) * K + K`.
+    pub fn embedding(indices_buf: B, table_rows: u32) -> Self {
+        let mut map = Self {
+            terms: vec![AffineTerm {
+                coord: Coord::K,
+                div: 1,
+                modulus: 0,
+                stride: Stride::Const(1),
+            }],
+            base: 0,
+            indirection: Some(Indirection {
+                buf: indices_buf,
+                coord: Some(Coord::Row),
+                bound: IndexBound::Clamp(table_rows),
+                stride: Stride::K,
+            }),
+        };
+        map.canonicalize();
+        map
     }
 
     /// Indirect single-row KV-cache write scatter:
@@ -522,6 +600,18 @@ impl<B> IndexMap<B> {
         Ok(())
     }
 
+    /// True if this map is valid as a `WinogradInputTransform` gather (affine
+    /// spatial upsample or flat permute, with no indirection).
+    pub fn is_winograd_gather(&self) -> bool {
+        self.indirection.is_none()
+            && self.terms.iter().all(|t| {
+                matches!(
+                    t.coord,
+                    Coord::Flat | Coord::BatchRow | Coord::InH | Coord::InW
+                )
+            })
+    }
+
     /// True if this map references `Coord::ScatteredFlat`.
     pub fn uses_scattered_flat(&self) -> bool {
         self.terms.iter().any(|t| t.coord == Coord::ScatteredFlat)
@@ -559,8 +649,12 @@ impl<B> IndexMap<B> {
                 Some(c) => env.coord(c),
             };
             let loaded = format!("{}[{idx_expr}]", env.indirection_buf);
-            let IndexBound::Guard(_) = ind.bound;
-            let bounded = loaded;
+            let bounded = match ind.bound {
+                IndexBound::Clamp(limit) => {
+                    format!("min({loaded}, {}u)", limit.saturating_sub(1))
+                }
+                IndexBound::Guard(_) => loaded,
+            };
             let scaled = match ind.stride {
                 Stride::Const(0) => None,
                 Stride::Const(1) => Some(bounded),
@@ -588,7 +682,9 @@ impl<B> IndexMap<B> {
     #[cfg(test)]
     pub(crate) fn emit_guard(&self, env: &CoordEnv<'_>) -> Option<String> {
         let ind = self.indirection.as_ref()?;
-        let IndexBound::Guard(limit) = ind.bound;
+        let IndexBound::Guard(limit) = ind.bound else {
+            return None;
+        };
         let idx_expr = match ind.coord {
             None => "0u",
             Some(c) => env.coord(c),
@@ -608,6 +704,8 @@ pub(crate) struct CoordEnv<'a> {
     pub scattered_flat: &'a str,
     pub batch_row: &'a str,
     pub plane_base: &'a str,
+    pub in_h: &'a str,
+    pub in_w: &'a str,
     pub m: &'a str,
     pub n: &'a str,
     pub k_dim: &'a str,
@@ -625,6 +723,8 @@ impl<'a> CoordEnv<'a> {
         scattered_flat: "out_idx",
         batch_row: "batch_row",
         plane_base: "0u",
+        in_h: "0u",
+        in_w: "0u",
         m: "params.m",
         n: "params.n",
         k_dim: "params.k",
@@ -641,6 +741,8 @@ impl<'a> CoordEnv<'a> {
             Coord::ScatteredFlat => self.scattered_flat,
             Coord::BatchRow => self.batch_row,
             Coord::PlaneBase => self.plane_base,
+            Coord::InH => self.in_h,
+            Coord::InW => self.in_w,
         }
     }
 }
@@ -835,8 +937,52 @@ pub struct SlotInput<B = BufferRef> {
     pub map: IndexMap<()>,
 }
 
-/// Load-slot attachment (`load(operand, coords)`): factor buffers with
-/// [`IndexMap`]s that multiply the loaded operand.
+/// Input-gather transform on a contraction's primary A operand: an [`IndexMap`]
+/// computing the source address from logical coordinates, plus an optional
+/// `paired_offset` when two lanes are loaded from the same primary buffer
+/// (e.g. concatenated gate+up for SwiGLU/GeGLU).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(bound(serialize = "B: Serialize", deserialize = "B: Deserialize<'de>"))]
+pub struct LoadGather<B = BufferRef> {
+    pub map: IndexMap<B>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_offset: Option<u32>,
+}
+
+impl<B> LoadGather<B> {
+    pub fn new(map: IndexMap<B>) -> Self {
+        Self {
+            map,
+            paired_offset: None,
+        }
+    }
+
+    pub fn paired(stride: u32, offset: u32) -> Self {
+        Self {
+            map: IndexMap::paired_slice(stride, 0),
+            paired_offset: Some(offset),
+        }
+    }
+
+    pub fn key(&self) -> LoadGather<()> {
+        LoadGather {
+            map: self.map.canonical_key(),
+            paired_offset: self.paired_offset,
+        }
+    }
+
+    pub fn map_buf<B2>(&self, f: impl FnOnce(&B) -> B2) -> LoadGather<B2> {
+        LoadGather {
+            map: self.map.map_buf(f),
+            paired_offset: self.paired_offset,
+        }
+    }
+}
+
+/// Unified load-slot attachment (`load(operand, coords)`): optional input
+/// gather, extra factor/input buffers with [`IndexMap`]s, and optional
+/// [`PointwiseDAG`] (when `dag` is `None`, all extra inputs multiply the loaded
+/// operand).
 ///
 /// Parameterized by `B`: `LoadSlot<BufferRef>` lives on [`Dispatch`], while
 /// `LoadSlot<()>` is the canonical pipeline key (no separate mirror struct).
@@ -844,6 +990,10 @@ pub struct SlotInput<B = BufferRef> {
 #[serde(bound(serialize = "B: Serialize", deserialize = "B: Deserialize<'de>"))]
 pub struct LoadSlot<B = BufferRef> {
     pub inputs: Vec<SlotInput<B>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dag: Option<PointwiseDAG>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gather: Option<LoadGather<B>>,
 }
 
 impl<B> LoadSlot<B> {
@@ -858,18 +1008,37 @@ impl<B> LoadSlot<B> {
                     map: inp.map.canonical_key(),
                 })
                 .collect(),
+            dag: self.dag.clone(),
+            gather: self.gather.as_ref().map(LoadGather::key),
         }
     }
 
-    /// Extra storage buffers bound by this load slot.
+    /// Extra storage buffers bound by this load slot (`inputs` + optional
+    /// indirect gather buffer).
     pub fn storage_buffer_count(&self) -> usize {
         self.inputs.len()
+            + usize::from(
+                self.gather
+                    .as_ref()
+                    .is_some_and(|g| g.map.indirect_buf().is_some()),
+            )
     }
 
     /// True when this load slot only multiplies by `PerRow`/`PerKCol` factors
-    /// (supported by `CooperativeTiled`).
+    /// (no DAG, no gather — supported by `CooperativeTiled`).
     pub fn is_simple_multiplicative(&self) -> bool {
-        self.inputs.iter().all(|inp| inp.map.is_simple_row_or_k())
+        self.dag.is_none()
+            && self.gather.is_none()
+            && self.inputs.iter().all(|inp| inp.map.is_simple_row_or_k())
+    }
+}
+
+impl LoadSlot<BufferRef> {
+    /// Optional indirect gather index buffer read by this load slot.
+    pub fn gather_indices_buf(&self) -> Option<BufferRef> {
+        self.gather
+            .as_ref()
+            .and_then(|g| g.map.indirect_buf().copied())
     }
 }
 
@@ -886,6 +1055,8 @@ impl LoadSlot<()> {
                     map: inp.map.clone(),
                 })
                 .collect(),
+            dag: self.dag.clone(),
+            gather: self.gather.as_ref().map(|g| g.map_buf(|_| BufferRef(0))),
         }
     }
 }
@@ -894,7 +1065,7 @@ impl LoadSlot<()> {
 /// at `out_idx + offset`, evaluating `dag` over the same `LoadInput(0)`
 /// (pre-epilogue contraction accumulator) and `StoreSlot::inputs` (`LoadInput(1+)`).
 ///
-/// Fuses 1-to-2 paired-half backward
+/// Dual of [`LoadGather::paired_offset`]: fuses 1-to-2 paired-half backward
 /// ops such as `SwiGLUConcatGrad` and `GeGLUConcatGrad` into the preceding
 /// contraction without bespoke kernel logic.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1012,8 +1183,12 @@ impl StoreSlot<()> {
 /// `validate_code` evaluate one shared [`SlotCapabilities`] declaration.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct AttachmentSummary {
-    /// Load slot carries any prologue factors.
+    /// Load slot carries any prologue factors, DAG, or gather.
     pub has_load: bool,
+    /// Load slot includes a pointwise transform DAG (`dag.is_some()`).
+    pub has_load_dag: bool,
+    /// Load slot includes an input gather (`IndexMap` / `PairedSlice` / `Embedding`).
+    pub has_load_gather: bool,
     /// Load slot is strictly simple multiplicative `PerRow`/`PerKCol` factors.
     pub simple_multiplicative_load: bool,
     /// GEMV folded RmsNorm is attached (`gemv_rmsnorm`).
@@ -1046,6 +1221,8 @@ impl AttachmentSummary {
     ) -> Self {
         Self {
             has_load: load.is_some(),
+            has_load_dag: load.is_some_and(|p| p.dag.is_some()),
+            has_load_gather: load.is_some_and(|p| p.gather.is_some()),
             simple_multiplicative_load: load.is_some_and(LoadSlot::is_simple_multiplicative),
             has_gemv_rmsnorm,
             has_store: store.is_some(),
@@ -1071,6 +1248,8 @@ impl AttachmentSummary {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlotCapabilities {
     pub load_prologue: bool,
+    pub load_dag: bool,
+    pub load_gather: bool,
     pub load_simple_multiplicative_only: bool,
     pub store_epilogue: bool,
     pub store_scatter: bool,
@@ -1082,6 +1261,8 @@ impl SlotCapabilities {
     /// Supports no load or store fusion attachments.
     pub const NONE: Self = Self {
         load_prologue: false,
+        load_dag: false,
+        load_gather: false,
         load_simple_multiplicative_only: false,
         store_epilogue: false,
         store_scatter: false,
@@ -1093,6 +1274,8 @@ impl SlotCapabilities {
     /// or paired writes.
     pub const STORE_ONLY: Self = Self {
         load_prologue: false,
+        load_dag: false,
+        load_gather: false,
         load_simple_multiplicative_only: false,
         store_epilogue: true,
         store_scatter: true,
@@ -1100,9 +1283,11 @@ impl SlotCapabilities {
         store_paired: false,
     };
 
-    /// Supports load prologues and store epilogues/scatters/neighbours/paired writes.
+    /// Supports full load prologues/gathers and store epilogues/scatters/neighbours/paired writes.
     pub const FULL: Self = Self {
         load_prologue: true,
+        load_dag: true,
+        load_gather: true,
         load_simple_multiplicative_only: false,
         store_epilogue: true,
         store_scatter: true,
@@ -1120,6 +1305,12 @@ impl SlotCapabilities {
         if attachments.has_load {
             if !self.load_prologue {
                 return Err("kernel does not support load-slot prologues");
+            }
+            if attachments.has_load_dag && !self.load_dag {
+                return Err("kernel does not support load-slot pointwise DAG prologues");
+            }
+            if attachments.has_load_gather && !self.load_gather {
+                return Err("kernel does not support load-slot input gathers");
             }
             if self.load_simple_multiplicative_only && !attachments.simple_multiplicative_load {
                 return Err("kernel only supports simple multiplicative load-slot prologues");
@@ -1219,6 +1410,8 @@ mod tests {
             scattered_flat: "out_idx",
             batch_row: "batch_row",
             plane_base: "0u",
+            in_h: "ih",
+            in_w: "iw",
             m: "params.m",
             n: "params.n",
             k_dim: "params.k",
@@ -1240,6 +1433,14 @@ mod tests {
             IndexMap::<()>::transpose_2d().emit_wgsl(&env),
             "row + col * params.m"
         );
+        assert_eq!(
+            IndexMap::<()>::paired_slice(128, 64).emit_wgsl(&env),
+            "row * 128u + tc + 64u"
+        );
+        assert_eq!(
+            IndexMap::embedding(BufferRef(7), 1024).emit_wgsl(&env),
+            "tc + (min(gather_indices[row], 1023u)) * params.k"
+        );
         let cache = IndexMap::cache_write_row(BufferRef(9), 256);
         let cache_env = CoordEnv {
             indirection_buf: "scatter_pos_buf",
@@ -1252,6 +1453,11 @@ mod tests {
         assert_eq!(
             cache.emit_guard(&cache_env).as_deref(),
             Some("scatter_pos_buf[0u] < 256u")
+        );
+        let up = IndexMap::<()>::upsample_2x(8, 16);
+        assert_eq!(
+            up.emit_wgsl(&env),
+            "batch_row * 128u + (ih / 2u) * 16u + (iw / 2u)"
         );
     }
 
