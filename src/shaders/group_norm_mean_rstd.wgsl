@@ -109,18 +109,21 @@ fn from_partials(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocati
     var mean = 0.0;
     var variance = 0.0;
     if chunks <= 8u {
-        var sums: array<f32, 8>;
-        var m2: array<f32, 8>;
-        for (var p = 0u; p < chunks; p++) {
-            sums[p] = src[(ng * chunks + p) * 2u];
-            m2[p] = src[(ng * chunks + p) * 2u + 1u];
+        // Only the invocation that writes the result needs the partials.
+        if tid == 0u {
+            var sums: array<f32, 8>;
+            var m2: array<f32, 8>;
+            for (var p = 0u; p < chunks; p++) {
+                sums[p] = src[(ng * chunks + p) * 2u];
+                m2[p] = src[(ng * chunks + p) * 2u + 1u];
+            }
+            mean = sum_eight(sums) / f32(group_size);
+            for (var p = 0u; p < chunks; p++) {
+                let d = sums[p] / f32(chunk_size) - mean;
+                m2[p] += f32(chunk_size) * d * d;
+            }
+            variance = sum_eight(m2) / f32(group_size);
         }
-        mean = sum_eight(sums) / f32(group_size);
-        for (var p = 0u; p < chunks; p++) {
-            let d = sums[p] / f32(chunk_size) - mean;
-            m2[p] += f32(chunk_size) * d * d;
-        }
-        variance = sum_eight(m2) / f32(group_size);
     } else {
         var sum_val = 0.0;
         var p = tid;

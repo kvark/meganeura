@@ -637,6 +637,10 @@ impl CodeImpl {
     /// neighbour footprints must be checked statically).
     pub(crate) fn capabilities(&self, layout: Layout) -> (SlotCapabilities, Option<[u32; 2]>) {
         let transposed_a = matches!(layout, Layout::TransposedA | Layout::TransposedAAdd);
+        let scalar = SlotCapabilities {
+            load_gather: !transposed_a,
+            ..SlotCapabilities::FULL
+        };
         match *self {
             Self::Register { .. } => (
                 SlotCapabilities {
@@ -697,9 +701,11 @@ impl CodeImpl {
                 },
                 Some([shape.rows, shape.columns]),
             ),
-            Self::Scalar(shape) => (SlotCapabilities::FULL, Some([shape.rows(), shape.cols()])),
-            Self::SmallScalar => (SlotCapabilities::FULL, Some([32, 32])),
-            Self::DefaultScalar => (SlotCapabilities::FULL, Some([64, 64])),
+            // Scalar kernels gather rows of A, which a transposed A does not
+            // keep contiguous.
+            Self::Scalar(shape) => (scalar, Some([shape.rows(), shape.cols()])),
+            Self::SmallScalar => (scalar, Some([32, 32])),
+            Self::DefaultScalar => (scalar, Some([64, 64])),
             Self::Cooperative => (
                 SlotCapabilities {
                     load_gather: !transposed_a,
@@ -1081,7 +1087,10 @@ impl Path {
                 store_neighbour: false,
                 store_paired: true,
             },
-            Path::SmallTile | Path::WideTile | Path::Compiled => SlotCapabilities::FULL,
+            Path::SmallTile | Path::WideTile | Path::Compiled => SlotCapabilities {
+                load_gather: !transposed_a,
+                ..SlotCapabilities::FULL
+            },
         }
     }
 }

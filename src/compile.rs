@@ -2162,7 +2162,16 @@ impl ExecutionPlan {
             let norm_outputs: HashSet<BufferRef> = self
                 .dispatches
                 .iter()
-                .filter(|d| is_plain_rmsnorm(d) || d.shader == ShaderEntry::LayerNorm)
+                .filter(|d| {
+                    is_plain_rmsnorm(d)
+                        || matches!(
+                            d.shader,
+                            ShaderEntry::LayerNorm
+                                | ShaderEntry::GroupNorm
+                                | ShaderEntry::GroupNormSilu
+                                | ShaderEntry::GroupNormApply
+                        )
+                })
                 .map(|d| d.output_buffer)
                 .collect();
             for d in &mut self.dispatches {
@@ -5417,7 +5426,7 @@ fn fuse_prologues(plan: &mut ExecutionPlan) {
             ) && p.pointwise_storage == crate::schedule::PointwiseStorage::default()
                 && !p.input_buffers.is_empty()
                 && p.params.len() >= 2
-                && p.params[0] == m.saturating_mul(k)
+                && m.checked_mul(k) == Some(p.params[0])
                 && p.params[1] == k
                 && let Some(stride) = k.checked_mul(2)
                 && !written_between(dispatches, p.input_buffers[0], pi, ci)
