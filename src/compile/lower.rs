@@ -112,7 +112,7 @@ impl ExecutionPlan {
             target.workgroup_matmul,
             target.coop_policy,
         );
-        if !target.debug {
+        if !self.skip_late_fusion && !target.debug {
             fuse_rmsnorm_prologues(self);
         }
         if let Some(head_dim) = self
@@ -271,16 +271,16 @@ fn workgroup_shape_admits(
         dispatch.shader,
         ShaderEntry::MatMulAT | ShaderEntry::FusedMatMulATAdd
     );
+    // K partitions write partial sums; a slot would act on each of them.
+    let slots = shape.subgroup_rows > 0 && splits == 1;
     let wg_caps = super::SlotCapabilities {
-        load_prologue: shape.subgroup_rows > 0
-            && types.is_none_or(|t| t.a == crate::DType::F32)
-            && !transposed_a,
+        load_prologue: slots && types.is_none_or(|t| t.a == crate::DType::F32) && !transposed_a,
         load_simple_multiplicative_only: false,
-        store_epilogue: shape.subgroup_rows > 0,
-        store_scatter: shape.subgroup_rows > 0,
-        store_neighbour: shape.subgroup_rows > 0
+        store_epilogue: slots,
+        store_scatter: slots,
+        store_neighbour: slots
             && (shape.columns <= 64 || caps.max_compute_shared_memory_size >= 48 * 1024),
-        store_paired: shape.subgroup_rows > 0,
+        store_paired: slots,
     };
     if !matches!(
         dispatch.shader,
@@ -1135,6 +1135,47 @@ mod tests {
                 assert_eq!(matrix.kernel, Kernel::Default);
                 assert_eq!(matrix.workgroups, [4, 2, 1]);
             }
+        }
+    }
+
+    #[test]
+    fn unfused_programs_keep_their_norms_after_workgroup_selection() {
+        let mut g = Graph::new();
+        let x = g.input("x", &[1024, 256]);
+        let gamma = g.parameter("gamma", &[256]);
+        let w = g.parameter("w", &[256, 256]);
+        let h = g.rms_norm(x, gamma, 1e-5);
+        let y = g.matmul(h, w);
+        g.set_outputs(vec![y]);
+        let mut device = caps();
+        device.subgroup_size = 32;
+        device.cooperative_matrix.f16_f32_shapes = vec![[16, 16, 16]];
+        for fuse_dispatches in [true, false] {
+            let mut plan = compile::compile_with(
+                &g,
+                &compile::CompileOptions {
+                    fuse_dispatches,
+                    ..Default::default()
+                },
+            );
+            plan.finalize_for_target(&LowerTarget {
+                coop_config: None,
+                capabilities: &device,
+                coop_policy: CoopPolicy::AllowF16,
+                workgroup_matmul: Some(WorkgroupMatmulShape {
+                    subgroup_rows: 2,
+                    ..TILE
+                }),
+                serial_dispatch: false,
+                debug: false,
+                prepare_outputs: &[],
+            });
+            let workgroup = plan
+                .dispatches
+                .iter()
+                .find(|d| matches!(d.kernel, Kernel::CooperativeWorkgroup { .. }))
+                .expect("a workgroup product");
+            assert_eq!(workgroup.matmul_prologue.is_some(), fuse_dispatches);
         }
     }
 

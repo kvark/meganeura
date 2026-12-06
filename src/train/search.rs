@@ -1465,7 +1465,10 @@ fn separate_conv_stores(plan: &mut ExecutionPlan) -> bool {
                 .first()
                 .is_some_and(|s| s.prev_epilogue.is_none())
         {
+            let (requires_full_precision, is_derivative) = unfused_precision(d);
             let consumers = d.pop_epilogues(0);
+            d.requires_full_precision = requires_full_precision;
+            d.is_derivative = is_derivative;
             plan.dispatches.splice(i + 1..i + 1, consumers);
             changed = true;
         }
@@ -2181,6 +2184,23 @@ enum TypedStores {
     Settled(bool),
 }
 
+/// Precision flags of `d` once every store stage it absorbed is popped:
+/// its own before fusion, and a requirement set after fusion that no stage
+/// brought, as in lowering.
+fn unfused_precision(d: &compile::Dispatch) -> (bool, bool) {
+    let Some(first) = d.unfused_epilogue.first() else {
+        return (d.requires_full_precision, d.is_derivative);
+    };
+    let stages = &d.unfused_epilogue;
+    (
+        first.orig_requires_full_precision
+            || (d.requires_full_precision
+                && !stages.iter().any(|s| s.displaced.requires_full_precision)),
+        first.orig_is_derivative
+            || (d.is_derivative && !stages.iter().any(|s| s.displaced.is_derivative)),
+    )
+}
+
 /// `d` without the store stages it absorbed, followed by those stages as
 /// the dispatches they were, when its whole epilogue came from them.
 fn separated_product(d: &compile::Dispatch) -> Option<(compile::Dispatch, Vec<compile::Dispatch>)> {
@@ -2194,19 +2214,7 @@ fn separated_product(d: &compile::Dispatch) -> Option<(compile::Dispatch, Vec<co
     {
         return None;
     }
-    // A requirement set after fusion outlives the stages, as in lowering.
-    let requires_full_precision = first.orig_requires_full_precision
-        || (d.requires_full_precision
-            && !d
-                .unfused_epilogue
-                .iter()
-                .any(|stage| stage.displaced.requires_full_precision));
-    let is_derivative = first.orig_is_derivative
-        || (d.is_derivative
-            && !d
-                .unfused_epilogue
-                .iter()
-                .any(|stage| stage.displaced.is_derivative));
+    let (requires_full_precision, is_derivative) = unfused_precision(d);
     let mut product = d.clone();
     let consumers = product.pop_epilogues(0);
     product.requires_full_precision = requires_full_precision;
@@ -6011,8 +6019,31 @@ mod tests {
         assert!(fused_dx_before >= 1, "expected fused grad-input convs");
 
         let mut separate = plan.clone();
+        // A full-precision consumer folded into a forward convolution leaves
+        // with its store.
+        let conv = separate
+            .dispatches
+            .iter()
+            .position(|d| {
+                d.shader.is_conv2d_gemm()
+                    && !d.requires_full_precision
+                    && d.unfused_epilogue.len() == 1
+            })
+            .expect("a convolution that absorbed one stage");
+        let output = separate.dispatches[conv].output_buffer;
+        separate.dispatches[conv].requires_full_precision = true;
+        separate.dispatches[conv].unfused_epilogue[0]
+            .displaced
+            .requires_full_precision = true;
         assert!(separate_conv_stores(&mut separate));
         assert!(!separate_conv_stores(&mut separate));
+        let consumer = separate
+            .dispatches
+            .iter()
+            .position(|d| d.output_buffer == output)
+            .unwrap();
+        assert!(!separate.dispatches[consumer - 1].requires_full_precision);
+        assert!(separate.dispatches[consumer].requires_full_precision);
         assert_eq!(separate.output_buffers, plan.output_buffers);
         assert!(
             separate.dispatches.len() >= plan.dispatches.len() + fused_fwd_before + fused_dx_before
