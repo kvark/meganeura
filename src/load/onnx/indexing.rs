@@ -313,14 +313,19 @@ pub(super) fn gather_elements(
     Ok(())
 }
 
-/// Rounds `TopK` takes at most. Each is a pass over every row and about a
-/// dozen graph nodes: D-FINE's k = 300 over 24,000 scores builds in about
-/// 0.7 s in release and runs some 1,800 dispatches.
+/// Elements of a row's pairwise comparison, summed over rows, up to which
+/// `TopK` ranks each element by counting the ones ahead of it. The
+/// comparisons are a `[rows · len, len]` intermediate: D-FINE's 300 of
+/// 2,000 scores at 640 × 640 is 4M of them, 16 MB.
+const MAX_RANKED_PAIRS: usize = 1 << 22;
+
+/// Rounds `TopK` takes at most on rows too long to rank. Each is a pass over
+/// every row and about a dozen graph nodes.
 const MAX_TOP_K: usize = 512;
 
 /// `TopK` along any axis of up to four: sorted values and their indices,
-/// ties to the lower index. Each round takes every row's maximum and its
-/// first column, then masks that column out of the next round.
+/// ties to the lower index. Rows short enough to rank pairwise take a fixed
+/// handful of dispatches; longer ones take the maximum `k` times.
 pub(super) fn top_k(
     graph: &mut Graph,
     node: &proto::Node,
@@ -352,9 +357,15 @@ pub(super) fn top_k(
     }
     let axis = axis as usize;
     let len = x_shape[axis];
-    if !(1..=len as i64).contains(&k) || k as usize > MAX_TOP_K {
+    let rows = x_shape.iter().product::<usize>() / len;
+    let ranked = rows
+        .checked_mul(len)
+        .and_then(|pairs| pairs.checked_mul(len))
+        .is_some_and(|pairs| pairs <= MAX_RANKED_PAIRS);
+    if !(1..=len as i64).contains(&k) || (!ranked && k as usize > MAX_TOP_K) {
         return Err(OnnxError::UnsupportedOp(format!(
-            "TopK '{}': k = {k} of {len} (supported: 1 to {MAX_TOP_K})",
+            "TopK '{}': k = {k} of {len} over {rows} rows (supported: any k on rows of up to \
+             {MAX_RANKED_PAIRS} pairs in all, 1 to {MAX_TOP_K} otherwise)",
             node.name
         )));
     }
@@ -363,15 +374,113 @@ pub(super) fn top_k(
     // Bring the axis innermost; swapping it with the last is its own inverse.
     let mut perm: Vec<usize> = (0..rank).collect();
     perm.swap(axis, rank - 1);
-    let rows = x_shape.iter().product::<usize>() / len;
     let mut moved = view(graph, x, &x_shape)?;
     if axis != rank - 1 {
         moved = graph.permute(moved, &perm);
     }
-    let mut remaining = view(graph, moved, &[rows, len])?;
+    let mut keys = view(graph, moved, &[rows, len])?;
     if !largest {
-        remaining = graph.neg(remaining);
+        keys = graph.neg(keys);
     }
+    let (mut values, indices) = if ranked {
+        top_k_ranked(graph, keys, rows, len, k)
+    } else {
+        top_k_rounds(graph, keys, rows, len, k)
+    };
+    if !largest {
+        values = graph.neg(values);
+    }
+    let mut moved_shape: Vec<usize> = perm.iter().map(|&d| x_shape[d]).collect();
+    moved_shape[rank - 1] = k;
+    let mut out_shape = x_shape.clone();
+    out_shape[axis] = k;
+    for (slot, out) in [values, indices].into_iter().enumerate() {
+        let mut out = view(graph, out, &moved_shape)?;
+        if axis != rank - 1 {
+            out = graph.permute(out, &perm);
+        }
+        register_output(node, slot, out, &out_shape, name_to_id, shapes);
+    }
+    Ok(())
+}
+
+/// The `k` largest of each row of `keys` (`[rows, len]`) and their columns
+/// as exact F32, by rank: an element's rank is the number of its row's
+/// elements that are larger, plus the equal ones at lower columns. Ranks are
+/// distinct, so scattering each column into its rank's slot sorts the row.
+fn top_k_ranked(
+    graph: &mut Graph,
+    keys: NodeId,
+    rows: usize,
+    len: usize,
+    k: usize,
+) -> (NodeId, NodeId) {
+    let pairs = rows * len;
+    // Pair (r · len + j, i) compares element i of row r with its element j:
+    // j repeats along the row, i runs along it.
+    let column: Vec<f32> = (0..pairs).map(|p| (p % len) as f32).collect();
+    let column = graph.constant(column, &[pairs, 1]);
+    let zeros = graph.constant(vec![0.0; pairs], &[pairs, 1]);
+    let zeros = graph.broadcast_inner(zeros, len);
+    let mine = graph.reshape(keys, &[pairs, 1]);
+    let mine = graph.broadcast_inner(mine, len);
+    let others = if rows == 1 {
+        let row = graph.reshape(keys, &[len]);
+        graph.bias_add(zeros, row)
+    } else {
+        let blocks = graph.reshape(keys, &[rows, 1, len]);
+        let blocks = graph.broadcast_to(blocks, &[rows, len, len]);
+        graph.reshape(blocks, &[pairs, len])
+    };
+    let larger = graph.greater(others, mine);
+    let smaller = graph.greater(mine, others);
+    let j = graph.broadcast_inner(column, len);
+    let positions = graph.constant((0..len).map(|i| i as f32).collect(), &[len]);
+    let i = graph.bias_add(zeros, positions);
+    let before = graph.greater(j, i);
+    let unequal = graph.add(larger, smaller);
+    let equal = graph.neg(unequal);
+    let equal = graph.add_scalar(equal, 1.0);
+    let tie = graph.mul(before, equal);
+    let ahead = graph.add(larger, tie);
+    let rank = graph.sum_inner(ahead);
+    // Ranks past k land in the row's last slot with nothing to add.
+    let over = graph.add_scalar(rank, -((k - 1) as f32));
+    let over = graph.relu(over);
+    let slot = graph.sub(rank, over);
+    let first: Vec<f32> = (0..pairs).map(|p| ((p / len) * k) as f32).collect();
+    let first = graph.constant(first, &[pairs, 1]);
+    let slot = graph.add(slot, first);
+    let slot = graph.reshape(slot, &[pairs]);
+    let slot = graph.to_u32(slot);
+    let kept = graph.neg(rank);
+    let kept = graph.add_scalar(kept, k as f32);
+    let kept = graph.clamp(kept, 0.0, 1.0);
+    let picked = graph.mul(column, kept);
+    let indices = graph.scatter_add(slot, picked, rows * k);
+    let start: Vec<f32> = (0..rows * k).map(|p| ((p / k) * len) as f32).collect();
+    let start = graph.constant(start, &[rows * k, 1]);
+    let element = graph.add(indices, start);
+    let element = graph.reshape(element, &[rows * k]);
+    let element = graph.to_u32(element);
+    let table = graph.reshape(keys, &[pairs, 1]);
+    let values = graph.embedding(element, table);
+    let values = graph.reshape(values, &[rows, k]);
+    let indices = graph.reshape(indices, &[rows, k]);
+    (values, indices)
+}
+
+/// The `k` largest of each row of `keys` (`[rows, len]`) and their columns,
+/// a round each: every round takes each row's maximum and its first column,
+/// then masks that column out of the next round.
+fn top_k_rounds(
+    graph: &mut Graph,
+    keys: NodeId,
+    rows: usize,
+    len: usize,
+    k: usize,
+) -> (NodeId, NodeId) {
+    let mut remaining = keys;
     // Every round's mask compares its picks with the same column numbers.
     let columns = graph.constant((0..len).map(|c| -(c as f32)).collect(), &[len]);
     let mut picked: Option<(NodeId, NodeId)> = None;
@@ -397,20 +506,5 @@ pub(super) fn top_k(
             remaining = graph.add(remaining, taken);
         }
     }
-    let (mut values, indices) = picked.expect("k is at least one");
-    if !largest {
-        values = graph.neg(values);
-    }
-    let mut moved_shape: Vec<usize> = perm.iter().map(|&d| x_shape[d]).collect();
-    moved_shape[rank - 1] = k;
-    let mut out_shape = x_shape.clone();
-    out_shape[axis] = k;
-    for (slot, out) in [values, indices].into_iter().enumerate() {
-        let mut out = view(graph, out, &moved_shape)?;
-        if axis != rank - 1 {
-            out = graph.permute(out, &perm);
-        }
-        register_output(node, slot, out, &out_shape, name_to_id, shapes);
-    }
-    Ok(())
+    picked.expect("k is at least one")
 }

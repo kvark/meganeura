@@ -284,6 +284,11 @@ def vision_ops():
 
     top_k(b.op("Reshape", x, b.const("shape", [4, 36], np.int64)), 3)
     top_k(x, 2, axis=1, largest=0)
+    # A row next to itself ties every value, and ties go to the lower index.
+    rows = b.op("Reshape", x, b.const("shape", [4, 36], np.int64))
+    top_k(b.op("Concat", rows, rows, axis=1), 9)
+    # A row too long to rank pairwise takes the maximum k times.
+    top_k(b.const("long", np.sin(np.arange(2100) * 0.37).reshape(1, 2100)), 5)
 
     def slice_(starts, ends, axes, steps):
         keep(b.op("Slice", x, *(b.const(name, v, np.int64) for name, v in
