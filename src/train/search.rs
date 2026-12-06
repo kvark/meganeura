@@ -898,6 +898,9 @@ fn implementations(
         matrix_shapes: collections::HashMap::new(),
         block_form: None,
         redirected: None,
+        dispatches: collections::HashMap::new(),
+        runner_up: None,
+        runner_up_tried: false,
     }
 }
 
@@ -923,7 +926,17 @@ struct Implementations {
     block_form: Option<usize>,
     /// A blocked trial moved there from a form without one.
     redirected: Option<(usize, usize)>,
+    /// Dispatches of each program built, to tell graph forms' plans apart.
+    dispatches: collections::HashMap<(usize, usize), usize>,
+    /// The graph form that lost most narrowly at the incumbent's choice,
+    /// its choice then, and its time over the incumbent's. See `lost`.
+    runner_up: Option<(usize, usize, f64)>,
+    /// The runner-up's second comparison, once per search, has been queued.
+    runner_up_tried: bool,
 }
+
+/// A graph form within this ratio of the incumbent is a near-tie.
+const NEAR_TIE: f64 = 1.03;
 
 impl Implementations {
     fn enable_gradient_inputs(&mut self, inputs: &[crate::DType]) {
@@ -999,6 +1012,40 @@ impl Implementations {
         }
         self.order.choices = self.choices.len();
         self.order.choice_order = (0..self.choices.len()).collect();
+    }
+
+    /// The runner-up form with the incumbent's choice, once that choice has
+    /// changed the precision of products since the forms were compared and
+    /// no queued trial still lowers a precision the incumbent keeps full.
+    fn runner_up_entry(&mut self, incumbent: (usize, usize)) -> Option<(usize, usize)> {
+        let (form, choice, _) = self.runner_up?;
+        if form == incumbent.0 {
+            self.runner_up = None;
+            return None;
+        }
+        let (then, now) = (self.choices[choice], self.choices[incumbent.1]);
+        if then.matrix_inputs == now.matrix_inputs && then.gradient_inputs == now.gradient_inputs {
+            return None;
+        }
+        // The re-measure must not take the place of a trial that first lowers
+        // the precision of an input kind. SmolLM2 training on RX 7900 XT fits
+        // 13-16 trials: run right after the matrix-input win, it pushed reduced
+        // gradient inputs (16.3 -> 13.7 ms) out of the search. Trials that only
+        // swap one reduced type for another do not hold it back.
+        let lowers = |candidate: AxisChoice| {
+            (candidate.matrix_inputs.is_some() && now.matrix_inputs.is_none())
+                || (candidate.gradient_inputs.is_some() && now.gradient_inputs.is_none())
+        };
+        if self.order.priority_choices.iter().any(|&template| {
+            let candidate = self.order.candidate_choice(template);
+            lowers(self.choices[candidate]) && self.order.available((incumbent.0, candidate))
+        }) {
+            return None;
+        }
+        self.runner_up = None;
+        self.runner_up_tried = true;
+        let entry = (form, incumbent.1);
+        self.order.tried.insert(entry).then_some(entry)
     }
 
     fn enable_block_attention(&mut self) {
@@ -2021,6 +2068,32 @@ impl measure::Frontier for Implementations {
             .count()
     }
 
+    fn lost(&mut self, origin: measure::Origin, incumbent: measure::Origin, ratio: f64) {
+        // Graph forms are compared before the precision choices, and those
+        // can favour one form far more than another. SmolVLA training on
+        // RX 7900 XT with fused stores: two forms came within 0.1-2.3% with
+        // blocked attention, and F16 inputs then took one to 4.58 ms and the
+        // other to 5.40 ms. Which one the search kept was a coin flip.
+        if self.runner_up_tried
+            || origin.form == incumbent.form
+            || origin.choice != incumbent.choice
+            || ratio > NEAR_TIE
+        {
+            return;
+        }
+        // Forms with as many dispatches usually share a plan.
+        let count = |form, choice| self.dispatches.get(&(form, choice)).copied();
+        if count(origin.form, origin.choice) == count(incumbent.form, incumbent.choice) {
+            return;
+        }
+        if self
+            .runner_up
+            .is_none_or(|(_, _, narrowest)| ratio < narrowest)
+        {
+            self.runner_up = Some((origin.form, origin.choice, ratio));
+        }
+    }
+
     fn observe(&mut self, origin: measure::Origin, qualified: bool) {
         let choice = self.choices[origin.choice];
         if qualified && choice.matrix_inputs.is_some() && !choice.matrix_storage {
@@ -2273,7 +2346,10 @@ impl measure::Frontier for Implementations {
             }
             let (seed_index, choice_index) = match self.redirected.take() {
                 Some(entry) => entry,
-                None => self.order.next(incumbent)?,
+                None => match self.runner_up_entry(incumbent) {
+                    Some(entry) => entry,
+                    None => self.order.next(incumbent)?,
+                },
             };
             let seed = &self.seeds[seed_index];
             let AxisChoice {
@@ -2529,6 +2605,8 @@ impl measure::Frontier for Implementations {
             if let Some(dtype) = winograd {
                 description.push_str(&format!(", winograd={dtype:?}"));
             }
+            self.dispatches
+                .insert((seed_index, choice_index), plan.dispatches.len());
             return Some(measure::Program {
                 description,
                 plan,
@@ -3588,6 +3666,74 @@ mod tests {
                 .any(|d| d.kernel == compile::Kernel::BlockAttention)
         );
         assert!(choice_of(&frontier, &moved).block_attention);
+    }
+
+    #[test]
+    fn a_near_tie_form_is_compared_again_after_a_precision_win() {
+        use measure::Frontier as _;
+        let mut graph = Graph::new();
+        let q = graph.parameter("q", &[128, 64]);
+        let k = graph.parameter("k", &[128, 64]);
+        let v = graph.parameter("v", &[128, 64]);
+        let y = graph.multi_head_attn(q, k, v, 1, 1, 64, false);
+        let loss = graph.mean_all(y);
+        graph.set_outputs(vec![loss]);
+        let graph = std::sync::Arc::new(crate::autodiff::differentiate(&graph));
+        let caps = crate::codegen::CoopCaps::default();
+        let seeds: Vec<_> = (0..2)
+            .map(|index| Seed {
+                backward_rank: 0,
+                plan: compile::compile_with_caps(&graph, &Default::default(), caps, 65536),
+                graph: graph.clone(),
+                options: Default::default(),
+                description: format!("graph={index}"),
+            })
+            .collect();
+        let mut frontier = implementations(seeds, caps, 65536, 512 << 20);
+        let origin = |form, choice| measure::Origin { form, choice };
+        frontier.dispatches.insert((0, 0), 40);
+        // Too slow, or the same plan: not a runner-up.
+        frontier.dispatches.insert((1, 0), 48);
+        frontier.lost(origin(1, 0), origin(0, 0), 1.05);
+        frontier.dispatches.insert((1, 0), 40);
+        frontier.lost(origin(1, 0), origin(0, 0), 1.01);
+        assert!(frontier.runner_up.is_none());
+        frontier.dispatches.insert((1, 0), 48);
+        frontier.lost(origin(1, 0), origin(0, 0), 1.01);
+        assert_eq!(frontier.runner_up, Some((1, 0, 1.01)));
+        // A win that keeps the products' precision does not bring it back.
+        let blocked = frontier.choices.len();
+        frontier.choices.push(AxisChoice {
+            block_attention: true,
+            ..frontier.choices[0]
+        });
+        assert_eq!(frontier.runner_up_entry((0, blocked)), None);
+        // A precision win does, once per search, after the queued trials
+        // that first reduce another input kind. Swapping the reduced type
+        // does not hold it back.
+        let f16 = frontier.choices.len();
+        frontier.choices.push(AxisChoice {
+            matrix_inputs: Some(crate::DType::F16),
+            ..frontier.choices[0]
+        });
+        let gradients = frontier.choices.len();
+        frontier.choices.push(AxisChoice {
+            gradient_inputs: Some(crate::DType::F16),
+            ..frontier.choices[f16]
+        });
+        let bf16 = frontier.choices.len();
+        frontier.choices.push(AxisChoice {
+            matrix_inputs: Some(crate::DType::BF16),
+            ..frontier.choices[0]
+        });
+        frontier.order.choices = frontier.choices.len();
+        frontier.order.priority_choices.extend([gradients, bf16]);
+        assert_eq!(frontier.runner_up_entry((0, f16)), None);
+        frontier.order.tried.insert((0, gradients));
+        assert_eq!(frontier.runner_up_entry((0, f16)), Some((1, f16)));
+        assert_eq!(frontier.runner_up_entry((0, f16)), None);
+        frontier.lost(origin(1, 0), origin(0, 0), 1.0);
+        assert!(frontier.runner_up.is_none());
     }
 
     #[test]
