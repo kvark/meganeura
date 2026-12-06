@@ -37,10 +37,38 @@ pub(super) const ENCODER_SCRATCH_BYTES: usize = 1 << 20;
 /// transferring decisions. Share one between searches through
 /// [`crate::train::BuildSearchOptions::kernel_memo`], and between processes
 /// with [`Self::save`] and [`Self::load`].
-#[derive(Default)]
 pub struct KernelMemo {
     scope: Option<MemoScope>,
     progress: HashMap<MemoKey, Vec<KernelProgress>>,
+    /// Challengers a fused class skipped because its plain product's winner
+    /// beat them (see [`TuneClass::plain`]), with the process that skipped
+    /// them. The shortcut saves search time where it runs; a later process
+    /// with the memo measures them for the fused class itself.
+    deferred: HashMap<MemoKey, Vec<(MatmulTile, u64)>>,
+    /// This process, as recorded in `deferred`.
+    process: u64,
+}
+
+impl Default for KernelMemo {
+    fn default() -> Self {
+        Self {
+            scope: None,
+            progress: HashMap::new(),
+            deferred: HashMap::new(),
+            process: process_token(),
+        }
+    }
+}
+
+/// A random number fixed for the life of this process.
+fn process_token() -> u64 {
+    use std::hash::{BuildHasher as _, Hasher as _};
+    static TOKEN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *TOKEN.get_or_init(|| {
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u32(std::process::id());
+        hasher.finish()
+    })
 }
 
 // Bump when kernel generation, qualification or decision semantics change,
@@ -107,6 +135,8 @@ struct MemoHeader {
 struct MemoFile {
     scope: Option<MemoScope>,
     progress: Vec<(MemoKey, Vec<KernelProgress>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    deferred: Vec<(MemoKey, Vec<(MatmulTile, u64)>)>,
 }
 
 impl KernelMemo {
@@ -128,6 +158,7 @@ impl KernelMemo {
                 );
             }
             self.progress.clear();
+            self.deferred.clear();
             self.scope = Some(scope);
         }
     }
@@ -190,7 +221,7 @@ impl KernelMemo {
     /// Record or merge progress for `key` while keeping one entry per distinct
     /// winner so superset programs never overwrite a subset program's winner.
     fn record_progress(&mut self, key: MemoKey, mut updated: KernelProgress) {
-        let entries = self.progress.entry(key).or_default();
+        let entries = self.progress.entry(key.clone()).or_default();
         // Copy transitive coverage from any beaten sibling winners without
         // deleting their entries (smaller challenger subsets still need them).
         let mut extra = Vec::new();
@@ -202,6 +233,14 @@ impl KernelMemo {
         for tile in extra {
             record_decided(&mut updated.decided, tile);
         }
+        // A decided challenger is no longer deferred.
+        if let Some(deferred) = self.deferred.get_mut(&key) {
+            deferred
+                .retain(|&(tile, _)| tile != updated.selected && !updated.decided.contains(&tile));
+            if deferred.is_empty() {
+                self.deferred.remove(&key);
+            }
+        }
         if let Some(existing) = entries.iter_mut().find(|p| p.selected == updated.selected) {
             for &tile in &existing.decided {
                 record_decided(&mut updated.decided, tile);
@@ -209,6 +248,31 @@ impl KernelMemo {
             *existing = updated;
         } else {
             entries.push(updated);
+        }
+    }
+
+    /// Whether the plain product's winner `plain` lets this process skip
+    /// `tile` for the fused class `key`: it beat the tile, and no earlier
+    /// process skipped the tile for this class already.
+    fn plain_skips(&self, key: &MemoKey, plain: &KernelProgress, tile: &MatmulTile) -> bool {
+        plain.beat(tile)
+            && !self.deferred.get(key).is_some_and(|deferred| {
+                deferred
+                    .iter()
+                    .any(|&(deferred, process)| deferred == *tile && process != self.process)
+            })
+    }
+
+    /// Record that this process skipped `tiles` for the fused class `key`.
+    fn defer(&mut self, key: &MemoKey, tiles: &[MatmulTile]) {
+        if tiles.is_empty() {
+            return;
+        }
+        let deferred = self.deferred.entry(key.clone()).or_default();
+        for &tile in tiles {
+            if !deferred.iter().any(|&(deferred, _)| deferred == tile) {
+                deferred.push((tile, self.process));
+            }
         }
     }
 
@@ -229,13 +293,15 @@ impl KernelMemo {
             );
             return Ok(Self {
                 scope: header.scope,
-                progress: HashMap::new(),
+                ..Self::default()
             });
         }
         let file: MemoFile = serde_json::from_slice(&bytes)?;
         Ok(Self {
             scope: file.scope,
             progress: file.progress.into_iter().collect(),
+            deferred: file.deferred.into_iter().collect(),
+            ..Self::default()
         })
     }
 
@@ -253,6 +319,11 @@ impl KernelMemo {
                 .progress
                 .iter()
                 .map(|(key, progress)| (key.clone(), progress.clone()))
+                .collect(),
+            deferred: self
+                .deferred
+                .iter()
+                .map(|(key, deferred)| (key.clone(), deferred.clone()))
                 .collect(),
         };
         let contents = serde_json::to_vec(&file)?;
@@ -380,12 +451,10 @@ fn decided(
     let Some(plain) = memo.plain_progress(&key, class) else {
         return false;
     };
+    let skips = |tile: &MatmulTile| memo.plain_skips(&key, plain, tile);
     match own {
-        Some(progress) => progress
-            .undecided(class)
-            .iter()
-            .all(|tile| plain.beat(tile)),
-        None => class.challengers.iter().all(|tile| plain.beat(tile)),
+        Some(progress) => progress.undecided(class).iter().all(skips),
+        None => class.challengers.iter().all(skips),
     }
 }
 
@@ -1199,12 +1268,22 @@ impl Session {
             // later program does not qualify for probes it will not run.
             // Whisper-tiny training on Arc B570 fuses the bias that
             // inference fused with GELU: racing four such classes again cost
-            // 1.8 s of a 15 s search.
-            if let Some(plain) = memo
-                .as_ref()
-                .and_then(|m| m.plain_progress(&memo_key(&self.plan, class), class))
-            {
-                undecided.retain(|tile| !plain.beat(tile));
+            // 1.8 s of a 15 s search. The skipped challengers are deferred to
+            // a later process with this memo, which races them for the fused
+            // class itself.
+            if let Some(memo) = memo.as_deref_mut() {
+                let key = memo_key(&self.plan, class);
+                let mut skipped = Vec::new();
+                if let Some(plain) = memo.plain_progress(&key, class) {
+                    undecided.retain(|tile| {
+                        let skip = memo.plain_skips(&key, plain, tile);
+                        if skip {
+                            skipped.push(*tile);
+                        }
+                        !skip
+                    });
+                }
+                memo.defer(&key, &skipped);
             }
             if undecided.is_empty() {
                 report.visited_classes += 1;
@@ -3455,7 +3534,7 @@ mod tests {
     }
 
     #[test]
-    fn fused_class_races_the_plain_winner_and_skips_what_it_beat() {
+    fn fused_class_defers_what_the_plain_winner_beat_to_a_later_process() {
         let gpu = crate::reference::gpu::shared_context();
         let mut graph = crate::Graph::new();
         let a = graph.input("a", &[64, 64]);
@@ -3464,14 +3543,17 @@ mod tests {
         let product = graph.matmul(a, b);
         let y = graph.bias_add(product, bias);
         graph.set_outputs(vec![y]);
-        let mut session = Session::with_context_opts(
-            crate::compile::compile(&graph),
-            gpu.clone(),
-            crate::SessionOptions {
-                coop: crate::CoopPolicy::Disabled,
-                ..Default::default()
-            },
-        );
+        let create = || {
+            Session::with_context_opts(
+                crate::compile::compile(&graph),
+                gpu.clone(),
+                crate::SessionOptions {
+                    coop: crate::CoopPolicy::Disabled,
+                    ..Default::default()
+                },
+            )
+        };
+        let mut session = create();
         let options = TuneOptions {
             calibration: TuneCalibration::Off,
             // The race must finish on slow CI runners; the default 2 s does not
@@ -3499,7 +3581,9 @@ mod tests {
         );
 
         assert!(!decided(Some(&memo), &session.plan, class));
-        let report = session.tune_with_memo(options, Some(&mut memo)).unwrap();
+        let report = session
+            .tune_with_memo(options.clone(), Some(&mut memo))
+            .unwrap();
         assert!(report.reused_classes.is_empty());
         // The challengers the plain winner beat stay unmeasured, and a later
         // program does not count them as pending probes.
@@ -3515,6 +3599,34 @@ mod tests {
             "only the initial tile and the plain winner are measured: {:?}",
             own.decided
         );
+
+        // The same process reading the memo back keeps the shortcut.
+        let path = std::env::temp_dir().join(format!(
+            "meganeura-deferred-memo-{}.json",
+            std::process::id()
+        ));
+        memo.save(&path).unwrap();
+        let mut memo = KernelMemo::load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(decided(Some(&memo), &session.plan, class));
+
+        // A later process races the deferred challengers for the fused class
+        // and records them as its own decisions.
+        memo.process = memo.process.wrapping_add(1);
+        assert!(!decided(Some(&memo), &session.plan, class));
+        let beaten = class.challengers[1];
+        let report = create().tune_with_memo(options, Some(&mut memo)).unwrap();
+        assert!(
+            report
+                .outcomes
+                .iter()
+                .any(|outcome| outcome.candidate == beaten),
+            "the later search races {beaten:?}"
+        );
+        assert!(decided(Some(&memo), &session.plan, class));
+        assert!(memo.deferred.is_empty());
+        let own = memo.find_progress(&key, class).unwrap();
+        assert!(own.selected == beaten || own.decided.contains(&beaten));
     }
 
     #[test]

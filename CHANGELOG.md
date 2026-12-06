@@ -17,7 +17,8 @@
   splits K for occupancy like any other. Fused contractions enter kernel
   tuning within their `SlotCapabilities`; one whose epilogue is pointwise
   races the winner recorded for the same product without it first and skips
-  the tiles that winner beat. The search measures whether a cooperative
+  the tiles that winner beat, leaving them to a later process that loads the
+  same kernel memo. The search measures whether a cooperative
   convolution keeps its store fused. A product or convolution the
   search puts on a typed reduced-precision kernel gives its fused consumers
   back as separate passes where that kernel cannot run them, or where a
