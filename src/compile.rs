@@ -1917,6 +1917,7 @@ impl ExecutionPlan {
                 .as_ref()
                 .map(|n| (value(&n.weight), n.eps_bits));
             let prior_cache = d.writes_cache_row().then(|| value(&d.output_buffer));
+            let slice_inputs: Vec<u64> = d.horizontal_epilogue_inputs.iter().map(value).collect();
             let produced = hash((
                 (structural_key(&d.shader), structural_key(&d.kernel)),
                 (&d.params, d.workgroups, reads),
@@ -1925,6 +1926,7 @@ impl ExecutionPlan {
                 (
                     d.horizontal_batch,
                     d.effective_horizontal_epilogue_slices(),
+                    slice_inputs,
                     d.requires_full_precision,
                     d.is_derivative,
                 ),
@@ -6258,6 +6260,35 @@ mod tests {
         assert_eq!(8202 % chunks, 0);
         assert_eq!(large.dispatches[0].workgroups[0], 8 * chunks);
         assert_eq!(large.dispatches[0].params, large.dispatches[1].params);
+    }
+
+    #[test]
+    fn dataflow_digest_reads_every_slice_epilogue_input() {
+        let mut g = Graph::new();
+        let x = g.input("x", &[64, 64]);
+        let mut outputs = Vec::new();
+        for name in ["q", "v"] {
+            let w = g.parameter(&format!("w{name}"), &[64, 64]);
+            outputs.push(g.matmul(x, w));
+        }
+        let q = g.parameter("bq", &[64]);
+        let v = g.parameter("bv", &[64]);
+        outputs.extend([q, v]);
+        g.set_outputs(outputs);
+        let mut plan = compile(&g);
+        schedule_dispatches(&mut plan, false, true);
+        let batch = plan
+            .dispatches
+            .iter()
+            .position(|d| d.horizontal_batch == 2)
+            .expect("the two products share a dispatch");
+        let bias = |name: &str| plan.param_buffers.iter().find(|p| p.0 == name).unwrap().1;
+        let (q, v) = (bias("bq"), bias("bv"));
+        // Slice 1's bias, as fusing `y + b` into both products leaves it.
+        plan.dispatches[batch].horizontal_epilogue_inputs = vec![v];
+        let before = plan.dataflow_digest();
+        plan.dispatches[batch].horizontal_epilogue_inputs = vec![q];
+        assert_ne!(plan.dataflow_digest(), before);
     }
 
     #[test]

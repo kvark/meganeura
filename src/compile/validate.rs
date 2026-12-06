@@ -215,6 +215,15 @@ impl ExecutionPlan {
                 return Err(format!("loss_buffer (buffer {}) is never produced", loss.0));
             }
         }
+        // An optimizer reads each gradient after the step.
+        for &(param, grad) in &self.param_grad_pairs {
+            if !available.contains(&grad) {
+                return Err(format!(
+                    "gradient of param buffer {} (buffer {}) is never produced",
+                    param.0, grad.0
+                ));
+            }
+        }
 
         if !self.groups.is_empty() {
             validate_groups(&self.dispatches, &self.groups)?;
@@ -507,16 +516,28 @@ fn validate_attachments(index: usize, d: &Dispatch) -> Result<(), String> {
                 d.horizontal_epilogue_inputs.len()
             ));
         }
-        if !matches!(
-            d.kernel,
-            super::Kernel::Default | super::Kernel::SmallTile | super::Kernel::Cooperative
-        ) {
-            return Err(format!(
-                "dispatch {index} ({:?}): unsupported kernel {:?} for horizontal batch",
-                d.shader, d.kernel
-            ));
-        }
-        return Ok(());
+        let implementation = match d.kernel {
+            Kernel::Default => matmul::CodeImpl::DefaultScalar,
+            Kernel::SmallTile => matmul::CodeImpl::SmallScalar,
+            Kernel::Cooperative => matmul::CodeImpl::Cooperative,
+            _ => {
+                return Err(format!(
+                    "dispatch {index} ({:?}): unsupported kernel {:?} for horizontal batch",
+                    d.shader, d.kernel
+                ));
+            }
+        };
+        // Each slice runs the kernel's own slots.
+        let layout = Layout::from_entry(&d.shader).ok_or_else(|| {
+            format!(
+                "dispatch {index} ({:?}): horizontal batch of a non-product",
+                d.shader
+            )
+        })?;
+        let (caps, tile) = implementation.capabilities(layout);
+        return caps
+            .check(&super::AttachmentSummary::of(d), tile)
+            .map_err(|reason| format!("dispatch {index} ({:?}): {reason}", d.shader));
     }
 
     // 1. Dense matmuls: validate kernel capabilities and verify matmul::Code
@@ -656,6 +677,24 @@ mod tests {
             scatter: None,
             paired: None,
         }
+    }
+
+    #[test]
+    fn rejects_a_gradient_no_dispatch_produces() {
+        let mut g = Graph::new();
+        let a = g.parameter("a", &[16]);
+        let b = g.parameter("b", &[16]);
+        let y = g.mul(a, b);
+        let loss = g.mean_all(y);
+        g.set_outputs(vec![loss]);
+        let mut plan = compile(&crate::autodiff::differentiate(&g));
+        plan.validate().expect("compiled plan is valid");
+        let grad = plan.param_grad_pairs[0].1;
+        let unused = BufferRef(plan.buffers.len() as u32);
+        plan.buffers.push(plan.buffers[grad.0 as usize]);
+        plan.param_grad_pairs[0].1 = unused;
+        let err = plan.validate().unwrap_err();
+        assert!(err.contains("never produced"), "unexpected error: {err}");
     }
 
     #[test]
@@ -1124,6 +1163,21 @@ mod tests {
                 .unwrap_err()
                 .contains("horizontal batch")
         );
+        // Slices keep their kernel's limits: a 32-wide tile holds no RoPE
+        // pair of a 64-wide head.
+        let mut p_rope = p.clone();
+        p_rope.dispatches[0].kernel = Kernel::SmallTile;
+        p_rope.dispatches[0]
+            .matmul_epilogue
+            .as_mut()
+            .unwrap()
+            .neighbour = Some(NeighbourStage::RoPE {
+            head_dim: 64,
+            theta_bits: 10000.0f32.to_bits(),
+            position: RoPEPosition::Static { pos_offset: 0 },
+            inverse: false,
+        });
+        assert!(p_rope.validate().unwrap_err().contains("footprint"));
         let mut p_rms = base;
         p_rms.dispatches[0].horizontal_batch = 2;
         p_rms.dispatches[0].gemv_rmsnorm = Some(GemvRmsNorm {

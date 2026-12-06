@@ -232,7 +232,7 @@ pub(crate) fn select_workgroup_matmuls(
             || dispatch
                 .matmul_epilogue
                 .as_ref()
-                .is_some_and(|e| shape.subgroup_rows == 0 || !e.inputs.is_empty())
+                .is_some_and(|e| shape.subgroup_rows == 0 || !e.inputs.is_empty() || splits > 1)
             || dispatch.full_precision()
             || dispatch.weight_format != WeightFormat::F32
             || (types.is_none() && dispatch.schedule_locked)
