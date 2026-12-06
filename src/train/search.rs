@@ -1042,10 +1042,15 @@ impl Implementations {
         }) {
             return None;
         }
+        // A pair the order has run already is no second comparison: drop
+        // it and leave the retry to a later near-tie.
         self.runner_up = None;
-        self.runner_up_tried = true;
         let entry = (form, incumbent.1);
-        self.order.tried.insert(entry).then_some(entry)
+        if !self.order.tried.insert(entry) {
+            return None;
+        }
+        self.runner_up_tried = true;
+        Some(entry)
     }
 
     fn enable_block_attention(&mut self) {
@@ -1070,7 +1075,7 @@ impl Implementations {
         // is still the incumbent. Later precision trials carry the measured winner.
         if self.block_cooperative
             && let Some(reduced) = self.order.priority_attention
-            && self.seeds.iter().any(|seed| {
+            && let Some(form) = self.seeds.iter().position(|seed| {
                 seed.plan.dispatches.iter().any(|d| {
                     let compile::ShaderEntry::AttentionGrad(mut grad) = d.shader else {
                         return false;
@@ -1088,6 +1093,9 @@ impl Implementations {
                 })
             })
         {
+            // A redirect needs a form here too when no forward attention
+            // takes the blocked kernel.
+            self.block_form.get_or_insert(form);
             self.order.priority_choices.push_back(self.choices.len());
             self.choices.push(AxisChoice {
                 block_attention: true,
@@ -2077,11 +2085,16 @@ impl measure::Frontier for Implementations {
         if self.runner_up_tried
             || origin.form == incumbent.form
             || origin.choice != incumbent.choice
+            || !ratio.is_finite()
             || ratio > NEAR_TIE
         {
             return;
         }
-        // Forms with as many dispatches usually share a plan.
+        // Forms whose plans have as many dispatches are left out. SmolVLA
+        // training on RX 7900 XT: forms 0 and 1, 555 dispatches each, tie
+        // within 0.3% at trial 2. Counting them would have retried form 1 in
+        // four searches of five, in place of form 8, which F16 then takes to
+        // 4.55-4.61 ms (main ends at 4.88-5.03).
         let count = |form, choice| self.dispatches.get(&(form, choice)).copied();
         if count(origin.form, origin.choice) == count(incumbent.form, incumbent.choice) {
             return;
@@ -3668,9 +3681,8 @@ mod tests {
         assert!(choice_of(&frontier, &moved).block_attention);
     }
 
-    #[test]
-    fn a_near_tie_form_is_compared_again_after_a_precision_win() {
-        use measure::Frontier as _;
+    /// `forms` copies of one attention training graph, as graph forms.
+    fn attention_forms(forms: usize) -> Implementations {
         let mut graph = Graph::new();
         let q = graph.parameter("q", &[128, 64]);
         let k = graph.parameter("k", &[128, 64]);
@@ -3680,7 +3692,7 @@ mod tests {
         graph.set_outputs(vec![loss]);
         let graph = std::sync::Arc::new(crate::autodiff::differentiate(&graph));
         let caps = crate::codegen::CoopCaps::default();
-        let seeds: Vec<_> = (0..2)
+        let seeds: Vec<_> = (0..forms)
             .map(|index| Seed {
                 backward_rank: 0,
                 plan: compile::compile_with_caps(&graph, &Default::default(), caps, 65536),
@@ -3689,7 +3701,13 @@ mod tests {
                 description: format!("graph={index}"),
             })
             .collect();
-        let mut frontier = implementations(seeds, caps, 65536, 512 << 20);
+        implementations(seeds, caps, 65536, 512 << 20)
+    }
+
+    #[test]
+    fn a_near_tie_form_is_compared_again_after_a_precision_win() {
+        use measure::Frontier as _;
+        let mut frontier = attention_forms(2);
         let origin = |form, choice| measure::Origin { form, choice };
         frontier.dispatches.insert((0, 0), 40);
         // Too slow, or the same plan: not a runner-up.
@@ -3734,6 +3752,41 @@ mod tests {
         assert_eq!(frontier.runner_up_entry((0, f16)), None);
         frontier.lost(origin(1, 0), origin(0, 0), 1.0);
         assert!(frontier.runner_up.is_none());
+    }
+
+    #[test]
+    fn a_runner_up_compared_already_leaves_the_retry_to_a_later_tie() {
+        use measure::Frontier as _;
+        let mut frontier = attention_forms(3);
+        let origin = |form, choice| measure::Origin { form, choice };
+        let f16 = frontier.choices.len();
+        frontier.choices.push(AxisChoice {
+            matrix_inputs: Some(crate::DType::F16),
+            ..frontier.choices[0]
+        });
+        let gradients = frontier.choices.len();
+        frontier.choices.push(AxisChoice {
+            gradient_inputs: Some(crate::DType::F16),
+            ..frontier.choices[f16]
+        });
+        frontier.order.choices = frontier.choices.len();
+        for (form, count) in [(0, 40), (1, 48), (2, 44)] {
+            for choice in [0, f16] {
+                frontier.dispatches.insert((form, choice), count);
+            }
+        }
+        frontier.lost(origin(1, 0), origin(0, 0), f64::NAN);
+        assert!(frontier.runner_up.is_none());
+        frontier.lost(origin(1, 0), origin(0, 0), 1.01);
+        // The order ran form 1 with F16 before the incumbent's F16 win.
+        frontier.order.tried.insert((1, f16));
+        assert_eq!(frontier.runner_up_entry((0, f16)), None);
+        assert!(frontier.runner_up.is_none());
+        frontier.lost(origin(2, f16), origin(0, f16), 1.02);
+        assert_eq!(
+            frontier.runner_up_entry((0, gradients)),
+            Some((2, gradients))
+        );
     }
 
     #[test]
