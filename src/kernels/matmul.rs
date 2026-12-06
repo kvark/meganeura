@@ -713,6 +713,12 @@ pub(crate) fn validate_dispatch(
         ));
     }
     validate_code(code)?;
+    // K partitions write partial sums; a slot would act on each of them.
+    if matches!(dispatch.kernel, Kernel::CooperativeWorkgroup { splits, .. } if splits > 1)
+        && (code.prologue.is_some() || code.epilogue.is_some())
+    {
+        return Err("split workgroup cooperative matmul takes no load or store slot".to_owned());
+    }
     match code.implementation {
         CodeImpl::CooperativeWorkgroup { shape, types, .. }
             if !dispatch.product().is_some_and(|p| {

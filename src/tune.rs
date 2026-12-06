@@ -794,6 +794,7 @@ impl MatmulTile {
                 || (attachments.neighbour_footprint.is_some()
                     && (!forward_gemv || class.gemv_int_dot || attachments.has_load))
                 || (attachments.has_store_scatter && !forward_gemv)
+                || attachments.has_paired_store
                 || (attachments.has_load && class.gemv_rmsnorm)
                 || (shape.column_groups > 1
                     && (!forward_gemv
