@@ -896,6 +896,8 @@ fn implementations(
         allow_matrix_storage: false,
         parallel_width: None,
         matrix_shapes: collections::HashMap::new(),
+        block_form: None,
+        redirected: None,
     }
 }
 
@@ -917,6 +919,10 @@ struct Implementations {
     allow_matrix_storage: bool,
     parallel_width: Option<u32>,
     matrix_shapes: collections::HashMap<crate::DType, ([u32; 3], u32)>,
+    /// The first form with a blocked attention kernel.
+    block_form: Option<usize>,
+    /// A blocked trial moved there from a form without one.
+    redirected: Option<(usize, usize)>,
 }
 
 impl Implementations {
@@ -996,7 +1002,7 @@ impl Implementations {
     }
 
     fn enable_block_attention(&mut self) {
-        if self.seeds.iter().any(|s| {
+        if let Some(form) = self.seeds.iter().position(|s| {
             s.plan.dispatches.iter().any(|d| {
                 crate::kernels::attention::block_grid(
                     d,
@@ -1006,6 +1012,7 @@ impl Implementations {
                 .is_some()
             })
         }) {
+            self.block_form = Some(form);
             self.order.priority_choices.push_front(self.choices.len());
             self.choices.push(AxisChoice {
                 block_attention: true,
@@ -1076,6 +1083,7 @@ impl Implementations {
             return;
         }
         let ordinary = self.choices.clone();
+        let geometry = self.order.priority_choices.len();
         // Preserve precision coverage before adding backward layouts. Spending
         // the deadline on geometry can hide a larger derivative-product win.
         for cap in [16, 32, 8] {
@@ -1091,7 +1099,18 @@ impl Implementations {
             );
         }
         if allow_f16 {
+            // F16 staging is precision too, so it is measured before the
+            // geometry. Whisper-tiny training on RX 7900 XT gains 12% from it
+            // and at most 2% from geometry. Queued after all three layouts, it
+            // ran last within the 15 s budget (trial 20-25 of 25-26), and a
+            // search that fits a few trials fewer misses it.
+            let queued = self.order.priority_choices.len();
             self.enable_flash_tiles();
+            if self.order.priority_choices.len() > queued
+                && let Some(tiles) = self.order.priority_choices.pop_back()
+            {
+                self.order.priority_choices.insert(geometry, tiles);
+            }
         }
         self.order.choices = self.choices.len();
         self.order.choice_order = (0..self.choices.len()).collect();
@@ -2252,7 +2271,10 @@ impl measure::Frontier for Implementations {
                     ..active
                 };
             }
-            let (seed_index, choice_index) = self.order.next(incumbent)?;
+            let (seed_index, choice_index) = match self.redirected.take() {
+                Some(entry) => entry,
+                None => self.order.next(incumbent)?,
+            };
             let seed = &self.seeds[seed_index];
             let AxisChoice {
                 attention: (splits, flash),
@@ -2452,6 +2474,18 @@ impl measure::Frontier for Implementations {
                     }
                 }
                 if !changed {
+                    // The queued blocked trial runs on the incumbent's form.
+                    // Where that form has no attention the blocked kernel
+                    // takes, it runs on the first form that has. A graph whose
+                    // ordinary form stays incumbent never reached it: SmolVLA
+                    // training on RX 7900 XT ended at 5.2 ms then, and at
+                    // 4.5 ms when another form won first.
+                    if let Some(form) = self.block_form
+                        && form != seed_index
+                        && self.order.tried.insert((form, choice_index))
+                    {
+                        self.redirected = Some((form, choice_index));
+                    }
                     continue;
                 }
             }
@@ -3501,6 +3535,62 @@ mod tests {
     }
 
     #[test]
+    fn blocked_attention_moves_to_a_form_with_a_blocked_kernel() {
+        use crate::kernels::attention_grad::Path;
+        use measure::Frontier as _;
+        let mut graph = Graph::new();
+        let q = graph.parameter("q", &[128, 64]);
+        let k = graph.parameter("k", &[128, 64]);
+        let v = graph.parameter("v", &[128, 64]);
+        let y = graph.multi_head_attn(q, k, v, 1, 1, 64, false);
+        let loss = graph.mean_all(y);
+        graph.set_outputs(vec![loss]);
+        let graph = std::sync::Arc::new(crate::autodiff::differentiate(&graph));
+        let caps = crate::codegen::CoopCaps::default();
+        // F16 staging leaves the ordinary form without a blocked kernel.
+        let staged = compile::CompileOptions {
+            flash_f16_tiles: true,
+            flash_forward_coop: false,
+            prefer_attention_grad: Some(Path::Flash),
+            ..Default::default()
+        };
+        let seeds: Vec<_> = [staged, Default::default()]
+            .into_iter()
+            .enumerate()
+            .map(|(index, options)| Seed {
+                backward_rank: 0,
+                plan: compile::compile_with_caps(&graph, &options, caps, 65536),
+                graph: graph.clone(),
+                options,
+                description: format!("graph={index}"),
+            })
+            .collect();
+        let blocked = |plan: &ExecutionPlan| {
+            plan.dispatches
+                .iter()
+                .any(|d| crate::kernels::attention::block_grid(d, 65536, false).is_some())
+        };
+        assert!(!blocked(&seeds[0].plan) && blocked(&seeds[1].plan));
+        let mut frontier = implementations(seeds, caps, 65536, 512 << 20);
+        frontier.enable_block_attention();
+        let baseline = frontier.next(None).unwrap();
+        let layout = frontier.next(baseline.origin).unwrap();
+        assert_eq!(layout.origin, Some(measure::Origin { form: 1, choice: 0 }));
+        // Both layouts lost: the queued blocked trial would run on the
+        // ordinary form, which has nothing to block.
+        let moved = frontier.next(baseline.origin).unwrap();
+        assert_eq!(moved.origin.unwrap().form, 1);
+        assert!(
+            moved
+                .plan
+                .dispatches
+                .iter()
+                .any(|d| d.kernel == compile::Kernel::BlockAttention)
+        );
+        assert!(choice_of(&frontier, &moved).block_attention);
+    }
+
+    #[test]
     fn flash_backward_shape_and_precision_are_independent_early_choices() {
         use measure::Frontier as _;
         let mut graph = Graph::new();
@@ -3528,6 +3618,12 @@ mod tests {
             form: 0,
             choice: cooperative_index,
         };
+        // Precision before geometry: F16 staging, then the first shape.
+        let staged = frontier.next(Some(cooperative)).unwrap();
+        let choice = choice_of(&frontier, &staged);
+        assert!(choice.f16_flash_tiles);
+        assert_eq!(choice.backward_ept, None);
+        assert!(!choice.f16_attention);
         let shaped = frontier.next(Some(cooperative)).unwrap();
         let choice = choice_of(&frontier, &shaped);
         assert_eq!(choice.backward_ept, Some(16));
