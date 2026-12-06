@@ -158,6 +158,35 @@ impl KernelMemo {
             })
     }
 
+    /// Best progress recorded for the plain product behind a fused class (see
+    /// [`TuneClass::plain`]) whose winner `class` can take. The plain class
+    /// may have started from another initial tile.
+    fn plain_progress(&self, key: &MemoKey, class: &SearchClass) -> Option<&KernelProgress> {
+        let plain = key.2.plain()?;
+        // After coverage, prefer the class's own initial tile and then earlier
+        // candidates, so that hash order never picks the entry.
+        let rank = |tile: &MatmulTile| {
+            std::iter::once(&class.initial)
+                .chain(&class.challengers)
+                .position(|candidate| candidate == tile)
+                .map_or(0, |position| usize::MAX - position)
+        };
+        self.progress
+            .iter()
+            .filter(|&(k, _)| k.0 == key.0 && k.1 == key.1 && k.2 == plain && k.4 == key.4)
+            .flat_map(|(k, entries)| entries.iter().map(move |progress| (k, progress)))
+            .filter(|&(_, progress)| progress.applies_to(class))
+            .max_by_key(|&(k, progress)| {
+                let covered = class
+                    .challengers
+                    .iter()
+                    .filter(|tile| **tile == progress.selected || progress.decided.contains(tile))
+                    .count();
+                (covered, rank(&k.3), rank(&progress.selected))
+            })
+            .map(|(_, progress)| progress)
+    }
+
     /// Record or merge progress for `key` while keeping one entry per distinct
     /// winner so superset programs never overwrite a subset program's winner.
     fn record_progress(&mut self, key: MemoKey, mut updated: KernelProgress) {
@@ -288,6 +317,11 @@ impl KernelProgress {
             .collect()
     }
 
+    /// Whether `tile` lost to the recorded winner.
+    fn beat(&self, tile: &MatmulTile) -> bool {
+        *tile != self.selected && self.decided.contains(tile)
+    }
+
     /// Every challenger of `class` is already decided under an admissible winner.
     fn is_complete(&self, class: &SearchClass) -> bool {
         self.applies_to(class)
@@ -333,8 +367,26 @@ fn decided(
     plan: &crate::compile::ExecutionPlan,
     class: &SearchClass,
 ) -> bool {
-    memo.and_then(|memo| memo.find_progress(&memo_key(plan, class), class))
-        .is_some_and(|progress| progress.is_complete(class))
+    let Some(memo) = memo else {
+        return false;
+    };
+    let key = memo_key(plan, class);
+    let own = memo.find_progress(&key, class);
+    if own.is_some_and(|progress| progress.is_complete(class)) {
+        return true;
+    }
+    // As in `tune_with_memo`: a fused class does not measure what its plain
+    // product's winner beat, so a partial record of its own can be enough.
+    let Some(plain) = memo.plain_progress(&key, class) else {
+        return false;
+    };
+    match own {
+        Some(progress) => progress
+            .undecided(class)
+            .iter()
+            .all(|tile| plain.beat(tile)),
+        None => class.challengers.iter().all(|tile| plain.beat(tile)),
+    }
 }
 
 /// Predicted milliseconds of all of `class`'s dispatches with their initial tile.
@@ -1139,6 +1191,20 @@ impl Session {
                 incumbent = progress.selected;
                 decided_tiles = progress.decided.clone();
                 undecided = progress.undecided(class);
+            }
+            // A pointwise epilogue seldom changes which tile suits a product,
+            // so a fused class races the plain product's winner and skips the
+            // challengers that winner beat. Its own record keeps only what it
+            // measured, and `decided` reads the two records the same way, so a
+            // later program does not qualify for probes it will not run.
+            // Whisper-tiny training on Arc B570 fuses the bias that
+            // inference fused with GELU: racing four such classes again cost
+            // 1.8 s of a 15 s search.
+            if let Some(plain) = memo
+                .as_ref()
+                .and_then(|m| m.plain_progress(&memo_key(&self.plan, class), class))
+            {
+                undecided.retain(|tile| !plain.beat(tile));
             }
             if undecided.is_empty() {
                 report.visited_classes += 1;
@@ -3389,6 +3455,69 @@ mod tests {
     }
 
     #[test]
+    fn fused_class_races_the_plain_winner_and_skips_what_it_beat() {
+        let gpu = crate::reference::gpu::shared_context();
+        let mut graph = crate::Graph::new();
+        let a = graph.input("a", &[64, 64]);
+        let b = graph.parameter("b", &[64, 64]);
+        let bias = graph.parameter("bias", &[64]);
+        let product = graph.matmul(a, b);
+        let y = graph.bias_add(product, bias);
+        graph.set_outputs(vec![y]);
+        let mut session = Session::with_context_opts(
+            crate::compile::compile(&graph),
+            gpu.clone(),
+            crate::SessionOptions {
+                coop: crate::CoopPolicy::Disabled,
+                ..Default::default()
+            },
+        );
+        let options = TuneOptions {
+            calibration: TuneCalibration::Off,
+            // The race must finish on slow CI runners; the default 2 s does not
+            // always leave room to compile both tiles.
+            max_time: Duration::from_secs(60),
+            ..Default::default()
+        };
+        let (classes, _) = session.tune_classes(&options);
+        let class = classes
+            .iter()
+            .find(|class| class.key.plain().is_some())
+            .expect("the bias is fused into the product's store");
+        assert!(class.challengers.len() >= 2);
+        let seed = class.challengers[0];
+        let key = memo_key(&session.plan, class);
+        let mut memo = KernelMemo::default();
+        memo.bind(&gpu, &options, false);
+        // The plain product chose `seed` over every other challenger.
+        memo.record_progress(
+            MemoKey(key.0, key.1, class.key.plain().unwrap(), key.3, key.4),
+            KernelProgress {
+                selected: seed,
+                decided: class.challengers[1..].to_vec(),
+            },
+        );
+
+        assert!(!decided(Some(&memo), &session.plan, class));
+        let report = session.tune_with_memo(options, Some(&mut memo)).unwrap();
+        assert!(report.reused_classes.is_empty());
+        // The challengers the plain winner beat stay unmeasured, and a later
+        // program does not count them as pending probes.
+        assert!(decided(Some(&memo), &session.plan, class));
+        let own = memo
+            .find_progress(&key, class)
+            .expect("the fused class records its race");
+        assert!([class.initial, seed].contains(&own.selected));
+        assert!(
+            own.decided
+                .iter()
+                .all(|tile| [class.initial, seed].contains(tile)),
+            "only the initial tile and the plain winner are measured: {:?}",
+            own.decided
+        );
+    }
+
+    #[test]
     fn cached_tail_is_restored_even_when_no_new_classes_can_be_probed() {
         let gpu = crate::reference::gpu::shared_context();
         let mut graph = crate::Graph::new();
@@ -5315,5 +5444,127 @@ mod tests {
             required_full_subgroup_size(&variable_caps, req_64).is_err(),
             "64-lane pinned shader must be rejected on a [16, 32] variable-width device"
         );
+    }
+
+    #[test]
+    fn fused_tuning_candidates_rewire_and_validate_with_naga() {
+        use crate::Graph;
+        use crate::compile::{compile, lower};
+
+        let validate_wgsl = |source: &str, label: &str| {
+            let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| {
+                panic!("{label}: WGSL parse error:\n{}", e.emit_to_string(source))
+            });
+            let mut validator = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all() ^ naga::valid::ValidationFlags::BINDINGS,
+                naga::valid::Capabilities::all(),
+            );
+            validator
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{label}: WGSL validation error: {e}"));
+        };
+
+        let caps = bg::Capabilities {
+            subgroup_size: 32,
+            max_compute_shared_memory_size: 32 * 1024,
+            ..Default::default()
+        };
+
+        // 1. Decode RmsNorm -> GEMV + dynamic RoPE + CacheWriteRow (shared kv_pos).
+        let mut g_gemv = Graph::new();
+        let x = g_gemv.input("x", &[1, 64]);
+        let wn = g_gemv.parameter("wn", &[64]);
+        let w = g_gemv.parameter("w", &[64, 128]);
+        let cache = g_gemv.parameter("cache", &[16, 128]);
+        let pos = g_gemv.input_u32("pos", &[1]);
+        let norm = g_gemv.rms_norm(x, wn, 1e-5);
+        let proj = g_gemv.matmul(norm, w);
+        let rot = g_gemv.rope_dynamic_offset(proj, 10_000.0, pos, 64);
+        let updated = g_gemv.cache_write(rot, cache, pos);
+        g_gemv.set_outputs(vec![updated]);
+
+        // 2. Decode SwiGLUConcat -> GEMV + residual Add.
+        let mut g_swiglu = Graph::new();
+        let x2 = g_swiglu.input("x", &[1, 128]);
+        let w2 = g_swiglu.parameter("w", &[64, 64]);
+        let res = g_swiglu.input("res", &[1, 64]);
+        let gate = g_swiglu.swiglu_concat(x2);
+        let down = g_swiglu.matmul(gate, w2);
+        let out2 = g_swiglu.add(down, res);
+        g_swiglu.set_outputs(vec![out2]);
+
+        // 3. Forward Conv2d + Bias + ReLU.
+        let mut g_conv = Graph::new();
+        let img = g_conv.input("img", &[16 * 16 * 16]);
+        let filt = g_conv.parameter("filt", &[32 * 16 * 9]);
+        let bias = g_conv.parameter("bias", &[32]);
+        let c = g_conv.conv2d(img, filt, 1, 16, 16, 16, 32, 3, 3, 1, 1);
+        let cb = g_conv.add_per_channel(c, bias, 32, 16 * 16);
+        let ca = g_conv.relu(cb);
+        g_conv.set_outputs(vec![ca]);
+
+        // 4. Dense MatMul + Bias + ReLU.
+        let mut g_mm = Graph::new();
+        let a = g_mm.input("a", &[128, 64]);
+        let b = g_mm.parameter("b", &[64, 128]);
+        let bm = g_mm.parameter("bm", &[128]);
+        let mm = g_mm.matmul(a, b);
+        let mmb = g_mm.bias_add(mm, bm);
+        let mma = g_mm.relu(mmb);
+        g_mm.set_outputs(vec![mma]);
+
+        for (name, graph) in [
+            ("gemv_rmsnorm_rope_cache", g_gemv),
+            ("gemv_swiglu_residual", g_swiglu),
+            ("conv_bias_relu", g_conv),
+            ("matmul_bias_relu", g_mm),
+        ] {
+            let mut plan = compile(&graph);
+            lower::select_variants(&mut plan, None, true, false);
+            let alias = crate::memplan::AliasPlan::identity(&plan.buffers);
+            let (classes, _) = collect_classes(&plan, &alias, None, &caps);
+            assert!(
+                !classes.is_empty(),
+                "{name}: expected fused dispatch to produce a tunable class"
+            );
+            for class in &classes {
+                assert!(
+                    class.key.has_modifiers(),
+                    "{name}: expected fused modifier slot on TuneClass"
+                );
+                assert!(
+                    !class.challengers.is_empty(),
+                    "{name}: expected at least one legal challenger"
+                );
+                let sample_tiles: Vec<MatmulTile> = std::iter::once(class.initial)
+                    .chain(class.challengers.iter().copied().take(8))
+                    .collect();
+                let prepared =
+                    prepare_comparison(class, &plan.dispatches[class.members[0]], &sample_tiles);
+                if name == "gemv_rmsnorm_rope_cache" {
+                    assert_eq!(
+                        prepared.u32_bindings.len(),
+                        1,
+                        "shared kv_pos between RoPE and CacheWriteRow must deduplicate to one u32 binding"
+                    );
+                    assert_eq!(prepared.u32_bindings[0].1, 16);
+                }
+                let mut inputs = Vec::new();
+                class_inputs(
+                    &mut inputs,
+                    class,
+                    &prepared.logical_sizes,
+                    &prepared.sizes,
+                    &prepared.u32_bindings,
+                    0,
+                );
+                assert_eq!(inputs.len(), prepared.output_index);
+                for (seq, &tile) in prepared.sequences.iter().zip(&sample_tiles) {
+                    let module =
+                        tile_module(&seq[0], tile, crate::codegen::MatmulKnobs::default(), &caps);
+                    validate_wgsl(&module.source, &format!("{name}:{tile:?}"));
+                }
+            }
+        }
     }
 }

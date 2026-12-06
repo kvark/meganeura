@@ -276,11 +276,8 @@ fn coop_f32_prologue_addend_and_epilogue_cover_edge_rows() {
                 .expect("cooperative f32 matrix dispatch");
             match kind {
                 "prologue" => assert!(dispatch.matmul_prologue.is_some()),
-                "epilogue" => assert!(dispatch.matmul_epilogue.is_some()),
-                _ => assert_eq!(
-                    dispatch.shader,
-                    meganeura::compile::ShaderEntry::FusedMatMulAdd
-                ),
+                "epilogue" | "addend" => assert!(dispatch.matmul_epilogue.is_some()),
+                _ => unreachable!(),
             }
             if m == 64
                 && crate::support::gpu::gpu()
@@ -294,7 +291,7 @@ fn coop_f32_prologue_addend_and_epilogue_cover_edge_rows() {
                         dispatch.kernel,
                         meganeura::compile::Kernel::CooperativeTiled { .. }
                     ),
-                    kind != "epilogue"
+                    kind == "prologue"
                 );
             }
             session.set_input("a", &a);

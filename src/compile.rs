@@ -15,7 +15,7 @@ pub use slot::{
     AffineTerm, AttachmentSummary, Coord, Footprint, IndexBound, IndexMap, Indirection, LoadSlot,
     NeighbourStage, PairedStore, RoPEPosition, SlotCapabilities, SlotInput, StoreSlot, Stride,
 };
-pub(crate) use split_k::plan_k_split;
+pub(crate) use split_k::{epilogue_fits_sum_rows, plan_k_split};
 pub(crate) mod stages;
 mod validate;
 pub(crate) use params::{
@@ -1380,6 +1380,12 @@ pub struct Dispatch {
     /// Used for explicit memory-placement boundaries such as [`Op::Materialize`].
     #[serde(default)]
     pub fusion_barrier: bool,
+    /// Per-dispatch contraction fusion override from measured extraction.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::graph::ContractionFusion::is_default"
+    )]
+    pub contraction_fusion: crate::graph::ContractionFusion,
     /// Reads only parameters and writes a buffer that nothing else writes, so
     /// its result holds until a parameter changes. Sessions without
     /// gradients skip it on later steps; its output is never aliased.
@@ -1429,6 +1435,25 @@ pub struct Dispatch {
     /// `Wt[(ci, ky, kx), co]` produced by an explicit preceding `Transpose`.
     #[serde(default)]
     pub conv_transposed_weights: bool,
+    /// Reversible store-slot fusion rollback stack recorded by `fuse_epilogues`
+    /// and resolved (then cleared) by `select_target_variants`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) unfused_epilogue: Vec<UnfusedEpilogueStage>,
+}
+
+/// One reversible store-slot fusion stage recorded by `fuse_epilogues`.
+///
+/// Popping from the back peels off the outermost fused stage (for example, a
+/// `NeighbourStage::RoPE` or output scatter) while keeping inner fused
+/// pointwise ops, or restores the completely unfused contraction when every
+/// stage is popped.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct UnfusedEpilogueStage {
+    pub prev_epilogue: Option<MatMulEpilogue>,
+    pub orig_output_buffer: BufferRef,
+    pub orig_requires_full_precision: bool,
+    pub orig_is_derivative: bool,
+    pub displaced: Dispatch,
 }
 
 /// Mutually exclusive implementations. Bindings and launch geometry live on
@@ -1767,6 +1792,11 @@ pub struct ExecutionPlan {
     /// same values — they travel with the plan, not as ambient globals.
     #[serde(default)]
     pub knobs: TuningKnobs,
+    /// When `true` (`CompileOptions::fuse_dispatches == false`), lowering
+    /// also skips late norm/GEMV prologue fusion so unfused plans remain an
+    /// honest unfused reference on every target (including non-coop GPUs).
+    #[serde(default)]
+    pub(crate) skip_late_fusion: bool,
 }
 
 impl ExecutionPlan {
@@ -2050,15 +2080,49 @@ impl ExecutionPlan {
     fn finish(mut self, options: &CompileOptions) -> Self {
         own_gradients(&mut self);
         self.debug_validate("own_gradients");
+        // Only record `skip_late_fusion` when `fuse_dispatches == false` AND a
+        // late norm-fusion candidate actually exists in this plan, so plans
+        // without norms deduplicate identically in measured search.
+        self.skip_late_fusion = !options.fuse_dispatches
+            && self.dispatches.iter().any(|d| {
+                is_plain_rmsnorm(d)
+                    || matches!(
+                        d.shader,
+                        ShaderEntry::LayerNorm
+                            | ShaderEntry::GroupNorm
+                            | ShaderEntry::GroupNormSilu
+                            | ShaderEntry::GroupNormApply
+                    )
+            });
         if options.fuse_dispatches {
-            fuse_epilogues(&mut self);
-            self.debug_validate("fuse_epilogues");
             fold_uniform_constants(&mut self);
             self.debug_validate("fold_uniform_constants");
             fuse_pointwise_chains(&mut self);
             self.debug_validate("fuse_pointwise_chains");
             fuse_winograd_add(&mut self);
             self.debug_validate("fuse_winograd_add");
+            fuse_epilogues(&mut self);
+            self.debug_validate("fuse_epilogues");
+            // Clear compile-time fusion-policy flags that have already taken
+            // effect (or had no effect) so structurally identical plans
+            // deduplicate in measured search. Retain the prologue flags only
+            // where late `fuse_rmsnorm_prologues` can still act on them.
+            let norm_outputs: HashSet<BufferRef> = self
+                .dispatches
+                .iter()
+                .filter(|d| is_plain_rmsnorm(d))
+                .map(|d| d.output_buffer)
+                .collect();
+            for d in &mut self.dispatches {
+                d.contraction_fusion.unfuse_epilogue = false;
+                let reads_late_norm = d.matmul_prologue.is_none()
+                    && d.input_buffers
+                        .first()
+                        .is_some_and(|b| norm_outputs.contains(b));
+                if !reads_late_norm {
+                    d.contraction_fusion.unfuse_prologue = false;
+                }
+            }
             fuse_reduction_chains(&mut self);
             self.debug_validate("fuse_reduction_chains");
             fuse_row_scaled_scatters(&mut self);
@@ -3301,124 +3365,180 @@ pub fn fuse_rmsnorm_into_add(plan: &mut ExecutionPlan) {
     plan.debug_validate("fuse_rmsnorm_into_add");
 }
 
-/// Replace a single-consumer plain RmsNorm with a row factor and cooperative
-/// matmul prologue. Scalar matmuls keep their materialized normalized input.
-pub fn fuse_rmsnorm_prologues(plan: &mut ExecutionPlan) {
+/// Whether `d` is a cooperative or workgroup matmul that can absorb a split
+/// normalization prologue on `norm_out` (`[rows, cols]`).
+fn matmul_accepts_norm_prologue(
+    d: &Dispatch,
+    norm_out: BufferRef,
+    rows: u32,
+    cols: u32,
+    extra_factors: usize,
+) -> bool {
+    // A weight-transposed product keeps its materialized input. The tied
+    // vocabulary projection of SmolLM2-135M at prefill (128x49152x576) takes
+    // 1.06 ms instead of 0.78 ms on Arc B570 and 0.41 ms instead of 0.37 ms
+    // on RTX 5070 with the factors in its load, and the norm pass it would
+    // replace stays as the statistics pass.
+    if !matches!(d.shader, ShaderEntry::MatMul | ShaderEntry::FusedMatMulAdd)
+        || d.matmul_prologue.is_some()
+        || d.contraction_fusion.unfuse_prologue
+        || d.horizontal_batch > 1
+        || d.input_buffers.first() != Some(&norm_out)
+        || d.read_buffers().filter(|&b| b == norm_out).count() != 1
+        || !d.mnk().is_some_and(|(m, _n, k)| m == rows && k == cols)
+    {
+        return false;
+    }
+    let kernel_ok = match d.kernel {
+        Kernel::Cooperative => true,
+        Kernel::RegisterMatmul(_) => {
+            d.shader == ShaderEntry::MatMul && d.weight_format == WeightFormat::F32
+        }
+        Kernel::CooperativeTiled { .. } => {
+            d.weight_format == WeightFormat::F32
+                && d.matmul_epilogue.is_none()
+                && matches!(d.shader, ShaderEntry::MatMul | ShaderEntry::MatMulBT)
+        }
+        Kernel::CooperativeWorkgroup { shape, types, .. } => {
+            d.weight_format == WeightFormat::F32
+                && shape.subgroup_rows > 0
+                && types.is_none_or(|t| t.a == crate::DType::F32)
+        }
+        _ => false,
+    };
+    if !kernel_ok {
+        return false;
+    }
+    slot::slot_fits_binding_budget(d, extra_factors)
+}
+
+/// Replace a plain `RmsNorm` whose outputs are consumed solely by
+/// prologue-capable contractions with a tiny `RmsNormRsqrt` dispatch and a
+/// multiplicative prologue on each consumer (e.g. shared Q/K/V projections).
+/// Scalar matmuls keep their materialized normalized input.
+pub fn fuse_norm_prologues(plan: &mut ExecutionPlan) {
     use std::collections::HashMap;
 
-    let mut producer: HashMap<BufferRef, usize> = HashMap::new();
+    let mut readers: HashMap<BufferRef, Vec<usize>> = HashMap::new();
     for (i, d) in plan.dispatches.iter().enumerate() {
-        producer.insert(d.output_buffer, i);
-    }
-
-    let mut read_count: HashMap<BufferRef, usize> = HashMap::new();
-    for d in &plan.dispatches {
         for buf in d.read_buffers() {
-            *read_count.entry(buf).or_default() += 1;
+            readers.entry(buf).or_default().push(i);
         }
     }
 
     // Collect protected buffers (graph outputs, params, etc.)
     let external = plan.externally_visible_buffers();
 
-    let mut to_fuse: Vec<(usize, usize)> = Vec::new(); // (norm_idx, matmul_idx)
-
-    for (i, d) in plan.dispatches.iter().enumerate() {
-        // Find MatMul dispatches whose input_buffers[0] comes from a
-        // single-consumer RmsNorm. Only the F32/F16 cooperative kernels
-        // support prologues; explicit BF16 staging preserves its conversions.
-        // The tiled kernel has no binding for an addend beside the factors.
-        // A transposed A is left alone: the norm's rows are its reduction
-        // axis, and the factors index plain-A rows and columns.
-        let kernel_ok = match d.kernel {
-            Kernel::Cooperative => true,
-            Kernel::CooperativeTiled { .. } => d.shader == ShaderEntry::MatMul,
-            _ => false,
-        };
-        if !kernel_ok
-            || !matches!(d.shader, ShaderEntry::MatMul | ShaderEntry::FusedMatMulAdd)
-            || d.matmul_prologue.is_some()
-        {
-            continue;
-        }
-        let Some(&a_buf) = d.input_buffers.first() else {
-            continue;
-        };
-        if external.contains(&a_buf) {
-            continue;
-        }
-        let Some(&norm_idx) = producer.get(&a_buf) else {
-            continue;
-        };
-        if !is_plain_rmsnorm(&plan.dispatches[norm_idx]) {
-            continue;
-        }
-        // RmsNorm output must be single-consumer (only this matmul reads it).
-        if read_count.get(&a_buf).copied().unwrap_or(0) != 1 {
-            continue;
-        }
-        to_fuse.push((norm_idx, i));
+    enum NormFusion {
+        Rms {
+            norm_idx: usize,
+            consumers: Vec<usize>,
+        },
     }
 
-    for &(norm_idx, matmul_idx) in &to_fuse {
-        let norm = &plan.dispatches[norm_idx];
-        let x_buf = norm.input_buffers[0]; // raw x
-        let w_norm_buf = norm.input_buffers[1]; // norm weight
-        let rows = norm.params[0];
-        let cols = norm.params[1];
-        let eps_bits = norm.params[2];
-        let norm_origin = norm.origin.clone();
-        let norm_label = norm.label.clone();
+    let mut fusions: Vec<NormFusion> = Vec::new();
 
-        // Allocate rsqrt_cache buffer: one f32 per row.
-        let rsqrt_buf = BufferRef(plan.buffers.len() as u32);
-        plan.buffers.push((rows as usize) * 4);
-
-        // Replace the RmsNorm dispatch with RmsNormRsqrt, keeping its
-        // provenance.
-        plan.dispatches[norm_idx] = Dispatch {
-            shader: ShaderEntry::RmsNormRsqrt,
-            workgroups: [rows, 1, 1],
-            input_buffers: vec![x_buf],
-            output_buffer: rsqrt_buf,
-            extra_outputs: vec![],
-            params: vec![rows, cols, eps_bits, 0],
-            origin: norm_origin.clone(),
-            label: norm_label,
-            ..Default::default()
+    for (norm_idx, norm) in plan.dispatches.iter().enumerate() {
+        if norm.fusion_barrier || !norm.extra_outputs.is_empty() {
+            continue;
+        }
+        let norm_out = norm.output_buffer;
+        if external.contains(&norm_out) {
+            continue;
+        }
+        let Some(consumers) = readers.get(&norm_out) else {
+            continue;
         };
+        if consumers.is_empty() || consumers.iter().any(|&ci| ci <= norm_idx) {
+            continue;
+        }
 
-        // The matmul reads raw x and multiplies each A element by rsqrt[gr]
-        // and w_norm[tc]. The normalization now happens inside the matmul,
-        // so it inherits the norm node's provenance too.
-        let load_slot = LoadSlot {
-            inputs: vec![
-                SlotInput {
-                    buf: rsqrt_buf,
-                    map: IndexMap::per_row(),
-                },
-                SlotInput {
-                    buf: w_norm_buf,
-                    map: IndexMap::per_k_col(),
-                },
-            ],
-        };
-        slot::attach_load_slot_to_consumers(
-            &mut plan.dispatches,
-            &[matmul_idx],
-            x_buf,
-            &load_slot,
-            &norm_origin,
-        );
+        if is_plain_rmsnorm(norm) {
+            let x_buf = norm.input_buffers[0];
+            let w_buf = norm.input_buffers[1];
+            let rows = norm.params[0];
+            let cols = norm.params[1];
+            let all_ok = consumers.iter().all(|&ci| {
+                matmul_accepts_norm_prologue(&plan.dispatches[ci], norm_out, rows, cols, 2)
+                    && !written_between(&plan.dispatches, x_buf, norm_idx, ci)
+                    && !written_between(&plan.dispatches, w_buf, norm_idx, ci)
+            });
+            if all_ok {
+                fusions.push(NormFusion::Rms {
+                    norm_idx,
+                    consumers: consumers.clone(),
+                });
+            }
+            continue;
+        }
     }
 
-    if !to_fuse.is_empty() {
-        log::info!(
-            "fuse_rmsnorm_prologues: fused {} RmsNorm+MatMul pairs",
-            to_fuse.len()
-        );
+    let mut rms_count = 0usize;
+
+    for fusion in fusions {
+        match fusion {
+            NormFusion::Rms {
+                norm_idx,
+                consumers,
+            } => {
+                rms_count += 1;
+                let norm = &plan.dispatches[norm_idx];
+                let x_buf = norm.input_buffers[0];
+                let w_norm_buf = norm.input_buffers[1];
+                let rows = norm.params[0];
+                let cols = norm.params[1];
+                let eps_bits = norm.params[2];
+                let norm_origin = norm.origin.clone();
+                let norm_label = norm.label.clone();
+
+                let rsqrt_buf = BufferRef(plan.buffers.len() as u32);
+                plan.buffers.push((rows as usize) * 4);
+
+                plan.dispatches[norm_idx] = Dispatch {
+                    shader: ShaderEntry::RmsNormRsqrt,
+                    workgroups: [rows, 1, 1],
+                    input_buffers: vec![x_buf],
+                    output_buffer: rsqrt_buf,
+                    extra_outputs: vec![],
+                    params: vec![rows, cols, eps_bits, 0],
+                    origin: norm_origin.clone(),
+                    label: norm_label,
+                    ..Default::default()
+                };
+
+                let load_slot = LoadSlot {
+                    inputs: vec![
+                        SlotInput {
+                            buf: rsqrt_buf,
+                            map: IndexMap::per_row(),
+                        },
+                        SlotInput {
+                            buf: w_norm_buf,
+                            map: IndexMap::per_k_col(),
+                        },
+                    ],
+                };
+                slot::attach_load_slot_to_consumers(
+                    &mut plan.dispatches,
+                    &consumers,
+                    x_buf,
+                    &load_slot,
+                    &norm_origin,
+                );
+            }
+        }
     }
-    plan.debug_validate("fuse_rmsnorm_prologues");
+
+    if rms_count > 0 {
+        log::info!("fuse_norm_prologues: fused {rms_count} RmsNorm");
+    }
+    plan.debug_validate("fuse_norm_prologues");
+}
+
+/// Replace eligible normalization dispatches with statistics dispatches and
+/// contraction prologues. Alias for [`fuse_norm_prologues`].
+pub fn fuse_rmsnorm_prologues(plan: &mut ExecutionPlan) {
+    fuse_norm_prologues(plan);
 }
 
 /// Fuse a residual addition into the Winograd output transform. Keep the
@@ -3478,117 +3598,999 @@ fn fuse_winograd_add(plan: &mut ExecutionPlan) {
     }
 }
 
-/// Absorb unary, single-consumer pointwise dispatches into a preceding f32
-/// matmul. Runtime selection may subsequently use either the scalar or
+/// Geometry and base storage-buffer count for a contraction dispatch that
+/// supports a fused [`MatMulEpilogue`].
+fn epilogue_producer_shape(d: &Dispatch) -> Option<(u32, u32, u32, usize)> {
+    if d.use_coop()
+        || d.fusion_barrier
+        || d.contraction_fusion.unfuse_epilogue
+        || d.horizontal_batch >= 2
+        || !d.extra_outputs.is_empty()
+        || !matches!(
+            d.kernel,
+            Kernel::Default
+                | Kernel::SmallTile
+                | Kernel::ScalarMatmul(_)
+                | Kernel::Gemv { .. }
+                | Kernel::SpecializedConv { .. }
+        )
+    {
+        return None;
+    }
+    let pro_storage = d
+        .matmul_prologue
+        .as_ref()
+        .map_or(0, MatMulPrologue::storage_buffer_count);
+    let rms_storage = usize::from(d.gemv_rmsnorm.is_some());
+    match d.shader {
+        ShaderEntry::MatMul | ShaderEntry::MatMulAT | ShaderEntry::MatMulBT => {
+            let (m, n, _k) = d.mnk()?;
+            Some((1, m, n, 3 + pro_storage))
+        }
+        ShaderEntry::FusedMatMulAdd
+        | ShaderEntry::FusedMatMulATAdd
+        | ShaderEntry::FusedMatMulBTAdd => {
+            let (m, n, _k) = d.mnk()?;
+            Some((1, m, n, 4 + pro_storage))
+        }
+        ShaderEntry::MatMulGemv => {
+            let (m, n, _k) = d.mnk()?;
+            if m != 1 || !n.is_multiple_of(4) {
+                return None;
+            }
+            Some((1, m, n, 3 + rms_storage + pro_storage))
+        }
+        ShaderEntry::MatMulGemvBT => {
+            let (m, n, _k) = d.mnk()?;
+            if m != 1 {
+                return None;
+            }
+            Some((1, m, n, 3 + rms_storage + pro_storage))
+        }
+        ShaderEntry::MatMulGemvAdd => {
+            let (m, n, _k) = d.mnk()?;
+            if m != 1 || !n.is_multiple_of(4) {
+                return None;
+            }
+            Some((1, m, n, 4 + rms_storage + pro_storage))
+        }
+        ShaderEntry::MatMulGemvBTAdd => {
+            let (m, n, _k) = d.mnk()?;
+            if m != 1 {
+                return None;
+            }
+            Some((1, m, n, 4 + rms_storage + pro_storage))
+        }
+        ShaderEntry::Conv2dGemm | ShaderEntry::Conv2dGemmSmall | ShaderEntry::Conv2dGemm16 => {
+            let p = &d.params;
+            if p.len() < 11 {
+                return None;
+            }
+            let n = p[9].checked_mul(p[10])?;
+            Some((p[0], p[4], n, 3))
+        }
+        ShaderEntry::Conv2dGradInputGemm
+        | ShaderEntry::Conv2dGradInputGemmSmall
+        | ShaderEntry::Conv2dGradInputGemm16 => {
+            let p = &d.params;
+            if p.len() < 11 {
+                return None;
+            }
+            let n = p[2].checked_mul(p[3])?;
+            Some((p[0], p[1], n, 3))
+        }
+        ShaderEntry::WinogradOutputTransform { fused } => {
+            let p = &d.params;
+            if p.len() < 4 {
+                return None;
+            }
+            let n = p[2].checked_mul(p[3])?;
+            Some((p[0], p[1], n, if fused { 3 } else { 2 }))
+        }
+        _ => None,
+    }
+}
+
+/// Invert a `ShaderEntry::Permute` dispatch's `params = [total, d1, d2, d3, s0, s1, s2, s3]`
+/// into a scatter [`IndexMap`] if (and only if) it is a pure bijection (not a
+/// `BroadcastTo` with zero-stride repeated axes).
+fn invert_bijective_permute(
+    params: &[u32],
+    (prod_batch, prod_m, prod_n): (u32, u32, u32),
+) -> Option<IndexMap<BufferRef>> {
+    if params.len() < 8 {
+        return None;
+    }
+    let total = params[0];
+    let prod_elems = prod_batch.checked_mul(prod_m)?.checked_mul(prod_n)?;
+    if total != prod_elems || total <= 1 {
+        return None;
+    }
+    let (d1, d2, d3) = (params[1], params[2], params[3]);
+    let inner = d1.checked_mul(d2)?.checked_mul(d3)?;
+    if inner == 0 || !total.is_multiple_of(inner) {
+        return None;
+    }
+    let d0 = total / inner;
+    let dims = [d0, d1, d2, d3];
+    let in_strides = [params[4], params[5], params[6], params[7]];
+    let out_strides = [
+        d1.checked_mul(d2)?.checked_mul(d3)?,
+        d2.checked_mul(d3)?,
+        d3,
+        1,
+    ];
+
+    // Collect non-trivial axes and verify they form an exact contiguous
+    // row-major input stride factorization (a bijection, not a broadcast).
+    let mut axes: Vec<(u32, u32, u32)> = Vec::with_capacity(4);
+    for a in 0..4 {
+        if dims[a] > 1 {
+            if in_strides[a] == 0 {
+                return None;
+            }
+            axes.push((in_strides[a], dims[a], out_strides[a]));
+        }
+    }
+    if axes.is_empty() {
+        return None;
+    }
+    axes.sort_unstable_by_key(|x| x.0);
+    let mut expected_stride = 1u32;
+    for &(in_s, dim, _) in &axes {
+        if in_s != expected_stride {
+            return None;
+        }
+        expected_stride = expected_stride.checked_mul(dim)?;
+    }
+    if expected_stride != total {
+        return None;
+    }
+    // Outermost-to-innermost input axes.
+    let in_dims: Vec<u32> = axes.iter().rev().map(|x| x.1).collect();
+    let dst_strides: Vec<u32> = axes.iter().rev().map(|x| x.2).collect();
+
+    // Simplify exact 2D (or per-image batched 2D) transposes to `transpose_2d`
+    // so cooperative kernels can read shared-memory scratch column-major.
+    if (prod_batch == 1 && in_dims == [prod_m, prod_n] && dst_strides == [1, prod_m])
+        || (prod_batch > 1
+            && in_dims == [prod_batch, prod_m, prod_n]
+            && dst_strides == [prod_m.checked_mul(prod_n)?, 1, prod_m])
+    {
+        return Some(IndexMap::transpose_2d());
+    }
+    Some(IndexMap::permute(&in_dims, &dst_strides))
+}
+
+/// Convert a `ShaderEntry::Transpose` consumer into a scatter [`IndexMap`].
+fn transpose_scatter(
+    consumer: &Dispatch,
+    (prod_batch, prod_m, prod_n): (u32, u32, u32),
+) -> Option<IndexMap<BufferRef>> {
+    if consumer.params.len() < 2 {
+        return None;
+    }
+    let t_m = consumer.params[0];
+    let t_n = consumer.params[1];
+    let t_batch = consumer.workgroups[2];
+    if t_m == 0 || t_n == 0 || t_batch == 0 {
+        return None;
+    }
+    let t_elems = t_batch.checked_mul(t_m)?.checked_mul(t_n)?;
+    let prod_elems = prod_batch.checked_mul(prod_m)?.checked_mul(prod_n)?;
+    if t_elems != prod_elems {
+        return None;
+    }
+    if (t_batch, t_m, t_n) == (prod_batch, prod_m, prod_n) {
+        return Some(IndexMap::transpose_2d());
+    }
+    let (in_dims, dst_strides) = if t_batch == 1 {
+        (vec![t_m, t_n], vec![1, t_m])
+    } else {
+        (vec![t_batch, t_m, t_n], vec![t_m.checked_mul(t_n)?, 1, t_m])
+    };
+    Some(IndexMap::permute(&in_dims, &dst_strides))
+}
+
+/// Unified pointwise-to-slot rewriter shared by both store-slot (`fuse_epilogues`)
+/// and load-slot (`fuse_prologues`) fusion passes.
+///
+/// Rewrites `dag`'s `LoadInput` / `LoadBroadcast` ops against `source_inputs`
+/// into `LoadInput(0)` (for `primary_buf`) and interned `SlotInput` entries
+/// (`LoadInput(1+)`) with canonical [`IndexMap`]s, respecting the slot's
+/// arity and [`MAX_STORAGE_BINDINGS`] budget.
+#[allow(clippy::too_many_arguments)]
+fn rewrite_pointwise_for_slot(
+    site: slot::SlotSite,
+    dag: &PointwiseDAG,
+    source_inputs: &[BufferRef],
+    primary_buf: BufferRef,
+    existing_inputs: Vec<SlotInput<BufferRef>>,
+    max_inputs: usize,
+    base_storage: usize,
+    (batch, rows, cols, post_scatter): (u32, u32, u32, bool),
+) -> Option<(PointwiseDAG, Vec<SlotInput<BufferRef>>)> {
+    let mut slot_inputs = existing_inputs;
+    let mut intern = |buf: BufferRef, map: IndexMap<()>| -> Option<u8> {
+        let key = map.canonical_key();
+        if let Some(pos) = slot_inputs
+            .iter()
+            .position(|inp| inp.buf == buf && inp.map == key)
+        {
+            return Some((pos + 1) as u8);
+        }
+        if slot_inputs.len() >= max_inputs
+            || base_storage + slot_inputs.len() >= MAX_STORAGE_BINDINGS
+        {
+            return None;
+        }
+        slot_inputs.push(SlotInput { buf, map: key });
+        Some(slot_inputs.len() as u8)
+    };
+
+    let mut primary_loaded = false;
+    let mut rewritten_ops = Vec::with_capacity(dag.ops.len());
+    for op in &dag.ops {
+        let rewritten = match *op {
+            Pw::LoadInput(slot) => {
+                let buf = *source_inputs.get(slot as usize)?;
+                if buf == primary_buf {
+                    primary_loaded = true;
+                    Pw::LoadInput(0)
+                } else {
+                    let map = if post_scatter {
+                        IndexMap::per_scattered_element()
+                    } else {
+                        IndexMap::per_element()
+                    };
+                    Pw::LoadInput(intern(buf, map)?)
+                }
+            }
+            Pw::LoadBroadcast {
+                input: slot,
+                divisor,
+                modulus,
+            } => {
+                let buf = *source_inputs.get(slot as usize)?;
+                if buf == primary_buf || divisor == 0 || modulus == 0 {
+                    return None;
+                }
+                let map = match site {
+                    slot::SlotSite::Store => {
+                        if post_scatter {
+                            IndexMap::broadcast_scattered(divisor, modulus)
+                        } else if divisor == 1 && modulus == cols {
+                            IndexMap::per_col()
+                        } else if divisor == cols && modulus == rows {
+                            IndexMap::per_row()
+                        } else if batch > 1
+                            && divisor == cols
+                            && modulus == batch.saturating_mul(rows)
+                        {
+                            IndexMap::per_batch_row()
+                        } else {
+                            IndexMap::broadcast(divisor, modulus)
+                        }
+                    }
+                    slot::SlotSite::Load => {
+                        if batch == 1 && divisor == 1 && modulus == cols {
+                            IndexMap::per_k_col()
+                        } else if batch == 1 && divisor == cols && modulus == rows {
+                            IndexMap::per_row()
+                        } else {
+                            IndexMap::broadcast(divisor, modulus)
+                        }
+                    }
+                };
+                Pw::LoadInput(intern(buf, map)?)
+            }
+            ref other => other.clone(),
+        };
+        rewritten_ops.push(rewritten);
+    }
+    if site == slot::SlotSite::Load && !primary_loaded {
+        return None;
+    }
+    let total_inputs = u8::try_from(1 + slot_inputs.len()).ok()?;
+    Some((
+        PointwiseDAG {
+            n_inputs: total_inputs,
+            ops: rewritten_ops,
+            output: dag.output,
+        },
+        slot_inputs,
+    ))
+}
+
+/// Build the merged [`MatMulEpilogue`] obtained by absorbing `consumer`
+/// (a `Kernel::Pointwise` dispatch reading `primary_buf`) into `prod`.
+fn build_fused_epilogue(
+    prod: &Dispatch,
+    consumer: &Dispatch,
+    consumer_dag: &PointwiseDAG,
+    primary_buf: BufferRef,
+    (batch, m, n, base_storage): (u32, u32, u32, usize),
+) -> Option<MatMulEpilogue> {
+    let existing_scatter = prod
+        .matmul_epilogue
+        .as_ref()
+        .and_then(|e| e.scatter.clone());
+    // CacheWriteRow updates one row of a larger persistent cache buffer,
+    // PairedStore writes two half-width lanes, and a NeighbourStage (RoPE)
+    // executes after `dag`, so elementwise consumers trailing any of these
+    // cannot fold back into `dag`.
+    if existing_scatter
+        .as_ref()
+        .is_some_and(|s| s.cache_write_rows().is_some())
+        || prod
+            .matmul_epilogue
+            .as_ref()
+            .is_some_and(|e| e.neighbour.is_some() || e.paired.is_some())
+    {
+        return None;
+    }
+    let post_scatter = existing_scatter.is_some();
+    let existing_inputs = prod
+        .matmul_epilogue
+        .as_ref()
+        .map_or_else(Vec::new, |e| e.inputs.clone());
+    let (next_dag, epi_inputs) = rewrite_pointwise_for_slot(
+        slot::SlotSite::Store,
+        consumer_dag,
+        &consumer.input_buffers,
+        primary_buf,
+        existing_inputs,
+        MAX_EPILOGUE_INPUTS,
+        base_storage,
+        (batch, m, n, post_scatter),
+    )?;
+    let total_inputs = next_dag.n_inputs;
+    let dag = match prod.matmul_epilogue {
+        Some(ref prev) => next_dag.compose_shared_input0(&prev.dag, total_inputs),
+        None => next_dag,
+    };
+    Some(StoreSlot {
+        dag,
+        inputs: epi_inputs,
+        neighbour: None,
+        scatter: existing_scatter,
+        paired: None,
+    })
+}
+
+/// Primary (`d_gate`) and paired (`d_up`) [`PointwiseDAG`]s for backward
+/// `SwiGLUConcatGrad` (`LoadInput(0)` = `grad_out`, `LoadInput(gate_slot)` = `gate`,
+/// `LoadInput(up_slot)` = `up`), matching `src/shaders/swiglu_concat.wgsl`.
+fn swiglu_concat_grad_dags(
+    gate_slot: u8,
+    up_slot: u8,
+    total_inputs: u8,
+) -> (PointwiseDAG, PointwiseDAG) {
+    let gate_dag = PointwiseDAG {
+        n_inputs: total_inputs,
+        ops: vec![
+            Pw::LoadInput(0),
+            Pw::LoadInput(gate_slot),
+            Pw::LoadInput(up_slot),
+            Pw::Sigmoid(1),
+            Pw::Mul(1, 3),
+            Pw::Const(1.0f32.to_bits()),
+            Pw::Sub(5, 3),
+            Pw::Mul(4, 6),
+            Pw::Add(3, 7),
+            Pw::Mul(0, 2),
+            Pw::Mul(9, 8),
+        ],
+        output: 10,
+    };
+    let up_dag = PointwiseDAG {
+        n_inputs: total_inputs,
+        ops: vec![
+            Pw::LoadInput(0),
+            Pw::LoadInput(gate_slot),
+            Pw::Sigmoid(1),
+            Pw::Mul(1, 2),
+            Pw::Mul(0, 3),
+        ],
+        output: 4,
+    };
+    (gate_dag, up_dag)
+}
+
+/// Primary (`d_gate`) and paired (`d_up`) [`PointwiseDAG`]s for backward
+/// `GeGLUConcatGrad`, matching `src/shaders/swiglu_concat.wgsl`.
+fn geglu_concat_grad_dags(
+    gate_slot: u8,
+    up_slot: u8,
+    total_inputs: u8,
+) -> (PointwiseDAG, PointwiseDAG) {
+    let gate_dag = PointwiseDAG {
+        n_inputs: total_inputs,
+        ops: vec![
+            Pw::LoadInput(0),
+            Pw::LoadInput(gate_slot),
+            Pw::LoadInput(up_slot),
+            Pw::Mul(1, 1),
+            Pw::Mul(3, 1),
+            Pw::Const(0.044715f32.to_bits()),
+            Pw::Mul(5, 4),
+            Pw::Add(1, 6),
+            Pw::Const(0.797_884_6_f32.to_bits()),
+            Pw::Mul(8, 7),
+            Pw::Const(2.0f32.to_bits()),
+            Pw::Mul(10, 9),
+            Pw::Sigmoid(11),
+            Pw::Const(1.0f32.to_bits()),
+            Pw::Const(0.134145f32.to_bits()),
+            Pw::Mul(14, 3),
+            Pw::Add(13, 15),
+            Pw::Mul(8, 16),
+            Pw::Sub(13, 12),
+            Pw::Mul(10, 1),
+            Pw::Mul(19, 12),
+            Pw::Mul(20, 18),
+            Pw::Mul(21, 17),
+            Pw::Add(12, 22),
+            Pw::Mul(0, 2),
+            Pw::Mul(24, 23),
+        ],
+        output: 25,
+    };
+    let up_dag = PointwiseDAG {
+        n_inputs: total_inputs,
+        ops: vec![
+            Pw::LoadInput(0),
+            Pw::LoadInput(gate_slot),
+            Pw::Mul(1, 1),
+            Pw::Mul(2, 1),
+            Pw::Const(0.044715f32.to_bits()),
+            Pw::Mul(4, 3),
+            Pw::Add(1, 5),
+            Pw::Const(0.797_884_6_f32.to_bits()),
+            Pw::Mul(7, 6),
+            Pw::Const(2.0f32.to_bits()),
+            Pw::Mul(9, 8),
+            Pw::Sigmoid(10),
+            Pw::Mul(1, 11),
+            Pw::Mul(0, 12),
+        ],
+        output: 13,
+    };
+    (gate_dag, up_dag)
+}
+
+/// Absorb single-consumer pointwise chains (unary, binary, and broadcast) and
+/// output relayouts (`Transpose`, bijective `Permute`, and GEMV `CacheWrite`)
+/// into a preceding matmul, implicit-GEMM conv2d, Winograd output transform,
+/// or GEMV. Runtime selection may subsequently use either the scalar or
 /// cooperative epilogue implementation.
 fn fuse_epilogues(plan: &mut ExecutionPlan) {
     use std::collections::{HashMap, HashSet};
     // Buffers that must keep their producer unchanged: anything the rest
     // of the plan references by buffer ref (user outputs, loss, params,
-    // inputs, constants, …). If the matmul's output_buffer is one of
+    // inputs, constants, …). If the contraction's output_buffer is one of
     // these, remapping it to the elementwise op's output buffer would
     // leave the protected buffer unwritten.
     let protected: HashSet<BufferRef> = plan.externally_visible_buffers();
 
-    let dispatches = &mut plan.dispatches;
-    // Map: output buffer → dispatch index that writes it.
-    let mut producer: HashMap<BufferRef, usize> = HashMap::new();
-    for (i, d) in dispatches.iter().enumerate() {
-        producer.insert(d.output_buffer, i);
-    }
-
-    // Count how many dispatches read each buffer (consumers).
-    let mut read_count: HashMap<BufferRef, usize> = HashMap::new();
-    for d in dispatches.iter() {
-        for buf in d.read_buffers() {
-            *read_count.entry(buf).or_default() += 1;
-        }
-    }
-
-    let mut to_remove = Vec::new();
-
-    for i in 0..dispatches.len() {
-        let d = &dispatches[i];
-        // Only consider single-input unary elementwise ops.
-        // Binary ops (BiasAdd, Add) would require extra buffer bindings in the
-        // shader data layout, which is a larger change. TODO: extend shader data
-        // layouts to support dynamic extra bindings for binary epilogues.
-        if d.input_buffers.len() != 1 || d.fusion_barrier {
-            continue;
+    loop {
+        let dispatches = &plan.dispatches;
+        let mut producer: HashMap<BufferRef, usize> = HashMap::new();
+        let mut read_count: HashMap<BufferRef, usize> = HashMap::new();
+        for (i, d) in dispatches.iter().enumerate() {
+            producer.insert(d.output_buffer, i);
+            for buf in d.read_buffers() {
+                *read_count.entry(buf).or_default() += 1;
+            }
         }
 
-        // Every elementwise op lowers to a generated DAG; the dispatch's
-        // shader entry only names its binding layout.
-        let epilogue_dag = match d.kernel {
-            Kernel::Pointwise(ref dag) if dag.n_inputs == 1 && !dag.has_broadcast() => dag.clone(),
-            _ => continue,
+        // Choose one fusion `(prod_idx, consumer_idx, move_to_consumer, epilogue)`
+        // and iterate to a fixed point so chained consumers and updated indices
+        // stay consistent.
+        let mut found: Option<(usize, usize, bool, MatMulEpilogue)> = None;
+
+        'consumer: for ci in 0..dispatches.len() {
+            let consumer = &dispatches[ci];
+            if consumer.fusion_barrier || !consumer.extra_outputs.is_empty() {
+                continue;
+            }
+
+            // Case 1: GEMV → CacheWrite (single-row KV cache write scatter).
+            if consumer.shader == ShaderEntry::CacheWrite && consumer.input_buffers.len() == 3 {
+                let primary_buf = consumer.input_buffers[0];
+                let cache_buf = consumer.output_buffer;
+                let pos_buf = consumer.input_buffers[2];
+                if !protected.contains(&primary_buf)
+                    && read_count.get(&primary_buf).copied().unwrap_or(0) == 1
+                    && let Some(&pi) = producer.get(&primary_buf)
+                    && pi < ci
+                {
+                    let prod = &dispatches[pi];
+                    let has_scatter = prod
+                        .matmul_epilogue
+                        .as_ref()
+                        .is_some_and(|e| e.scatter.is_some());
+                    let existing_epi_storage = prod
+                        .matmul_epilogue
+                        .as_ref()
+                        .map_or(0, MatMulEpilogue::storage_buffer_count);
+                    if matches!(
+                        prod.shader,
+                        ShaderEntry::MatMulGemv | ShaderEntry::MatMulGemvAdd
+                    ) && !has_scatter
+                        && prod.matmul_prologue.is_none()
+                        && let Some((_, m, n, base_storage)) = epilogue_producer_shape(prod)
+                        && m == 1
+                        && n.is_multiple_of(4)
+                        && base_storage + existing_epi_storage < 8
+                        && consumer.params.first().copied() == Some(n)
+                        && let Some(&cache_rows) = consumer.params.get(1)
+                        && cache_rows > 0
+                    {
+                        let can_stay_at_prod = producer.get(&pos_buf).is_none_or(|&p| p < pi)
+                            && !written_between(dispatches, pos_buf, pi, ci)
+                            && !prod.read_buffers().any(|b| b == cache_buf)
+                            && !dispatches[pi + 1..ci].iter().any(|d| {
+                                d.read_buffers().any(|b| b == cache_buf)
+                                    || d.write_buffers().any(|b| b == cache_buf)
+                            });
+                        let can_move_to_consumer = !can_stay_at_prod
+                            && prod
+                                .read_buffers()
+                                .all(|b| !written_between(dispatches, b, pi, ci));
+                        if can_stay_at_prod || can_move_to_consumer {
+                            let scatter = Some(IndexMap::cache_write_row(pos_buf, cache_rows));
+                            let epilogue = match prod.matmul_epilogue {
+                                Some(ref prev) => StoreSlot {
+                                    dag: prev.dag.clone(),
+                                    inputs: prev.inputs.clone(),
+                                    neighbour: prev.neighbour.clone(),
+                                    scatter,
+                                    paired: None,
+                                },
+                                None => StoreSlot {
+                                    dag: pointwise(1, []),
+                                    inputs: vec![],
+                                    neighbour: None,
+                                    scatter,
+                                    paired: None,
+                                },
+                            };
+                            found = Some((pi, ci, !can_stay_at_prod, epilogue));
+                            break 'consumer;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Case 1b: MatMul / forward GEMV → RoPE / RoPEDynamic / RoPEPositions / RoPEGrad (neighbour stage).
+            if matches!(
+                consumer.shader,
+                ShaderEntry::RoPE
+                    | ShaderEntry::RoPEDynamic
+                    | ShaderEntry::RoPEPositions
+                    | ShaderEntry::RoPEGrad
+            ) && let Some(rope) = RoPEParams::from_words(&consumer.params)
+                && rope.head_dim >= 2
+                && rope.head_dim.is_multiple_of(2)
+                && rope.dim > 0
+                && rope.dim.is_multiple_of(rope.head_dim)
+            {
+                let inverse = consumer.shader == ShaderEntry::RoPEGrad;
+                let position = match consumer.shader {
+                    ShaderEntry::RoPE | ShaderEntry::RoPEGrad
+                        if consumer.input_buffers.len() == 1 =>
+                    {
+                        Some(RoPEPosition::Static {
+                            pos_offset: rope.pos_offset,
+                        })
+                    }
+                    ShaderEntry::RoPEDynamic if consumer.input_buffers.len() == 2 => {
+                        Some(RoPEPosition::DynamicOffset {
+                            pos_buf: consumer.input_buffers[1],
+                            pos_offset: rope.pos_offset,
+                        })
+                    }
+                    ShaderEntry::RoPEPositions if consumer.input_buffers.len() == 2 => {
+                        Some(RoPEPosition::PerRow {
+                            pos_buf: consumer.input_buffers[1],
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(position) = position {
+                    let primary_buf = consumer.input_buffers[0];
+                    if !protected.contains(&primary_buf)
+                        && read_count.get(&primary_buf).copied().unwrap_or(0) == 1
+                        && let Some(&pi) = producer.get(&primary_buf)
+                        && pi < ci
+                    {
+                        let prod = &dispatches[pi];
+                        let has_neighbour_or_scatter =
+                            prod.matmul_epilogue.as_ref().is_some_and(|e| {
+                                e.neighbour.is_some() || e.scatter.is_some() || e.paired.is_some()
+                            });
+                        let existing_epi_storage = prod
+                            .matmul_epilogue
+                            .as_ref()
+                            .map_or(0, StoreSlot::storage_buffer_count);
+                        let pos_buf = position.pos_buf();
+                        let extra_pos = usize::from(pos_buf.is_some());
+                        let stage_footprint = Footprint {
+                            row_group: 1,
+                            col_group: rope.head_dim,
+                        };
+                        let eligible_shader = if matches!(
+                            prod.shader,
+                            ShaderEntry::MatMulGemv | ShaderEntry::MatMulGemvAdd
+                        ) {
+                            !prod.gemv_int_dot()
+                                && prod.matmul_prologue.is_none()
+                                && rope.seq == 1
+                                && rope.head_dim >= 8
+                                && rope.head_dim.is_multiple_of(8)
+                        } else if prod.shader.is_matmul() {
+                            stage_footprint.fits_tile(64, 64)
+                                && !matches!(
+                                    prod.kernel,
+                                    Kernel::ScalarMatmul(shape)
+                                        if !stage_footprint.fits_tile(shape.rows(), shape.cols())
+                                )
+                        } else {
+                            false
+                        };
+                        if eligible_shader
+                            && !has_neighbour_or_scatter
+                            && let Some((batch, m, n, base_storage)) = epilogue_producer_shape(prod)
+                            && batch == 1
+                            && m == rope.seq
+                            && n == rope.dim
+                            && base_storage + existing_epi_storage + extra_pos
+                                <= MAX_STORAGE_BINDINGS
+                        {
+                            let can_stay_at_prod = pos_buf.is_none_or(|pb| {
+                                producer.get(&pb).is_none_or(|&p| p < pi)
+                                    && !written_between(dispatches, pb, pi, ci)
+                            }) && !dispatches[pi + 1..ci].iter().any(|d| {
+                                d.read_buffers().any(|b| b == consumer.output_buffer)
+                                    || d.write_buffers().any(|b| b == consumer.output_buffer)
+                            });
+                            let can_move_to_consumer = !can_stay_at_prod
+                                && prod
+                                    .read_buffers()
+                                    .all(|b| !written_between(dispatches, b, pi, ci));
+                            if can_stay_at_prod || can_move_to_consumer {
+                                let neighbour = Some(NeighbourStage::RoPE {
+                                    head_dim: rope.head_dim,
+                                    theta_bits: rope.theta_bits,
+                                    position,
+                                    inverse,
+                                });
+                                let epilogue = match prod.matmul_epilogue {
+                                    Some(ref prev) => StoreSlot {
+                                        dag: prev.dag.clone(),
+                                        inputs: prev.inputs.clone(),
+                                        neighbour,
+                                        scatter: None,
+                                        paired: None,
+                                    },
+                                    None => StoreSlot {
+                                        dag: pointwise(1, []),
+                                        inputs: vec![],
+                                        neighbour,
+                                        scatter: None,
+                                        paired: None,
+                                    },
+                                };
+                                found = Some((pi, ci, !can_stay_at_prod, epilogue));
+                                break 'consumer;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Case 1c: MatMul → SwiGLUConcatGrad / GeGLUConcatGrad (paired-half store epilogue).
+            if matches!(
+                consumer.shader,
+                ShaderEntry::SwiGLUConcatGrad | ShaderEntry::GeGLUConcatGrad
+            ) && consumer.input_buffers.len() == 2
+                && consumer.params.len() >= 2
+            {
+                let gate_up_buf = consumer.input_buffers[0];
+                let primary_buf = consumer.input_buffers[1];
+                let grad_out_len = consumer.params[0];
+                let half_n = consumer.params[1];
+                if gate_up_buf != primary_buf
+                    && half_n > 0
+                    && !protected.contains(&primary_buf)
+                    && read_count.get(&primary_buf).copied().unwrap_or(0) == 1
+                    && let Some(&pi) = producer.get(&primary_buf)
+                    && pi < ci
+                {
+                    let prod = &dispatches[pi];
+                    let has_stage = prod.matmul_epilogue.as_ref().is_some_and(|e| {
+                        e.neighbour.is_some() || e.scatter.is_some() || e.paired.is_some()
+                    });
+                    let existing_inputs =
+                        prod.matmul_epilogue.as_ref().map_or(0, |e| e.inputs.len());
+                    if prod.shader.is_matmul()
+                        && !has_stage
+                        && let Some((batch, m, n, base_storage)) = epilogue_producer_shape(prod)
+                        && batch == 1
+                        && n == half_n
+                        && m.checked_mul(n) == Some(grad_out_len)
+                        && let Some(wide) = half_n.checked_mul(2)
+                        && existing_inputs + 2 <= MAX_EPILOGUE_INPUTS
+                        && base_storage + existing_inputs + 2 <= MAX_STORAGE_BINDINGS
+                    {
+                        let can_stay_at_prod = producer.get(&gate_up_buf).is_none_or(|&p| p < pi)
+                            && !written_between(dispatches, gate_up_buf, pi, ci)
+                            && !dispatches[pi + 1..ci].iter().any(|d| {
+                                d.read_buffers().any(|b| b == consumer.output_buffer)
+                                    || d.write_buffers().any(|b| b == consumer.output_buffer)
+                            });
+                        let can_move_to_consumer = !can_stay_at_prod
+                            && prod
+                                .read_buffers()
+                                .all(|b| !written_between(dispatches, b, pi, ci));
+                        if can_stay_at_prod || can_move_to_consumer {
+                            let mut epi_inputs = prod
+                                .matmul_epilogue
+                                .as_ref()
+                                .map_or_else(Vec::new, |e| e.inputs.clone());
+                            let gate_slot = (epi_inputs.len() + 1) as u8;
+                            epi_inputs.push(SlotInput {
+                                buf: gate_up_buf,
+                                map: IndexMap::row_strided_col(wide, 0),
+                            });
+                            let up_slot = (epi_inputs.len() + 1) as u8;
+                            epi_inputs.push(SlotInput {
+                                buf: gate_up_buf,
+                                map: IndexMap::row_strided_col(wide, half_n),
+                            });
+                            let total_inputs = (epi_inputs.len() + 1) as u8;
+                            let (mut gate_dag, mut up_dag) =
+                                if consumer.shader == ShaderEntry::SwiGLUConcatGrad {
+                                    swiglu_concat_grad_dags(gate_slot, up_slot, total_inputs)
+                                } else {
+                                    geglu_concat_grad_dags(gate_slot, up_slot, total_inputs)
+                                };
+                            if let Some(ref prev) = prod.matmul_epilogue {
+                                gate_dag = gate_dag.compose_shared_input0(&prev.dag, total_inputs);
+                                up_dag = up_dag.compose_shared_input0(&prev.dag, total_inputs);
+                            }
+                            let epilogue = StoreSlot {
+                                dag: gate_dag,
+                                inputs: epi_inputs,
+                                neighbour: None,
+                                scatter: Some(IndexMap::row_strided_col(wide, 0)),
+                                paired: Some(PairedStore {
+                                    dag: up_dag,
+                                    offset: half_n,
+                                }),
+                            };
+                            found = Some((pi, ci, !can_stay_at_prod, epilogue));
+                            break 'consumer;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Case 2: Contraction → Transpose or bijective Permute (output relayout scatter).
+            if matches!(
+                consumer.shader,
+                ShaderEntry::Transpose | ShaderEntry::Permute
+            ) && consumer.input_buffers.len() == 1
+            {
+                let primary_buf = consumer.input_buffers[0];
+                if !protected.contains(&primary_buf)
+                    && read_count.get(&primary_buf).copied().unwrap_or(0) == 1
+                    && let Some(&pi) = producer.get(&primary_buf)
+                    && pi < ci
+                {
+                    let prod = &dispatches[pi];
+                    let has_scatter = prod
+                        .matmul_epilogue
+                        .as_ref()
+                        .is_some_and(|e| e.scatter.is_some() || e.paired.is_some());
+                    if !has_scatter
+                        && !matches!(
+                            prod.shader,
+                            ShaderEntry::MatMulGemv
+                                | ShaderEntry::MatMulGemvBT
+                                | ShaderEntry::MatMulGemvAdd
+                                | ShaderEntry::MatMulGemvBTAdd
+                        )
+                        && let Some((batch, m, n, _)) = epilogue_producer_shape(prod)
+                        && let Some(scatter) = match consumer.shader {
+                            ShaderEntry::Transpose => transpose_scatter(consumer, (batch, m, n)),
+                            ShaderEntry::Permute => {
+                                invert_bijective_permute(&consumer.params, (batch, m, n))
+                            }
+                            _ => None,
+                        }
+                    {
+                        let can_stay_at_prod = !dispatches[pi + 1..ci].iter().any(|d| {
+                            d.read_buffers().any(|b| b == consumer.output_buffer)
+                                || d.write_buffers().any(|b| b == consumer.output_buffer)
+                        });
+                        let can_move_to_consumer = !can_stay_at_prod
+                            && prod
+                                .read_buffers()
+                                .all(|b| !written_between(dispatches, b, pi, ci));
+                        if can_stay_at_prod || can_move_to_consumer {
+                            let epilogue = match prod.matmul_epilogue {
+                                Some(ref prev) => StoreSlot {
+                                    dag: prev.dag.clone(),
+                                    inputs: prev.inputs.clone(),
+                                    neighbour: prev.neighbour.clone(),
+                                    scatter: Some(scatter),
+                                    paired: None,
+                                },
+                                None => StoreSlot {
+                                    dag: pointwise(1, []),
+                                    inputs: vec![],
+                                    neighbour: None,
+                                    scatter: Some(scatter),
+                                    paired: None,
+                                },
+                            };
+                            found = Some((pi, ci, !can_stay_at_prod, epilogue));
+                            break 'consumer;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Case 3: Contraction → PointwiseDAG (pre-scatter or post-scatter).
+            if consumer.pointwise_storage != crate::schedule::PointwiseStorage::default() {
+                continue;
+            }
+            let Kernel::Pointwise(ref consumer_dag) = consumer.kernel else {
+                continue;
+            };
+            let Some(&consumer_elems) = consumer.params.first() else {
+                continue;
+            };
+
+            // Try distinct contraction producers feeding `consumer`, preferring
+            // the latest producer `pi` so the fused dispatch stays closest to
+            // its consumer and naturally absorbs both branches of a residual.
+            let mut best: Option<(usize, bool, MatMulEpilogue)> = None;
+            let mut seen_bufs = HashSet::new();
+            for &primary_buf in &consumer.input_buffers {
+                if !seen_bufs.insert(primary_buf) || protected.contains(&primary_buf) {
+                    continue;
+                }
+                let Some(&pi) = producer.get(&primary_buf) else {
+                    continue;
+                };
+                if pi >= ci {
+                    continue;
+                }
+                let slots_reading_primary = consumer
+                    .input_buffers
+                    .iter()
+                    .filter(|&&b| b == primary_buf)
+                    .count();
+                if read_count.get(&primary_buf).copied().unwrap_or(0) != slots_reading_primary {
+                    continue;
+                }
+                let prod = &dispatches[pi];
+                let Some(shape @ (batch, m, n, _)) = epilogue_producer_shape(prod) else {
+                    continue;
+                };
+                let Some(prod_elems) = batch.checked_mul(m).and_then(|v| v.checked_mul(n)) else {
+                    continue;
+                };
+                if prod_elems != consumer_elems {
+                    continue;
+                }
+                let Some(epilogue) =
+                    build_fused_epilogue(prod, consumer, consumer_dag, primary_buf, shape)
+                else {
+                    continue;
+                };
+
+                // Determine whether the fused dispatch can stay at `pi` or move
+                // down to `ci` without violating any data hazard.
+                let can_stay_at_prod = consumer
+                    .input_buffers
+                    .iter()
+                    .copied()
+                    .filter(|&b| b != primary_buf)
+                    .all(|extra| {
+                        producer.get(&extra).is_none_or(|&p| p < pi)
+                            && !written_between(dispatches, extra, pi, ci)
+                    })
+                    && !dispatches[pi + 1..ci].iter().any(|d| {
+                        d.read_buffers().any(|b| b == consumer.output_buffer)
+                            || d.write_buffers().any(|b| b == consumer.output_buffer)
+                    });
+                let can_move_to_consumer = !can_stay_at_prod
+                    && prod
+                        .read_buffers()
+                        .all(|b| !written_between(dispatches, b, pi, ci));
+                if !can_stay_at_prod && !can_move_to_consumer {
+                    continue;
+                }
+                let move_to_consumer = !can_stay_at_prod;
+                if best.as_ref().is_none_or(|entry| pi > entry.0) {
+                    best = Some((pi, move_to_consumer, epilogue));
+                }
+            }
+
+            if let Some((pi, move_to_consumer, epilogue)) = best {
+                found = Some((pi, ci, move_to_consumer, epilogue));
+                break 'consumer;
+            }
+        }
+
+        let Some((pi, ci, move_to_consumer, epilogue)) = found else {
+            break;
         };
-        let primary_buf = d.input_buffers[0];
-        let elem_output = d.output_buffer;
-        let consumer_requires_full_precision = d.requires_full_precision;
-        let consumer_is_derivative = d.is_derivative;
 
-        // The elementwise op reads from primary_buf. Find the matmul that produced it.
-        let Some(&prod_idx) = producer.get(&primary_buf) else {
-            continue;
-        };
-        let prod = &dispatches[prod_idx];
+        let consumer = &plan.dispatches[ci];
+        let displaced = consumer.clone();
+        let elem_output = consumer.output_buffer;
+        let consumer_requires_full_precision = consumer.requires_full_precision;
+        let consumer_is_derivative = consumer.is_derivative;
+        let absorbed_origin = consumer.origin.clone();
 
-        // Store-side unary epilogues do not inspect B, so they compose
-        // with f16/Q4/Q8 tiled matmuls through
-        // `generate_matmul_with_dag_epilogue_fmt`. Cooperative matmuls
-        // stay out: their epilogue path is a separate generator and
-        // quantized weights still do not feed coop tiles.
-        let is_matmul = matches!(
-            prod.shader,
-            ShaderEntry::MatMul
-                | ShaderEntry::MatMulAT
-                | ShaderEntry::MatMulBT
-                | ShaderEntry::FusedMatMulAdd
-                | ShaderEntry::FusedMatMulATAdd
-                | ShaderEntry::FusedMatMulBTAdd
-        );
-        if !is_matmul || prod.use_coop() || prod.fusion_barrier {
-            continue;
+        let mut fused = plan.dispatches[pi].clone();
+        fused.unfused_epilogue.push(UnfusedEpilogueStage {
+            prev_epilogue: fused.matmul_epilogue.clone(),
+            orig_output_buffer: fused.output_buffer,
+            orig_requires_full_precision: fused.requires_full_precision,
+            orig_is_derivative: fused.is_derivative,
+            displaced,
+        });
+        let added_neighbour = fused
+            .matmul_epilogue
+            .as_ref()
+            .is_none_or(|e| e.neighbour.is_none())
+            && epilogue.neighbour.is_some();
+        let neighbour_fp = epilogue.neighbour_footprint();
+        fused.matmul_epilogue = Some(epilogue);
+        if added_neighbour {
+            if matches!(
+                fused.shader,
+                ShaderEntry::MatMulGemv | ShaderEntry::MatMulGemvAdd
+            ) && let Some((_, n, _)) = fused.mnk()
+            {
+                let cols = fused.gemv_shape().map_or(1, |s| s.column_groups.max(1));
+                fused.workgroups = [(n / 8).div_ceil(cols), 1, 1];
+            } else if fused.kernel == Kernel::SmallTile
+                && let Some(fp) = neighbour_fp
+                && !fp.fits_tile(32, 32)
+                && let Some((m, n, _)) = fused.mnk()
+            {
+                fused.kernel = Kernel::Default;
+                fused.workgroups = matmul_workgroups(m, n, 64);
+            }
+        }
+        fused.requires_full_precision |= consumer_requires_full_precision;
+        fused.is_derivative |= consumer_is_derivative;
+        fused.output_buffer = elem_output;
+        fused.origin.extend(absorbed_origin);
+        if !fused.label.contains(": ")
+            && let Some((prefix, _)) = consumer.label.split_once(": ")
+        {
+            fused.label = format!("{prefix}: {}", fused.label);
         }
 
-        // The matmul output must be consumed by ONLY this elementwise op
-        // (otherwise we can't modify the output in-place).
-        if read_count.get(&primary_buf).copied().unwrap_or(0) != 1 {
-            continue;
-        }
-
-        // The matmul's output buffer cannot be remapped if downstream code
-        // reads it by buffer-ref (user output, loss, param, input, constant).
-        if protected.contains(&primary_buf) {
-            continue;
-        }
-
-        // Build or extend the MatMulEpilogue DAG on the producer.
-        if let Some(ref mut epi) = dispatches[prod_idx].matmul_epilogue {
-            epi.dag = epilogue_dag.fuse_input(0, &epi.dag);
+        if move_to_consumer {
+            plan.dispatches[ci] = fused;
+            plan.dispatches.remove(pi);
         } else {
-            dispatches[prod_idx].matmul_epilogue = Some(MatMulEpilogue {
-                dag: epilogue_dag,
-                inputs: vec![],
-                neighbour: None,
-                scatter: None,
-                paired: None,
-            });
+            plan.dispatches[pi] = fused;
+            plan.dispatches.remove(ci);
         }
-        dispatches[prod_idx].requires_full_precision |= consumer_requires_full_precision;
-        dispatches[prod_idx].is_derivative |= consumer_is_derivative;
-        dispatches[prod_idx].output_buffer = elem_output;
-        let absorbed_origin = dispatches[i].origin.clone();
-        dispatches[prod_idx].origin.extend(absorbed_origin);
-        producer.insert(elem_output, prod_idx);
-
-        to_remove.push(i);
-    }
-
-    // Remove fused dispatches (iterate in reverse to preserve indices)
-    for &idx in to_remove.iter().rev() {
-        dispatches.remove(idx);
     }
 }
 
@@ -5252,6 +6254,64 @@ mod tests {
     }
 
     #[test]
+    fn fuse_norm_prologues_covers_multi_consumer_rms_norm() {
+        // 1. Multi-consumer RmsNorm -> Q/K/V (mixing Cooperative and CooperativeWorkgroup).
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[64, 64]);
+            let wn = g.parameter("wn", &[64]);
+            let norm = g.rms_norm(x, wn, 1e-5);
+            let wq = g.parameter("wq", &[64, 64]);
+            let wk = g.parameter("wk", &[64, 64]);
+            let wv = g.parameter("wv", &[64, 64]);
+            let q = g.matmul(norm, wq);
+            let k = g.matmul(norm, wk);
+            let v = g.matmul(norm, wv);
+            g.set_outputs(vec![q, k, v]);
+
+            let mut plan = compile(&g);
+            let mut mm_indices = Vec::new();
+            for (i, d) in plan.dispatches.iter_mut().enumerate() {
+                if d.shader == ShaderEntry::MatMul {
+                    mm_indices.push(i);
+                    d.kernel = if mm_indices.len() == 1 {
+                        Kernel::CooperativeWorkgroup {
+                            shape: crate::codegen::WorkgroupMatmulShape {
+                                rows: 64,
+                                columns: 64,
+                                k_stage: 32,
+                                threads: 128,
+                                stage_operands: true,
+                                subgroup_rows: 2,
+                                prefetch: false,
+                            },
+                            types: None,
+                            splits: 1,
+                        }
+                    } else {
+                        Kernel::Cooperative
+                    };
+                }
+            }
+            assert_eq!(mm_indices.len(), 3);
+            fuse_norm_prologues(&mut plan);
+            assert!(
+                plan.dispatches
+                    .iter()
+                    .any(|d| d.shader == ShaderEntry::RmsNormRsqrt)
+            );
+            assert!(!plan.dispatches.iter().any(is_plain_rmsnorm));
+            for i in mm_indices {
+                let pro = plan.dispatches[i]
+                    .matmul_prologue
+                    .as_ref()
+                    .expect("RmsNorm prologue on Q/K/V");
+                assert_eq!(pro.inputs.len(), 2);
+            }
+        }
+    }
+
+    #[test]
     fn conv1d_emulation_dispatches_flat_spatial_tiles() {
         // Whisper represents its temporal convolutions as H×1 Conv2d. The
         // spatial workgroup axis tiles H*W, rather than tiling W once per H.
@@ -5341,7 +6401,7 @@ mod tests {
     }
 
     #[test]
-    fn test_compile_matmul_bias_relu_unfused() {
+    fn test_compile_matmul_bias_relu_fused() {
         let mut g = Graph::new();
         let x = g.input("x", &[4, 8]);
         let w = g.parameter("w", &[8, 4]);
@@ -5353,13 +6413,208 @@ mod tests {
 
         let opt = crate::optimize::optimize(&g);
         let plan = compile(&opt);
-        // The matmul keeps no epilogue; the bias add and ReLU fuse into one
-        // broadcast pointwise dispatch after it.
-        assert_eq!(plan.dispatches.len(), 2);
+        // The bias add and ReLU fuse directly into the matmul's store epilogue.
+        assert_eq!(plan.dispatches.len(), 1);
         assert_eq!(plan.dispatches[0].shader, ShaderEntry::MatMul);
-        let dag = plan.dispatches[1].pointwise().expect("fused bias and ReLU");
-        assert!(dag.has_broadcast());
-        assert!(dag.ops.iter().any(|op| matches!(op, Pw::Relu(_))));
+        let epi = plan.dispatches[0]
+            .matmul_epilogue
+            .as_ref()
+            .expect("fused bias and ReLU epilogue");
+        assert_eq!(epi.inputs.len(), 1);
+        assert_eq!(epi.inputs[0].map, IndexMap::per_col());
+        assert!(epi.dag.ops.iter().any(|op| matches!(op, Pw::Relu(_))));
+    }
+
+    #[test]
+    fn conv2d_and_matmul_multi_input_epilogues_fuse_safely() {
+        // 1. Conv2d(1x1) → AddPerChannel → Add(shortcut computed after conv) → ReLU
+        //    must fuse into a single conv dispatch with PerRow + PerElement epilogue
+        //    inputs and insert a barrier between shortcut and fused conv.
+        let mut g = Graph::new();
+        let x = g.input("x", &[2 * 16 * 8 * 8]);
+        let w1 = g.parameter("w1", &[16 * 16]);
+        let b1 = g.parameter("b1", &[16]);
+        let w_sc = g.parameter("w_sc", &[16 * 16]);
+        let h = g.conv2d(x, w1, 2, 16, 8, 8, 16, 1, 1, 1, 0);
+        let h = g.add_per_channel(h, b1, 16, 64);
+        let sc = g.conv2d(x, w_sc, 2, 16, 8, 8, 16, 1, 1, 1, 0);
+        let out = g.add(h, sc);
+        let out = g.relu(out);
+        g.set_outputs(vec![out]);
+
+        let mut plan = compile(&g);
+        assert_eq!(
+            plan.dispatches.len(),
+            2,
+            "expected 2 convs with fused epilogue"
+        );
+        let fused = &plan.dispatches[1];
+        let epi = fused
+            .matmul_epilogue
+            .as_ref()
+            .expect("second conv should absorb AddPerChannel + Add + ReLU");
+        assert_eq!(epi.inputs.len(), 2);
+        assert!(epi.inputs.iter().any(|e| e.map == IndexMap::per_row()));
+        assert!(epi.inputs.iter().any(|e| e.map == IndexMap::per_element()));
+        // Barrier grouping must separate the two convs because dispatch 1's
+        // epilogue reads dispatch 0's output buffer.
+        schedule_dispatches(&mut plan, false, false);
+        assert_eq!(
+            plan.groups.len(),
+            2,
+            "epilogue read dependency must force a barrier group"
+        );
+
+        // 2. BroadcastAdd(other, matmul_out) where matmul_out is the broadcast
+        //    operand must NOT absorb into matmul_out (different element count and
+        //    broadcast load of the matmul output).
+        let mut g = Graph::new();
+        let a = g.input("a", &[1, 8]);
+        let w = g.parameter("w", &[8, 16]);
+        let other = g.input("other", &[4, 16]);
+        let mm = g.matmul(a, w);
+        let out = g.broadcast_add(other, mm);
+        g.set_outputs(vec![out]);
+        let plan = compile(&g);
+        assert_eq!(plan.dispatches.len(), 2);
+        assert!(plan.dispatches[0].matmul_epilogue.is_none());
+    }
+
+    #[test]
+    fn output_scatter_fuses_transpose_permute_and_cache_write() {
+        // 1. gemm + pointwise + Transpose + post-transpose Add fuses into 1 dispatch.
+        let mut g = Graph::new();
+        let x = g.input("x", &[16, 32]);
+        let w = g.parameter("w", &[32, 24]);
+        let b = g.parameter("b", &[24]);
+        let pos = g.parameter("pos", &[24, 16]);
+        let h = g.matmul(x, w);
+        let h = g.bias_add(h, b);
+        let h = g.gelu_erf(h);
+        let h = g.transpose(h);
+        let out = g.add(h, pos);
+        g.set_outputs(vec![out]);
+        let plan = compile(&g);
+        assert_eq!(plan.dispatches.len(), 1);
+        let epi = plan.dispatches[0]
+            .matmul_epilogue
+            .as_ref()
+            .expect("gemm + pointwise + transpose + add should fuse");
+        assert_eq!(epi.scatter, Some(IndexMap::transpose_2d()));
+        assert!(epi.inputs.iter().any(|e| e.map == IndexMap::per_col()));
+        assert!(
+            epi.inputs
+                .iter()
+                .any(|e| e.map == IndexMap::per_scattered_element())
+        );
+
+        // 2. gemm + Reshape + bijective Permute (head split [16, 4, 64] -> [4, 16, 64]).
+        let mut g = Graph::new();
+        let x = g.input("x", &[16, 64]);
+        let w = g.parameter("w", &[64, 256]);
+        let h = g.matmul(x, w);
+        let h = g.reshape(h, &[16, 4, 64]);
+        let out = g.permute(h, &[1, 0, 2]);
+        g.set_outputs(vec![out]);
+        let plan = compile(&g);
+        assert_eq!(plan.dispatches.len(), 1);
+        assert_eq!(
+            plan.dispatches[0].matmul_epilogue.as_ref().unwrap().scatter,
+            Some(IndexMap::permute(&[16, 4, 64], &[64, 1024, 1]))
+        );
+
+        // 3. BroadcastTo (non-bijective Permute with stride 0) must NOT fuse.
+        let mut g = Graph::new();
+        let x = g.input("x", &[4, 16]);
+        let w = g.parameter("w", &[16, 16]);
+        let h = g.matmul(x, w);
+        let h = g.reshape(h, &[4, 1, 16]);
+        let out = g.broadcast_to(h, &[4, 4, 16]);
+        g.set_outputs(vec![out]);
+        let plan = compile(&g);
+        assert_eq!(plan.dispatches.len(), 2);
+        assert!(plan.dispatches[0].matmul_epilogue.is_none());
+        // Directly verify the zero-stride bijectivity rejection in
+        // `invert_bijective_permute` when element counts match (d1=4, s1=0).
+        assert!(invert_bijective_permute(&[64, 4, 4, 4, 0, 0, 4, 1], (1, 4, 16)).is_none());
+
+        // 4. GEMV + CacheWrite fuses into CacheWriteRow and pins cache buffer.
+        let mut g = Graph::new();
+        let x = g.input("x", &[1, 32]);
+        let w = g.parameter("w", &[32, 64]);
+        let cache = g.parameter("v_cache", &[128, 64]);
+        let kv_pos = g.input_u32("kv_pos", &[1]);
+        let v = g.matmul(x, w);
+        let updated = g.cache_write(v, cache, kv_pos);
+        g.set_outputs(vec![updated]);
+        let plan = compile(&g);
+        assert_eq!(plan.dispatches.len(), 1);
+        assert_eq!(plan.dispatches[0].shader, ShaderEntry::MatMulGemv);
+        assert!(plan.dispatches[0].writes_cache_row());
+    }
+
+    #[test]
+    fn fused_cache_write_reads_cache_and_distinguishes_cache_identities() {
+        // Two graphs identical except for which cache parameter receives the
+        // fused CacheWriteRow must produce distinct dataflow digests.
+        let build_plan = |write_left: bool| {
+            let mut g = Graph::new();
+            let x = g.input("x", &[1, 32]);
+            let w = g.parameter("w", &[32, 64]);
+            let cache_left = g.parameter("cache_left", &[128, 64]);
+            let cache_right = g.parameter("cache_right", &[128, 64]);
+            let kv_pos = g.input_u32("kv_pos", &[1]);
+            let v = g.matmul(x, w);
+            let target = if write_left { cache_left } else { cache_right };
+            let other = if write_left { cache_right } else { cache_left };
+            let updated = g.cache_write(v, target, kv_pos);
+            let out = g.add(updated, other);
+            g.set_outputs(vec![out]);
+            compile(&g)
+        };
+        let left = build_plan(true);
+        let right = build_plan(false);
+        assert!(left.dispatches.iter().any(|d| d.writes_cache_row()));
+        assert!(right.dispatches.iter().any(|d| d.writes_cache_row()));
+        assert_ne!(
+            left.dataflow_digest(),
+            right.dataflow_digest(),
+            "fused CacheWriteRow targeting different caches must have distinct dataflow digests"
+        );
+
+        // Chained fused CacheWriteRow dispatches writing the same cache must
+        // record the cache in `read_buffers()` and schedule in distinct barrier
+        // groups (so the second write is serialized after the first).
+        let mut g = Graph::new();
+        let x1 = g.input("x1", &[1, 32]);
+        let x2 = g.input("x2", &[1, 32]);
+        let w = g.parameter("w", &[32, 64]);
+        let cache = g.parameter("v_cache", &[128, 64]);
+        let p1 = g.input_u32("p1", &[1]);
+        let p2 = g.input_u32("p2", &[1]);
+        let v1 = g.matmul(x1, w);
+        let c1 = g.cache_write(v1, cache, p1);
+        let v2 = g.matmul(x2, w);
+        let c2 = g.cache_write(v2, c1, p2);
+        g.set_outputs(vec![c2]);
+        let plan = compile(&g);
+        let writers: Vec<_> = plan
+            .dispatches
+            .iter()
+            .filter(|d| d.writes_cache_row())
+            .collect();
+        assert_eq!(writers.len(), 2);
+        for d in &writers {
+            assert!(
+                d.read_buffers().any(|b| b == d.output_buffer),
+                "fused CacheWriteRow must report its cache output buffer in read_buffers()"
+            );
+        }
+        assert_eq!(
+            compute_groups(&plan.dispatches).len(),
+            2,
+            "chained fused CacheWriteRow dispatches on the same cache must not share a barrier group"
+        );
     }
 
     #[test]
@@ -6312,5 +7567,290 @@ mod tests {
             p_const.dataflow_digest(),
             "Fill and bit-identical uniform Constant must produce the same dataflow digest"
         );
+    }
+
+    #[test]
+    fn fuse_epilogues_covers_gemv_and_conv2d_grad_input() {
+        // 1. Forward GEMV (M=1, N%4==0) -> BiasAdd -> SiLU fuses into 1 MatMulGemv dispatch.
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[1, 64]);
+            let w = g.parameter("w", &[64, 128]);
+            let b = g.parameter("b", &[128]);
+            let h = g.matmul(x, w);
+            let h = g.bias_add(h, b);
+            let out = g.silu(h);
+            g.set_outputs(vec![out]);
+            let plan = compile(&g);
+            assert_eq!(plan.dispatches.len(), 1);
+            assert_eq!(plan.dispatches[0].shader, ShaderEntry::MatMulGemv);
+            let epi = plan.dispatches[0]
+                .matmul_epilogue
+                .as_ref()
+                .expect("expected fused GEMV epilogue");
+            assert_eq!(epi.inputs.len(), 1);
+            assert!(epi.scatter.is_none());
+        }
+
+        // 2. BT GEMV (M=1, non-multiple-of-4 N) -> BiasAdd -> SiLU fuses into 1 MatMulGemvBT dispatch.
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[1, 64]);
+            let w = g.parameter("w", &[19, 64]);
+            let b = g.parameter("b", &[19]);
+            let h = g.matmul_bt(x, w);
+            let h = g.bias_add(h, b);
+            let out = g.silu(h);
+            g.set_outputs(vec![out]);
+            let plan = compile(&g);
+            assert_eq!(plan.dispatches.len(), 1);
+            assert_eq!(plan.dispatches[0].shader, ShaderEntry::MatMulGemvBT);
+            let epi = plan.dispatches[0]
+                .matmul_epilogue
+                .as_ref()
+                .expect("expected fused GEMV BT epilogue");
+            assert_eq!(epi.inputs.len(), 1);
+        }
+
+        // 3. RmsNorm -> GEMV -> BiasAdd -> CacheWrite composes into 1 dispatch.
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[1, 64]);
+            let nw = g.parameter("nw", &[64]);
+            let w = g.parameter("w", &[64, 128]);
+            let b = g.parameter("b", &[128]);
+            let cache = g.parameter("cache", &[32, 128]);
+            let pos = g.input_u32("pos", &[1]);
+            let n = g.rms_norm(x, nw, 1e-5);
+            let h = g.matmul(n, w);
+            let h = g.bias_add(h, b);
+            let out = g.cache_write(h, cache, pos);
+            g.set_outputs(vec![out]);
+            let mut plan = compile(&g);
+            fuse_rmsnorm_into_gemv(&mut plan);
+            assert_eq!(plan.dispatches.len(), 1);
+            let d = &plan.dispatches[0];
+            assert_eq!(d.shader, ShaderEntry::MatMulGemv);
+            assert!(d.gemv_rmsnorm.is_some());
+            let epi = d
+                .matmul_epilogue
+                .as_ref()
+                .expect("fused epilogue + scatter");
+            assert_eq!(epi.inputs.len(), 1);
+            assert_eq!(
+                epi.scatter.as_ref().and_then(IndexMap::cache_write_rows),
+                Some(32)
+            );
+        }
+
+        // 4. Backward Conv2d -> ReLU -> Conv2d fuses ReluGrad into Conv2dGradInputGemm.
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[2 * 8 * 16 * 16]);
+            let w1 = g.parameter("w1", &[8 * 8 * 3 * 3]);
+            let w2 = g.parameter("w2", &[8 * 8 * 3 * 3]);
+            let h = g.conv2d(x, w1, 2, 8, 16, 16, 8, 3, 3, 1, 1);
+            let h = g.relu(h);
+            let y = g.conv2d(h, w2, 2, 8, 16, 16, 8, 3, 3, 1, 1);
+            let loss = g.mean_all(y);
+            g.set_outputs(vec![loss]);
+            let (plan, _) = crate::train::compile_training_graph(&g);
+            let grad_in = plan
+                .dispatches
+                .iter()
+                .find(|d| {
+                    matches!(
+                        d.shader,
+                        ShaderEntry::Conv2dGradInputGemm
+                            | ShaderEntry::Conv2dGradInputGemmSmall
+                            | ShaderEntry::Conv2dGradInputGemm16
+                    )
+                })
+                .expect("expected Conv2dGradInputGemm dispatch");
+            assert!(
+                grad_in.matmul_epilogue.is_some(),
+                "expected ReluGrad fused into Conv2dGradInputGemm epilogue"
+            );
+        }
+    }
+
+    #[test]
+    fn fuse_epilogues_covers_pairwise_rope_on_gemv_and_matmul() {
+        // 1. RmsNorm -> GEMV -> BiasAdd -> RoPEDynamic -> CacheWrite collapses into 1 dispatch.
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[1, 64]);
+            let nw = g.parameter("nw", &[64]);
+            let w = g.parameter("w", &[64, 128]);
+            let b = g.parameter("b", &[128]);
+            let cache = g.parameter("cache", &[32, 128]);
+            let pos = g.input_u32("pos", &[1]);
+            let n = g.rms_norm(x, nw, 1e-5);
+            let h = g.matmul(n, w);
+            let h = g.bias_add(h, b);
+            let r = g.rope_dynamic_offset(h, 10000.0, pos, 64);
+            let out = g.cache_write(r, cache, pos);
+            g.set_outputs(vec![out]);
+            let mut plan = compile(&g);
+            fuse_rmsnorm_into_gemv(&mut plan);
+            assert_eq!(plan.dispatches.len(), 1);
+            let d = &plan.dispatches[0];
+            assert_eq!(d.shader, ShaderEntry::MatMulGemv);
+            assert!(d.gemv_rmsnorm.is_some());
+            let epi = d.matmul_epilogue.as_ref().expect("fused RoPE + CacheWrite");
+            assert_eq!(epi.inputs.len(), 1);
+            assert!(matches!(
+                epi.neighbour,
+                Some(NeighbourStage::RoPE { head_dim: 64, .. })
+            ));
+            assert_eq!(
+                epi.scatter.as_ref().and_then(IndexMap::cache_write_rows),
+                Some(32)
+            );
+            let cols = d.gemv_shape().map_or(1, |s| s.column_groups.max(1));
+            assert_eq!(d.workgroups, [(128u32 / 8).div_ceil(cols), 1, 1]);
+        }
+
+        // 2. MatMul -> BiasAdd -> RoPE -> Permute (head split) collapses into 1 dispatch.
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[32, 64]);
+            let w = g.parameter("w", &[64, 128]);
+            let b = g.parameter("b", &[128]);
+            let h = g.matmul(x, w);
+            let h = g.bias_add(h, b);
+            let r = g.rope(h, 10000.0, 64);
+            let rs = g.reshape(r, &[32, 2, 64]);
+            let out = g.permute(rs, &[1, 0, 2]);
+            g.set_outputs(vec![out]);
+            let plan = compile(&g);
+            assert_eq!(plan.dispatches.len(), 1);
+            let epi = plan.dispatches[0]
+                .matmul_epilogue
+                .as_ref()
+                .expect("fused Bias + RoPE + Permute");
+            assert_eq!(epi.inputs.len(), 1);
+            assert!(matches!(
+                epi.neighbour,
+                Some(NeighbourStage::RoPE { head_dim: 64, .. })
+            ));
+            assert!(
+                epi.scatter
+                    .as_ref()
+                    .is_some_and(|s| s.indirection.is_none())
+            );
+        }
+
+        // 3. Pinned narrow ScalarMatmul (32-wide) must NOT absorb head_dim=64 RoPE.
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[32, 64]);
+            let w = g.parameter("w", &[64, 128]);
+            let h = g.matmul(x, w);
+            g.nodes_mut()[h as usize].matmul_impl = Some(crate::graph::MatmulImpl {
+                shape: crate::codegen::ScalarMatmulShape {
+                    tile_size: 32,
+                    tile_n: 0,
+                    k_stage: 16,
+                    interleave_columns: false,
+                    unroll_k: false,
+                    vector_fragments: false,
+                },
+                splits: 1,
+            });
+            let r = g.rope(h, 10000.0, 64);
+            g.set_outputs(vec![r]);
+            let plan = compile(&g);
+            assert_eq!(
+                plan.dispatches.len(),
+                2,
+                "pinned 32-wide ScalarMatmul must leave head_dim=64 RoPE materialized"
+            );
+            assert!(plan.dispatches[0].matmul_epilogue.is_none());
+        }
+    }
+
+    #[test]
+    fn fuse_epilogues_covers_swiglu_geglu_concat_grad_and_rope_grad() {
+        // 1. Training backward of MatMul -> SwiGLUConcat -> MatMul fuses SwiGLUConcatGrad
+        //    into MatMulBT as a PairedStore + row_strided_col scatter.
+        for (is_geglu, forbidden_shader) in [
+            (false, ShaderEntry::SwiGLUConcatGrad),
+            (true, ShaderEntry::GeGLUConcatGrad),
+        ] {
+            let mut g = Graph::new();
+            let x = g.input("x", &[32, 64]);
+            let w1 = g.parameter("w1", &[64, 128]);
+            let w2 = g.parameter("w2", &[64, 64]);
+            let gu = g.matmul(x, w1);
+            let act = if is_geglu {
+                g.geglu_concat(gu)
+            } else {
+                g.swiglu_concat(gu)
+            };
+            let out = g.matmul(act, w2);
+            let sq = g.mul(out, out);
+            let loss = g.mean_all(sq);
+            g.set_outputs(vec![loss]);
+
+            let train_g = crate::autodiff::differentiate(&g);
+            let plan = compile(&train_g);
+            assert!(
+                !plan.dispatches.iter().any(|d| d.shader == forbidden_shader),
+                "expected {forbidden_shader:?} absorbed into MatMulBT StoreSlot"
+            );
+            let fused = plan
+                .dispatches
+                .iter()
+                .find(|d| {
+                    d.shader == ShaderEntry::MatMulBT
+                        && d.matmul_epilogue
+                            .as_ref()
+                            .is_some_and(|e| e.paired.is_some())
+                })
+                .expect("expected MatMulBT with PairedStore epilogue");
+            let epi = fused.matmul_epilogue.as_ref().unwrap();
+            assert_eq!(epi.inputs.len(), 2);
+            assert_eq!(epi.inputs[0].buf, epi.inputs[1].buf);
+            assert_eq!(epi.scatter, Some(IndexMap::row_strided_col(128, 0)));
+            assert_eq!(epi.paired.as_ref().unwrap().offset, 64);
+            assert!(!fused.unfused_epilogue.is_empty());
+            plan.validate()
+                .expect("paired-store training plan is valid");
+        }
+
+        // 2. MatMul -> RoPEGrad fuses into NeighbourStage::RoPE { inverse: true }.
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", &[32, 64]);
+            let w = g.parameter("w", &[64, 64]);
+            let h = g.matmul(x, w);
+            let r = g.add_raw_node(
+                Op::RoPEGrad {
+                    theta: 10000.0,
+                    pos_offset: 4,
+                    head_dim: 32,
+                },
+                vec![h],
+                crate::graph::TensorType::f32(vec![32, 64]),
+            );
+            g.set_outputs(vec![r]);
+            let plan = compile(&g);
+            assert_eq!(plan.dispatches.len(), 1);
+            let epi = plan.dispatches[0]
+                .matmul_epilogue
+                .as_ref()
+                .expect("expected fused RoPEGrad epilogue");
+            assert!(matches!(
+                epi.neighbour,
+                Some(NeighbourStage::RoPE {
+                    head_dim: 32,
+                    position: RoPEPosition::Static { pos_offset: 4 },
+                    inverse: true,
+                    ..
+                })
+            ));
+            plan.validate().expect("RoPEGrad plan is valid");
+        }
     }
 }
