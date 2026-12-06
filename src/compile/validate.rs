@@ -1086,6 +1086,19 @@ mod tests {
         });
         assert!(p.validate().unwrap_err().contains("pairwise epilogue"));
 
+        // 7b. Scalar tiles cannot gather rows of a transposed A.
+        let mut p = base.clone();
+        p.dispatches[0].shader = ShaderEntry::MatMulAT;
+        p.dispatches[0].matmul_prologue = Some(LoadSlot {
+            inputs: Vec::new(),
+            dag: None,
+            gather: Some(LoadGather::paired(64, 32)),
+        });
+        for kernel in [Kernel::Default, Kernel::SmallTile] {
+            p.dispatches[0].kernel = kernel;
+            assert!(p.validate().unwrap_err().contains("gather"));
+        }
+
         // 8. GEMV combining gemv_rmsnorm with matmul_prologue.
         let mut p = base.clone();
         p.dispatches[0].shader = ShaderEntry::MatMulGemv;
