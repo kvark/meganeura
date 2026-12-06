@@ -771,7 +771,6 @@ impl MatmulTile {
         }
         if let Self::Scalar(shape) = self {
             if class.conv2d.is_some()
-                || class.epilogue.is_some()
                 || gemv_group(&class.shader).is_some()
                 || class.weight_format.is_quantized()
                 || !shape.legal()
@@ -858,7 +857,6 @@ impl MatmulTile {
             ) && class.conv2d.is_none()
                 || class.conv_product())
                 || class.weight_format != crate::compile::WeightFormat::F32
-                || class.epilogue.is_some()
                 || crate::kernels::matmul::register_tile(class.m, class.n, class.k).is_none()
                 || !matches!(tile.rows, 2 | 4 | 8)
                 || !matches!(tile.threads, 32 | 64 | 128)
@@ -871,7 +869,6 @@ impl MatmulTile {
             && (class.conv2d.is_none()
                 || !is_forward_conv(&class.shader)
                 || class.weight_format != crate::compile::WeightFormat::F32
-                || class.epilogue.is_some()
                 || !matches!(block.channels, 4 | 8 | 16)
                 || !matches!(block.pixels, 1 | 2 | 4)
                 || !matches!(block.threads, 32 | 64 | 128))
@@ -982,6 +979,34 @@ impl TuneClass {
         self.prologue.is_some() || self.store_slot.is_some()
     }
 
+    /// The same product without its fused pointwise epilogue: A, B and the
+    /// output keep their placement and declared sizes, and the epilogue's own
+    /// bindings go. `None` for a plain class, a load prologue, or a store
+    /// slot with a neighbour stage, scatter or paired output.
+    pub(crate) fn plain(&self) -> Option<Self> {
+        let pointwise = match self.store_slot {
+            Some(ref slot) => {
+                slot.neighbour.is_none() && slot.scatter.is_none() && slot.paired.is_none()
+            }
+            None => self.epilogue.is_some(),
+        };
+        if !pointwise || self.prologue.is_some() {
+            return None;
+        }
+        let mut plain = Self {
+            epilogue: None,
+            store_slot: None,
+            extra_device_local: Vec::new(),
+            ..self.clone()
+        };
+        // Without modifiers, only a packed B reads its declared size here.
+        let inputs = plain.buffer_sizes()?.len().checked_sub(1)?;
+        let (&output, rest) = self.binding_bytes.split_last()?;
+        plain.binding_bytes = rest.get(..inputs)?.to_vec();
+        plain.binding_bytes.push(output);
+        Some(plain)
+    }
+
     pub(crate) fn has_neighbour(&self) -> bool {
         self.store_slot
             .as_ref()
@@ -1087,11 +1112,6 @@ impl TuneClass {
                 | ShaderEntry::Conv2dGradWeightGemm16
         ) || (dispatch.use_coop() && dispatch.weight_format.uses_reduced_storage())
             || dispatch.horizontal_batch >= 2
-            || dispatch.matmul_prologue.is_some()
-            || dispatch
-                .matmul_epilogue
-                .as_ref()
-                .is_some_and(|epi| !epi.inputs.is_empty() || !dispatch.shader.is_matmul())
             || !dispatch.extra_outputs.is_empty()
             || dispatch.pointwise().is_some()
             || dispatch.reduction().is_some()
@@ -1628,7 +1648,7 @@ impl TuneClass {
         .into_iter()
         .flatten()
         .collect();
-        if !self.weight_format.is_quantized() && self.epilogue.is_none() {
+        if !self.weight_format.is_quantized() {
             candidates.retain(|tile| matches!(tile, MatmulTile::CooperativeF32 { .. }));
             if config.is_some_and(|c| c.tile_size == 16 && !c.use_f16_input) {
                 candidates.extend(
@@ -3307,6 +3327,62 @@ mod tests {
     }
 
     #[test]
+    fn plain_class_keeps_the_product_and_drops_the_epilogue_bindings() {
+        use crate::compile::{BufferRef, IndexMap, MatMulEpilogue, SlotInput};
+        use crate::schedule::{PointwiseDAG, Pw};
+
+        let mut d = dispatch();
+        d.params = vec![128, 64, 128, 0];
+        d.workgroups = [2, 2, 1];
+        let mut plain = TuneClass::from_dispatch(&d, None).unwrap();
+        // The declared output may exceed the extents of the product.
+        plain.binding_bytes = vec![128 * 64 * 4, 64 * 128 * 4, 128 * 128 * 4 + 4096];
+        assert_eq!(plain.plain(), None);
+
+        let bias = PointwiseDAG {
+            n_inputs: 2,
+            ops: vec![Pw::LoadInput(0), Pw::LoadInput(1), Pw::Add(0, 1)],
+            output: 2,
+        };
+        d.matmul_epilogue = Some(MatMulEpilogue {
+            dag: bias,
+            inputs: vec![SlotInput {
+                buf: BufferRef(9),
+                map: IndexMap::per_element(),
+            }],
+            neighbour: None,
+            scatter: None,
+            paired: None,
+        });
+        let mut fused = TuneClass::from_dispatch(&d, None).unwrap();
+        assert!(fused.store_slot.is_some());
+        fused.binding_bytes = vec![
+            128 * 64 * 4,
+            64 * 128 * 4,
+            128 * 128 * 4,
+            128 * 128 * 4 + 4096,
+        ];
+        assert_eq!(fused.plain(), Some(plain.clone()));
+
+        let relu = PointwiseDAG {
+            n_inputs: 1,
+            ops: vec![Pw::LoadInput(0), Pw::Relu(0)],
+            output: 1,
+        };
+        d.matmul_epilogue = Some(MatMulEpilogue {
+            dag: relu,
+            inputs: vec![],
+            neighbour: None,
+            scatter: None,
+            paired: None,
+        });
+        let mut unary = TuneClass::from_dispatch(&d, None).unwrap();
+        assert!(unary.epilogue.is_some());
+        unary.binding_bytes = plain.binding_bytes.clone();
+        assert_eq!(unary.plain(), Some(plain));
+    }
+
+    #[test]
     fn native_geometry_and_kernel_move_together() {
         let config = native_config(8);
         let native = MatmulTile::CooperativeF32 { tile_size: 8 };
@@ -3347,12 +3423,24 @@ mod tests {
         let mut class = TuneClass::from_dispatch(&d, None).expect("unary epilogue should tune");
         class.binding_bytes = class.buffer_sizes().unwrap();
         assert_eq!(class.epilogue, Some(relu.clone()));
+        assert!(class.store_slot.is_none());
         let challengers = class.challengers(MatmulTile::Tile64, None, &[]);
-        assert!(challengers.contains(&MatmulTile::Tile32));
+        // Full capability-driven tuning now admits Scalar and Register tiles alongside
+        // cooperative workgroup tiles, while still excluding CooperativeTiled.
+        assert!(
+            challengers
+                .iter()
+                .any(|t| matches!(t, MatmulTile::Scalar(s) if s.tile_size == 32))
+        );
+        assert!(
+            challengers
+                .iter()
+                .any(|t| matches!(t, MatmulTile::Register(_)))
+        );
         assert!(
             !challengers
                 .iter()
-                .any(|t| matches!(t, MatmulTile::Scalar(_)))
+                .any(|t| matches!(t, MatmulTile::CooperativeTiled { .. }))
         );
 
         // Subgroup-tiled cooperative workgroup shapes support unary epilogues,
@@ -3378,7 +3466,8 @@ mod tests {
             MatmulTile::CooperativeWorkgroup { shape, .. } if shape.subgroup_rows == 0
         )));
 
-        // Non-unary epilogues with extra input bindings remain excluded.
+        // Multi-input epilogues now enter tuning via `store_slot` and respect
+        // `SlotCapabilities` once `binding_bytes` carries the extra binding.
         d.matmul_epilogue = Some(MatMulEpilogue {
             dag: relu,
             inputs: vec![crate::compile::SlotInput {
@@ -3389,7 +3478,181 @@ mod tests {
             scatter: None,
             paired: None,
         });
-        assert!(TuneClass::from_dispatch(&d, None).is_none());
+        let mut multi = TuneClass::from_dispatch(&d, None).expect("multi-input epilogue tunes");
+        assert!(multi.epilogue.is_none() && multi.store_slot.is_some());
+        multi.binding_bytes = vec![128 * 64 * 4, 64 * 128 * 4, 128 * 128 * 4, 128 * 128 * 4];
+        assert!(MatmulTile::Tile64.fits(&multi));
+        let multi_challengers = multi.challengers(MatmulTile::Tile64, None, &[]);
+        assert!(
+            multi_challengers
+                .iter()
+                .any(|t| matches!(t, MatmulTile::Scalar(_)))
+        );
+        assert!(
+            multi_challengers
+                .iter()
+                .any(|t| matches!(t, MatmulTile::Register(_)))
+        );
+    }
+
+    #[test]
+    fn fused_gemv_conv_and_matmul_slots_enter_tuning_and_respect_capabilities() {
+        use crate::codegen::{GemvReduction, GemvShape};
+        use crate::compile::{
+            BufferRef, GemvRmsNorm, IndexMap, Kernel, MatMulEpilogue, NeighbourStage, RoPEPosition,
+            SlotInput, StoreSlot,
+        };
+        use crate::schedule::{PointwiseDAG, Pw};
+
+        let bias_dag = PointwiseDAG {
+            n_inputs: 2,
+            ops: vec![Pw::LoadInput(0), Pw::LoadInput(1), Pw::Add(0, 1)],
+            output: 2,
+        };
+
+        // 1. Decode GEMV with RmsNorm + RoPE + CacheWriteRow enters tuning.
+        let mut gemv = dispatch();
+        gemv.shader = ShaderEntry::MatMulGemv;
+        gemv.params = vec![1, 64, 128, 0];
+        gemv.kernel = Kernel::Gemv {
+            shape: GemvShape::initial(crate::codegen::ShaderGroup::MatMulGemv),
+            integer_dot: false,
+        };
+        gemv.workgroups = [128 / 8, 1, 1];
+        gemv.gemv_rmsnorm = Some(GemvRmsNorm {
+            weight: BufferRef(3),
+            eps_bits: 1e-5f32.to_bits(),
+        });
+        gemv.matmul_epilogue = Some(StoreSlot {
+            dag: PointwiseDAG {
+                n_inputs: 1,
+                ops: vec![Pw::LoadInput(0)],
+                output: 0,
+            },
+            inputs: Vec::new(),
+            neighbour: Some(NeighbourStage::RoPE {
+                head_dim: 64,
+                theta_bits: 10_000.0f32.to_bits(),
+                position: RoPEPosition::DynamicOffset {
+                    pos_buf: BufferRef(4),
+                    pos_offset: 0,
+                },
+                inverse: false,
+            }),
+            scatter: Some(IndexMap::cache_write_row(BufferRef(4), 16)),
+            paired: None,
+        });
+        let mut gemv_class =
+            TuneClass::from_dispatch(&gemv, None).expect("fused RoPE+CacheWrite GEMV should tune");
+        assert!(gemv_class.has_neighbour() && gemv_class.writes_partial_output());
+        // [A, B, norm_w, kv_pos, cache_out]
+        gemv_class.binding_bytes = vec![64 * 4, 64 * 128 * 4, 64 * 4, 4, 16 * 128 * 4];
+        let initial_gemv = MatmulTile::selected(&gemv, None).unwrap();
+        assert!(initial_gemv.fits(&gemv_class));
+        assert_eq!(gemv_class.output_elements(), 16 * 128);
+        let gemv_challengers = gemv_class.challengers(initial_gemv, None, &[]);
+        assert!(gemv_challengers.iter().any(|t| matches!(
+            t,
+            MatmulTile::Gemv(GemvShape {
+                reduction: GemvReduction::Subgroup,
+                ..
+            })
+        )));
+        assert!(gemv_challengers.iter().any(|t| matches!(
+            t,
+            MatmulTile::Gemv(GemvShape {
+                column_groups: 4,
+                ..
+            })
+        )));
+
+        // Illegal GEMV int_dot + RoPE stays excluded.
+        let mut bad_gemv = gemv.clone();
+        bad_gemv.weight_format = crate::compile::WeightFormat::Q40;
+        bad_gemv.kernel = Kernel::Gemv {
+            shape: GemvShape::initial(crate::codegen::ShaderGroup::MatMulGemv),
+            integer_dot: true,
+        };
+        assert!(TuneClass::from_dispatch(&bad_gemv, None).is_none());
+
+        // 2. Conv2dGemm and Conv2dGradInputGemm with StoreSlot enter tuning, while
+        //    Conv2dGradWeightGemm with epilogue stays excluded.
+        let mut conv = conv_dispatch(ShaderEntry::Conv2dGemm);
+        conv.matmul_epilogue = Some(StoreSlot {
+            dag: bias_dag.clone(),
+            inputs: vec![SlotInput {
+                buf: BufferRef(7),
+                map: IndexMap::per_col(),
+            }],
+            neighbour: None,
+            scatter: None,
+            paired: None,
+        });
+        let mut conv_class = TuneClass::from_dispatch(&conv, None).expect("fused conv tunes");
+        conv_class.binding_bytes = vec![
+            2 * 3 * 7 * 9 * 4,
+            5 * 3 * 3 * 2 * 4,
+            5 * 4,
+            2 * 5 * 3 * 5 * 4,
+        ];
+        assert!(MatmulTile::Tile64.fits(&conv_class));
+        let conv_challengers = conv_class.challengers(MatmulTile::Tile64, None, &[]);
+        assert!(
+            conv_challengers
+                .iter()
+                .any(|t| matches!(t, MatmulTile::SpecializedConv { .. }))
+        );
+        assert!(
+            conv_challengers
+                .iter()
+                .any(|t| matches!(t, MatmulTile::RegisterConv(_)))
+        );
+
+        let mut grad_w = conv_dispatch(ShaderEntry::Conv2dGradWeightGemm);
+        grad_w.matmul_epilogue = conv.matmul_epilogue.clone();
+        assert!(TuneClass::from_dispatch(&grad_w, None).is_none());
+
+        // 3. Dense MatMul with RoPE(head_dim=64) filters narrow 32-col tiles
+        //    and Register while keeping 64-col Scalar/Coop.
+        let mut rope_mm = dispatch();
+        rope_mm.params = vec![128, 64, 128, 0];
+        rope_mm.workgroups = [2, 2, 1];
+        rope_mm.matmul_epilogue = Some(MatMulEpilogue {
+            dag: PointwiseDAG {
+                n_inputs: 1,
+                ops: vec![Pw::LoadInput(0)],
+                output: 0,
+            },
+            inputs: Vec::new(),
+            neighbour: Some(NeighbourStage::RoPE {
+                head_dim: 64,
+                theta_bits: 10_000.0f32.to_bits(),
+                position: RoPEPosition::Static { pos_offset: 0 },
+                inverse: false,
+            }),
+            scatter: None,
+            paired: None,
+        });
+        let mut rope_class = TuneClass::from_dispatch(&rope_mm, None).expect("RoPE matmul tunes");
+        rope_class.binding_bytes = vec![128 * 128 * 4, 64 * 128 * 4, 128 * 128 * 4];
+        assert!(MatmulTile::Tile64.fits(&rope_class));
+        assert!(!MatmulTile::Tile32.fits(&rope_class));
+        let rope_challengers = rope_class.challengers(MatmulTile::Tile64, None, &[]);
+        assert!(rope_challengers.iter().all(|t| match *t {
+            MatmulTile::Register(_) => false,
+            MatmulTile::Scalar(s) => s.cols() >= 64,
+            _ => true,
+        }));
+        assert!(
+            rope_challengers
+                .iter()
+                .any(|t| matches!(t, MatmulTile::Scalar(s) if s.cols() >= 64))
+        );
+
+        // Serde round-trip of fused TuneClass keys.
+        let json = serde_json::to_string(&rope_class).unwrap();
+        let restored: TuneClass = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, rope_class);
     }
 
     #[test]

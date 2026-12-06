@@ -70,13 +70,24 @@ fn outlined_regions_get_egglog_saturation() {
         let count = |pred: fn(&Op) -> bool| opt.nodes().iter().filter(|n| pred(&n.op)).count();
         assert_eq!(
             count(|op| matches!(op, Op::FusedMatMulAdd)),
-            layers,
-            "one FusedMatMulAdd per layer"
+            0,
+            "egglog leaves MatMul+Add fusion to plan-level StoreSlot epilogues"
         );
         assert_eq!(
             count(|op| matches!(op, Op::Silu)),
             layers,
             "one Silu per layer"
+        );
+        // Compiling the optimized graph folds Add + Silu into each layer's MatMul StoreSlot.
+        let plan = compile::compile(&opt);
+        let fused_matmuls = plan
+            .dispatches
+            .iter()
+            .filter(|d| d.shader.is_matmul() && d.matmul_epilogue.is_some())
+            .count();
+        assert_eq!(
+            fused_matmuls, layers,
+            "every layer's Add+Silu must fuse into its MatMul StoreSlot"
         );
     }
 }
