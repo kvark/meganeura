@@ -28,9 +28,11 @@ struct Params {
 var<storage> matrix_a: array<f32>;
 $MATRIX_BINDINGS
 $FUSED_ADD_DECL
+$PROLOGUE_DECL
 var<uniform> params: Params;
 $SHARED_A_DECL
 $SHARED_B_DECL
+$PROLOGUE_CACHE_DECL
 $B_DEQUANT_FN
 
 // @section kernel
@@ -40,6 +42,7 @@ $ENTRY_SIGNATURE {
     let tile_row = select(($TILE_ROW), wgid.y, SPLITS > 1u) * $BM_U;
     let tile_col = wgid.x * $BN_U;
     let tid = ty * 16u + tx;
+    $PROLOGUE_CACHE_INIT
 
     $ACC_DECL
 
@@ -65,15 +68,5 @@ $ENTRY_SIGNATURE {
     }
 
     // Store results with bounds check and optional fused epilogue
-    let s = $ACC_ARRAY;
-    for (var i = 0u; i < $TM_U; i++) {
-        for (var j = 0u; j < $TN_U; j++) {
-            let row = tile_row + ty * $TM_U + i;
-            let col = tile_col + $OUTPUT_COLUMN;
-            if row < params.m && col < params.n {
-                let idx = ($C_INDEX) + split_id * params.m * params.n;
-                $STORE_BODY
-            }
-        }
-    }
+    $STORE_SECTION
 }

@@ -1527,3 +1527,53 @@ fn register_matmul_transposed_layouts_match_reference() {
         }
     }
 }
+
+#[test]
+fn rms_norm_transpose_matmul_matches_scalar() {
+    use meganeura::CoopPolicy;
+
+    // `fuse_rmsnorm_prologues` must NOT attach plain-A (PerRow/PerKCol) factors
+    // to MatMulAT: the norm's rows are A's reduction axis there.
+    let (r, c, n) = (256usize, 512usize, 256usize);
+    let mut g = Graph::new();
+    let x = g.input("x", &[r, c]);
+    let nw = g.parameter("nw", &[c]);
+    let w = g.parameter("w", &[r, n]);
+    let normed = g.rms_norm(x, nw, 1e-5);
+    let out = g.matmul_at(normed, w);
+    g.set_outputs(vec![out]);
+
+    let x_data: Vec<f32> = (0..r * c)
+        .map(|i| ((i as f32) * 0.013).sin() * 0.7)
+        .collect();
+    let nw_data: Vec<f32> = (0..c)
+        .map(|i| 0.8 + ((i as f32) * 0.07).cos() * 0.3)
+        .collect();
+    let w_data: Vec<f32> = (0..r * n)
+        .map(|i| ((i as f32) * 0.019).cos() * 0.1)
+        .collect();
+
+    let run = |coop: CoopPolicy| {
+        let mut cfg = crate::support::gpu::inference_config();
+        cfg.runtime.coop = coop;
+        let mut session = meganeura::build(&g, cfg).0;
+        session.set_input("x", &x_data);
+        session.set_parameter("nw", &nw_data);
+        session.set_parameter("w", &w_data);
+        session.step();
+        session.wait();
+        session.read_output(c * n)
+    };
+
+    let reference = run(CoopPolicy::Disabled);
+    let actual = run(CoopPolicy::AllowF16);
+    let max_err = reference
+        .iter()
+        .zip(&actual)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_err <= 2e-2,
+        "rms_norm -> transpose -> matmul (AllowF16) diverged from scalar: max_err={max_err}"
+    );
+}

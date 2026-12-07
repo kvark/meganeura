@@ -66,10 +66,6 @@ pub fn generate_tiled_coop_matmul(
 ) -> ShaderModule {
     assert!(shape.legal() && (1..=65535).contains(&splits));
     let (addend, variant) = coop_shape(group).expect("tiled cooperative matrix group");
-    assert!(
-        !addend || prologue.is_none(),
-        "prologue layout has no addend binding"
-    );
     let subgroup = checked_subgroup_kernel_width(subgroup);
     let wg_shape = WorkgroupMatmulShape {
         rows: CooperativeMatmulShape::ROWS,
@@ -109,10 +105,12 @@ pub fn generate_tiled_coop_matmul(
             fixed_splits: Some(splits),
             unaligned_loads: false,
             copies: 1,
+            epilogue_slices: 0,
             row_bounds: false,
             column_bounds: false,
             gather: [None, None],
             scatter: None,
+            scatter_spatial: None,
         },
     )
 }

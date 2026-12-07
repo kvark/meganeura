@@ -145,6 +145,7 @@ impl Session {
             sizes,
             output_index,
             device_local,
+            u32_bindings,
             sequences,
         } = prepare_comparison(class, &self.plan.dispatches[class.members[0]], &tiles);
         let Some(bytes) = sizes[1]
@@ -212,7 +213,7 @@ impl Session {
         );
         // Ordinary-magnitude inputs, the bytes qualification ends on as well.
         let mut inputs = Vec::new();
-        class_inputs(&mut inputs, class, &logical_sizes, &sizes, 0);
+        class_inputs(&mut inputs, class, &logical_sizes, &sizes, &u32_bindings, 0);
         for (index, data) in inputs.iter().enumerate() {
             if start.elapsed() >= options.max_time {
                 fail_remaining(&mut outcomes, TuneDecision::TimeBudget);
@@ -269,6 +270,7 @@ impl Session {
             class,
             &logical_sizes,
             &sizes,
+            &u32_bindings,
             &runs,
             &tiles,
             options,
@@ -539,6 +541,7 @@ fn qualify_finalists(
     class: &SearchClass,
     logical_sizes: &[usize],
     sizes: &[usize],
+    u32_bindings: &[(usize, u32)],
     runs: &[Option<Run<'_>>],
     tiles: &[MatmulTile],
     options: &TuneOptions,
@@ -571,6 +574,7 @@ fn qualify_finalists(
             class,
             logical_sizes,
             sizes,
+            u32_bindings,
             [
                 runs[0].as_ref().unwrap(),
                 runs[winner + 1].as_ref().unwrap(),
@@ -851,6 +855,7 @@ fn qualify(
     class: &SearchClass,
     logical_sizes: &[usize],
     sizes: &[usize],
+    u32_bindings: &[(usize, u32)],
     [incumbent, challenger]: [&Run<'_>; 2],
     reference: &mut [Option<Vec<f32>>; 2],
     start: Instant,
@@ -868,7 +873,14 @@ fn qualify(
     for pattern in [1u32, 0] {
         check_budget()?;
         let mut inputs = Vec::new();
-        class_inputs(&mut inputs, class, logical_sizes, sizes, pattern);
+        class_inputs(
+            &mut inputs,
+            class,
+            logical_sizes,
+            sizes,
+            u32_bindings,
+            pattern,
+        );
         for (index, data) in inputs.iter().enumerate() {
             // B is identical across patterns and already resident.
             if index != 1 {
@@ -1038,6 +1050,7 @@ mod tests {
             logical_sizes,
             sizes,
             output_index,
+            u32_bindings,
             sequences,
             ..
         } = prepare_comparison(
@@ -1060,7 +1073,7 @@ mod tests {
             &mut cleanup,
         );
         let mut inputs = Vec::new();
-        class_inputs(&mut inputs, class, &logical_sizes, &sizes, 0);
+        class_inputs(&mut inputs, class, &logical_sizes, &sizes, &u32_bindings, 0);
         for (i, data) in inputs.iter().enumerate() {
             scratch.upload(i, data, None);
         }

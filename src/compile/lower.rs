@@ -125,24 +125,20 @@ impl ExecutionPlan {
         let fuse = !target.serial_dispatch && !target.debug;
         if target.prepare_outputs.is_empty() {
             schedule_dispatches(self, target.serial_dispatch, fuse);
+            self.debug_validate("finalize_for_target");
             None
         } else {
-            Some(stages::schedule(
-                self,
-                target.prepare_outputs,
-                target.serial_dispatch,
-                fuse,
-            ))
+            let prep = stages::schedule(self, target.prepare_outputs, target.serial_dispatch, fuse);
+            self.debug_validate_prepared(&prep, "finalize_for_target(prepared)");
+            Some(prep)
         }
     }
 }
 
 pub(crate) fn tiled_coop_shared_bytes(dispatch: &Dispatch, shape: CooperativeMatmulShape) -> u64 {
+    let per_row = super::IndexMap::<()>::per_row();
     let row_factors = dispatch.matmul_prologue.as_ref().map_or(0, |p| {
-        p.factors
-            .iter()
-            .filter(|f| f.1 == super::PrologueLoadKind::PerRow)
-            .count()
+        p.inputs.iter().filter(|inp| inp.map == per_row).count()
     });
     u64::from(shape.shared_bytes()) + row_factors as u64 * 64 * 4
 }
@@ -236,7 +232,7 @@ pub(crate) fn select_workgroup_matmuls(
             || dispatch
                 .matmul_epilogue
                 .as_ref()
-                .is_some_and(|e| shape.subgroup_rows == 0 || !e.inputs.is_empty())
+                .is_some_and(|e| shape.subgroup_rows == 0 || !e.inputs.is_empty() || splits > 1)
             || dispatch.full_precision()
             || dispatch.weight_format != WeightFormat::F32
             || (types.is_none() && dispatch.schedule_locked)
@@ -278,6 +274,9 @@ pub(crate) fn select_workgroup_matmuls(
 /// Mutates the plan in place. Tuning may replace these initial choices by
 /// measurement, asking the same families what is legal.
 fn select_target_variants(plan: &mut ExecutionPlan, target: &matmul::Target, fuse_prologues: bool) {
+    // Lowering may insert split-K dispatches or delete fused norms,
+    // invalidating any barrier groups computed before lowering.
+    plan.groups.clear();
     let coop_config = target.cooperative.as_ref();
     reset_workgroup_matmuls(plan);
     select_conv_paths(plan, coop_config, target.allow_raw_f16);

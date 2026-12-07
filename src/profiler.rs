@@ -747,17 +747,18 @@ fn capture_windows(
 
     let mut dispatches = Vec::with_capacity(dispatch_count);
     for (index, dispatch) in plan.dispatches.iter().enumerate() {
+        let mut seen_reads = std::collections::HashSet::new();
         let input_buffer_bytes = dispatch
-            .input_buffers
-            .iter()
+            .read_buffers()
+            .filter(|buffer| seen_reads.insert(*buffer))
             .map(|buffer| plan.buffers[buffer.0 as usize])
             .sum();
-        let output_buffer_bytes = plan.buffers[dispatch.output_buffer.0 as usize]
-            + dispatch
-                .extra_outputs
-                .iter()
-                .map(|buffer| plan.buffers[buffer.0 as usize])
-                .sum::<usize>();
+        let mut seen_writes = std::collections::HashSet::new();
+        let output_buffer_bytes = dispatch
+            .write_buffers()
+            .filter(|buffer| seen_writes.insert(*buffer))
+            .map(|buffer| plan.buffers[buffer.0 as usize])
+            .sum::<usize>();
         let median_ms = dispatch_medians[index];
         dispatches.push(DispatchProfile {
             index,
