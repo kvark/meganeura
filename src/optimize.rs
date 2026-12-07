@@ -652,6 +652,7 @@ fn egglog_prelude(prog: &mut String, pack_swiglu: bool) {
 (relation AttentionLayout (i64 i64))
 (relation AttentionNativeF32 (i64))
 (relation Rank2 (Op))
+(relation CanFusePrologue (Op))
 (relation HasGatherPrologue (Op))
 (relation CanUnfuseEpi (Op))
 (relation SingleUse (Op))
@@ -841,6 +842,7 @@ struct NodeFacts {
     is_f32: bool,
     is_rank2_f32: bool,
     single_use: bool,
+    can_fuse_prologue: bool,
     has_gather_prologue: bool,
     can_unfuse_epi: bool,
 }
@@ -850,6 +852,7 @@ impl NodeFacts {
         is_f32: true,
         is_rank2_f32: true,
         single_use: true,
+        can_fuse_prologue: true,
         has_gather_prologue: true,
         can_unfuse_epi: true,
     };
@@ -859,6 +862,7 @@ impl NodeFacts {
             is_f32: self.is_f32 && other.is_f32,
             is_rank2_f32: self.is_rank2_f32 && other.is_rank2_f32,
             single_use: self.single_use && other.single_use,
+            can_fuse_prologue: self.can_fuse_prologue && other.can_fuse_prologue,
             has_gather_prologue: self.has_gather_prologue && other.has_gather_prologue,
             can_unfuse_epi: self.can_unfuse_epi && other.can_unfuse_epi,
         }
@@ -901,8 +905,45 @@ impl GraphUseInfo {
             let is_private = !is_output[id];
             let single_use = is_private && consumer_counts[id] == 1;
 
-            let is_norm = is_private && is_rank2_f32 && matches!(node.op, Op::RmsNorm { .. });
-            let has_gather_prologue = is_norm;
+            let can_fuse_prologue = single_use
+                && is_rank2_f32
+                && node.inputs.len() <= 4
+                && matches!(
+                    node.op,
+                    Op::Relu
+                        | Op::Sigmoid
+                        | Op::Silu
+                        | Op::Gelu
+                        | Op::GeluErf
+                        | Op::Neg
+                        | Op::Tanh
+                        | Op::Exp
+                        | Op::Sqrt
+                        | Op::Recip
+                        | Op::Abs
+                        | Op::Scale { .. }
+                        | Op::Add
+                        | Op::Mul
+                        | Op::BiasAdd
+                        | Op::BiasMul
+                        | Op::SwiGLU
+                        | Op::GeGLU
+                        | Op::SiluGrad
+                );
+            let is_gather = single_use
+                && is_rank2_f32
+                && (matches!(
+                    node.op,
+                    Op::Permute { .. } | Op::SwiGLUConcat | Op::GeGLUConcat
+                ) || (matches!(node.op, Op::Embedding)
+                    && node
+                        .inputs
+                        .get(1)
+                        .is_some_and(|&tbl| g.node(tbl).ty.dtype == crate::graph::DType::F32)));
+            let is_norm = is_private
+                && is_rank2_f32
+                && matches!(node.op, Op::RmsNorm { .. } | Op::LayerNorm { .. });
+            let has_gather_prologue = is_gather || is_norm;
 
             let can_unfuse_epi = single_use
                 && is_rank2_f32
@@ -933,6 +974,7 @@ impl GraphUseInfo {
                 is_f32,
                 is_rank2_f32,
                 single_use,
+                can_fuse_prologue,
                 has_gather_prologue,
                 can_unfuse_epi,
             });
@@ -998,6 +1040,9 @@ fn segment_program(
             prog.push_str(&format!("(SingleUse {b})\n"));
         }
         if include_search_facts {
+            if facts.can_fuse_prologue {
+                prog.push_str(&format!("(CanFusePrologue {b})\n"));
+            }
             if facts.has_gather_prologue {
                 prog.push_str(&format!("(HasGatherPrologue {b})\n"));
             }
@@ -1723,6 +1768,7 @@ const FUSION_EPILOGUE_FAMILIES: [&str; 3] = ["MatMul", "MatMulAT", "MatMulBT"];
 
 #[derive(Clone, Copy)]
 enum FusionRuleKind {
+    FusePrologue,
     UnfusePrologue,
     UnfuseEpilogue,
 }
@@ -1738,6 +1784,14 @@ pub(super) fn fusion_specs() -> &'static [FusionSpec] {
     static SPECS: std::sync::LazyLock<Vec<FusionSpec>> = std::sync::LazyLock::new(|| {
         let mut out = Vec::new();
         for &logical in &FUSION_PROLOGUE_FAMILIES {
+            out.push(FusionSpec {
+                pair: (format!("{logical}__fuse_pro"), logical),
+                fusion: ContractionFusion {
+                    fuse_pointwise_prologue: true,
+                    ..ContractionFusion::default()
+                },
+                kind: FusionRuleKind::FusePrologue,
+            });
             out.push(FusionSpec {
                 pair: (format!("{logical}__unfuse_pro"), logical),
                 fusion: ContractionFusion {
@@ -1864,6 +1918,12 @@ fn tile_equality_rules() -> String {
         let (sorts, args) = ("Op Op", "?a ?b");
         let _ = writeln!(program, "(constructor {name} ({sorts}) Op)");
         match spec.kind {
+            FusionRuleKind::FusePrologue => {
+                let _ = writeln!(
+                    program,
+                    "(rewrite ({logical} {args}) ({name} {args}) :when ((CanFusePrologue ?a)))"
+                );
+            }
             FusionRuleKind::UnfusePrologue => {
                 let _ = writeln!(
                     program,

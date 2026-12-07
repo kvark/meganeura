@@ -64,12 +64,14 @@ use std::{io, path::Path};
 // Version 13 reduces loss partials into a scalar, lowers LayerNorm to the
 // two-pass kernel, carries RoPE's static offset into the dynamic kernels, and
 // changes which dispatches fusion may merge.
+// Version 56 adds load-side contraction fusion: a load slot carries a
+// pointwise DAG and an input gather, and split norm statistics passes.
 // Version 55 adds store-side contraction fusion: K-split partial sums take
 // the product's store slot, and a plan records `skip_late_fusion`.
 // Version 54 stores contraction prologues and epilogues as load and store
 // slots with index maps. Versions 48-53 were written by unmerged builds of
 // the fusion stack (#401-#425); skipping them rejects their plans.
-const CACHE_FORMAT_VERSION: u32 = 55;
+const CACHE_FORMAT_VERSION: u32 = 56;
 
 /// Cached execution plan with a graph fingerprint for invalidation.
 #[derive(Serialize, Deserialize)]
@@ -367,8 +369,8 @@ mod tests {
     #[test]
     fn plan_fields_match_the_cache_format_version() {
         use crate::compile::{
-            BufferRef, GemvRmsNorm, IndexMap, LoadSlot, NeighbourStage, PairedStore, RoPEPosition,
-            SlotInput, StoreSlot,
+            BufferRef, GemvRmsNorm, IndexMap, LoadGather, LoadSlot, NeighbourStage, PairedStore,
+            RoPEPosition, SlotInput, StoreSlot,
         };
         use crate::schedule::{PointwiseDAG, Pw};
         let mut g = Graph::new();
@@ -389,6 +391,8 @@ mod tests {
         let product = &mut plan.dispatches[0];
         product.matmul_prologue = Some(LoadSlot {
             inputs: vec![input(0)],
+            dag: Some(dag.clone()),
+            gather: Some(LoadGather::paired(64, 32)),
         });
         product.matmul_epilogue = Some(StoreSlot {
             dag: dag.clone(),
@@ -422,7 +426,7 @@ mod tests {
             });
         assert_eq!(
             (CACHE_FORMAT_VERSION, digest),
-            (55, 0x0d59_d43b_ff37_ad2e),
+            (56, 0xc21e_8a44_18ae_7049),
             "stored plan fields changed: {fields:#?}"
         );
     }

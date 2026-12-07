@@ -791,6 +791,11 @@ fn dispatch_tune_bindings(dispatch: &Dispatch) -> Option<Vec<BufferRef>> {
         true
     };
     if let Some(ref pro) = dispatch.matmul_prologue {
+        if let Some(idx) = pro.gather_indices_buf()
+            && !push_extra(idx)
+        {
+            return None;
+        }
         for inp in &pro.inputs {
             if !push_extra(inp.buf) {
                 return None;
@@ -847,6 +852,15 @@ fn rewire_tune_bindings(dispatch: &mut Dispatch, output_index: usize) -> Vec<(us
             .or_insert(bound);
     };
     if let Some(ref mut pro) = dispatch.matmul_prologue {
+        if let Some(ref mut gather) = pro.gather {
+            let bound = gather.map.indirection.as_ref().map(|ind| match ind.bound {
+                IndexBound::Clamp(n) | IndexBound::Guard(n) => n,
+            });
+            *gather = gather.map_buf(|&b| remap(b));
+            if let (Some(buf), Some(bound)) = (gather.map.indirect_buf(), bound) {
+                record_u32(*buf, bound);
+            }
+        }
         for inp in &mut pro.inputs {
             inp.buf = remap(inp.buf);
         }
@@ -863,7 +877,7 @@ fn rewire_tune_bindings(dispatch: &mut Dispatch, output_index: usize) -> Vec<(us
         }
         if let Some(ref mut scatter) = epi.scatter {
             let bound = scatter.indirection.as_ref().map(|ind| match ind.bound {
-                IndexBound::Guard(n) => n,
+                IndexBound::Clamp(n) | IndexBound::Guard(n) => n,
             });
             *scatter = scatter.map_buf(|&b| remap(b));
             if let (Some(buf), Some(bound)) = (scatter.indirect_buf(), bound) {
@@ -2480,7 +2494,12 @@ fn typed_inputs(
     sizes: &[usize],
 ) -> Vec<Vec<f32>> {
     let (m, n, k) = (class.m as usize, class.n as usize, class.k as usize);
-    let elements = [m * k, k * n, m * n];
+    let a_elements = if class.has_load_gather() {
+        sizes[0] / crate::codegen::MatrixTypes::bytes(types.a)
+    } else {
+        m * k
+    };
+    let elements = [a_elements, k * n, m * n];
     let base_count = if class.has_addend() { 3 } else { 2 };
     let mut out: Vec<Vec<f32>> = [types.a, types.b, crate::DType::F32]
         .into_iter()
