@@ -1785,8 +1785,18 @@ mod tests {
 
     #[derive(Clone, Copy, Debug)]
     enum FusedKind {
-        /// Epilogue: unary ReLU, absorbed before path selection.
-        Relu,
+        /// Epilogue: `PerCol` bias + unary ReLU.
+        BiasRelu,
+        /// Epilogue: multi-input `PerCol` bias + `PerElement` scale.
+        BiasScaleElem,
+        /// Epilogue: `PerCol` bias + `OutputScatter::Transpose2D`.
+        BiasTranspose2D,
+        /// Epilogue: `PairwiseStage::RoPE` (`head_dim = 32`).
+        Rope32,
+        /// Epilogue: `PairwiseStage::RoPE` (`head_dim = 64`).
+        Rope64,
+        /// Epilogue: `OutputScatter::Permute`.
+        PermuteScatter,
         /// Late 2-phase norm prologue: `RmsNorm` -> `RmsNormRsqrt` + `PerRow`/`PerKCol` factors
         /// (fused on cooperative paths; scalar paths keep RmsNorm materialized by design).
         RmsNormPrologue,
@@ -1796,7 +1806,15 @@ mod tests {
 
     impl crate::kernels::sweep::Case<Path> for FusedSweep {
         type Kind = FusedKind;
-        const KINDS: &'static [FusedKind] = &[FusedKind::Relu, FusedKind::RmsNormPrologue];
+        const KINDS: &'static [FusedKind] = &[
+            FusedKind::BiasRelu,
+            FusedKind::BiasScaleElem,
+            FusedKind::BiasTranspose2D,
+            FusedKind::Rope32,
+            FusedKind::Rope64,
+            FusedKind::PermuteScatter,
+            FusedKind::RmsNormPrologue,
+        ];
 
         fn admits_variant(variant: Path, kind: FusedKind) -> Result<(), &'static str> {
             match kind {
@@ -1807,26 +1825,82 @@ mod tests {
             }
         }
 
-        fn admits_extents(_: FusedKind, _: [u32; 3]) -> Result<(), &'static str> {
-            Ok(())
+        fn admits_extents(kind: FusedKind, [_m, n, _k]: [u32; 3]) -> Result<(), &'static str> {
+            match kind {
+                FusedKind::Rope32 if !n.is_multiple_of(32) => {
+                    Err("N is not a multiple of RoPE head_dim=32")
+                }
+                FusedKind::Rope64 if !n.is_multiple_of(64) => {
+                    Err("N is not a multiple of RoPE head_dim=64")
+                }
+                FusedKind::PermuteScatter if !n.is_multiple_of(2) => {
+                    Err("N must be even for a 3D Permute scatter")
+                }
+                _ => Ok(()),
+            }
         }
 
         fn test_tail(variant: Path, kind: FusedKind) -> bool {
             // WideTile's occupancy floor requires 1024x512 (524K outputs per
-            // dispatch), so run ragged tails on the epilogue kind only to
-            // keep software Vulkan CI fast.
-            variant != Path::WideTile || matches!(kind, FusedKind::Relu)
+            // dispatch), so run ragged tails on representative epilogue,
+            // scatter, and prologue kinds to keep software Vulkan CI fast.
+            if variant == Path::WideTile {
+                matches!(
+                    kind,
+                    FusedKind::BiasRelu | FusedKind::BiasTranspose2D | FusedKind::PermuteScatter
+                )
+            } else {
+                true
+            }
         }
 
         fn graph(kind: FusedKind, extents: [u32; 3]) -> crate::Graph {
             let [m, n, k] = extents.map(|extent| extent as usize);
             let mut g = crate::Graph::new();
             let out = match kind {
-                FusedKind::Relu => {
+                FusedKind::BiasRelu => {
+                    let a = g.parameter("a", &[m, k]);
+                    let b = g.parameter("b", &[k, n]);
+                    let bias = g.parameter("bias", &[n]);
+                    let mm = g.matmul(a, b);
+                    let biased = g.bias_add(mm, bias);
+                    g.relu(biased)
+                }
+                FusedKind::BiasScaleElem => {
+                    let a = g.parameter("a", &[m, k]);
+                    let b = g.parameter("b", &[k, n]);
+                    let bias = g.parameter("bias", &[n]);
+                    let scale = g.parameter("scale", &[m, n]);
+                    let mm = g.matmul(a, b);
+                    let biased = g.bias_add(mm, bias);
+                    g.mul(biased, scale)
+                }
+                FusedKind::BiasTranspose2D => {
+                    let a = g.parameter("a", &[m, k]);
+                    let b = g.parameter("b", &[k, n]);
+                    let bias = g.parameter("bias", &[n]);
+                    let mm = g.matmul(a, b);
+                    let biased = g.bias_add(mm, bias);
+                    g.transpose(biased)
+                }
+                FusedKind::Rope32 => {
                     let a = g.parameter("a", &[m, k]);
                     let b = g.parameter("b", &[k, n]);
                     let mm = g.matmul(a, b);
-                    g.relu(mm)
+                    g.rope(mm, 10_000.0, 32)
+                }
+                FusedKind::Rope64 => {
+                    let a = g.parameter("a", &[m, k]);
+                    let b = g.parameter("b", &[k, n]);
+                    let mm = g.matmul(a, b);
+                    g.rope(mm, 10_000.0, 64)
+                }
+                FusedKind::PermuteScatter => {
+                    let a = g.parameter("a", &[m, k]);
+                    let b = g.parameter("b", &[k, n]);
+                    let mm = g.matmul(a, b);
+                    let mm3 = g.reshape(mm, &[m, 2, n / 2]);
+                    g.permute(mm3, &[0, 2, 1])
                 }
                 FusedKind::RmsNormPrologue => {
                     let x = g.parameter("x", &[m, k]);
@@ -1841,9 +1915,34 @@ mod tests {
         }
 
         fn problem(kind: FusedKind, extents: [u32; 3]) -> Problem {
+            use crate::compile::Footprint;
             let mut problem = Problem::plain(Layout::Plain, extents, false);
             match kind {
-                FusedKind::Relu => problem.attachments.has_store = true,
+                FusedKind::BiasRelu | FusedKind::BiasScaleElem => {
+                    problem.attachments.has_store = true;
+                }
+                FusedKind::BiasTranspose2D => {
+                    problem.attachments.has_store = true;
+                    problem.attachments.has_store_scatter = true;
+                }
+                FusedKind::Rope32 => {
+                    problem.attachments.has_store = true;
+                    problem.attachments.neighbour_footprint = Some(Footprint {
+                        row_group: 1,
+                        col_group: 32,
+                    });
+                }
+                FusedKind::Rope64 => {
+                    problem.attachments.has_store = true;
+                    problem.attachments.neighbour_footprint = Some(Footprint {
+                        row_group: 1,
+                        col_group: 64,
+                    });
+                }
+                FusedKind::PermuteScatter => {
+                    problem.attachments.has_store = true;
+                    problem.attachments.has_store_scatter = true;
+                }
                 FusedKind::RmsNormPrologue => {
                     // Late RmsNorm prologue fusion runs after path selection.
                 }
@@ -1918,6 +2017,7 @@ mod tests {
             dispatch: &Dispatch,
             plan: &crate::compile::ExecutionPlan,
         ) -> Result<(), String> {
+            use crate::compile::NeighbourStage;
             use crate::schedule::Pw;
             let expected_dispatches = match kind {
                 // RmsNormPrologue emits one RmsNormStats dispatch + one fused MatMul.
@@ -1932,17 +2032,107 @@ mod tests {
                 ));
             }
             match kind {
-                FusedKind::Relu => {
+                FusedKind::BiasRelu => {
                     let epi = dispatch
                         .matmul_epilogue
                         .as_ref()
-                        .ok_or("expected fused ReLU epilogue")?;
-                    if !epi.inputs.is_empty()
-                        || epi.scatter.is_some()
-                        || epi.neighbour.is_some()
-                        || !epi.dag.ops.iter().any(|op| matches!(op, Pw::Relu(_)))
+                        .ok_or("expected fused Bias+ReLU epilogue")?;
+                    if epi.inputs.len() != 1 || epi.scatter.is_some() || epi.neighbour.is_some() {
+                        return Err(format!("unexpected BiasRelu epilogue: {epi:?}"));
+                    }
+                    let has_add = epi.dag.ops.iter().any(|op| matches!(op, Pw::Add(_, _)));
+                    let has_relu = epi.dag.ops.iter().any(|op| matches!(op, Pw::Relu(_)));
+                    if !has_add || !has_relu {
+                        return Err(format!(
+                            "expected Add + Relu in BiasRelu epilogue DAG, got {:?}",
+                            epi.dag.ops
+                        ));
+                    }
+                }
+                FusedKind::BiasScaleElem => {
+                    let epi = dispatch
+                        .matmul_epilogue
+                        .as_ref()
+                        .ok_or("expected fused Bias+ScaleElem epilogue")?;
+                    if epi.inputs.len() != 2 {
+                        return Err(format!(
+                            "expected 2 epilogue inputs, got {}",
+                            epi.inputs.len()
+                        ));
+                    }
+                    let has_add = epi.dag.ops.iter().any(|op| matches!(op, Pw::Add(_, _)));
+                    let has_mul = epi.dag.ops.iter().any(|op| matches!(op, Pw::Mul(_, _)));
+                    if !has_add || !has_mul {
+                        return Err(format!(
+                            "expected Add + Mul in BiasScaleElem epilogue DAG, got {:?}",
+                            epi.dag.ops
+                        ));
+                    }
+                }
+                FusedKind::BiasTranspose2D => {
+                    let epi = dispatch
+                        .matmul_epilogue
+                        .as_ref()
+                        .ok_or("expected fused Bias+Transpose2D epilogue")?;
+                    if !epi
+                        .scatter
+                        .as_ref()
+                        .is_some_and(IndexMap::is_row_contiguous_transpose)
                     {
-                        return Err(format!("unexpected ReLU epilogue: {epi:?}"));
+                        return Err(format!(
+                            "expected Transpose2D scatter, got {:?}",
+                            epi.scatter
+                        ));
+                    }
+                    if epi.inputs.len() != 1
+                        || !epi.dag.ops.iter().any(|op| matches!(op, Pw::Add(_, _)))
+                    {
+                        return Err(format!(
+                            "expected fused BiasAdd alongside Transpose2D, got {epi:?}"
+                        ));
+                    }
+                }
+                FusedKind::Rope32 => {
+                    let epi = dispatch
+                        .matmul_epilogue
+                        .as_ref()
+                        .ok_or("expected fused RoPE-32 epilogue")?;
+                    if !matches!(
+                        epi.neighbour,
+                        Some(NeighbourStage::RoPE { head_dim: 32, .. })
+                    ) {
+                        return Err(format!(
+                            "expected RoPE-32 neighbour, got {:?}",
+                            epi.neighbour
+                        ));
+                    }
+                }
+                FusedKind::Rope64 => {
+                    let epi = dispatch
+                        .matmul_epilogue
+                        .as_ref()
+                        .ok_or("expected fused RoPE-64 epilogue")?;
+                    if !matches!(
+                        epi.neighbour,
+                        Some(NeighbourStage::RoPE { head_dim: 64, .. })
+                    ) {
+                        return Err(format!(
+                            "expected RoPE-64 neighbour, got {:?}",
+                            epi.neighbour
+                        ));
+                    }
+                }
+                FusedKind::PermuteScatter => {
+                    let epi = dispatch
+                        .matmul_epilogue
+                        .as_ref()
+                        .ok_or("expected fused Permute scatter epilogue")?;
+                    if !epi
+                        .scatter
+                        .as_ref()
+                        .is_some_and(|s| s.indirect_buf().is_none())
+                    {
+                        return Err(format!("expected Permute scatter, got {:?}", epi.scatter));
                     }
                 }
                 FusedKind::RmsNormPrologue => {
@@ -1964,9 +2154,9 @@ mod tests {
         }
     }
 
-    /// Every matmul path the device has, preferred in turn, across the fused
-    /// epilogue and norm prologue slots, asserting both reference parity and
-    /// that the fused path ran.
+    /// Every matmul path the device has, preferred in turn, across fused
+    /// epilogue, scatter, pairwise RoPE, and norm prologue
+    /// slots, asserting both reference parity and that the fused path ran.
     #[test]
     fn every_fused_path_against_the_reference() {
         crate::kernels::sweep::run_cases::<Path, FusedSweep>();

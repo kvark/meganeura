@@ -53,6 +53,17 @@ impl Dispatch {
     }
 }
 
+impl Dispatch {
+    /// Whether this product's store epilogue, if any, can move onto the
+    /// `SumRows` that adds its K partitions. See [`epilogue_fits_sum_rows`].
+    fn epilogue_fits_sum_rows(&self) -> bool {
+        self.matmul_epilogue.as_ref().is_none_or(|epilogue| {
+            self.product()
+                .is_some_and(|product| epilogue_fits_sum_rows(Some(epilogue), product.n))
+        })
+    }
+}
+
 /// Output columns one SumRows workgroup covers.
 fn sum_rows_columns(serial_rows: bool) -> u32 {
     if serial_rows { 256 } else { 32 }
@@ -114,18 +125,29 @@ pub(crate) fn epilogue_fits_sum_rows(epilogue: Option<&super::MatMulEpilogue>, n
 impl ExecutionPlan {
     /// Short partial sums avoid losing small contributions in long scalar
     /// reductions, notably the vocabulary projection's input gradient.
-    /// Apply after cooperative selection; preserve explicitly pinned schedules
-    /// and kernels with epilogues that cannot be moved across the reduction.
+    /// Apply after cooperative selection; preserve explicitly pinned schedules.
+    /// Non-neighbour store epilogues (pointwise DAGs + output scatters) are
+    /// moved onto the `SumRows` partial-sum reduction instead of refusing.
     pub(crate) fn split_long_scalar_products(&mut self) {
         let mut budget = 32 * 1024 * 1024;
         for index in (0..self.dispatches.len()).rev() {
             let dispatch = &self.dispatches[index];
-            if dispatch.use_coop() || dispatch.matmul_epilogue.is_some() {
+            if dispatch.use_coop()
+                || !dispatch.epilogue_fits_sum_rows()
+                || dispatch.schedule_locked
+                || dispatch.horizontal_batch >= 2
+                || !dispatch.extra_outputs.is_empty()
+                || dispatch.workgroups[2] != 1
+            {
                 continue;
             }
-            let Some(class) = TuneClass::from_dispatch(dispatch, None)
-                .filter(|c| c.shader.is_matmul() && c.k >= crate::kernels::matmul::LONG_SCALAR_K)
-            else {
+            let Some(product) = dispatch.product().filter(|p| {
+                p.k >= crate::kernels::matmul::LONG_SCALAR_K
+                    && matches!(
+                        p.weights,
+                        super::WeightFormat::F32 | super::WeightFormat::F16
+                    )
+            }) else {
                 continue;
             };
             let tile_size = match dispatch.kernel {
@@ -145,7 +167,7 @@ impl ExecutionPlan {
             // pass over a vocabulary projection's weights. SmolLM2's input
             // gradient (128 × 576 over K = 49152) took 0.621 ms on 64×64,
             // 0.500 with vector fragments, 0.482 on 128×64 (RTX 5070).
-            let rows = if tile_size == 64 && class.m >= 128 {
+            let rows = if tile_size == 64 && product.m >= 128 {
                 128
             } else {
                 tile_size
@@ -153,10 +175,10 @@ impl ExecutionPlan {
             let wide = crate::codegen::ScalarMatmulShape {
                 tile_size: rows,
                 tile_n: if rows == 128 { 64 } else { 0 },
-                vector_fragments: tile_size == 64,
+                vector_fragments: tile_size == 64 && dispatch.matmul_prologue.is_none(),
                 ..shape
             };
-            let splits = class.k.div_ceil(1024);
+            let splits = product.k.div_ceil(1024);
             let buffers = self.buffers.len();
             if self.split_matmul(index, wide, splits, budget).is_ok()
                 || self.split_matmul(index, shape, splits, budget).is_ok()
@@ -170,15 +192,21 @@ impl ExecutionPlan {
     /// into K partitions, as [`crate::kernels::matmul::scalar_partitions`]
     /// chooses. A 64-row product with K = 1024 has 16 workgroups of 32×32,
     /// each walking 32 dependent K stages; partitions give the device
-    /// workgroups to switch between while loads are in flight. Apply after
-    /// cooperative selection and before epilogue or prologue fusion.
+    /// workgroups to switch between while loads are in flight. Input prologues
+    /// commute across K partitions and stay fused on the split producer; a
+    /// neighbour stage moves to the `SumRows`. SmolLM2-135M's rotated key
+    /// projection at prefill splits like the value projection: the GPU step
+    /// takes 22.54 ms split and 22.75 ms whole on Arc B570, 7.17 and 7.10 ms on
+    /// RTX 5070.
     pub(crate) fn split_low_occupancy_scalar_products(&mut self) {
         let mut budget = 32 * 1024 * 1024;
         for index in (0..self.dispatches.len()).rev() {
             let dispatch = &self.dispatches[index];
             if dispatch.use_coop()
-                || dispatch.matmul_epilogue.is_some()
-                || dispatch.matmul_prologue.is_some()
+                || !dispatch.epilogue_fits_sum_rows()
+                || dispatch.schedule_locked
+                || dispatch.horizontal_batch >= 2
+                || !dispatch.extra_outputs.is_empty()
                 || dispatch.workgroups[2] != 1
             {
                 continue;
@@ -189,14 +217,14 @@ impl ExecutionPlan {
             ) {
                 continue;
             }
-            let Some(class) = TuneClass::from_dispatch(dispatch, None).filter(|c| {
-                c.shader.is_matmul()
-                    && c.batch_dispatches() == 1
-                    && c.weight_format == super::WeightFormat::F32
-            }) else {
+            let Some(product) = dispatch
+                .product()
+                .filter(|p| p.weights == super::WeightFormat::F32)
+            else {
                 continue;
             };
-            let Some(splits) = crate::kernels::matmul::scalar_partitions(class.m, class.n, class.k)
+            let Some(splits) =
+                crate::kernels::matmul::scalar_partitions(product.m, product.n, product.k)
             else {
                 continue;
             };
@@ -233,12 +261,13 @@ impl ExecutionPlan {
             || dispatch.schedule_locked
             || dispatch.weight_format != super::WeightFormat::F32
             || dispatch.horizontal_batch > 1
-            || dispatch.matmul_epilogue.is_some()
+            || (splits == 1 && dispatch.matmul_epilogue.is_some())
+            || (splits > 1 && !dispatch.epilogue_fits_sum_rows())
             || dispatch.workgroups[2] != 1
             || !dispatch.shader.is_matmul()
         {
             return Err(TuneError(
-                "tiled native f32 requires an unfused cooperative product",
+                "tiled native f32 requires an eligible cooperative product",
             ));
         }
         // Tiled native f32 only supports legacy multiplicative PerRow/PerKCol
@@ -269,7 +298,7 @@ impl ExecutionPlan {
                 "tiled native f32 needs complete tiles and a K stage per partition",
             ));
         }
-        if dispatch.input_buffers.contains(&dispatch.output_buffer) {
+        if dispatch.read_buffers().any(|b| b == dispatch.output_buffer) {
             return Err(TuneError(
                 "tiled native f32 cannot alias an input with its output",
             ));
@@ -303,7 +332,7 @@ impl ExecutionPlan {
             self.dispatches[index] = producer;
             return Ok(());
         }
-        self.splice_k_partials(index, producer, columns, splits, max_partial_bytes)
+        self.splice_k_partials(index, producer, m, n, splits, max_partial_bytes)
     }
 
     /// Redirect dispatch `index` into a new partial buffer of `splits`
@@ -315,14 +344,25 @@ impl ExecutionPlan {
         splits: u32,
         serial_rows: bool,
         max_partial_bytes: usize,
+        epilogue_dims: Option<(u32, u32)>,
     ) -> Result<usize, TuneError> {
+        let has_epilogue = self.dispatches[index].matmul_epilogue.is_some();
+        let serial_rows = serial_rows || has_epilogue;
         let bytes = partial_bytes(columns, splits, serial_rows, max_partial_bytes)?;
         let partial = BufferRef(
             u32::try_from(self.buffers.len()).map_err(|_| TuneError("too many buffers"))?,
         );
         let output = self.dispatches[index].output_buffer;
-        let reduction =
+        let epilogue = self.dispatches[index].matmul_epilogue.take();
+        let mut reduction =
             self.dispatches[index].partial_sum(partial, output, columns, splits, serial_rows);
+        if let Some(epi) = epilogue {
+            let (mat_m, mat_n) =
+                epilogue_dims.expect("epilogue_dims required when splicing epilogue onto SumRows");
+            reduction.params = vec![splits, columns, mat_m, mat_n];
+            reduction.workgroups = [columns.div_ceil(256), 1, 1];
+            reduction.matmul_epilogue = Some(epi);
+        }
         self.dispatches[index].output_buffer = partial;
         self.buffers.push(bytes);
         self.dispatches.insert(index + 1, reduction);
@@ -343,6 +383,7 @@ impl ExecutionPlan {
         let Some(reduction) = self.dispatches.iter().position(|r| {
             r.shader == ShaderEntry::SumRows
                 && r.input_buffers == [partial]
+                && r.matmul_epilogue.is_none()
                 && r.params.len() == 4
                 && r.params[3] == 0
         }) else {
@@ -364,23 +405,33 @@ impl ExecutionPlan {
     }
 
     /// Replace dispatch `index` by `producer`, redirected to a new buffer of
-    /// `splits` partial `columns`-element results, and a SumRows of those
-    /// partials into the original output.
+    /// `splits` partial `m * n`-element results, and a `SumRows` of those
+    /// partials into the original output. Any non-neighbour `matmul_epilogue`
+    /// on `producer` is transferred onto the `SumRows` reduction dispatch.
     fn splice_k_partials(
         &mut self,
         index: usize,
         mut producer: Dispatch,
-        columns: u32,
+        mat_m: u32,
+        mat_n: u32,
         splits: u32,
         max_partial_bytes: usize,
     ) -> Result<(), TuneError> {
+        let columns = mat_m
+            .checked_mul(mat_n)
+            .ok_or(TuneError("matrix size overflow"))?;
         let bytes = partial_bytes(columns, splits, true, max_partial_bytes)?;
         let partial = BufferRef(
             u32::try_from(self.buffers.len()).map_err(|_| TuneError("too many buffers"))?,
         );
         let dispatch = &self.dispatches[index];
-        let reduction =
+        let mut reduction =
             dispatch.partial_sum(partial, dispatch.output_buffer, columns, splits, true);
+        if let Some(epilogue) = producer.matmul_epilogue.take() {
+            debug_assert!(epilogue_fits_sum_rows(Some(&epilogue), mat_n));
+            reduction.matmul_epilogue = Some(epilogue);
+            reduction.params = vec![splits, columns, mat_m, mat_n];
+        }
         producer.output_buffer = partial;
         producer.label = format!("{} split-K {splits}", dispatch.label);
         self.buffers.push(bytes);
@@ -459,35 +510,105 @@ impl ExecutionPlan {
             .dispatches
             .get(index)
             .ok_or(TuneError("missing matrix dispatch"))?;
-        let mut class = TuneClass::from_dispatch(dispatch, None)
-            .filter(|c| {
-                c.shader.is_matmul()
-                    && matches!(
-                        c.weight_format,
-                        super::WeightFormat::F32 | super::WeightFormat::F16
-                    )
+        let product = dispatch
+            .product()
+            .filter(|p| {
+                matches!(
+                    p.weights,
+                    super::WeightFormat::F32 | super::WeightFormat::F16
+                )
             })
             .ok_or(TuneError("split-K requires a scalar matrix product"))?;
-        class.binding_bytes = dispatch.distinct_binding_bytes(&self.buffers)?;
-        if !MatmulTile::Scalar(shape).fits(&class)
-            || !(2..=0xFFFF).contains(&splits)
-            || splits > class.k.div_ceil(shape.k_stage)
-            || class.k.checked_add(shape.k_stage - 1).is_none()
-            || class.m.div_ceil(shape.rows()) > 0xFFFF
-        {
-            return Err(TuneError("illegal split-K dimensions or binding capacity"));
+        if dispatch.matmul_prologue.is_some() || dispatch.matmul_epilogue.is_some() {
+            if dispatch.use_coop()
+                || !dispatch.epilogue_fits_sum_rows()
+                || dispatch.schedule_locked
+                || dispatch.horizontal_batch >= 2
+                || !dispatch.extra_outputs.is_empty()
+                || dispatch.workgroups[2] != 1
+            {
+                return Err(TuneError("split-K requires an eligible scalar product"));
+            }
+            if dispatch.read_buffers().any(|b| b == dispatch.output_buffer) {
+                return Err(TuneError("split-K requires distinct logical bindings"));
+            }
+            let has_addend = matches!(
+                dispatch.shader,
+                ShaderEntry::FusedMatMulAdd
+                    | ShaderEntry::FusedMatMulATAdd
+                    | ShaderEntry::FusedMatMulBTAdd
+            );
+            let min_inputs = if has_addend { 3 } else { 2 };
+            if dispatch.input_buffers.len() < min_inputs {
+                return Err(TuneError("split-K missing operand bindings"));
+            }
+            let fits_bytes = |buf: BufferRef, elems: Option<u32>, elem_bytes: usize| {
+                elems
+                    .and_then(|e| usize::try_from(e).ok()?.checked_mul(elem_bytes))
+                    .zip(self.buffers.get(buf.0 as usize))
+                    .is_some_and(|(req, &avail)| req <= avail)
+            };
+            let b_elem_bytes = if product.weights == super::WeightFormat::F16 {
+                2
+            } else {
+                4
+            };
+            if !fits_bytes(
+                dispatch.input_buffers[0],
+                product.m.checked_mul(product.k),
+                4,
+            ) || !fits_bytes(
+                dispatch.input_buffers[1],
+                product.k.checked_mul(product.n),
+                b_elem_bytes,
+            ) || !fits_bytes(dispatch.output_buffer, product.m.checked_mul(product.n), 4)
+                || (has_addend
+                    && !fits_bytes(
+                        dispatch.input_buffers[2],
+                        product.m.checked_mul(product.n),
+                        4,
+                    ))
+                || !(2..=0xFFFF).contains(&splits)
+                || splits > product.k.div_ceil(shape.k_stage)
+                || product.k.checked_add(shape.k_stage - 1).is_none()
+                || product.m.div_ceil(shape.rows()) > 0xFFFF
+                || product.n.div_ceil(shape.cols()) > 0xFFFF
+            {
+                return Err(TuneError("illegal split-K dimensions or binding capacity"));
+            }
+        } else {
+            let mut class = TuneClass::from_dispatch(dispatch, None)
+                .filter(|c| {
+                    c.shader.is_matmul()
+                        && matches!(
+                            c.weight_format,
+                            super::WeightFormat::F32 | super::WeightFormat::F16
+                        )
+                })
+                .ok_or(TuneError("split-K requires a scalar matrix product"))?;
+            class.binding_bytes = dispatch.distinct_binding_bytes(&self.buffers)?;
+            if !MatmulTile::Scalar(shape).fits(&class)
+                || !(2..=0xFFFF).contains(&splits)
+                || splits > class.k.div_ceil(shape.k_stage)
+                || class.k.checked_add(shape.k_stage - 1).is_none()
+                || class.m.div_ceil(shape.rows()) > 0xFFFF
+            {
+                return Err(TuneError("illegal split-K dimensions or binding capacity"));
+            }
         }
-        let columns = class
-            .m
-            .checked_mul(class.n)
-            .ok_or(TuneError("matrix size overflow"))?;
-        let product = dispatch.product().expect("split-K matrix product");
         let mut producer = dispatch.clone();
         producer.kernel = super::Kernel::SplitMatmul { shape, splits };
         producer.workgroups = product
             .launch(crate::kernels::matmul::Variant::SplitScalar(shape), splits)
             .workgroups;
-        self.splice_k_partials(index, producer, columns, splits, max_partial_bytes)
+        self.splice_k_partials(
+            index,
+            producer,
+            product.m,
+            product.n,
+            splits,
+            max_partial_bytes,
+        )
     }
 
     /// Experimentally lower selected scalar convolution weight gradients to
@@ -1188,5 +1309,73 @@ mod tests {
             );
             assert_eq!(serde_json::to_value(&plan).unwrap(), before);
         }
+    }
+
+    #[test]
+    fn split_k_carries_rope_on_sum_rows_where_it_splits() {
+        let rotates = |d: &Dispatch| {
+            d.matmul_epilogue
+                .as_ref()
+                .is_some_and(|e| e.neighbour.is_some())
+        };
+        let rotated_product = |m: usize, k: usize, n: usize| {
+            let mut g = crate::Graph::new();
+            let x = g.input("x", &[m, k]);
+            let w = g.parameter("w", &[k, n]);
+            let y = g.matmul(x, w);
+            let y = g.rope(y, 10000.0, 64);
+            g.set_outputs(vec![y]);
+            let plan = crate::compile::compile(&g);
+            assert_eq!(plan.dispatches.len(), 1);
+            assert!(rotates(&plan.dispatches[0]));
+            plan
+        };
+        let assert_split = |plan: &ExecutionPlan| {
+            plan.validate().expect("split plan is valid");
+            assert_eq!(plan.dispatches.len(), 2);
+            assert!(matches!(
+                plan.dispatches[0].kernel,
+                crate::compile::Kernel::SplitMatmul { splits, .. } if splits >= 2
+            ));
+            assert!(
+                plan.dispatches[0].matmul_epilogue.is_none(),
+                "the partial products are rotated only after they are summed"
+            );
+            assert_eq!(plan.dispatches[1].shader, ShaderEntry::SumRows);
+            assert!(rotates(&plan.dispatches[1]));
+        };
+
+        // A long reduction has to split, and keeps the rotation.
+        let mut long = rotated_product(8, 8192, 128);
+        long.split_long_scalar_products();
+        assert_split(&long);
+
+        // SmolLM2-135M's key projection at prefill splits for occupancy.
+        let mut prefill = rotated_product(128, 576, 192);
+        prefill.split_low_occupancy_scalar_products();
+        assert_split(&prefill);
+    }
+
+    #[test]
+    fn neighbour_stage_needs_whole_column_groups_on_sum_rows() {
+        let stage = |paired| crate::compile::MatMulEpilogue {
+            dag: crate::schedule::PointwiseDAG {
+                n_inputs: 1,
+                ops: vec![crate::schedule::Pw::LoadInput(0)],
+                output: 0,
+            },
+            inputs: vec![],
+            neighbour: Some(crate::compile::NeighbourStage::RoPE {
+                head_dim: 64,
+                theta_bits: 10000.0f32.to_bits(),
+                position: crate::compile::RoPEPosition::Static { pos_offset: 0 },
+                inverse: false,
+            }),
+            scatter: None,
+            paired,
+        };
+        assert!(epilogue_fits_sum_rows(Some(&stage(None)), 192));
+        assert!(!epilogue_fits_sum_rows(Some(&stage(None)), 96));
+        assert!(epilogue_fits_sum_rows(None, 96));
     }
 }

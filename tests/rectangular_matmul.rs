@@ -117,7 +117,11 @@ fn check_candidates(strategy: TuneStrategy, cases: &[Case]) {
             let report = session
                 .tune_with(TuneOptions {
                     strategy,
-                    max_time: Duration::from_secs(60),
+                    // Each case races every candidate tile, 38 for the F32
+                    // product with a bias. On a loaded CI runner with a cold
+                    // shader cache that took over 60 s, and the tiles the
+                    // race never reached ended as `TimeBudget`.
+                    max_time: Duration::from_secs(300),
                     max_classes: 1,
                     warmup_runs: 1,
                     sample_pairs: 4,

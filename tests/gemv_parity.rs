@@ -442,20 +442,22 @@ fn gemv_shapes_cover_widths_reductions_and_row_tails() {
             ..crate::support::gpu::config()
         };
         let mut s = meganeura::build(&g, config).0;
-        let shaders: Vec<_> = s.plan().dispatches.iter().map(|d| &d.shader).collect();
+        let dispatches: Vec<_> = s
+            .plan()
+            .dispatches
+            .iter()
+            .map(|d| (&d.shader, d.matmul_epilogue.is_some()))
+            .collect();
         for expected in [
-            ShaderEntry::MatMulGemv,
-            ShaderEntry::MatMulGemvAdd,
-            ShaderEntry::MatMulGemvBT,
-            ShaderEntry::MatMulGemvBTAdd,
+            (&ShaderEntry::MatMulGemv, false),
+            (&ShaderEntry::MatMulGemv, true),
+            (&ShaderEntry::MatMulGemvBT, false),
+            (&ShaderEntry::MatMulGemvBT, true),
         ] {
             assert_eq!(
-                shaders
-                    .iter()
-                    .filter(|&&shader| *shader == expected)
-                    .count(),
+                dispatches.iter().filter(|&&d| d == expected).count(),
                 1,
-                "{shape:?}: missing {expected:?}; got {shaders:?}"
+                "{shape:?}: missing {expected:?}; got {dispatches:?}"
             );
         }
         for name in ["x", "x_add", "x_bt", "x_bt_add"] {

@@ -96,13 +96,25 @@ impl ExecutionPlan {
             allow_raw_f16: target.coop_policy == CoopPolicy::AllowF16,
             prefer: self.knobs.prefer_matmul,
         };
-        select_target_variants(self, &matmul, !target.debug);
+        let workgroup_ctx = target
+            .workgroup_matmul
+            .filter(|_| target.coop_policy == CoopPolicy::AllowF16)
+            .map(|shape| (shape, target.capabilities));
+        select_target_variants(
+            self,
+            &matmul,
+            !self.skip_late_fusion && !target.debug,
+            workgroup_ctx,
+        );
         select_workgroup_matmuls(
             self,
             target.capabilities,
             target.workgroup_matmul,
             target.coop_policy,
         );
+        if !self.skip_late_fusion && !target.debug {
+            fuse_rmsnorm_prologues(self);
+        }
         if let Some(head_dim) = self
             .dispatches
             .iter()
@@ -211,74 +223,340 @@ pub(crate) fn select_workgroup_matmuls(
         return;
     };
     for dispatch in &mut plan.dispatches {
+        let attachments = super::AttachmentSummary::of(dispatch);
+        if !workgroup_shape_admits(
+            dispatch,
+            &attachments,
+            dispatch.full_precision(),
+            shape,
+            caps,
+        ) {
+            continue;
+        }
         let (types, splits) = match dispatch.kernel {
             Kernel::CooperativeTyped { types, splits, .. } => (Some(types), splits),
             _ => (None, 1),
         };
-        let f32 = matches!(
-            dispatch.kernel,
-            Kernel::Default | Kernel::SmallTile | Kernel::Cooperative
-        );
-        if !matches!(
-            dispatch.shader,
-            ShaderEntry::MatMul
-                | ShaderEntry::MatMulAT
-                | ShaderEntry::MatMulBT
-                | ShaderEntry::FusedMatMulAdd
-                | ShaderEntry::FusedMatMulATAdd
-                | ShaderEntry::FusedMatMulBTAdd
-        ) || dispatch.horizontal_batch > 1
-            || dispatch.matmul_prologue.is_some()
-            || dispatch
-                .matmul_epilogue
-                .as_ref()
-                .is_some_and(|e| shape.subgroup_rows == 0 || !e.inputs.is_empty() || splits > 1)
-            || dispatch.full_precision()
-            || dispatch.weight_format != WeightFormat::F32
-            || (types.is_none() && dispatch.schedule_locked)
-            || !(types.is_some() || f32)
-        {
-            continue;
-        }
-        if let Some(product) = dispatch.product() {
-            if shape.supports_layout(
-                caps,
-                types.unwrap_or(MatrixTypes::F32_AS_F16),
-                Some(product.layout.group()),
-                product.m,
-                product.n,
-                product.k,
-            ) && splits > 0
-                && splits <= shape.k_blocks(product.k)
-            {
-                dispatch.kernel = Kernel::CooperativeWorkgroup {
-                    shape,
-                    types,
-                    splits,
-                };
-                dispatch.workgroups = product
-                    .launch(
-                        crate::kernels::matmul::Variant::CooperativeWorkgroup(shape),
-                        splits,
-                    )
-                    .workgroups;
-            }
-        }
+        let product = dispatch.product().expect("checked product");
+        dispatch.kernel = Kernel::CooperativeWorkgroup {
+            shape,
+            types,
+            splits,
+        };
+        dispatch.workgroups = product
+            .launch(
+                crate::kernels::matmul::Variant::CooperativeWorkgroup(shape),
+                splits,
+            )
+            .workgroups;
     }
 }
 
-/// Per-dispatch kernel-variant selection: each convolution and dense product
-/// takes the path its kernel family selects (cooperative tiles with their
-/// padding, or 32-wide / wide scalar tiles), then scalar split-K and the
-/// RmsNorm→matmul prologue fusions that depend on cooperative paths run.
-/// Mutates the plan in place. Tuning may replace these initial choices by
-/// measurement, asking the same families what is legal.
-fn select_target_variants(plan: &mut ExecutionPlan, target: &matmul::Target, fuse_prologues: bool) {
+fn workgroup_shape_admits(
+    dispatch: &Dispatch,
+    attachments: &super::AttachmentSummary,
+    requires_full_precision: bool,
+    shape: WorkgroupMatmulShape,
+    caps: &blade_graphics::Capabilities,
+) -> bool {
+    let (types, splits) = match dispatch.kernel {
+        Kernel::CooperativeTyped { types, splits, .. } => (Some(types), splits),
+        _ => (None, 1),
+    };
+    let f32 = matches!(
+        dispatch.kernel,
+        Kernel::Default | Kernel::SmallTile | Kernel::Cooperative
+    );
+    let transposed_a = matches!(
+        dispatch.shader,
+        ShaderEntry::MatMulAT | ShaderEntry::FusedMatMulATAdd
+    );
+    // K partitions write partial sums; a slot would act on each of them.
+    let slots = shape.subgroup_rows > 0 && splits == 1;
+    let wg_caps = super::SlotCapabilities {
+        load_prologue: slots && types.is_none_or(|t| t.a == crate::DType::F32) && !transposed_a,
+        load_simple_multiplicative_only: false,
+        store_epilogue: slots,
+        store_scatter: slots,
+        store_neighbour: slots
+            && (shape.columns <= 64 || caps.max_compute_shared_memory_size >= 48 * 1024),
+        store_paired: slots,
+    };
+    if !matches!(
+        dispatch.shader,
+        ShaderEntry::MatMul
+            | ShaderEntry::MatMulAT
+            | ShaderEntry::MatMulBT
+            | ShaderEntry::FusedMatMulAdd
+            | ShaderEntry::FusedMatMulATAdd
+            | ShaderEntry::FusedMatMulBTAdd
+    ) || dispatch.horizontal_batch > 1
+        || wg_caps
+            .check(attachments, Some([shape.rows, shape.columns]))
+            .is_err()
+        || requires_full_precision
+        || dispatch.weight_format != WeightFormat::F32
+        || (types.is_none() && dispatch.schedule_locked)
+        || !(types.is_some() || f32)
+    {
+        return false;
+    }
+    dispatch.product().is_some_and(|product| {
+        shape.supports_layout(
+            caps,
+            types.unwrap_or(MatrixTypes::F32_AS_F16),
+            Some(product.layout.group()),
+            product.m,
+            product.n,
+            product.k,
+        ) && splits > 0
+            && splits <= shape.k_blocks(product.k)
+    })
+}
+
+impl Dispatch {
+    /// Restore the consumers absorbed after the retained epilogue prefix.
+    /// The outermost consumer still supplies the contraction's current output.
+    pub(crate) fn pop_epilogues(&mut self, keep: usize) -> Vec<Dispatch> {
+        let outer_output = self.output_buffer;
+        let mut stages = Vec::new();
+        while self.unfused_epilogue.len() > keep {
+            let stage = self.unfused_epilogue.pop().unwrap();
+            self.matmul_epilogue = stage.prev_epilogue;
+            self.output_buffer = stage.orig_output_buffer;
+            stages.push(stage.displaced);
+        }
+        stages.reverse();
+        if let Some(last) = stages.last_mut() {
+            last.output_buffer = outer_output;
+        }
+        stages
+    }
+}
+
+/// Decide candidate load/store slot fusions jointly with target kernel
+/// selection before locking in paths.
+///
+/// For each contraction carrying reversible store-slot rollback stages
+/// (`unfused_epilogue`), compares every reachable kept-stage prefix under the
+/// active target's
+/// kernel family (`matmul::select` / `conv::select` + optional workgroup
+/// cooperative shape) and hard precision-split constraints (`K >= LONG_SCALAR_K`).
+/// Prefers the best achievable kernel tier (never downgrading Cooperative or
+/// Register to tiled scalar just to keep an unsupported attachment), maximizing
+/// fused stages within that tier. Any popped stages are materialized back into
+/// `plan.dispatches`, and all rollback metadata is cleared on exit.
+fn resolve_fusion_with_kernel_selection(
+    plan: &mut ExecutionPlan,
+    target: &matmul::Target,
+    workgroup_ctx: Option<(WorkgroupMatmulShape, &blade_graphics::Capabilities)>,
+) {
+    use crate::kernels::conv;
+    use std::collections::HashSet;
+
+    let mut written_buffers: HashSet<BufferRef> = plan
+        .dispatches
+        .iter()
+        .flat_map(Dispatch::write_buffers)
+        .collect();
+
+    fn epilogue_at(d: &Dispatch, kept_e: usize) -> Option<&super::MatMulEpilogue> {
+        if kept_e == d.unfused_epilogue.len() {
+            d.matmul_epilogue.as_ref()
+        } else {
+            d.unfused_epilogue[kept_e].prev_epilogue.as_ref()
+        }
+    }
+    fn precision_at(d: &Dispatch, kept_e: usize) -> (bool, bool) {
+        let (base_fp, base_deriv) = if let Some(first_e) = d.unfused_epilogue.first() {
+            (
+                first_e.orig_requires_full_precision,
+                first_e.orig_is_derivative,
+            )
+        } else {
+            (d.requires_full_precision, d.is_derivative)
+        };
+        // Preserve any precision/derivative requirement attached after fusion
+        // (for instance by a layout flip or caller override) rather than
+        // dropping it when an unrelated stage is popped.
+        let extra_fp = d.requires_full_precision
+            && !base_fp
+            && !d
+                .unfused_epilogue
+                .iter()
+                .any(|s| s.displaced.requires_full_precision);
+        let extra_deriv = d.is_derivative
+            && !base_deriv
+            && !d.unfused_epilogue.iter().any(|s| s.displaced.is_derivative);
+        let fp = base_fp
+            || extra_fp
+            || d.unfused_epilogue[..kept_e]
+                .iter()
+                .any(|s| s.displaced.requires_full_precision);
+        let deriv = base_deriv
+            || extra_deriv
+            || d.unfused_epilogue[..kept_e]
+                .iter()
+                .any(|s| s.displaced.is_derivative);
+        (fp, deriv)
+    }
+
+    let conv_target = conv::Target {
+        cooperative: target.cooperative,
+        allow_raw_f16: target.allow_raw_f16,
+    };
+
+    for index in (0..plan.dispatches.len()).rev() {
+        let d = &plan.dispatches[index];
+        let max_e = d.unfused_epilogue.len();
+        if max_e == 0 {
+            continue;
+        }
+        let pro = d.matmul_prologue.as_ref();
+
+        let best: Option<usize> = if let Some(base_problem) = matmul::Problem::of(d) {
+            // Kernel tier, then a stage the kernel runs badly, then stages popped.
+            type Score = (u8, bool, usize);
+            let mut best_choice: Option<(Score, usize)> = None;
+            for kept_e in 0..=max_e {
+                let epi = epilogue_at(d, kept_e);
+                let (req_fp, is_deriv) = precision_at(d, kept_e);
+                let attachments =
+                    super::AttachmentSummary::from_slots(pro, epi, d.gemv_rmsnorm.is_some());
+                let cand_problem = matmul::Problem {
+                    requires_full_precision: req_fp || is_deriv,
+                    attachments,
+                    ..base_problem
+                };
+                let dispatch_target = matmul::Target {
+                    allow_raw_f16: target.allow_raw_f16 && !req_fp,
+                    ..*target
+                };
+                let path = matmul::select(&cand_problem, &dispatch_target);
+                let wg_ok = workgroup_ctx.is_some_and(|(shape, caps)| {
+                    workgroup_shape_admits(d, &attachments, req_fp || is_deriv, shape, caps)
+                });
+                let hard_split_blocked = cand_problem.k >= matmul::LONG_SCALAR_K
+                    && matches!(d.weight_format, WeightFormat::F32 | WeightFormat::F16)
+                    && !wg_ok
+                    && matches!(
+                        path,
+                        matmul::Path::SmallTile | matmul::Path::WideTile | matmul::Path::Compiled
+                    )
+                    && !super::split_k::epilogue_fits_sum_rows(epi, cand_problem.n);
+                let tier = if hard_split_blocked {
+                    u8::MAX
+                } else if target.prefer == Some(path) || (wg_ok && target.prefer.is_none()) {
+                    0
+                } else {
+                    let base = match path {
+                        matmul::Path::Cooperative => 1,
+                        matmul::Path::Register => 2,
+                        matmul::Path::SmallTile
+                        | matmul::Path::WideTile
+                        | matmul::Path::Compiled => 3,
+                    };
+                    base + u8::from(target.prefer.is_some())
+                };
+                // An erf stage in the store of the 128x64 scalar tile can slow the
+                // whole product: Whisper-tiny's fc1 input gradient (1500x1536x384)
+                // takes 313 us with the GELU derivative fused against 152 + 18 us
+                // apart on RTX 5070. Arc B570 (449 against 425 + 90 us) and Radeon
+                // RX 7900 XT (129 against 116 + 35 us) run it faster fused; they give
+                // that up here and keep the two passes they ran before fusion.
+                let erf_on_wide_tile =
+                    path == matmul::Path::WideTile && epi.is_some_and(|e| e.dag.uses_erf());
+                let popped = max_e - kept_e;
+                let score = (tier, erf_on_wide_tile, popped);
+                if best_choice.is_none_or(|(best_score, _)| score < best_score) {
+                    best_choice = Some((score, kept_e));
+                }
+            }
+            best_choice.map(|(_, choice)| choice)
+        } else if let Some(base_problem) = conv::Problem::of(d) {
+            let mut best_choice: Option<((u8, usize), usize)> = None;
+            for kept_e in 0..=max_e {
+                let epi = epilogue_at(d, kept_e);
+                let (req_fp, is_deriv) = precision_at(d, kept_e);
+                let attachments =
+                    super::AttachmentSummary::from_slots(pro, epi, d.gemv_rmsnorm.is_some());
+                let cand_problem = conv::Problem {
+                    requires_full_precision: req_fp || is_deriv,
+                    attachments,
+                    ..base_problem
+                };
+                let dispatch_target = conv::Target {
+                    allow_raw_f16: conv_target.allow_raw_f16 && !req_fp,
+                    ..conv_target
+                };
+                let path = conv::select(&cand_problem, &dispatch_target);
+                let tier = match path {
+                    conv::Path::Cooperative => 0,
+                    conv::Path::Product | conv::Path::Register => 1,
+                    conv::Path::Compiled => 2,
+                };
+                let popped = max_e - kept_e;
+                let score = (tier, popped);
+                if best_choice.is_none_or(|(best_score, _)| score < best_score) {
+                    best_choice = Some((score, kept_e));
+                }
+            }
+            best_choice.map(|(_, choice)| choice)
+        } else {
+            None
+        };
+
+        let Some(kept_e) = best else {
+            continue;
+        };
+        if kept_e == max_e {
+            continue;
+        }
+
+        let (new_fp, new_deriv) = precision_at(&plan.dispatches[index], kept_e);
+        let d = &mut plan.dispatches[index];
+        let popped_epi = d.pop_epilogues(kept_e);
+        if !popped_epi.is_empty() {
+            for restored in &popped_epi {
+                written_buffers.insert(restored.output_buffer);
+            }
+            written_buffers.insert(d.output_buffer);
+        }
+
+        d.requires_full_precision = new_fp;
+        d.is_derivative = new_deriv;
+        d.unfused_epilogue.clear();
+
+        if !popped_epi.is_empty() {
+            plan.dispatches.splice(index + 1..index + 1, popped_epi);
+        }
+    }
+
+    for dispatch in &mut plan.dispatches {
+        dispatch.unfused_epilogue.clear();
+    }
+    plan.debug_validate("resolve_fusion_with_kernel_selection");
+}
+
+/// Per-dispatch kernel-variant selection: resolves candidate slot fusions
+/// jointly with target kernel selection, promotes each convolution and dense
+/// product to the path its kernel family selects (cooperative tiles with their
+/// padding, register kernels, or 32-wide / wide scalar tiles), then runs scalar
+/// split-K and the RmsNorm→matmul prologue fusions that depend on selected
+/// paths. Mutates the plan in place. Tuning may replace these initial choices
+/// by measurement, asking the same families what is legal.
+fn select_target_variants(
+    plan: &mut ExecutionPlan,
+    target: &matmul::Target,
+    fuse_prologues: bool,
+    workgroup_ctx: Option<(WorkgroupMatmulShape, &blade_graphics::Capabilities)>,
+) {
     // Lowering may insert split-K dispatches or delete fused norms,
     // invalidating any barrier groups computed before lowering.
     plan.groups.clear();
     let coop_config = target.cooperative.as_ref();
     reset_workgroup_matmuls(plan);
+    resolve_fusion_with_kernel_selection(plan, target, workgroup_ctx);
     select_conv_paths(plan, coop_config, target.allow_raw_f16);
     select_matmul_paths(plan, target);
     select_batch_register_matmuls(plan, target);
@@ -297,12 +575,14 @@ fn select_target_variants(plan: &mut ExecutionPlan, target: &matmul::Target, fus
 
     plan.split_long_scalar_products();
     plan.split_low_occupancy_scalar_products();
+    plan.debug_validate("select_target_variants(split_k)");
 
     // Apply RmsNorm+MatMul prologue fusion only after per-dispatch coop
     // selection. A coop-capable device can still route small matmuls to a
     // scalar pipeline, which has no prologue implementation. The fusion
-    // pass filters for kernels that support prologues and records factor
-    // buffers as inputs for scheduling and memory planning. Debug sessions skip it —
+    // pass filters for kernels that support prologues and attaches factor
+    // buffers on `matmul_prologue` (`Dispatch::read_buffers` reports them
+    // to scheduling and memory planning). Debug sessions skip it —
     // dispatch-level fusion is numerics-neutral, and keeping the RmsNorm
     // output materialized is the point of debug mode.
     if fuse_prologues {
@@ -341,6 +621,7 @@ fn select_target_variants(plan: &mut ExecutionPlan, target: &matmul::Target, fus
             let _ = plan.tile_native_f32_matmul(index, shape, splits, 32 * 1024 * 1024);
         }
     }
+    plan.debug_validate("select_target_variants");
 }
 
 /// Promote each 64-wide convolution its kernel family admits to a
@@ -400,8 +681,15 @@ fn select_conv_paths(
         dispatch.workgroups = geometry.grid;
         let output = dispatch.output_buffer;
         let extra = dispatch.input_buffers.get(2).copied();
-        // Direct cooperative stores cover complete sub-tiles.
-        pad_buffer(plan, output, geometry.output_bytes);
+        let has_scatter = dispatch
+            .matmul_epilogue
+            .as_ref()
+            .is_some_and(|e| e.scatter.is_some());
+        // Direct cooperative stores cover complete sub-tiles; scattered
+        // outputs always stage through bounds-checked shared memory.
+        if !has_scatter {
+            pad_buffer(plan, output, geometry.output_bytes);
+        }
         if let Some(extra) = extra {
             pad_buffer(plan, extra, geometry.output_bytes);
         }
@@ -432,7 +720,13 @@ fn select_matmul_paths(plan: &mut ExecutionPlan, target: &matmul::Target) {
                 dispatch.workgroups = geometry.grid;
                 let output = dispatch.output_buffer;
                 let addend = geometry.pad_addend.then(|| dispatch.input_buffers[2]);
-                pad_buffer(plan, output, geometry.output_bytes);
+                let has_scatter = dispatch
+                    .matmul_epilogue
+                    .as_ref()
+                    .is_some_and(|e| e.scatter.is_some());
+                if !has_scatter {
+                    pad_buffer(plan, output, geometry.output_bytes);
+                }
                 if let Some(addend) = addend {
                     pad_buffer(plan, addend, geometry.output_bytes);
                 }
@@ -522,7 +816,7 @@ pub(crate) fn select_variants(
         allow_raw_f16,
         prefer: plan.knobs.prefer_matmul,
     };
-    select_target_variants(plan, &target, fuse_prologues);
+    select_target_variants(plan, &target, fuse_prologues, None);
 }
 
 #[cfg(test)]
@@ -584,7 +878,7 @@ mod tests {
                 (32, 1024, 4096, 4),
             ] {
                 let mut plan = matmul_plan(m, n, k);
-                select_target_variants(&mut plan, &target, false);
+                select_target_variants(&mut plan, &target, false, None);
                 if !matrix_hardware && k == 4096 {
                     assert!(matches!(
                         plan.dispatches[0].kernel,
@@ -845,6 +1139,47 @@ mod tests {
     }
 
     #[test]
+    fn unfused_programs_keep_their_norms_after_workgroup_selection() {
+        let mut g = Graph::new();
+        let x = g.input("x", &[1024, 256]);
+        let gamma = g.parameter("gamma", &[256]);
+        let w = g.parameter("w", &[256, 256]);
+        let h = g.rms_norm(x, gamma, 1e-5);
+        let y = g.matmul(h, w);
+        g.set_outputs(vec![y]);
+        let mut device = caps();
+        device.subgroup_size = 32;
+        device.cooperative_matrix.f16_f32_shapes = vec![[16, 16, 16]];
+        for fuse_dispatches in [true, false] {
+            let mut plan = compile::compile_with(
+                &g,
+                &compile::CompileOptions {
+                    fuse_dispatches,
+                    ..Default::default()
+                },
+            );
+            plan.finalize_for_target(&LowerTarget {
+                coop_config: None,
+                capabilities: &device,
+                coop_policy: CoopPolicy::AllowF16,
+                workgroup_matmul: Some(WorkgroupMatmulShape {
+                    subgroup_rows: 2,
+                    ..TILE
+                }),
+                serial_dispatch: false,
+                debug: false,
+                prepare_outputs: &[],
+            });
+            let workgroup = plan
+                .dispatches
+                .iter()
+                .find(|d| matches!(d.kernel, Kernel::CooperativeWorkgroup { .. }))
+                .expect("a workgroup product");
+            assert_eq!(workgroup.matmul_prologue.is_some(), fuse_dispatches);
+        }
+    }
+
+    #[test]
     fn finalize_for_target_preserves_logical_buffer_sizes_when_padding() {
         // 385x384 output requires cooperative tile padding on M (385 -> 416)
         // when lowered to F16 cooperative tiles, while its logical byte size
@@ -869,5 +1204,114 @@ mod tests {
         assert!(plan.buffers[out_buf.0 as usize] > logical);
         assert_eq!(plan.logical_buffer_bytes(out_buf), logical);
         assert!(!plan.groups.is_empty());
+    }
+
+    #[test]
+    fn joint_fusion_selection_peels_unsupported_stage_to_keep_faster_kernel() {
+        let mut g = Graph::new();
+        let a = g.input("a", &[1024, 256]);
+        let b = g.parameter("b", &[256, 1024]);
+        let bias = g.parameter("bias", &[1024]);
+        let mm = g.matmul(a, b);
+        let biased = g.bias_add(mm, bias);
+        let out = g.rope(biased, 10000.0, 64);
+        g.set_outputs(vec![out]);
+
+        let compiled = compile::compile(&g);
+        assert_eq!(compiled.dispatches.len(), 1);
+        assert_eq!(compiled.dispatches[0].unfused_epilogue.len(), 2);
+
+        // 1. F16 16x16 coop widens to 32x64 for RoPE head_dim=64 -> keeps both fused on Cooperative.
+        let mut f16_plan = compiled.clone();
+        let f16 = CoopConfig::square(16, true);
+        select_variants(&mut f16_plan, Some(&f16), false, false);
+        f16_plan.validate().expect("f16 coop plan is valid");
+        assert_eq!(f16_plan.dispatches.len(), 1);
+        assert_eq!(f16_plan.dispatches[0].kernel, Kernel::Cooperative);
+        assert!(
+            f16_plan.dispatches[0]
+                .matmul_epilogue
+                .as_ref()
+                .is_some_and(|e| e.neighbour.is_some())
+        );
+
+        // 2. Apple 8x8 F32 coop has 32x32 tiles (cannot fit head_dim=64): peels off ONLY RoPE,
+        //    keeping BiasAdd fused on Cooperative instead of downgrading to scalar WideTile!
+        let mut f32_plan = compiled.clone();
+        let f32_8 = CoopConfig::square(8, false);
+        select_variants(&mut f32_plan, Some(&f32_8), false, false);
+        f32_plan.validate().expect("f32 8x8 coop plan is valid");
+        assert_eq!(f32_plan.dispatches.len(), 2);
+        assert_eq!(f32_plan.dispatches[0].kernel, Kernel::Cooperative);
+        assert!(
+            f32_plan.dispatches[0]
+                .matmul_epilogue
+                .as_ref()
+                .is_some_and(|e| e.neighbour.is_none() && e.inputs.len() == 1)
+        );
+        assert_eq!(f32_plan.dispatches[1].shader, ShaderEntry::RoPE);
+
+        // 3. Non-coop GPU prefers Register (Tier 2) over WideTile (Tier 3): peels off ONLY RoPE,
+        //    keeping BiasAdd fused on RegisterMatmul!
+        let mut reg_plan = compiled.clone();
+        let bare = matmul::Target {
+            cooperative: None,
+            matrix_hardware: false,
+            allow_raw_f16: false,
+            prefer: None,
+        };
+        select_target_variants(&mut reg_plan, &bare, false, None);
+        reg_plan
+            .validate()
+            .expect("non-coop register plan is valid");
+        assert_eq!(reg_plan.dispatches.len(), 2);
+        assert!(matches!(
+            reg_plan.dispatches[0].kernel,
+            Kernel::RegisterMatmul(_)
+        ));
+        assert!(
+            reg_plan.dispatches[0]
+                .matmul_epilogue
+                .as_ref()
+                .is_some_and(|e| e.neighbour.is_none() && e.inputs.len() == 1)
+        );
+        assert_eq!(reg_plan.dispatches[1].shader, ShaderEntry::RoPE);
+    }
+
+    #[test]
+    fn joint_fusion_selection_preserves_long_k_split_k_with_epilogue_on_sum_rows() {
+        let mut g = Graph::new();
+        let a = g.input("a", &[64, 16_384]);
+        let b = g.parameter("b", &[16_384, 576]);
+        let bias = g.parameter("bias", &[576]);
+        let mm = g.matmul(a, b);
+        let biased = g.bias_add(mm, bias);
+        let out = g.rope(biased, 10000.0, 64);
+        g.set_outputs(vec![out]);
+
+        let mut plan = compile::compile(&g);
+        let scalar_target = matmul::Target {
+            cooperative: None,
+            matrix_hardware: true,
+            allow_raw_f16: false,
+            prefer: None,
+        };
+        select_target_variants(&mut plan, &scalar_target, false, None);
+        plan.validate().expect("long-K split plan is valid");
+        // The hard precision split keeps the whole epilogue: MatMul becomes
+        // SplitMatmul + SumRows, and the SumRows adds the bias and rotates.
+        assert_eq!(plan.dispatches.len(), 2);
+        assert!(matches!(
+            plan.dispatches[0].kernel,
+            Kernel::SplitMatmul { .. }
+        ));
+        assert!(plan.dispatches[0].matmul_epilogue.is_none());
+        assert_eq!(plan.dispatches[1].shader, ShaderEntry::SumRows);
+        assert!(
+            plan.dispatches[1]
+                .matmul_epilogue
+                .as_ref()
+                .is_some_and(|e| e.neighbour.is_some() && e.inputs.len() == 1)
+        );
     }
 }

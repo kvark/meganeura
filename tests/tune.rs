@@ -701,10 +701,15 @@ fn unary_epilogue_matmul_qualifies_during_tuning() {
     for outcome in &report.outcomes {
         assert!(outcome.class.epilogue.is_some());
         assert!(
-            outcome.qualified && outcome.decision != TuneDecision::InvalidOutput,
+            outcome.decision == TuneDecision::TimeBudget
+                || (outcome.qualified && outcome.decision != TuneDecision::InvalidOutput),
             "unary-epilogue matmul should qualify cleanly: {outcome:?}"
         );
     }
+    assert!(
+        report.outcomes.iter().any(|o| o.qualified),
+        "at least one unary-epilogue candidate should complete qualification"
+    );
 
     let a_data: Vec<f32> = (0..m * k).map(|i| ((i % 11) as f32 - 5.0) * 0.1).collect();
     let b_data: Vec<f32> = (0..k * n).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect();
@@ -724,6 +729,167 @@ fn unary_epilogue_matmul_qualifies_during_tuning() {
             assert!(
                 (actual - expected).abs() <= 1e-4 * (1.0 + expected.abs()),
                 "[{row}, {col}]: {actual} != {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn fused_gemv_conv_and_matmul_qualify_during_tuning() {
+    // 1. Decode RmsNorm -> GEMV + dynamic RoPE + CacheWriteRow (shared kv_pos,
+    //    partial cache output).
+    {
+        let mut g = Graph::new();
+        let x = g.input("x", &[1, 64]);
+        let wn = g.parameter("wn", &[64]);
+        let w = g.parameter("w", &[64, 128]);
+        let cache = g.parameter("cache", &[8, 128]);
+        let pos = g.input_u32("pos", &[1]);
+        let norm = g.rms_norm(x, wn, 1e-5);
+        let proj = g.matmul(norm, w);
+        let rot = g.rope_dynamic_offset(proj, 10_000.0, pos, 64);
+        let updated = g.cache_write(rot, cache, pos);
+        g.set_outputs(vec![updated]);
+
+        let (mut session, _) = build(
+            &g,
+            SessionConfig {
+                gpu: Some(crate::support::gpu::gpu()),
+                mode: Mode::Inference,
+                runtime: SessionOptions {
+                    coop: CoopPolicy::Disabled,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let report = session
+            .tune_with(TuneOptions {
+                max_time: Duration::from_secs(10),
+                ..crate::support::sequential_tuning()
+            })
+            .unwrap();
+        assert!(
+            report.outcomes.iter().any(|o| o.qualified),
+            "fused GEMV+RoPE+CacheWrite should qualify at least one candidate: {:?}",
+            report.outcomes
+        );
+        for outcome in &report.outcomes {
+            assert!(
+                outcome.decision != TuneDecision::InvalidOutput,
+                "fused GEMV+RoPE+CacheWrite failed qualification: {outcome:?}"
+            );
+        }
+    }
+
+    // 2. MatMul + Bias + ReLU (multi-input StoreSlot epilogue) matches unfused
+    //    reference after tuning installs its winning kernel.
+    {
+        let (m, n, k) = (64usize, 64usize, 64usize);
+        let mut g = Graph::new();
+        let a = g.input("a", &[m, k]);
+        let b = g.parameter("b", &[k, n]);
+        let bias = g.parameter("bias", &[n]);
+        let prod = g.matmul(a, b);
+        let biased = g.bias_add(prod, bias);
+        let y = g.relu(biased);
+        g.set_outputs(vec![y]);
+
+        let (mut session, _) = build(
+            &g,
+            SessionConfig {
+                gpu: Some(crate::support::gpu::gpu()),
+                mode: Mode::Inference,
+                runtime: SessionOptions {
+                    coop: CoopPolicy::Disabled,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let report = session
+            .tune_with(TuneOptions {
+                max_time: Duration::from_secs(10),
+                ..crate::support::sequential_tuning()
+            })
+            .unwrap();
+        assert!(
+            report.outcomes.iter().any(|o| o.qualified),
+            "fused MatMul+Bias+ReLU should qualify at least one candidate"
+        );
+        for outcome in &report.outcomes {
+            assert!(
+                outcome.class.store_slot.is_some(),
+                "expected store_slot on fused MatMul+Bias+ReLU TuneClass"
+            );
+            assert!(
+                outcome.decision != TuneDecision::InvalidOutput,
+                "fused MatMul+Bias+ReLU failed qualification: {outcome:?}"
+            );
+        }
+
+        let a_data: Vec<f32> = (0..m * k).map(|i| ((i % 11) as f32 - 5.0) * 0.1).collect();
+        let b_data: Vec<f32> = (0..k * n).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect();
+        let bias_data: Vec<f32> = (0..n).map(|i| (i as f32) * 0.02 - 0.5).collect();
+        session.set_input("a", &a_data);
+        session.set_parameter("b", &b_data);
+        session.set_parameter("bias", &bias_data);
+        session.step();
+        session.wait();
+        let got = session.read_output(m * n);
+        for row in 0..m {
+            for col in 0..n {
+                let mut sum = f64::from(bias_data[col]);
+                for inner in 0..k {
+                    sum += f64::from(a_data[row * k + inner]) * f64::from(b_data[inner * n + col]);
+                }
+                let expected = sum.max(0.0);
+                let actual = f64::from(got[row * n + col]);
+                assert!(
+                    (actual - expected).abs() <= 1e-4 * (1.0 + expected.abs()),
+                    "MatMul+Bias+ReLU [{row}, {col}]: {actual} != {expected}"
+                );
+            }
+        }
+    }
+
+    // 3. Forward Conv2d + Bias + ReLU qualifies cleanly during tuning.
+    {
+        let mut g = Graph::new();
+        let img = g.input("img", &[8 * 8 * 8]);
+        let filt = g.parameter("filt", &[16 * 8 * 9]);
+        let bias = g.parameter("bias", &[16]);
+        let c = g.conv2d(img, filt, 1, 8, 8, 8, 16, 3, 3, 1, 1);
+        let cb = g.add_per_channel(c, bias, 16, 8 * 8);
+        let y = g.relu(cb);
+        g.set_outputs(vec![y]);
+
+        let (mut session, _) = build(
+            &g,
+            SessionConfig {
+                gpu: Some(crate::support::gpu::gpu()),
+                mode: Mode::Inference,
+                runtime: SessionOptions {
+                    coop: CoopPolicy::Disabled,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let report = session
+            .tune_with(TuneOptions {
+                max_time: Duration::from_secs(10),
+                ..crate::support::sequential_tuning()
+            })
+            .unwrap();
+        assert!(
+            report.outcomes.iter().any(|o| o.qualified),
+            "fused Conv2d+Bias+ReLU should qualify at least one candidate"
+        );
+        for outcome in &report.outcomes {
+            assert!(
+                outcome.decision != TuneDecision::InvalidOutput,
+                "fused Conv2d+Bias+ReLU failed qualification: {outcome:?}"
             );
         }
     }
