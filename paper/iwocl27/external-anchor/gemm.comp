@@ -1,0 +1,84 @@
+#version 450
+// C[M,N] = A[M,K] * B[K,N]; F16 operands, F32 accumulation and result, row-major.
+// Defines: BM BN BK (tile), WG (invocations), SCOPE (gl_ScopeWorkgroup or
+// gl_ScopeSubgroup), TENSOR (1: tensor-addressed loads, 0: strided loads),
+// CLAMP (with TENSOR: 1 clamps out-of-range reads to zero).
+// V4: 1 declares the operand buffers as arrays of uvec4, so that a load
+// names 16-byte elements; 0 declares them as arrays of float16_t.
+// STATIC: 1 takes M, N and K from the defines DM, DN and DK instead of push
+// constants; 2 makes strides and tensor dimensions constant and keeps the
+// loop bound in a push constant; 3 does the reverse.
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+
+layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
+
+#if V4
+#define OPERAND uvec4
+#define PER 8
+#else
+#define OPERAND float16_t
+#define PER 1
+#endif
+layout(set = 0, binding = 0) readonly buffer BufA { OPERAND data_a[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { OPERAND data_b[]; };
+layout(set = 0, binding = 2) writeonly buffer BufC { float data_c[]; };
+#if STATIC == 1
+layout(push_constant) uniform Unused { uint M; uint N; uint K; } unused;
+struct Dims { uint M; uint N; uint K; };
+const Dims p = Dims(DM, DN, DK);
+#define LOOP_K p.K
+#elif STATIC == 2
+layout(push_constant) uniform Dyn { uint M; uint N; uint K; } dyn;
+struct Dims { uint M; uint N; uint K; };
+const Dims p = Dims(DM, DN, DK);
+#define LOOP_K dyn.K
+#elif STATIC == 3
+layout(push_constant) uniform Params { uint M; uint N; uint K; } p;
+#define LOOP_K DK
+#else
+#define LOOP_K p.K
+layout(push_constant) uniform Params { uint M; uint N; uint K; } p;
+#endif
+
+#if TENSOR && CLAMP
+#define LAYOUT tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV>
+#define CREATE createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV)
+#else
+#define LAYOUT tensorLayoutNV<2>
+#define CREATE createTensorLayoutNV(2)
+#endif
+
+void main() {
+    const uint m0 = gl_WorkGroupID.x * BM;
+    const uint n0 = gl_WorkGroupID.y * BN;
+    coopmat<float, SCOPE, BM, BN, gl_MatrixUseAccumulator> acc =
+        coopmat<float, SCOPE, BM, BN, gl_MatrixUseAccumulator>(0.0);
+#if TENSOR
+    LAYOUT ta = CREATE;
+    LAYOUT tb = CREATE;
+    LAYOUT tc = CREATE;
+    ta = setTensorLayoutDimensionNV(ta, p.M, p.K);
+    tb = setTensorLayoutDimensionNV(tb, p.K, p.N);
+    tc = setTensorLayoutDimensionNV(tc, p.M, p.N);
+#endif
+    for (uint k = 0; k < LOOP_K; k += BK) {
+        coopmat<float16_t, SCOPE, BM, BK, gl_MatrixUseA> a;
+        coopmat<float16_t, SCOPE, BK, BN, gl_MatrixUseB> b;
+#if TENSOR
+        coopMatLoadTensorNV(a, data_a, 0, sliceTensorLayoutNV(ta, m0, BM, k, BK));
+        coopMatLoadTensorNV(b, data_b, 0, sliceTensorLayoutNV(tb, k, BK, n0, BN));
+#else
+        coopMatLoad(a, data_a, (m0 * p.K + k) / PER, p.K / PER, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b, data_b, (k * p.N + n0) / PER, p.N / PER, gl_CooperativeMatrixLayoutRowMajor);
+#endif
+        acc = coopMatMulAdd(a, b, acc);
+    }
+#if TENSOR
+    coopMatStoreTensorNV(acc, data_c, 0, sliceTensorLayoutNV(tc, m0, BM, n0, BN));
+#else
+    coopMatStore(acc, data_c, m0 * p.N + n0, p.N, gl_CooperativeMatrixLayoutRowMajor);
+#endif
+}

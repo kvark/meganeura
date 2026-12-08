@@ -1,0 +1,30 @@
+--- upstream/src/vk_cooperative_matrix_perf.cpp	2026-12-08 18:37:36.274022659 +0000
++++ patched/vk_cooperative_matrix_perf.cpp	2026-12-08 18:55:47.779983032 +0000
+@@ -1452,6 +1452,17 @@
+         }
+ 
+         std::string fileName = shaderFileName(tt, *target.typeCombination);
++        char onlyShader[128] = ""; unsigned onlyM = 0, onlyN = 0, onlyK = 0, onlyTM = 0, onlyTN = 0, onlyTK = 0, onlyCol = 0;
++        const char *only = getenv("COOPMAT_ONLY");
++        if (only) {
++            if (sscanf(only, "%127s %ux%ux%u %u %u %u %u", onlyShader, &onlyM, &onlyN, &onlyK, &onlyTM, &onlyTN, &onlyTK, &onlyCol) != 8) {
++                fprintf(stderr, "error: bad COOPMAT_ONLY\n");
++                return 1;
++            }
++            if (fileName.find(onlyShader) == std::string::npos || MSize != onlyM || NSize != onlyN || KSize != onlyK) {
++                continue;
++            }
++        }
+ 
+         printf("\nshader: %s\n", fileName.c_str());
+ 
+@@ -1688,6 +1699,9 @@
+             }
+ 
+             bool BColMajor = bcolmajor != 0;
++            if (only && (TILE_M_size != onlyTM || TILE_N_size != onlyTN || TILE_K != onlyTK || bcolmajor != onlyCol)) {
++                continue;
++            }
+ 
+             if (tt == TT_SHARED) {
+                 bool aLoadsAligned = isUvec4AlignedElementCount(AType, KSize);

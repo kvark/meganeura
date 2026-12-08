@@ -50,9 +50,10 @@ it: in a sweep of 78 CUDA kernels per shape, every winner fits within Vulkan's
 48\,KiB. Asynchronous tensor copies, warp specialization and register
 reallocation, which no Khronos interface exposes and NVIDIA's Vulkan compiler
 never emits, are worth 6--11\% together inside one kernel family. How ordinary
-loads compile is worth more. NVIDIA's Vulkan compiler turns cooperative matrix
-loads into scalar 16-bit loads, and staging operands through vector loads cuts a
-product from 86 to 47\us. On Intel, a stride known at compile time, a
+loads compile is worth more. NVIDIA's Vulkan compiler turns a cooperative
+matrix load whose stride is a run-time value into scalar 16-bit loads. A
+constant stride, or staging vectors in the shader, roughly halves the time of
+a product. On Intel, a stride known at compile time, a
 two-dimensional block read and an alignment the specification already
 guarantees each move a product by 13--37\% in Mesa, while Intel's SYCL compiler
 issues block reads for the same SPIR-V operations without help. We provide the
@@ -196,9 +197,12 @@ pipelines, including llama.cpp's production kernel and shaders that use the
 tensor-addressed loads of \code{VK\_NV\_cooperative\_matrix2}
 (Section~\ref{sec:sass}).
 \item \textbf{How ordinary loads compile matters more.} The same compiler
-turns a cooperative matrix load from a buffer into scalar 16-bit loads.
-Loading vectors into shared memory first, in the shader, takes the square
-product from 86 to 47\us{} (Section~\ref{sec:staging}). In Mesa's Intel
+turns a cooperative matrix load from a buffer into scalar 16-bit loads when
+the stride is a run-time value. With a constant stride it emits 128-bit loads
+and stages the tile through shared memory itself, 120 to 52\us{} for the
+square product (Section~\ref{sec:sass}); loading vectors into shared memory
+in the shader takes our own kernel from 86 to 47\us{}
+(Section~\ref{sec:staging}). In Mesa's Intel
 compiler, a constant stride, a block read and a declared alignment are worth
 14\%, 13\% and 37\% (Section~\ref{sec:intel}).
 \item \textbf{Two compilers disagree about the same SPIR-V operations.}
@@ -635,6 +639,65 @@ shared memory, and it is twice as fast as the rest. llama.cpp gets 128-bit
 loads because its shader does the staging itself: it reads vectors from the
 buffer into a shared array and loads cooperative matrices from there.
 
+\paragraph{The stride decides.}
+Every shader of Table~\ref{tab:sass} takes the matrix dimensions, and so the
+stride of its loads, from push constants. Table~\ref{tab:stride} repeats two
+of them with the dimensions compiled in. The compiler then emits 128-bit
+global loads, stores the tile to shared memory, synchronizes and reads the
+cooperative matrices from the shared copy: it does the staging that
+Section~\ref{sec:staging} writes by hand. The time of the square product
+falls from 120 to 52\us. A constant stride alone is enough (55\us), and a
+constant loop bound alone changes nothing. Declaring the operand buffers as
+arrays of 16-byte vectors instead of 2-byte elements has no effect in either
+case. With a \product{128}{64}{32} tile the constant-stride shader takes
+41\us, about a tenth more than cuBLAS in Table~\ref{tab:gap}, and at
+\cube{4096} the constant-stride shaders take 2115--2186\us, in the range of
+cuBLAS and the best Triton kernel (Section~\ref{sec:twins}). At subgroup scope the constant stride
+helps less: half of the 2-byte loads become 32-bit loads and the time falls by
+a fifth. \todo{re-collect Table~\ref{tab:stride} in three processes together
+with cuBLAS; separate what the workgroup scope of the NVIDIA extension
+contributes}
+
+\begin{table}[t]
+\caption{The stride of a cooperative matrix load and the code NVIDIA's Vulkan
+compiler emits for it (driver 595.112, one process per cell, December 2026).
+Times in \textmu s; wg.\ and sg.\ are workgroup and subgroup scope.
+``Staged'' means the compiler itself copies the tile to shared memory with the
+loads shown and reads matrices from there.}
+\label{tab:stride}
+\small
+\begin{tabular}{@{}llrr@{}}
+\toprule
+Shader and stride & Global loads & \cube{1024} & \cube{4096} \\
+\midrule
+wg.\ $128{\times}128$, tensor, run time & 2-byte & 120.1 & 5109 \\
+wg.\ $128{\times}128$, tensor, constant & 128-bit, staged & 56.6 & 2402 \\
+wg.\ $128{\times}128$, strided, run time & 2-byte & 120.4 & -- \\
+\quad constant loop bound only & 2-byte & 123.1 & -- \\
+\quad constant stride only & 128-bit, staged & 55.4 & -- \\
+\quad both constant & 128-bit, staged & 51.8 & 2115 \\
+wg.\ $128{\times}64$, strided, constant & 128-bit, staged & 41.4 & 2186 \\
+sg.\ $64{\times}64$, strided, run time & 2-byte & 74.9 & -- \\
+sg.\ $64{\times}64$, strided, constant & 2-byte, 32-bit & 59.1 & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{A public benchmark as a check.}
+The author of the cooperative matrix extensions publishes a benchmark with
+two kernels, one that stages operands in the shader and one that uses
+tensor-addressed loads with constant dimensions~\cite{bolz2025coopmat2}. On
+our RTX~5070 both reach 61--63\,TFLOP/s at \cube{4096} with F32 accumulation
+(2181--2244\us), where cuBLAS takes 2202--2345\us, and 40\,TFLOP/s at
+\cube{1024} (53\us). Their machine code has 128-bit global loads and no
+asynchronous copy. With F16 accumulation the same kernels reach
+96--107\,TFLOP/s, which matches the rates the talk reports for an RTX~4070;
+those rates do not apply to the F32-accumulating products this paper times. The benchmark passes its own correctness mode on the Arc~B570, where
+its staged kernel reaches 1.9\,TFLOP/s at \cube{1024} through Mesa~26.0.3,
+about a tenth of \system{}'s kernel on the same GPU. We have not investigated
+why. \todo{repeat in three processes at the pinned revision; find the cause
+on the Arc}
+
 \subsection{Ordinary loads, done by the shader}
 \label{sec:staging}
 
@@ -679,7 +742,13 @@ and 30\% behind the best Triton kernel. The Triton control with one stage and
 no asynchronous copies runs at 40.8\us, so a kernel using nothing Vulkan lacks
 can be within 13\% of the best. We have not closed that part, and the evidence
 of Section~\ref{sec:twins} says the missing features would close at most a
-similar amount.
+similar amount. The constant-stride shader of Table~\ref{tab:stride} already
+stands at 41\us{} without staging in the shader. \system{} does not generate
+that form on NVIDIA, and at \cube{4096} its tuner declines every staged
+candidate for lack of scratch memory and keeps the direct kernel at
+5040\us{}; forced onto its staged tile it takes 2508\us. \todo{generate
+constant-stride loads on NVIDIA, lift the tuner's limit, and re-collect
+Tables~\ref{tab:gap} and~\ref{tab:staging}}
 
 \section{Intel: strides, block reads and alignment}
 \label{sec:intel}
@@ -874,6 +943,7 @@ Tensor copies (TMA) at the same tile & CUDA twins & $-4$ to $-10\%$ & no \\
 Warp specialization on top of TMA & CUDA twins & $-0.5$ to $-2.4\%$ & no \\
 Cluster multicast & CUDA twins & emulated, $10^4$ times slower & no \\
 Vector loads staged by the shader & Vulkan & $-45\%$ & yes, in the shader \\
+Stride as a constant & Vulkan & $-53$ to $-57\%$ & yes, by specialization \\
 \midrule
 \multicolumn{4}{@{}l}{\emph{Arc B570}} \\
 Stride as a constant & Vulkan, Mesa 26.0.3 & $-14\%$ & yes, by specialization \\
@@ -925,9 +995,10 @@ F16 product that a one-shader test detects.
 \paragraph{For kernel authors.}
 The procedure we followed transfers to any stack. Hold operand storage and
 accumulation fixed. Obtain the machine code and find how one tile is loaded.
-If the load is scalar, stage vectors through shared memory in the shader, as
-llama.cpp and \system{} now do on NVIDIA. If the compiler needs the stride,
-specialize the shader and let a tuner choose between the forms. Time the
+If the load is scalar, make its stride a constant first: on both GPUs that
+alone changed the instructions. Where it is not enough, stage vectors through
+shared memory in the shader, as llama.cpp and \system{} do on NVIDIA.
+Specialize the shader per shape and let a tuner choose between the forms. Time the
 alternatives at the dimensions the application uses, in fresh processes,
 against a reference. Then check which kernel the application dispatches.
 
@@ -973,11 +1044,10 @@ define the interface. Bolz~\cite{bolz2025coopmat2} reports about 8\,TFLOP/s
 for a direct cooperative matrix product on an RTX~4070 and about 98 once
 operands are staged through shared memory, with the tensor-addressed loads of
 the second extension at 97, and counts among the costs of staging that the
-copies want 16-byte loads of 2-byte elements. Section~\ref{sec:sass} reads the
-machine code for both kinds of load on a newer GPU and driver and finds 2-byte
-loads for each. Our tensor-addressed kernels stay behind our staged ones, and
-all of ours stay below the throughput that talk reports. \todo{run the talk's
-public benchmark on both GPUs and resolve the difference} llama.cpp~\cite{ggml2026llamacpp}
+copies want 16-byte loads of 2-byte elements. In our runs of the talk's public
+benchmark those rates match F16 accumulation. Section~\ref{sec:sass} reports
+the benchmark with F32 accumulation on our GPUs and reads the machine code
+behind both kinds of load. llama.cpp~\cite{ggml2026llamacpp}
 ships a kernel of the staged kind, which we disassemble, and
 ncnn~\cite{tencent2026ncnn} runs inference through Vulkan kernels. Sassie et
 al.~\cite{sassie2026unet} compile U-Net denoisers to Vulkan dispatches whose
@@ -1041,9 +1111,9 @@ Portable interfaces now expose the matrix instruction, and the instruction is
 not where the time goes. On the two GPUs we studied, the largest differences
 between a portable matrix product and the vendor library came from how the
 compiler lowers an ordinary tile load, and they could be recovered in the
-shader or with small compiler patches: 45\% on NVIDIA by staging vector loads,
-and 13--37\% on Intel from a constant stride, a block read and an alignment
-the specification already guarantees. The features that Vulkan and SYCL
+shader or with small compiler patches: about half on NVIDIA from a constant
+stride or from staging vector loads, and 13--37\% on Intel from a constant
+stride, a block read and an alignment the specification already guarantees. The features that Vulkan and SYCL
 cannot express were worth 6--11\% on consumer hardware, and extra shared
 memory nothing. The practical advice follows from the method: before asking
 an interface for a new feature, read what the compiler did with the old ones.

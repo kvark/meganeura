@@ -2,7 +2,7 @@
 
 `main.tex` is the draft of a full research paper, *Which GPU Features Matter
 for Portable Matrix Multiplication?*, in the ACM `sigconf` format. It builds to
-10 pages; the track allows 8 to 12. Submission facts, the open items and their
+11 pages; the track allows 8 to 12. Submission facts, the open items and their
 order are in [submission.md](submission.md). [slides.md](slides.md) is talk
 material for Sections 4.2 and 4.3.
 
@@ -33,8 +33,9 @@ into the tree by hand.
 | Three stages of `cp.async` against one stage, 37.5 → 40.8 µs | `instruction-gap-20261115` | Nov 15–16 | as Table 1 |
 | Table 4, CUDA twins | [missing-features/cuda-twins](missing-features/cuda-twins/README.md) | Dec 1 | CUDA 13.1, NVIDIA 595.91 |
 | Table 5, NVIDIA Vulkan machine code | [missing-features/vulkan-sass](missing-features/vulkan-sass/README.md) | Nov 30 | NVIDIA 595.91, llama.cpp `779b413a` |
-| Table 6, staged vector loads | PR #351; raw files in `matrix-loads-20261116` (outside the repository) | Nov 17 | Meganeura `48f16e72` |
-| Table 7 and Sections 5.2–5.4, Mesa | [intel-mesa](intel-mesa/README.md) | Nov 30 | probe at PR #350's head, Mesa 26.0.3 and 26.3.1 |
+| Table 6, the stride and the load code; the public benchmark | [external-anchor](external-anchor/README.md) | Dec 8 | NVIDIA 595.112, Mesa 26.0.3, benchmark `6ed40b4`, one process per cell |
+| Table 7, staged vector loads | PR #351; raw files in `matrix-loads-20261116` (outside the repository) | Nov 17 | Meganeura `48f16e72` |
+| Table 8 and Sections 5.2–5.4, Mesa | [intel-mesa](intel-mesa/README.md) | Nov 30 | probe at PR #350's head, Mesa 26.0.3 and 26.3.1 |
 | Section 5.1, Triton on the Arc and oneDNN | `instruction-gap-20261115` | Nov 15–16 | PyTorch 2.13.0 XPU |
 | Section 5.5, SYCL stride | [capacity-and-stride/sycl](capacity-and-stride/README.md) | Nov 21 | Intel LLVM v7.2.0, Level Zero 1.14.37020 |
 | Section 6, models | `matrix-loads-20261116` | Nov 17 | Inferena `f370afa` |

@@ -77,24 +77,31 @@ cores, matrix multiplication, performance portability.
 
 ## Open items, most important first
 
-0. **Run the public cooperative matrix benchmark from the Vulkanised 2025
-   talk on both GPUs.** Jeff Bolz's slides report about 98 TFLOP/s on an
-   RTX 4070 for a KHR cooperative matrix product staged through shared memory
-   and about 97 with the tensor-addressed loads of
-   `VK_NV_cooperative_matrix2`, against a stated peak of 116. The source is
-   public (`jeffbolznv/vk_cooperative_matrix_perf`). Everything this draft
-   measures on the RTX 5070 at 1024³ is lower: 45 TFLOP/s for our staged
-   kernel, 36 for our tensor-addressed one, 57 for cuBLAS and 59 for the best
-   Triton kernel; cuBLAS reaches 62 at 4096³. The problem sizes probably
-   differ, and nothing here has been compared like for like. If that
-   benchmark reaches its slide figures on this machine, Table 1's gap and
-   Section 4.3 describe our kernels more than the interface, and the paper's
-   baseline has to change. This comes before any re-collection.
-1. **Re-collect the Vulkan-side tables at one pinned revision.** Tables 1, 6
-   and 7 and Section 6 were measured November 15–30 on three different
+0. **Done December 8: the public cooperative matrix benchmark from the
+   Vulkanised 2025 talk.** Results and files are in `external-anchor/`. The
+   talk's 98 TFLOP/s is F16 accumulation; with F32 accumulation the benchmark
+   reaches 61–63 TFLOP/s at 4096³ on the RTX 5070, level with cuBLAS, and 40
+   at 1024³, behind our kernel. The baseline stands. Reading its machine code
+   led to a larger finding: NVIDIA's compiler emits 2-byte loads only when the
+   stride is a run-time value. With a constant stride it emits 128-bit loads
+   and stages through shared memory itself (120 → 52 µs at 1024³; 41 µs with a
+   128×64 tile, within about 10% of cuBLAS). Three things follow:
+   - **Meganeura** has no constant-stride direct candidate on NVIDIA, and at
+     4096³ its tuner refuses every candidate (`ScratchLimit`) and keeps a
+     kernel 2.3 times slower than the benchmark. Both are engine work that
+     the re-collection in item 1 should include.
+   - **Sections 4.3 and 4.4 need restructuring** around the stride, once
+     three-process numbers exist. The draft carries the single-process table
+     and TODO notes for now, and Table 1's Vulkan column describes the engine
+     before these findings.
+   - **On the Arc B570 the benchmark's kernel runs at 1.9 TFLOP/s**, a tenth
+     of ours. The cause is open and worth a day: it is either a register-file
+     effect or a load-lowering one, and both belong in Section 5.
+1. **Re-collect the Vulkan-side tables at one pinned revision.** Tables 1, 6,
+   7 and 8 and Section 6 were measured November 15–30 on three different
    Meganeura revisions. Main has since gained subgroup-tiled kernels that win
    three of the four products on the RTX 5070, the NVIDIA driver moved from
-   595.91 to 595.112, and Table 7 used a probe binary from PR #350's head. The
+   595.91 to 595.112, and Table 8 used a probe binary from PR #350's head. The
    probe has to move into the repository and every table be collected in one
    pass. README.md has a first look at current main.
 2. **Give the SYCL and OpenCL side real kernels.** On the Arc: a
@@ -119,7 +126,7 @@ cores, matrix multiplication, performance portability.
    reproducer for the Jay subnormal defect. An upstream issue or merge request
    number would be stronger than a patch file. Nothing has been posted.
 6. **Figures.** The draft has eight tables and no figure. A diagram of the
-   paths from global memory to the multiply instruction and a chart of Table 8
+   paths from global memory to the multiply instruction and a chart of Table 9
    would carry the argument faster.
 7. **Bibliography.** Add pages and DOI of the P3HPC paper. The entries added
    for this paper were checked on December 8 against Crossref, the NeurIPS
@@ -145,13 +152,12 @@ cores, matrix multiplication, performance portability.
 Five weeks, in the order the work depends on itself. Items in brackets refer to
 the list above.
 
-- **December 9, an external anchor.** Build and run the Vulkanised
-  benchmark on the RTX 5070 and the Arc B570, at its own sizes and at ours,
-  and disassemble what the driver makes of it. The result decides whether the
-  baseline of Table 1 stands. [0]
-- **December 10–14, a measurement base.** Pin a Meganeura revision. Move the
+- **December 8, an external anchor: done.** See item 0.
+- **December 9–14, a measurement base.** Give the engine constant-stride
+  loads on NVIDIA and a tuner that can measure 4096³ products. Pin a
+  Meganeura revision. Move the
   operator probe into this directory as its own crate, next to the Vulkan
-  machine-code probe. Collect Tables 1, 6 and 7 again in one pass on both
+  machine-code probe. Collect Tables 1, 6, 7 and 8 again in one pass on both
   GPUs with the installed drivers, three fresh processes per cell, and
   disassemble the kernels main selects now. Rerun the CUDA twins and the
   sweep finalists in the same sessions so that every table shares one cuBLAS
