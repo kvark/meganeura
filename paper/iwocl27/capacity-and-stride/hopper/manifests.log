@@ -1,0 +1,10 @@
+nvdisasm warning : Disassembling Std Elf to Old format or Old Elf to Std format not supported yet, switching to Old format
+warpgroup 1 16384 {'HMMA': 0, 'HGMMA': 2, 'LDGSTS': 0, 'UTMALDG': 0, 'LDG': 4}
+nvdisasm warning : Disassembling Std Elf to Old format or Old Elf to Std format not supported yet, switching to Old format
+warpgroup 3 24576 {'HMMA': 0, 'HGMMA': 8, 'LDGSTS': 24, 'UTMALDG': 0, 'LDG': 0}
+nvdisasm warning : Disassembling Std Elf to Old format or Old Elf to Std format not supported yet, switching to Old format
+warp 1 8192 {'HMMA': 16, 'HGMMA': 0, 'LDGSTS': 0, 'UTMALDG': 0, 'LDG': 4}
+nvdisasm warning : Disassembling Std Elf to Old format or Old Elf to Std format not supported yet, switching to Old format
+warp 3 16384 {'HMMA': 16, 'HGMMA': 0, 'LDGSTS': 12, 'UTMALDG': 0, 'LDG': 0}
+warp 1 8192 {'HMMA': 16, 'HGMMA': 0, 'LDGSTS': 0, 'UTMALDG': 0, 'LDG': 4}
+warp 3 16384 {'HMMA': 16, 'HGMMA': 0, 'LDGSTS': 12, 'UTMALDG': 0, 'LDG': 0}

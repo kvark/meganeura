@@ -1,0 +1,15 @@
+{
+  "uname": {
+    "system": "Linux",
+    "node": "zork",
+    "release": "7.0.0-38-generic",
+    "version": "#38-Ubuntu SMP PREEMPT_DYNAMIC Fri Sep  4 09:10:14 UTC 2026",
+    "machine": "x86_64",
+    "processor": ""
+  },
+  "triton": "3.7.1",
+  "torch": "2.13.0+cu130",
+  "gpu_driver": "595.91.07",
+  "intel_sycl_release": "v7.2.0",
+  "sycl_release_sha256": "385586a25e75ac727883f0be5e442dec0ee81b3c20f9a29037a79921ad2f1728"
+}

@@ -1,0 +1,339 @@
+From 60a60544929337e012004d4a1459be9081eb752c Mon Sep 17 00:00:00 2001
+From: Dzmitry Malyshau <kvark@fastmail.com>
+Date: Tue, 17 Nov 2026 04:01:25 +0000
+Subject: [PATCH 1/4] brw: lower cooperative B loads to guarded 2D reads
+
+Use Xe2 UGM VNNI block reads for row-major 16-bit SSBO tiles, with the existing scalar loads as fallback. Keep the pitch guard independent of each tile address and preserve robust bounds checks when requested. Restrict the path to BRW and retain the original lowering for unsupported pointers and layouts.
+
+Generated-by: LLM
+---
+ src/compiler/nir/nir_divergence_analysis.c    |  1 +
+ src/compiler/nir/nir_intrinsics.py            | 10 ++
+ src/compiler/nir/nir_lower_memory_model.c     |  5 +
+ .../compiler/brw/brw_analysis_performance.cpp |  1 +
+ src/intel/compiler/brw/brw_from_nir.cpp       | 50 ++++++++++
+ src/intel/compiler/brw/brw_nir.h              |  3 +-
+ .../brw/brw_nir_lower_cooperative_matrix.c    | 94 ++++++++++++++++++-
+ .../brw/brw_schedule_instructions.cpp         |  1 +
+ src/intel/compiler/gen/gen_names.c            |  1 +
+ src/intel/vulkan/anv_shader_compile.c         |  4 +-
+ 10 files changed, 164 insertions(+), 6 deletions(-)
+
+diff --git a/src/compiler/nir/nir_divergence_analysis.c b/src/compiler/nir/nir_divergence_analysis.c
+index 3064006dc00..8f75e0edd6d 100644
+--- a/src/compiler/nir/nir_divergence_analysis.c
++++ b/src/compiler/nir/nir_divergence_analysis.c
+@@ -431,6 +431,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
+     * successive SIMD lanes.
+     */
+    case nir_intrinsic_load_global_block_intel:
++   case nir_intrinsic_load_global_block_2d_intel:
+    case nir_intrinsic_load_urb_input_handle_indexed_intel:
+       is_divergent = true;
+       break;
+diff --git a/src/compiler/nir/nir_intrinsics.py b/src/compiler/nir/nir_intrinsics.py
+index 1c69db147ac..41af8452fb2 100644
+--- a/src/compiler/nir/nir_intrinsics.py
++++ b/src/compiler/nir/nir_intrinsics.py
+@@ -2857,6 +2857,16 @@ store("ssbo_intel", [-1, 1], [ACCESS, BASE, ALIGN_MUL, ALIGN_OFFSET])
+ # src[] = { address }.
+ load("global_block_intel", [1], [ACCESS, ALIGN_MUL, ALIGN_OFFSET], [CAN_ELIMINATE])
+ 
++# A subgroup's packed cooperative-matrix slice, loaded with a 2D message.
++# All subgroup lanes must be active and the first-element address uniform.
++# src[] = { address of the first element, per-lane payload template }.
++# Lanes 0..7 supply the eight payload dwords: zero base and coordinates,
++# width/pitch minus one in dwords 2/4, height minus one in dword 3, shape in 7.
++# The matrix descriptor specifies a row-major 16-bit A or B tile; B uses VNNI
++# packing. Each lane receives successive dwords of the packed tile.
++intrinsic("load_global_block_2d_intel", src_comp=[1, 1], dest_comp=0,
++          bit_sizes=[32], indices=[CMAT_DESC, ACCESS], flags=SUBGROUP_FLAGS)
++
+ # src[] = { buffer_index, offset }.
+ load("ssbo_block_intel", [-1, 1], [ACCESS, ALIGN_MUL, ALIGN_OFFSET], [CAN_ELIMINATE])
+ 
+diff --git a/src/compiler/nir/nir_lower_memory_model.c b/src/compiler/nir/nir_lower_memory_model.c
+index 4f018f1d280..f850e9125b5 100644
+--- a/src/compiler/nir/nir_lower_memory_model.c
++++ b/src/compiler/nir/nir_lower_memory_model.c
+@@ -70,6 +70,11 @@ get_intrinsic_info(nir_intrinsic_instr *intrin, nir_variable_mode *modes,
+       *modes = nir_var_mem_global;
+       *reads = true;
+       break;
++   case nir_intrinsic_load_global_block_2d_intel:
++      /* These global addresses can originate from SSBO descriptors. */
++      *modes = nir_var_mem_global | nir_var_mem_ssbo;
++      *reads = true;
++      break;
+    case nir_intrinsic_store_global:
+       *modes = nir_var_mem_global;
+       *writes = true;
+diff --git a/src/intel/compiler/brw/brw_analysis_performance.cpp b/src/intel/compiler/brw/brw_analysis_performance.cpp
+index 35b8e551efb..10d405cdcbe 100644
+--- a/src/intel/compiler/brw/brw_analysis_performance.cpp
++++ b/src/intel/compiler/brw/brw_analysis_performance.cpp
+@@ -679,6 +679,7 @@ namespace {
+                              lsc_msg_desc_opcode(devinfo, info.desc);
+             switch (opcode) {
+             case LSC_OP_LOAD:
++            case LSC_OP_LOAD_2D_BLOCK:
+             case LSC_OP_STORE:
+             case LSC_OP_LOAD_CMASK:
+             case LSC_OP_STORE_CMASK:
+diff --git a/src/intel/compiler/brw/brw_from_nir.cpp b/src/intel/compiler/brw/brw_from_nir.cpp
+index aac19e13247..a246740330b 100644
+--- a/src/intel/compiler/brw/brw_from_nir.cpp
++++ b/src/intel/compiler/brw/brw_from_nir.cpp
+@@ -4774,6 +4774,56 @@ brw_from_nir_emit_intrinsic(nir_to_brw_state &ntb,
+    const brw_builder xbld = dest.is_scalar ? bld.scalar_group() : bld;
+ 
+    switch (instr->intrinsic) {
++   case nir_intrinsic_load_global_block_2d_intel: {
++      const glsl_cmat_description matrix = nir_intrinsic_cmat_desc(instr);
++      assert(devinfo->ver >= 20 && instr->def.bit_size == 32);
++      assert(instr->def.num_components * bld.dispatch_width() * 4 ==
++             matrix.rows * matrix.cols * 2);
++
++      const brw_builder ubld = bld.exec_all().group(1, 0);
++      /* Cooperative loads execute with every lane active and a uniform
++       * pointer. Lane zero therefore supplies the subgroup's address.
++       */
++      brw_reg address = component(
++         retype(get_nir_src(ntb, instr->src[0], 0), BRW_TYPE_UQ), 0);
++      brw_reg payload_template =
++         retype(get_nir_src(ntb, instr->src[1], 0), BRW_TYPE_UD);
++      brw_reg payload = retype(
++         brw_allocate_vgrf_units(s, reg_unit(devinfo)), BRW_TYPE_UD);
++      bld.exec_all().group(8, 0).MOV(payload, payload_template);
++
++      /* Base address, surface width/height/pitch minus one, coordinates,
++       * and block width/height minus one. The NIR guard checks the bounds
++       * and the pitch before selecting this message.
++       */
++      ubld.AND(payload, subscript(address, BRW_TYPE_UD, 0), brw_imm_ud(~63u));
++      ubld.MOV(byte_offset(payload, 4), subscript(address, BRW_TYPE_UD, 1));
++      ubld.AND(byte_offset(payload, 20), subscript(address, BRW_TYPE_UD, 0),
++               brw_imm_ud(63));
++      ubld.SHR(byte_offset(payload, 20), byte_offset(payload, 20), brw_imm_ud(1));
++
++      gen_lsc_desc desc = {};
++      desc.op = LSC_OP_LOAD_2D_BLOCK;
++      desc.addr_type = LSC_ADDR_SURFTYPE_FLAT;
++      desc.data_size = LSC_DATA_SIZE_D16;
++      desc.vnni = matrix.use == GLSL_CMAT_USE_B;
++      const unsigned access = nir_intrinsic_access(instr);
++      desc.cache_ctrl = access & (ACCESS_VOLATILE | ACCESS_COHERENT) ?
++                        LSC_CACHE(devinfo, LOAD, L1UC_L3C) :
++                        LSC_CACHE(devinfo, LOAD, L1STATE_L3MOCS);
++      brw_reg srcs[SEND_NUM_SRCS] = {
++         brw_imm_ud(0), brw_imm_ud(0), payload, brw_reg(),
++      };
++      brw_send_inst *send = ubld.emit(SHADER_OPCODE_SEND, dest, srcs,
++                                      SEND_NUM_SRCS)->as_send();
++      send->sfid = GEN_SFID_UGM;
++      send->desc = gen_lsc_desc_encode(devinfo, &desc);
++      send->mlen = reg_unit(devinfo);
++      send->size_written = matrix.rows * matrix.cols * 2;
++      send->is_volatile = true;
++      send->has_side_effects = false;
++      break;
++   }
+    case nir_intrinsic_resource_intel: {
+       ntb.ssa_bind_infos[instr->def.index].valid = true;
+       ntb.ssa_bind_infos[instr->def.index].bindless =
+diff --git a/src/intel/compiler/brw/brw_nir.h b/src/intel/compiler/brw/brw_nir.h
+index e280c773b2f..978932251b2 100644
+--- a/src/intel/compiler/brw/brw_nir.h
++++ b/src/intel/compiler/brw/brw_nir.h
+@@ -288,7 +288,8 @@ bool brw_nir_lower_fs_config_intel(nir_shader *nir,
+ bool brw_nir_lower_frag_coord_z(nir_shader *nir,
+                                 const struct intel_device_info *devinfo);
+ 
+-bool brw_nir_lower_cmat(nir_shader *nir, unsigned subgroup_size);
++bool brw_nir_lower_cmat(nir_shader *nir, unsigned subgroup_size, bool block_2d,
++                        bool robust_ssbo);
+ 
+ struct brw_nir_lower_storage_image_opts {
+    bool lower_loads;
+diff --git a/src/intel/compiler/brw/brw_nir_lower_cooperative_matrix.c b/src/intel/compiler/brw/brw_nir_lower_cooperative_matrix.c
+index 89bf306f43b..32545d5bb0f 100644
+--- a/src/intel/compiler/brw/brw_nir_lower_cooperative_matrix.c
++++ b/src/intel/compiler/brw/brw_nir_lower_cooperative_matrix.c
+@@ -80,6 +80,8 @@ struct lower_cmat_state {
+    struct hash_table *mat_var_to_slice_info;
+ 
+    unsigned subgroup_size;
++   bool block_2d;
++   bool robust_ssbo;
+ 
+    struct {
+       nir_def *tmp[NIR_MAX_VEC_COMPONENTS * BRW_MAX_PACKING_FACTOR];
+@@ -227,6 +229,81 @@ init_slice_info(struct lower_cmat_state *state,
+    info->packing_factor = packing_factor;
+ }
+ 
++/* Leave the builder in the fallback arm. Keeping the ordinary deref loads
++ * there preserves per-element robustness for incomplete or misaligned tiles.
++ */
++static nir_def *
++try_load_block_2d(nir_builder *b, nir_intrinsic_instr *intrin,
++                 nir_deref_instr *pointer, const slice_info *info,
++                 struct lower_cmat_state *state)
++{
++   const struct glsl_cmat_description desc = info->desc;
++   /* Row-major B otherwise needs separate half-word reads from successive
++    * rows. A and column-major B already use packed dword reads.
++    */
++   if (!state->block_2d || intrin->intrinsic != nir_intrinsic_cmat_load ||
++       nir_intrinsic_matrix_layout(intrin) != GLSL_MATRIX_LAYOUT_ROW_MAJOR ||
++       desc.use != GLSL_CMAT_USE_B ||
++       info->packing_factor != 2 ||
++       glsl_base_type_get_bit_size(desc.element_type) != 16 ||
++       (desc.rows != 8 && desc.rows != 16) ||
++       (desc.cols != 8 && desc.cols != 16) ||
++       !nir_deref_mode_is(pointer, nir_var_mem_ssbo) ||
++       pointer->deref_type != nir_deref_type_array ||
++       pointer->arr.index.ssa->bit_size != 32 ||
++       intrin->src[2].ssa->bit_size != 32 ||
++       !glsl_type_is_scalar(pointer->type) ||
++       glsl_get_bit_size(pointer->type) != 16)
++      return NULL;
++
++   nir_deref_instr *array = nir_deref_instr_parent(pointer);
++   if (!array || !glsl_type_is_array(array->type) ||
++       glsl_get_length(array->type) != 0 ||
++       glsl_get_explicit_stride(array->type) != 2)
++      return NULL;
++
++   nir_def *stride = intrin->src[2].ssa;
++   nir_def *pitch = nir_imul_imm(b, stride, 2);
++   nir_def *address = nir_deref_buffer_address(b, 1, 64, &pointer->def);
++
++   /* UGM 2D payloads use a 64-byte-aligned base, with a coordinate for the
++    * first element. Pitch is a multiple of 16 bytes and fits 24 bits.
++    */
++   nir_def *valid = nir_imm_true(b);
++   if (state->robust_ssbo) {
++      nir_def *length = nir_deref_buffer_array_length(b, 32, &array->def);
++      nir_def *end = nir_iadd(b, nir_u2u64(b, pointer->arr.index.ssa),
++                             nir_iadd_imm(
++                                b, nir_imul_imm(b, nir_u2u64(b, stride), desc.rows - 1),
++                                desc.cols));
++      valid = nir_uge(b, nir_u2u64(b, length), end);
++   }
++   /* Cover the worst-case prefix from rounding the base down to 64 bytes.
++    * This leaves the fast-path condition independent of the tile address.
++    */
++   const unsigned min_pitch = align(63 + desc.cols * 2, 16);
++   valid = nir_iand(b, valid, nir_uge_imm(b, stride, min_pitch / 2));
++   valid = nir_iand(b, valid, nir_ule_imm(b, stride, 1u << 23));
++   valid = nir_iand(b, valid, nir_ieq_imm(b, nir_iand_imm(b, pitch, 15), 0));
++
++   /* Keep invariant message fields visible to NIR loop-invariant motion. */
++   nir_def *zero = nir_imm_int(b, 0);
++   nir_def *width = nir_iadd_imm(b, pitch, -1);
++   nir_def *header[8] = {
++      zero, zero, width, nir_imm_int(b, desc.rows - 1), width, zero, zero,
++      nir_imm_int(b, (desc.cols - 1) | ((desc.rows - 1) << 8)),
++   };
++   nir_def *payload_template = nir_vector_extract(
++      b, nir_vec(b, header, 8),
++      nir_iand_imm(b, nir_load_subgroup_invocation(b), 7));
++   nir_push_if(b, valid);
++   nir_def *value = nir_load_global_block_2d_intel(
++      b, glsl_get_vector_elements(info->type), address, payload_template,
++      .cmat_desc = desc);
++   nir_push_else(b, NULL);
++   return value;
++}
++
+ static void
+ lower_cmat_load_store(nir_builder *b, nir_intrinsic_instr *intrin,
+                       struct lower_cmat_state *state)
+@@ -245,6 +322,7 @@ lower_cmat_load_store(nir_builder *b, nir_intrinsic_instr *intrin,
+    nir_deref_instr *pointer = nir_src_as_deref(intrin->src[ptr_src]);
+    const unsigned ptr_comp_width = glsl_get_bit_size(pointer->type);
+    const unsigned ptr_num_comps = glsl_get_vector_elements(pointer->type);
++   nir_def *block_value = try_load_block_2d(b, intrin, pointer, info, state);
+ 
+    /* The stride is given in number of elements of the pointed type, which
+     * doesn't necessarily match the matrix element type, so we need to adjust
+@@ -381,9 +459,14 @@ lower_cmat_load_store(nir_builder *b, nir_intrinsic_instr *intrin,
+       }
+    }
+ 
+-   if (load)
+-      nir_store_deref(b, slice, nir_vec(b, results, num_components),
+-                      nir_component_mask(num_components));
++   if (load) {
++      nir_def *value = nir_vec(b, results, num_components);
++      if (block_value) {
++         nir_pop_if(b, NULL);
++         value = nir_if_phi(b, block_value, value);
++      }
++      nir_store_deref(b, slice, value, nir_component_mask(num_components));
++   }
+ }
+ 
+ /* Unpack, apply operation, then pack again. */
+@@ -1018,7 +1101,8 @@ create_slice_var(struct lower_cmat_state *state, nir_variable *var,
+ }
+ 
+ bool
+-brw_nir_lower_cmat(nir_shader *shader, unsigned subgroup_size)
++brw_nir_lower_cmat(nir_shader *shader, unsigned subgroup_size, bool block_2d,
++                   bool robust_ssbo)
+ {
+    void *temp_ctx = ralloc_context(NULL);
+ 
+@@ -1028,6 +1112,8 @@ brw_nir_lower_cmat(nir_shader *shader, unsigned subgroup_size)
+       .slice_var_to_slice_info = _mesa_pointer_hash_table_create(temp_ctx),
+       .mat_var_to_slice_info = _mesa_pointer_hash_table_create(temp_ctx),
+       .subgroup_size = subgroup_size,
++      .block_2d = block_2d,
++      .robust_ssbo = robust_ssbo,
+    };
+ 
+    /* Create a slice array for each variable and add a map from the original
+diff --git a/src/intel/compiler/brw/brw_schedule_instructions.cpp b/src/intel/compiler/brw/brw_schedule_instructions.cpp
+index 3b4f8ef5726..b8b779bf38d 100644
+--- a/src/intel/compiler/brw/brw_schedule_instructions.cpp
++++ b/src/intel/compiler/brw/brw_schedule_instructions.cpp
+@@ -511,6 +511,7 @@ schedule_node::set_latency(const struct brw_isa_info *isa)
+ 
+          switch (opcode) {
+          case LSC_OP_LOAD:
++         case LSC_OP_LOAD_2D_BLOCK:
+          case LSC_OP_STORE:
+          case LSC_OP_LOAD_CMASK:
+          case LSC_OP_STORE_CMASK:
+diff --git a/src/intel/compiler/gen/gen_names.c b/src/intel/compiler/gen/gen_names.c
+index 9beb27c9383..ab466ed1964 100644
+--- a/src/intel/compiler/gen/gen_names.c
++++ b/src/intel/compiler/gen/gen_names.c
+@@ -457,6 +457,7 @@ static bool
+ lsc_opcode_uses_load_cache(enum lsc_opcode opcode)
+ {
+    return opcode == LSC_OP_LOAD ||
++          opcode == LSC_OP_LOAD_2D_BLOCK ||
+           opcode == LSC_OP_LOAD_CMASK ||
+           opcode == LSC_OP_LOAD_CMASK_MSRT;
+ }
+diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
+index 5f240e54a1e..a505c6b43cd 100644
+--- a/src/intel/vulkan/anv_shader_compile.c
++++ b/src/intel/vulkan/anv_shader_compile.c
+@@ -1463,7 +1463,9 @@ anv_shader_lower_nir(struct anv_device *device,
+    if (nir->info.stage == MESA_SHADER_COMPUTE &&
+        nir->info.cs.has_cooperative_matrix) {
+       anv_fixup_subgroup_size(device, shader_data);
+-      NIR_PASS(_, nir, brw_nir_lower_cmat, nir->info.api_subgroup_size);
++      NIR_PASS(_, nir, brw_nir_lower_cmat, nir->info.api_subgroup_size,
++               devinfo->ver >= 20 && !intel_use_jay(devinfo, nir),
++               shader_data->key.base.robust_flags & BRW_ROBUSTNESS_SSBO);
+ 
+       /* Lowering of nir_instr_type_cmat_call will produce new
+        * nir_instr_type_call instructions that need to be inlined.
+-- 
+2.53.0
+

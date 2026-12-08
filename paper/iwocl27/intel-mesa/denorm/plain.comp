@@ -1,0 +1,16 @@
+#version 450
+// Ordinary F16 arithmetic on subnormals: c = float(a * b * 16) with a = 2^-20,
+// b = 1, so 2^-16 when the subnormal product is kept and 0 when flushed.
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_spirv_intrinsics : require
+#if PRESERVE
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 16);
+#endif
+layout(local_size_x = 16, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer BufA { float16_t data_a[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { float16_t data_b[]; };
+layout(set = 0, binding = 2) writeonly buffer BufC { float data_c[]; };
+void main() {
+    for (uint i = gl_LocalInvocationIndex; i < 128; i += 16)
+        data_c[i] = float(data_a[i] * data_b[i] * float16_t(16.0));
+}

@@ -1,0 +1,69 @@
+From 7e35118d6c25c2d4962ea49b7de23f481ed0d54b Mon Sep 17 00:00:00 2001
+From: Dzmitry Malyshau <kvark@fastmail.com>
+Date: Tue, 17 Nov 2026 06:01:26 +0000
+Subject: [PATCH 2/4] brw: restrict cooperative 2D reads to known suitable
+ pitches
+
+Leave uniform-pitch shaders on their ordinary lowering. Compile-time pitch checks avoid dynamic guards and let applications compare generic and shape-specialized kernels through standard cooperative matrix loads. Retain runtime bounds fallback when SSBO robustness is requested.
+
+Generated-by: LLM
+---
+ .../brw/brw_nir_lower_cooperative_matrix.c    | 25 ++++++++++---------
+ 1 file changed, 13 insertions(+), 12 deletions(-)
+
+diff --git a/src/intel/compiler/brw/brw_nir_lower_cooperative_matrix.c b/src/intel/compiler/brw/brw_nir_lower_cooperative_matrix.c
+index 32545d5bb0f..9de89bd45c7 100644
+--- a/src/intel/compiler/brw/brw_nir_lower_cooperative_matrix.c
++++ b/src/intel/compiler/brw/brw_nir_lower_cooperative_matrix.c
+@@ -252,6 +252,7 @@ try_load_block_2d(nir_builder *b, nir_intrinsic_instr *intrin,
+        pointer->deref_type != nir_deref_type_array ||
+        pointer->arr.index.ssa->bit_size != 32 ||
+        intrin->src[2].ssa->bit_size != 32 ||
++       !nir_src_is_const(intrin->src[2]) ||
+        !glsl_type_is_scalar(pointer->type) ||
+        glsl_get_bit_size(pointer->type) != 16)
+       return NULL;
+@@ -262,13 +263,21 @@ try_load_block_2d(nir_builder *b, nir_intrinsic_instr *intrin,
+        glsl_get_explicit_stride(array->type) != 2)
+       return NULL;
+ 
++   /* Only use a known suitable pitch. Generic shaders retain ordinary
++    * loads, avoiding runtime message guards and their small-product cost.
++    * Cover the worst prefix from rounding the base down to 64 bytes.
++    */
++   const unsigned stride_elements = nir_src_as_uint(intrin->src[2]);
++   const unsigned min_pitch = align(63 + desc.cols * 2, 16);
++   if (stride_elements < min_pitch / 2 || stride_elements > (1u << 23) ||
++       stride_elements % 8 != 0)
++      return NULL;
++
+    nir_def *stride = intrin->src[2].ssa;
+-   nir_def *pitch = nir_imul_imm(b, stride, 2);
++   nir_def *pitch = nir_imm_int(b, stride_elements * 2);
+    nir_def *address = nir_deref_buffer_address(b, 1, 64, &pointer->def);
+ 
+-   /* UGM 2D payloads use a 64-byte-aligned base, with a coordinate for the
+-    * first element. Pitch is a multiple of 16 bytes and fits 24 bits.
+-    */
++   /* Keep the ordinary loads for incomplete robust-buffer tiles. */
+    nir_def *valid = nir_imm_true(b);
+    if (state->robust_ssbo) {
+       nir_def *length = nir_deref_buffer_array_length(b, 32, &array->def);
+@@ -278,14 +287,6 @@ try_load_block_2d(nir_builder *b, nir_intrinsic_instr *intrin,
+                                 desc.cols));
+       valid = nir_uge(b, nir_u2u64(b, length), end);
+    }
+-   /* Cover the worst-case prefix from rounding the base down to 64 bytes.
+-    * This leaves the fast-path condition independent of the tile address.
+-    */
+-   const unsigned min_pitch = align(63 + desc.cols * 2, 16);
+-   valid = nir_iand(b, valid, nir_uge_imm(b, stride, min_pitch / 2));
+-   valid = nir_iand(b, valid, nir_ule_imm(b, stride, 1u << 23));
+-   valid = nir_iand(b, valid, nir_ieq_imm(b, nir_iand_imm(b, pitch, 15), 0));
+-
+    /* Keep invariant message fields visible to NIR loop-invariant motion. */
+    nir_def *zero = nir_imm_int(b, 0);
+    nir_def *width = nir_iadd_imm(b, pitch, -1);
+-- 
+2.53.0
+

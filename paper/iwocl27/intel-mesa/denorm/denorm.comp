@@ -1,0 +1,28 @@
+#version 450
+// One 8x16x16 F16 cooperative product with subnormal A values (2^-20) and
+// B = 1.0. Every result should be 16 * 2^-20 = 2^-16; zero means the
+// operands were flushed. PRESERVE=1 adds the SPIR-V DenormPreserve mode for
+// 16-bit floats (SPV_KHR_float_controls).
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_spirv_intrinsics : require
+#if PRESERVE
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 16);
+#endif
+
+layout(local_size_x = 16, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer BufA { float16_t data_a[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { float16_t data_b[]; };
+layout(set = 0, binding = 2) writeonly buffer BufC { float data_c[]; };
+
+void main() {
+    coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> a;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+    coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> c =
+        coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+    coopMatLoad(a, data_a, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(b, data_b, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    c = coopMatMulAdd(a, b, c);
+    coopMatStore(c, data_c, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+}

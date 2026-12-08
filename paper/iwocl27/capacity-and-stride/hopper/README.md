@@ -1,0 +1,7 @@
+# H100 comparison
+
+The four directories named warp-1, warp-3, warpgroup-1 and warpgroup-3 contain sm_90a-compatible Hopper code generated on the local host. The square 1024 GEMM uses row-major F16 operands, an F32 accumulator and output, a 64 × 64 × 32 tile and 128 threads. DISABLE_MMA_V3 selects the warp-level control. The disassembled cubins show HMMA or HGMMA respectively. At one stage, both issue global loads. At three stages, both use LDGSTS. The instruction counts, native shared-memory needs and scheduling differ. This tests two implementations of the same product with a common copy mechanism.
+
+On an H100 with CUDA-enabled PyTorch, use `python run.py` from this directory. The runner pads dynamic shared memory to 24 KiB for every kernel, records registers and theoretical block occupancy, checks the complete result against float64 and times in randomized order over six rounds. Before relating the result to Meganeura, also capture the actual Vulkan and cuBLAS kernels on that H100. No H100 timings were collected in preparing the cubins. The local sm120 warp-only smoke mode exercises the same loader and validation. Its timings use a different architecture.
+
+To reproduce compilation, use Triton 3.7.1, the sibling cuda/kernel.py, and CUDA 13.1 cuobjdump. Run compile.py once with DISABLE_MMA_V3=1 and once with DISABLE_MMA_V3=0 in separate processes. The precompiled comparison requires only run.py and the four Hopper directories on the target machine.

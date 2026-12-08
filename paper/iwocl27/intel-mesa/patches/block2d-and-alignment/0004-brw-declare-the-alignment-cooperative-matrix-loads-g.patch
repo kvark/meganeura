@@ -1,0 +1,53 @@
+From fd36dcb1620e42e4f6410f36cf706617f12f7ce2 Mon Sep 17 00:00:00 2001
+From: Dzmitry Malyshau <kvark@fastmail.com>
+Date: Mon, 30 Nov 2026 21:59:27 +0000
+Subject: [PATCH 4/4] brw: declare the alignment cooperative matrix loads
+ guarantee
+
+VUID-RuntimeSpirv-OpCooperativeMatrixLoadKHR-08986 guarantees that Pointer
+and Stride are aligned to at least the lesser of 16 bytes and the natural
+alignment of a row (row-major) or column (column-major). The packed path
+loads a dword per element pair through a cast that declared no alignment,
+so the loads carried the 2-byte alignment of an F16 element and were split
+by the unaligned-access lowering (70e246d7bcd, 44fe5b1ce01).
+
+Generated-by: LLM
+---
+ .../brw/brw_nir_lower_cooperative_matrix.c    | 21 ++++++++++++++++---
+ 1 file changed, 18 insertions(+), 3 deletions(-)
+
+diff --git a/src/intel/compiler/brw/brw_nir_lower_cooperative_matrix.c b/src/intel/compiler/brw/brw_nir_lower_cooperative_matrix.c
+index 9de89bd45c7..a9488c3d66e 100644
+--- a/src/intel/compiler/brw/brw_nir_lower_cooperative_matrix.c
++++ b/src/intel/compiler/brw/brw_nir_lower_cooperative_matrix.c
+@@ -396,9 +396,24 @@ lower_cmat_load_store(nir_builder *b, nir_intrinsic_instr *intrin,
+       const struct glsl_type *element_type =
+          glsl_scalar_type(glsl_get_base_type(slice->type));
+ 
+-      pointer = nir_build_deref_cast(b, &pointer->def, pointer->modes,
+-                                     element_type,
+-                                     glsl_get_bit_size(element_type) / 8);
++      /* VUID-RuntimeSpirv-OpCooperativeMatrixLoadKHR-08986: Pointer and
++       * Stride are aligned to at least the lesser of 16 bytes and the natural
++       * alignment of a row (row-major) or column (column-major). Declaring it
++       * keeps the packed dword accesses whole; otherwise they inherit the
++       * alignment of a single element and get split.
++       */
++      const bool row_major =
++         nir_intrinsic_matrix_layout(intrin) == GLSL_MATRIX_LAYOUT_ROW_MAJOR;
++      const unsigned natural =
++         (row_major ? desc.cols : desc.rows) *
++         glsl_base_type_get_bit_size(desc.element_type) / 8;
++      const unsigned align_mul = MIN2(16, 1u << (ffs(natural) - 1));
++
++      pointer = nir_build_deref_cast_with_alignment(b, &pointer->def,
++                                                    pointer->modes,
++                                                    element_type,
++                                                    glsl_get_bit_size(element_type) / 8,
++                                                    align_mul, 0);
+ 
+       for (unsigned i = 0; i < num_components; i++) {
+          nir_def *offset = nir_imul_imm(b, i_step, i);
+-- 
+2.53.0
+

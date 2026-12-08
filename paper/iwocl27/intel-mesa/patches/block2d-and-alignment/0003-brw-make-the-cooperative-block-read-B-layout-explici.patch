@@ -1,0 +1,63 @@
+From c16ecc9183ad8d7134aecdcfc4ffb9afb3db121f Mon Sep 17 00:00:00 2001
+From: Dzmitry Malyshau <kvark@fastmail.com>
+Date: Tue, 17 Nov 2026 19:27:14 +0000
+Subject: [PATCH 3/4] brw: make the cooperative block-read B layout explicit
+
+Document the B-only VNNI contract, assert it when emitting the message, and describe compile-time pitch validation accurately.
+
+Generated-by: LLM
+---
+ src/compiler/nir/nir_intrinsics.py      | 4 ++--
+ src/intel/compiler/brw/brw_from_nir.cpp | 7 ++++---
+ 2 files changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/src/compiler/nir/nir_intrinsics.py b/src/compiler/nir/nir_intrinsics.py
+index 41af8452fb2..f9e44d1738b 100644
+--- a/src/compiler/nir/nir_intrinsics.py
++++ b/src/compiler/nir/nir_intrinsics.py
+@@ -2862,8 +2862,8 @@ load("global_block_intel", [1], [ACCESS, ALIGN_MUL, ALIGN_OFFSET], [CAN_ELIMINAT
+ # src[] = { address of the first element, per-lane payload template }.
+ # Lanes 0..7 supply the eight payload dwords: zero base and coordinates,
+ # width/pitch minus one in dwords 2/4, height minus one in dword 3, shape in 7.
+-# The matrix descriptor specifies a row-major 16-bit A or B tile; B uses VNNI
+-# packing. Each lane receives successive dwords of the packed tile.
++# The matrix descriptor specifies a row-major 16-bit B tile with VNNI packing.
++# Each lane receives successive dwords of the packed tile.
+ intrinsic("load_global_block_2d_intel", src_comp=[1, 1], dest_comp=0,
+           bit_sizes=[32], indices=[CMAT_DESC, ACCESS], flags=SUBGROUP_FLAGS)
+ 
+diff --git a/src/intel/compiler/brw/brw_from_nir.cpp b/src/intel/compiler/brw/brw_from_nir.cpp
+index a246740330b..c27f51eb274 100644
+--- a/src/intel/compiler/brw/brw_from_nir.cpp
++++ b/src/intel/compiler/brw/brw_from_nir.cpp
+@@ -4777,6 +4777,7 @@ brw_from_nir_emit_intrinsic(nir_to_brw_state &ntb,
+    case nir_intrinsic_load_global_block_2d_intel: {
+       const glsl_cmat_description matrix = nir_intrinsic_cmat_desc(instr);
+       assert(devinfo->ver >= 20 && instr->def.bit_size == 32);
++      assert(matrix.use == GLSL_CMAT_USE_B);
+       assert(instr->def.num_components * bld.dispatch_width() * 4 ==
+              matrix.rows * matrix.cols * 2);
+ 
+@@ -4793,8 +4794,8 @@ brw_from_nir_emit_intrinsic(nir_to_brw_state &ntb,
+       bld.exec_all().group(8, 0).MOV(payload, payload_template);
+ 
+       /* Base address, surface width/height/pitch minus one, coordinates,
+-       * and block width/height minus one. The NIR guard checks the bounds
+-       * and the pitch before selecting this message.
++       * and block width/height minus one. Lowering proves the pitch suitable
++       * and retains bounds checks when buffer robustness is requested.
+        */
+       ubld.AND(payload, subscript(address, BRW_TYPE_UD, 0), brw_imm_ud(~63u));
+       ubld.MOV(byte_offset(payload, 4), subscript(address, BRW_TYPE_UD, 1));
+@@ -4806,7 +4807,7 @@ brw_from_nir_emit_intrinsic(nir_to_brw_state &ntb,
+       desc.op = LSC_OP_LOAD_2D_BLOCK;
+       desc.addr_type = LSC_ADDR_SURFTYPE_FLAT;
+       desc.data_size = LSC_DATA_SIZE_D16;
+-      desc.vnni = matrix.use == GLSL_CMAT_USE_B;
++      desc.vnni = true;
+       const unsigned access = nir_intrinsic_access(instr);
+       desc.cache_ctrl = access & (ACCESS_VOLATILE | ACCESS_COHERENT) ?
+                         LSC_CACHE(devinfo, LOAD, L1UC_L3C) :
+-- 
+2.53.0
+
