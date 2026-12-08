@@ -1201,8 +1201,6 @@ fn can_horizontal_fuse(a: &Dispatch, b: &Dispatch) -> bool {
         && b.matmul_epilogue.is_none()
         && a.gemv_rmsnorm.is_none()
         && b.gemv_rmsnorm.is_none()
-        && !a.gemv_swiglu
-        && !b.gemv_swiglu
         && a.input_buffers.len() == 2
         && b.input_buffers.len() == 2
         && a.input_buffers[0] == b.input_buffers[0]
@@ -3040,7 +3038,7 @@ pub fn fuse_swiglu_into_gemv(plan: &mut ExecutionPlan) {
     let external = plan.externally_visible_buffers();
 
     let mut drop_swiglu: Vec<usize> = Vec::new();
-    let mut rewrites: Vec<(usize, BufferRef, u32, bool)> = Vec::new();
+    let mut rewrites: Vec<(usize, BufferRef, u32, bool, bool, Vec<NodeId>)> = Vec::new();
     for (si, swiglu) in plan.dispatches.iter().enumerate() {
         if swiglu.shader != ShaderEntry::SwiGLUConcat
             || swiglu.fusion_barrier
@@ -3099,19 +3097,28 @@ pub fn fuse_swiglu_into_gemv(plan: &mut ExecutionPlan) {
         {
             continue;
         }
-        rewrites.push((gi, dst, half_n, swiglu.requires_full_precision));
+        rewrites.push((
+            gi,
+            dst,
+            half_n,
+            swiglu.requires_full_precision,
+            swiglu.is_derivative,
+            swiglu.origin.clone(),
+        ));
         drop_swiglu.push(si);
     }
     if drop_swiglu.is_empty() {
         return;
     }
 
-    for (gi, dst, half_n, full_prec) in rewrites {
+    for (gi, dst, half_n, full_prec, is_deriv, origin) in rewrites {
         let d = &mut plan.dispatches[gi];
         let shape = d.gemv_shape().expect("checked GEMV shape");
         d.gemv_swiglu = true;
         d.output_buffer = dst;
         d.requires_full_precision |= full_prec;
+        d.is_derivative |= is_deriv;
+        d.origin.extend(origin);
         d.workgroups = gemv_workgroups(half_n, shape);
     }
     let dropped = drop_swiglu.len();

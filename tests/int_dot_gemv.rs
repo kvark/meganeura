@@ -892,30 +892,26 @@ fn swiglu_fused_int_dot_gemv_matches_unfused_and_composes_with_rmsnorm() {
             let out = g.swiglu_concat(mm);
             g.set_outputs(vec![out]);
 
-            // Debug mode keeps intermediate materialized (unfused reference).
-            let mut dbg_cfg = crate::support::gpu::inference_config();
-            dbg_cfg.runtime.debug = true;
-            dbg_cfg.options.quantized_activations = true;
-            let (mut dbg_session, _) = meganeura::build(&g, dbg_cfg);
-            assert!(
-                dbg_session
-                    .plan()
-                    .dispatches
-                    .iter()
-                    .any(|d| d.shader == ShaderEntry::SwiGLUConcat),
-                "debug session should keep SwiGLUConcat separate"
-            );
-            dbg_session.set_input("x", &x);
-            if with_norm {
-                dbg_session.set_parameter("norm", &norm_w);
-            }
-            dbg_session.set_parameter_packed("w", &packed);
-            dbg_session.step();
-            dbg_session.wait();
-            let unfused = dbg_session.read_output(half_n);
+            let mut g_ref = Graph::new();
+            let r_in = g_ref.input("x", &[1, k]);
+            let r_act = if with_norm {
+                let nw = g_ref.parameter("norm", &[k]);
+                g_ref.rms_norm(r_in, nw, 1e-6)
+            } else {
+                r_in
+            };
+            let r_w = match format {
+                Format::Q40 => g_ref.parameter_q40("w", &[k, wide]),
+                Format::Q8 => g_ref.parameter_q8("w", &[k, wide]),
+                _ => unreachable!(),
+            };
+            let r_mm = g_ref.matmul(r_act, r_w);
+            let r_out = g_ref.swiglu_concat(r_mm);
+            // Exposing `r_mm` keeps `SwiGLUConcat` separate while preserving
+            // the identical RmsNorm prologue reduction order for the same shape.
+            g_ref.set_outputs(vec![r_out, r_mm]);
 
-            // Inference mode fuses SwiGLUConcat (and RmsNorm) into one GEMV dispatch.
-            for shape in [
+            let mut shapes = vec![
                 meganeura::GemvShape {
                     threads: 32,
                     reduction: meganeura::GemvReduction::Tree,
@@ -928,7 +924,45 @@ fn swiglu_fused_int_dot_gemv_matches_unfused_and_composes_with_rmsnorm() {
                     bt_rows: 1,
                     column_groups: 1,
                 },
-            ] {
+            ];
+            if meganeura::init_gpu_context()
+                .unwrap()
+                .capabilities()
+                .subgroup_size
+                > 0
+            {
+                // 64 threads exercises wave_count > 1 across both sequential
+                // reductions over the single shared `reduce_buf`.
+                shapes.push(meganeura::GemvShape {
+                    threads: 64,
+                    reduction: meganeura::GemvReduction::Subgroup,
+                    bt_rows: 1,
+                    column_groups: 1,
+                });
+            }
+
+            for shape in shapes {
+                let mut ref_cfg = crate::support::gpu::inference_config();
+                ref_cfg.options.quantized_activations = true;
+                ref_cfg.options.gemv_shape = Some(shape);
+                let (mut ref_session, _) = meganeura::build(&g_ref, ref_cfg);
+                assert!(
+                    ref_session
+                        .plan()
+                        .dispatches
+                        .iter()
+                        .any(|d| d.shader == ShaderEntry::SwiGLUConcat),
+                    "reference session should keep SwiGLUConcat separate"
+                );
+                ref_session.set_input("x", &x);
+                if with_norm {
+                    ref_session.set_parameter("norm", &norm_w);
+                }
+                ref_session.set_parameter_packed("w", &packed);
+                ref_session.step();
+                ref_session.wait();
+                let unfused = ref_session.read_output(half_n);
+
                 let mut cfg = crate::support::gpu::inference_config();
                 cfg.options.quantized_activations = true;
                 cfg.options.gemv_shape = Some(shape);
@@ -966,12 +1000,42 @@ fn swiglu_fused_int_dot_gemv_matches_unfused_and_composes_with_rmsnorm() {
                     .zip(&unfused)
                     .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
                 assert!(
-                    max_diff <= scale * 1e-4,
+                    max_diff <= scale * 1e-5,
                     "{format:?} k={k} half_n={half_n} norm={with_norm} shape={shape:?}: max_diff={max_diff} (scale={scale})"
                 );
             }
         }
     }
+}
+
+#[test]
+fn swiglu_fused_gemv_tunes_cleanly() {
+    let (k, half_n) = (128usize, 32usize);
+    let mut g = Graph::new();
+    let x = g.input("x", &[1, k]);
+    let w = g.parameter_q40("w", &[k, half_n * 2]);
+    let mm = g.matmul(x, w);
+    let out = g.swiglu_concat(mm);
+    g.set_outputs(vec![out]);
+
+    let mut cfg = crate::support::gpu::inference_config();
+    cfg.options.quantized_activations = true;
+    let (mut session, _) = meganeura::build(&g, cfg);
+    let report = session
+        .tune_with(meganeura::TuneOptions::default())
+        .expect("fused SwiGLU GEMV tuning should succeed");
+    assert!(
+        report.eligible_classes > 0,
+        "fused SwiGLU GEMV should enter tuning"
+    );
+    let gemv = session
+        .plan()
+        .dispatches
+        .iter()
+        .find(|d| d.shader == ShaderEntry::MatMulGemv)
+        .expect("fused MatMulGemv");
+    assert!(gemv.gemv_swiglu);
+    assert_eq!(gemv.workgroups, [half_n as u32 / 4, 1, 1]);
 }
 
 #[test]

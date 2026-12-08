@@ -3145,9 +3145,10 @@ pub(crate) fn generate_module_gemv_int_dot(
         _ => panic!("no int-dot variant for {group:?}"),
     };
     let base = match format {
-        WeightFormat::Q40 if swiglu => include_str!("shaders/matmul_gemv_q40_q8_swiglu.wgsl"),
+        WeightFormat::Q40 | WeightFormat::Q8 if swiglu => {
+            include_str!("shaders/matmul_gemv_int_dot_swiglu.wgsl")
+        }
         WeightFormat::Q40 => include_str!("shaders/matmul_gemv_q40_q8.wgsl"),
-        WeightFormat::Q8 if swiglu => include_str!("shaders/matmul_gemv_q8_q8_swiglu.wgsl"),
         WeightFormat::Q8 if shape.column_groups > 1 => {
             include_str!("shaders/matmul_gemv_q8_q8_grouped.wgsl")
         }
@@ -3157,8 +3158,38 @@ pub(crate) fn generate_module_gemv_int_dot(
         }
         _ => unreachable!("checked above"),
     };
+    const Q40_SWIGLU_DOT: &str = r#"
+fn block_col_dot(col: u32, blocks: u32, blk: u32, d8: f32, s8: f32, u: array<u32, 8>) -> f32 {
+    let byte_base = (col * blocks + blk) * 18u;
+    var sumi = 0;
+    for (var i = 0u; i < 4u; i++) {
+        let vi = q40_nibbles(byte_base, i);
+        sumi += dot_q4_q8_packed(vi & 0x0F0F0F0Fu, u[i]);
+        sumi += dot_q4_q8_packed((vi >> 4u) & 0x0F0F0F0Fu, u[4u + i]);
+    }
+    return q40_scale(byte_base) * (d8 * f32(sumi) - 8.0 * s8);
+}
+"#;
+    const Q8_SWIGLU_DOT: &str = r#"
+fn block_col_dot(col: u32, blocks: u32, blk: u32, d8: f32, _s8: f32, u: array<u32, 8>) -> f32 {
+    let base = (col * blocks + blk) * 9u;
+    var sumi = 0;
+    for (var j = 0u; j < 8u; j++) {
+        sumi += dot_q8_q8_packed(matrix_b[base + 1u + j], u[j]);
+    }
+    return unpack2x16float(matrix_b[base] & 0xFFFFu).x * (d8 * f32(sumi));
+}
+"#;
     let weight_helpers = match format {
-        WeightFormat::Q40 | WeightFormat::Q8 => String::new(),
+        WeightFormat::Q40 if swiglu => {
+            format!(
+                "{}{Q40_SWIGLU_DOT}",
+                include_str!("shaders/matmul_gemv_q40_helpers.wgsl")
+            )
+        }
+        WeightFormat::Q40 => include_str!("shaders/matmul_gemv_q40_helpers.wgsl").to_string(),
+        WeightFormat::Q8 if swiglu => Q8_SWIGLU_DOT.to_string(),
+        WeightFormat::Q8 => String::new(),
         WeightFormat::Q4K | WeightFormat::Q5K | WeightFormat::Q6K | WeightFormat::Q3K => {
             preprocess(
                 include_str!("shaders/matmul_gemv_qk_helpers.wgsl"),
@@ -3169,6 +3200,16 @@ pub(crate) fn generate_module_gemv_int_dot(
             )
         }
         _ => unreachable!("checked above"),
+    };
+    let (s8_init, s8_accum, s8_fin, s8_arg) = if swiglu && format == WeightFormat::Q40 {
+        (
+            "        var qsum = 0;",
+            "                qsum += q;",
+            "        let s8 = d8 * f32(qsum);",
+            "s8",
+        )
+    } else {
+        ("", "", "", "0.0")
     };
     let block_dot = match format {
         WeightFormat::Q4K => "q4k_block_dot",
@@ -3199,6 +3240,10 @@ pub(crate) fn generate_module_gemv_int_dot(
             ("$ADDEND", addend),
             ("$WEIGHT_HELPERS", weight_helpers.as_str()),
             ("$BLOCK_DOT", block_dot),
+            ("$QUANT_S8_INIT", s8_init),
+            ("$QUANT_S8_ACCUM", s8_accum),
+            ("$QUANT_S8_FIN", s8_fin),
+            ("$S8_ARG", s8_arg),
         ],
     );
     let module = ShaderModule::new(&specialize_gemv(&source, shape, 1));
