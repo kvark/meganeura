@@ -2,7 +2,7 @@
 
 `main.tex` is the draft of a full research paper, *Which GPU Features Matter
 for Portable Matrix Multiplication?*, in the ACM `sigconf` format. It builds to
-9 pages; the track allows 8 to 12. Submission facts, the open items and their
+10 pages; the track allows 8 to 12. Submission facts, the open items and their
 order are in [submission.md](submission.md). [slides.md](slides.md) is talk
 material for Sections 4.2 and 4.3.
 

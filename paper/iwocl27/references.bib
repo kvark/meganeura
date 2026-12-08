@@ -138,8 +138,12 @@
   url          = {https://www.anthropic.com/claude}
 }
 
-% ---- Entries added for the IWOCL paper. A note says UNVERIFIED where fields
-% ---- were written from memory and still need checking against the source.
+% ---- Entries added for the IWOCL paper. Checked on December 8, 2026 against
+% ---- Crossref DOI metadata, the NeurIPS proceedings site, the Khronos and
+% ---- NVIDIA documentation, the iwocl.org programs and the cited repositories.
+% ---- The ACM Digital Library and IEEE Xplore pages could not be opened, so
+% ---- the author should confirm the IWOCL entries without a DOI before
+% ---- submission.
 
 @misc{khronos2023spvcoop,
   author       = {{Khronos SPIR-V Working Group}},
@@ -154,7 +158,7 @@
   title        = {{VK\_KHR\_cooperative\_matrix}},
   year         = {2023},
   howpublished = {Vulkan extension specification},
-  url          = {https://registry.khronos.org/vulkan/specs/latest/man/html/VK_KHR_cooperative_matrix.html}
+  url          = {https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_cooperative_matrix.html}
 }
 
 @misc{intel2026jointmatrix,
@@ -169,7 +173,7 @@
   author = {{NVIDIA}},
   title  = {Parallel Thread Execution {ISA}},
   year   = {2026},
-  note   = {{CUDA} 13.1},
+  note   = {Version 9.5, accessed December 8, 2026},
   url    = {https://docs.nvidia.com/cuda/parallel-thread-execution/index.html}
 }
 
@@ -183,7 +187,7 @@
 
 @misc{nvidia2026cutlass,
   author       = {{NVIDIA}},
-  title        = {{CUTLASS}: {CUDA} Templates for Linear Algebra Subroutines},
+  title        = {{CUTLASS}: {CUDA} Templates and {Python} {DSLs} for High-Performance Linear Algebra},
   year         = {2026},
   howpublished = {Software repository},
   url          = {https://github.com/NVIDIA/cutlass}
@@ -224,8 +228,7 @@
                in HPC (LLVM-HPC)},
   year      = {2021},
   pages     = {20--26},
-  doi       = {10.1109/LLVMHPC54804.2021.00008},
-  note      = {UNVERIFIED: authors, pages and DOI written from memory}
+  doi       = {10.1109/LLVMHPC54804.2021.00008}
 }
 
 @inproceedings{markidis2018tensor,
@@ -236,8 +239,7 @@
                Symposium Workshops (IPDPSW)},
   year      = {2018},
   pages     = {522--531},
-  doi       = {10.1109/IPDPSW.2018.00091},
-  note      = {UNVERIFIED: pages and DOI written from memory}
+  doi       = {10.1109/IPDPSW.2018.00091}
 }
 
 @inproceedings{shah2024fa3,
@@ -246,8 +248,10 @@
   title     = {{FlashAttention-3}: Fast and Accurate Attention with Asynchrony
                and Low-precision},
   booktitle = {Advances in Neural Information Processing Systems 37 (NeurIPS)},
+  publisher = {Curran Associates, Inc.},
   year      = {2024},
-  note      = {UNVERIFIED: venue details written from memory}
+  pages     = {68658--68685},
+  doi       = {10.52202/079017-2193}
 }
 
 @article{goto2008anatomy,
@@ -257,7 +261,66 @@
   volume  = {34},
   number  = {3},
   articleno = {12},
+  numpages = {25},
   year    = {2008},
-  doi     = {10.1145/1356052.1356053},
-  note    = {UNVERIFIED: DOI written from memory}
+  doi     = {10.1145/1356052.1356053}
 }
+
+@misc{yu2024jointmatrix,
+  author       = {Bing Yu and James Brodman and Dounia Khaldi and Dmitry Sidorov
+                  and Mateusz Belicki and Yury Plyakhin},
+  title        = {Using {SYCL} Joint Matrix Extension for Fast and Portable
+                  Matrix Operations},
+  year         = {2024},
+  howpublished = {Technical presentation, 12th International Workshop on
+                  OpenCL and SYCL (IWOCL '24)},
+  url          = {https://www.iwocl.org/wp-content/uploads/9394-James-Brodman-Intel.pdf}
+}
+
+@inproceedings{thoman2021sylkan,
+  author    = {Peter Thoman and Daniel Gogl and Thomas Fahringer},
+  title     = {Sylkan: Towards a {Vulkan} Compute Target Platform for {SYCL}},
+  booktitle = {International Workshop on OpenCL (IWOCL '21)},
+  year      = {2021},
+  doi       = {10.1145/3456669.3456683}
+}
+
+@inproceedings{gkeka2019vulkan,
+  author    = {Maria Rafaela Gkeka and Nikolaos Bellas and Christos D.
+               Antonopoulos},
+  title     = {Comparative Performance Analysis of {Vulkan} Implementations of
+               Computational Applications},
+  booktitle = {Proceedings of the International Workshop on OpenCL (IWOCL '19)},
+  year      = {2019},
+  doi       = {10.1145/3318170.3318174}
+}
+
+@misc{wang2026llamacppopencl,
+  author       = {Hongqiang Wang and Li He and Shangqing Gu and Shaofei Qi and
+                  Yunjie Xu and Alex Bourd},
+  title        = {Advancing {OpenCL}-Based {LLM} Inference in llama.cpp:
+                  Optimizing Heterogeneous {GPU} Performance and Enabling
+                  Next-Generation Model Architectures},
+  year         = {2026},
+  howpublished = {Short paper, 14th International Workshop on OpenCL and SYCL
+                  (IWOCL '26)},
+  url          = {https://www.iwocl.org/iwocl-2026/conference-program/}
+}
+
+@misc{intel2025clmad,
+  author       = {{Intel Corporation}},
+  title        = {{cl\_intel\_subgroup\_matrix\_multiply\_accumulate}},
+  year         = {2025},
+  howpublished = {OpenCL vendor extension, revision 1.1.0},
+  url          = {https://registry.khronos.org/OpenCL/extensions/intel/cl_intel_subgroup_matrix_multiply_accumulate.html}
+}
+
+@misc{khronos2026clcoop,
+  author       = {{Khronos OpenCL Working Group}},
+  title        = {{cl\_khr\_cooperative\_matrix}},
+  year         = {2026},
+  howpublished = {Extension added to the OpenCL specification sources on
+                  December 1, 2026; not yet in a published specification},
+  url          = {https://github.com/KhronosGroup/OpenCL-Docs/pull/1533}
+}
+

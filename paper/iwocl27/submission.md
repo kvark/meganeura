@@ -27,10 +27,24 @@ The topics of interest name OpenCL and SYCL throughout and do not mention
 Vulkan or SPIR-V. The closest entries are "AI and machine learning training
 and inferencing", "General performance optimizations", "Compiler IR and
 optimizations for SYCL and OpenCL programs" and "Novel uses of and extensions
-to OpenCL and SYCL". The paper's link to this audience is Section 5.5: DPC++
-lowers `joint_matrix` to the same SPIR-V cooperative matrix operations a
-Vulkan shader uses, and the two compilers for the Arc B570 emit different
-loads for them. That section rests on one minimal kernel today.
+to OpenCL and SYCL". Three facts tie the paper to this audience:
+
+- DPC++ lowers `joint_matrix` to the same SPIR-V cooperative matrix operations
+  a Vulkan shader uses (seen in our kernel's device IR; the switch was
+  finalized in DPC++ in November 2024). The two compilers for the Arc B570
+  emit different loads for them. Section 5.5 shows it with one minimal kernel.
+- DPC++ also implements `joint_matrix` on NVIDIA tensor cores through its CUDA
+  backend, so a SYCL kernel can be measured on the RTX 5070 as well.
+- OpenCL is getting the same operations. A `cl_khr_cooperative_matrix`
+  extension that accepts `SPV_KHR_cooperative_matrix` was merged into the
+  OpenCL specification sources on December 1, 2026
+  ([OpenCL-Docs #1533](https://github.com/KhronosGroup/OpenCL-Docs/pull/1533)),
+  and Intel has a vendor extension with OpenCL C built-ins. Its status should
+  be confirmed again before submission.
+
+The SYCL program chair, Dounia Khaldi, is the first author of the joint matrix
+paper the draft cites and a co-author of the IWOCL 2024 talk on the extension.
+The SYCL section will be read by people who know that compiler.
 
 ## Title and abstract for the form
 
@@ -70,10 +84,12 @@ cores, matrix multiplication, performance portability.
    595.91 to 595.112, and Table 7 used a probe binary from PR #350's head. The
    probe has to move into the repository and every table be collected in one
    pass. README.md has a first look at current main.
-2. **Give the SYCL section a tuned kernel.** A `joint_matrix` product with
-   several tiles per subgroup, on the four shapes, through Level Zero and the
-   OpenCL backend, compared with the Vulkan kernel and oneDNN at equal tiling
-   and with the same machine-code counts. This is what places the paper inside
+2. **Give the SYCL and OpenCL side real kernels.** On the Arc: a
+   `joint_matrix` product with several tiles per subgroup, on the four shapes,
+   compared with the Vulkan kernel and oneDNN at equal tiling and with the
+   same machine-code counts, plus an OpenCL C kernel using Intel's subgroup
+   built-ins. On the RTX 5070: the same `joint_matrix` kernel through DPC++'s
+   CUDA backend, with its machine code. This is what places the paper inside
    the call's scope.
 3. **Look at the Arc B570 selection on main.** In one run the tuner kept the
    generic kernel although the specialized one measured 20% faster.
@@ -86,8 +102,10 @@ cores, matrix multiplication, performance portability.
 6. **Figures.** The draft has eight tables and no figure. A diagram of the
    paths from global memory to the multiply instruction and a chart of Table 8
    would carry the argument faster.
-7. **Bibliography.** Add pages and DOI of the P3HPC paper. Entries added for
-   this paper carry a note where a field is unconfirmed.
+7. **Bibliography.** Add pages and DOI of the P3HPC paper. The entries added
+   for this paper were checked on December 8 against Crossref, the NeurIPS
+   proceedings, vendor documentation and the IWOCL programs; the two IWOCL
+   items without a DOI need a look at the ACM Digital Library.
 8. **Acknowledgment.** ACM policy requires disclosing generative AI use. The
    draft wording follows the P3HPC paper and needs the author's confirmation.
 9. **Archive the artifact** with a DOI and name the pinned revisions in the

@@ -233,12 +233,24 @@ taking a pointer and a stride, and \code{joint\_matrix\_mad} for the
 product~\cite{intel2026jointmatrix,khaldi2021amx}. The two interfaces are
 closer than their names suggest. The device code of our SYCL kernel calls
 \code{\_\_spirv\_CooperativeMatrixLoadKHR} and
-\code{\_\_spirv\_CooperativeMatrixMulAddKHR}: DPC++ lowers joint matrices to
-the Khronos cooperative matrix operations. On the Arc B570, a Vulkan shader
-and a SYCL kernel therefore hand the same operations to two different
-compilers, Mesa's and Intel's. OpenCL~C defines no matrix
-multiply-accumulate built-in. \todo{run the SYCL kernel through the OpenCL
-backend and report it}
+\code{\_\_spirv\_CooperativeMatrixMulAddKHR}: on SPIR-V targets, DPC++ lowers
+joint matrices to the Khronos cooperative matrix operations. On the Arc B570,
+a Vulkan shader and a SYCL kernel therefore hand the same operations to two
+different compilers, Mesa's and Intel's. On NVIDIA GPUs DPC++ implements joint
+matrices in its CUDA backend instead. \todo{measure a joint\_matrix kernel on
+the RTX~5070 through that backend}
+
+OpenCL is moving the same way. Core OpenCL~C has no matrix
+multiply-accumulate built-in, and a recent paper on llama.cpp's OpenCL
+backend names the missing cooperative matrix interface as the reason it
+engineers its products by hand~\cite{wang2026llamacppopencl}. Intel publishes
+a vendor extension with subgroup built-ins~\cite{intel2025clmad}, and in
+December 2026 a \code{cl\_khr\_cooperative\_matrix} extension that accepts the
+SPIR-V operations entered the OpenCL specification
+sources~\cite{khronos2026clcoop}. What follows about how compilers lower
+those operations applies to OpenCL implementations as they appear.
+\todo{confirm the extension's status at submission; measure an OpenCL kernel
+on the Arc}
 
 \subsection{Getting operands to the instruction}
 
@@ -652,8 +664,11 @@ similar amount.
 
 On the Arc B570 the same question has a different shape. Both the Vulkan
 shader and oneDNN execute \code{dpas.8x8} into F32 accumulators. oneDNN's
-kernel reads its operands with two-dimensional block reads. The shader
-compiled by Mesa reads them with ordinary messages, one address per lane.
+kernel reads its operands with two-dimensional block reads, and it does not
+owe them to a compiler: the library emits its matrix kernels for Intel GPUs
+directly in assembly from a run-time generator~\cite{intel2026onednn}. The
+shader compiled by Mesa reads its operands with ordinary messages, one address
+per lane.
 
 \subsection{How much could loads matter?}
 
@@ -902,9 +917,10 @@ programmability and precision. NVIDIA documents the asynchronous features in
 the PTX manual and the Hopper tuning
 guide~\cite{nvidia2026ptx,nvidia2026hopper}, and CUTLASS~\cite{nvidia2026cutlass}
 packages them as kernel building blocks. FlashAttention-3~\cite{shah2024fa3}
-attributes large gains on Hopper to warp specialization and asynchronous
-copies around \code{wgmma}; our consumer GPU lacks that instruction, which is
-one reason the same features measure small here. Triton~\cite{tillet2019triton}
+builds on tensor copies, \code{wgmma} and register reallocation on Hopper and
+credits warp specialization and the overlap of products with softmax for its
+speedup; our consumer GPU lacks \code{wgmma}, which is one reason the same
+features measure small here. Triton~\cite{tillet2019triton}
 compiles tiled kernels for CUDA and, through the Intel backend we used, for
 Intel GPUs, and serves as our controlled environment on both.
 
@@ -912,11 +928,17 @@ Intel GPUs, and serves as our controlled environment on both.
 The SPIR-V and Vulkan cooperative matrix
 extensions~\cite{khronos2023spvcoop,khronos2023vkcoop,khronos2024cooperative2}
 and the SYCL joint matrix extension~\cite{intel2026jointmatrix,khaldi2021amx}
-define the interfaces we study. llama.cpp~\cite{ggml2026llamacpp} ships a Vulkan cooperative matrix kernel,
-which we disassemble in Section~\ref{sec:sass}, and ncnn~\cite{tencent2026ncnn}
-also runs inference through Vulkan kernels.
-We know of no prior study that reads the machine code these interfaces
-compile to across vendors.
+define the interfaces we study. Yu et al.\ presented the joint matrix
+extension at this workshop as a portable route to matrix
+hardware~\cite{yu2024jointmatrix}, and Wang et al.\ describe matrix products
+for llama.cpp in OpenCL, where no such interface was
+available~\cite{wang2026llamacppopencl}. llama.cpp~\cite{ggml2026llamacpp}
+also ships a Vulkan cooperative matrix kernel, which we disassemble in
+Section~\ref{sec:sass}, and ncnn~\cite{tencent2026ncnn} runs inference through
+Vulkan kernels. Earlier IWOCL work compared Vulkan compute with OpenCL and
+CUDA on applications~\cite{gkeka2019vulkan} and targeted Vulkan from
+SYCL~\cite{thoman2021sylkan}. We know of no prior study that reads the machine
+code these interfaces compile to across vendors.
 
 \paragraph{Performance portability.}
 Portability metrics~\cite{pennycook2016metric,pennycook2021revisiting} and
