@@ -77,6 +77,19 @@ cores, matrix multiplication, performance portability.
 
 ## Open items, most important first
 
+0. **Run the public cooperative matrix benchmark from the Vulkanised 2025
+   talk on both GPUs.** Jeff Bolz's slides report about 98 TFLOP/s on an
+   RTX 4070 for a KHR cooperative matrix product staged through shared memory
+   and about 97 with the tensor-addressed loads of
+   `VK_NV_cooperative_matrix2`, against a stated peak of 116. The source is
+   public (`jeffbolznv/vk_cooperative_matrix_perf`). Everything this draft
+   measures on the RTX 5070 at 1024³ is lower: 45 TFLOP/s for our staged
+   kernel, 36 for our tensor-addressed one, 57 for cuBLAS and 59 for the best
+   Triton kernel; cuBLAS reaches 62 at 4096³. The problem sizes probably
+   differ, and nothing here has been compared like for like. If that
+   benchmark reaches its slide figures on this machine, Table 1's gap and
+   Section 4.3 describe our kernels more than the interface, and the paper's
+   baseline has to change. This comes before any re-collection.
 1. **Re-collect the Vulkan-side tables at one pinned revision.** Tables 1, 6
    and 7 and Section 6 were measured November 15–30 on three different
    Meganeura revisions. Main has since gained subgroup-tiled kernels that win
@@ -90,7 +103,13 @@ cores, matrix multiplication, performance portability.
    same machine-code counts, plus an OpenCL C kernel using Intel's subgroup
    built-ins. On the RTX 5070: the same `joint_matrix` kernel through DPC++'s
    CUDA backend, with its machine code. This is what places the paper inside
-   the call's scope.
+   the call's scope. The IWOCL 2024 joint matrix talk gives the tiling for
+   Intel GPUs to start from (work-group block 256×256×32, sub-group block
+   32×64×16, matrices of 8×16×16 on its hardware, large register file) and
+   says tuned kernels come close to oneDNN without publishing timings. If
+   that holds on the B570 while the Vulkan kernel stays at twice oneDNN's
+   time, the paper has its clearest result: the same SPIR-V operations, two
+   compilers, a factor of two.
 3. **Look at the Arc B570 selection on main.** In one run the tuner kept the
    generic kernel although the specialized one measured 20% faster.
 4. **Time the Hopper probe.** The runner and build script are in
@@ -105,7 +124,16 @@ cores, matrix multiplication, performance portability.
 7. **Bibliography.** Add pages and DOI of the P3HPC paper. The entries added
    for this paper were checked on December 8 against Crossref, the NeurIPS
    proceedings, vendor documentation and the IWOCL programs; the two IWOCL
-   items without a DOI need a look at the ACM Digital Library.
+   items without a DOI need a look at the ACM Digital Library. The related
+   work was written from the full text of VComputeBench, Sylkan, the KIT
+   denoising paper and the two WebGPU preprints, and from the abstract and
+   slides of the Gkeka, Yu and Wang items and the Vulkanised talk; every
+   statement about them was checked against the downloaded text on
+   December 8. Still to read: Hrnjić, Džafić and Isić, "Portable
+   High-Performance GEMV and GEMM on Vulkan Compute Shaders for AI and ML
+   Workloads" (Springer LNNS, DOI 10.1007/978-3-032-30110-9_40, paywalled),
+   which is not cited yet, and Jiang et al., "Porting ThunderKittens from
+   CUDA to SYCL for Intel GPU" (IWOCL '26, DOI 10.1145/3811257.3811269).
 8. **Acknowledgment.** ACM policy requires disclosing generative AI use. The
    draft wording follows the P3HPC paper and needs the author's confirmation.
 9. **Archive the artifact** with a DOI and name the pinned revisions in the
@@ -117,7 +145,11 @@ cores, matrix multiplication, performance portability.
 Five weeks, in the order the work depends on itself. Items in brackets refer to
 the list above.
 
-- **December 9–14, a measurement base.** Pin a Meganeura revision. Move the
+- **December 9, an external anchor.** Build and run the Vulkanised
+  benchmark on the RTX 5070 and the Arc B570, at its own sizes and at ours,
+  and disassemble what the driver makes of it. The result decides whether the
+  baseline of Table 1 stands. [0]
+- **December 10–14, a measurement base.** Pin a Meganeura revision. Move the
   operator probe into this directory as its own crate, next to the Vulkan
   machine-code probe. Collect Tables 1, 6 and 7 again in one pass on both
   GPUs with the installed drivers, three fresh processes per cell, and

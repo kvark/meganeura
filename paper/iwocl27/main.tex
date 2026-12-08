@@ -147,6 +147,16 @@ comes with a plausible account of why it matters, and someone deciding what to
 add to a portable interface, or what to work around in a kernel, cannot tell
 from library timings which account is true.
 
+Published work stops at the same point. Studies of Vulkan as a compute target
+have suspected the SPIR-V compiler inside the driver since
+2018~\cite{mammeri2018vcomputebench,gkeka2019vulkan,thoman2021sylkan}. The
+recent systems built on cooperative matrices report gaps and offer
+conjectures. A Vulkan denoiser that outperforms TensorRT on NVIDIA GPUs is
+often less than half as fast as a SYCL implementation on Intel, and its
+authors ``cannot isolate a single cause''~\cite{sassie2026unet}. A WebGPU inference
+engine ascribes its distance from native backends to ``better utilization of
+tensor cores'' and ``asynchronous memory loads''~\cite{levine2026llamas}.
+
 This paper measures the suspects one at a time. For each feature we build
 kernels that are identical except for that feature, confirm in the machine
 code that the feature is what changed, time them in fresh processes, and check
@@ -936,21 +946,64 @@ features measure small here. Triton~\cite{tillet2019triton}
 compiles tiled kernels for CUDA and, through the Intel backend we used, for
 Intel GPUs, and serves as our controlled environment on both.
 
-\paragraph{Portable matrix interfaces.}
+\paragraph{Vulkan as a compute target.}
+The closest precedent for our method is
+VComputeBench~\cite{mammeri2018vcomputebench}, which ported Rodinia kernels to
+Vulkan and compared them with CUDA and OpenCL on four GPUs. Its Vulkan kernels
+were faster on average on three of the four, and it explained one that was
+slower by disassembling it: through the same AMD driver, the OpenCL
+kernel had been compiled to use workgroup-local memory and the Vulkan kernel
+to plain loads from global memory. Gkeka et al.~\cite{gkeka2019vulkan}
+compared Vulkan, OpenCL and OpenGL ports of two vision applications on an
+NVIDIA GPU and concluded from timings that the OpenCL compiler was the more
+mature. Sylkan~\cite{thoman2021sylkan} compiled SYCL to Vulkan and compared
+the SPIR-V it generated with that of hand-written shaders; its prototype had
+no local memory, and its matrix benchmark was a basic dense product. All
+three suspect the compiler behind the interface, and one looked at the
+compiler's output, for one kernel. We apply that step to matrix kernels on
+current drivers of two vendors, and add controls that put a size on each
+difference we see. Where Sylkan had to build a path from SYCL to Vulkan's
+SPIR-V, cooperative matrices now bring the two languages to the same
+operations without one (Section~\ref{sec:sycl}).
+
+\paragraph{Cooperative matrices in practice.}
 The SPIR-V and Vulkan cooperative matrix
 extensions~\cite{khronos2023spvcoop,khronos2023vkcoop,khronos2024cooperative2}
-and the SYCL joint matrix extension~\cite{intel2026jointmatrix,khaldi2021amx}
-define the interfaces we study. Yu et al.\ presented the joint matrix
-extension at this workshop as a portable route to matrix
-hardware~\cite{yu2024jointmatrix}, and Wang et al.\ describe matrix products
-for llama.cpp in OpenCL, where no such interface was
-available~\cite{wang2026llamacppopencl}. llama.cpp~\cite{ggml2026llamacpp}
-also ships a Vulkan cooperative matrix kernel, which we disassemble in
-Section~\ref{sec:sass}, and ncnn~\cite{tencent2026ncnn} runs inference through
-Vulkan kernels. Earlier IWOCL work compared Vulkan compute with OpenCL and
-CUDA on applications~\cite{gkeka2019vulkan} and targeted Vulkan from
-SYCL~\cite{thoman2021sylkan}. We know of no prior study that reads the machine
-code these interfaces compile to across vendors.
+define the interface. Bolz~\cite{bolz2025coopmat2} reports about 8\,TFLOP/s
+for a direct cooperative matrix product on an RTX~4070 and about 98 once
+operands are staged through shared memory, with the tensor-addressed loads of
+the second extension at 97, and counts among the costs of staging that the
+copies want 16-byte loads of 2-byte elements. Section~\ref{sec:sass} reads the
+machine code for both kinds of load on a newer GPU and driver and finds 2-byte
+loads for each. Our tensor-addressed kernels stay behind our staged ones, and
+all of ours stay below the throughput that talk reports. \todo{run the talk's
+public benchmark on both GPUs and resolve the difference} llama.cpp~\cite{ggml2026llamacpp}
+ships a kernel of the staged kind, which we disassemble, and
+ncnn~\cite{tencent2026ncnn} runs inference through Vulkan kernels. Sassie et
+al.~\cite{sassie2026unet} compile U-Net denoisers to Vulkan dispatches whose
+convolutions are cooperative matrix products; they leave the Intel gap
+unexplained and conjecture that TensorRT's faster kernel owes its lead to
+address generation, memory coalescing and shared-memory access patterns.
+Levine et al.~\cite{levine2026llamas} and Sharma et
+al.~\cite{sharma2026goldmines} reach the same hardware through WebGPU's
+subgroup matrices and tune tile sizes per device, with timing as their
+evidence. Section~\ref{sec:intel} isolates three causes on an Intel GPU for
+matrix products, Section~\ref{sec:staging} measures what the load path is
+worth on NVIDIA, and Section~\ref{sec:twins} measures the asynchronous
+features Levine et al.\ suspect. We know of no prior study that reads the
+machine code cooperative or joint matrix kernels compile to.
+
+\paragraph{SYCL and OpenCL.}
+Khaldi et al.~\cite{khaldi2021amx} introduced matrix types to DPC++ for Intel
+AMX, and the joint matrix extension~\cite{intel2026jointmatrix} generalized
+them. Yu et al.~\cite{yu2024jointmatrix} presented the extension at this
+workshop with a tiling recipe for Intel GPUs and the statement, without
+published timings, that tuned kernels come close to oneDNN. That talk
+described Vulkan cooperative matrices as specific to NVIDIA tensor cores; Mesa
+implements them for Intel GPUs, which puts both interfaces on one device in
+Section~\ref{sec:sycl}. \todo{build the tuned kernel of Section~\ref{sec:sycl}
+on that recipe} Wang et al.~\cite{wang2026llamacppopencl} describe matrix
+products for llama.cpp in OpenCL, where no such interface was available.
 
 \paragraph{Performance portability.}
 Portability metrics~\cite{pennycook2016metric,pennycook2021revisiting} and
