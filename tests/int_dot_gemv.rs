@@ -865,3 +865,134 @@ fn grouped_q8_sharing_preserves_tails_norm_and_residual() {
         }
     }
 }
+
+#[test]
+fn swiglu_fused_int_dot_gemv_matches_unfused_and_composes_with_rmsnorm() {
+    for format in [Format::Q40, Format::Q8] {
+        for &(k, half_n, with_norm) in &[(64usize, 16usize, false), (576, 64, true)] {
+            let wide = half_n * 2;
+            let (packed, _) = weight(format, k, wide, 503 + half_n as u32);
+            let x = activation(k);
+            let norm_w: Vec<f32> = (0..k).map(|i| 0.5 + (i % 11) as f32 * 0.1).collect();
+
+            let mut g = Graph::new();
+            let input = g.input("x", &[1, k]);
+            let act = if with_norm {
+                let nw = g.parameter("norm", &[k]);
+                g.rms_norm(input, nw, 1e-6)
+            } else {
+                input
+            };
+            let w = match format {
+                Format::Q40 => g.parameter_q40("w", &[k, wide]),
+                Format::Q8 => g.parameter_q8("w", &[k, wide]),
+                _ => unreachable!(),
+            };
+            let mm = g.matmul(act, w);
+            let out = g.swiglu_concat(mm);
+            g.set_outputs(vec![out]);
+
+            // Debug mode keeps intermediate materialized (unfused reference).
+            let mut dbg_cfg = crate::support::gpu::inference_config();
+            dbg_cfg.runtime.debug = true;
+            dbg_cfg.options.quantized_activations = true;
+            let (mut dbg_session, _) = meganeura::build(&g, dbg_cfg);
+            assert!(
+                dbg_session
+                    .plan()
+                    .dispatches
+                    .iter()
+                    .any(|d| d.shader == ShaderEntry::SwiGLUConcat),
+                "debug session should keep SwiGLUConcat separate"
+            );
+            dbg_session.set_input("x", &x);
+            if with_norm {
+                dbg_session.set_parameter("norm", &norm_w);
+            }
+            dbg_session.set_parameter_packed("w", &packed);
+            dbg_session.step();
+            dbg_session.wait();
+            let unfused = dbg_session.read_output(half_n);
+
+            // Inference mode fuses SwiGLUConcat (and RmsNorm) into one GEMV dispatch.
+            for shape in [
+                meganeura::GemvShape {
+                    threads: 32,
+                    reduction: meganeura::GemvReduction::Tree,
+                    bt_rows: 1,
+                    column_groups: 1,
+                },
+                meganeura::GemvShape {
+                    threads: 256,
+                    reduction: meganeura::GemvReduction::Tree,
+                    bt_rows: 1,
+                    column_groups: 1,
+                },
+            ] {
+                let mut cfg = crate::support::gpu::inference_config();
+                cfg.options.quantized_activations = true;
+                cfg.options.gemv_shape = Some(shape);
+                let (mut session, _) = meganeura::build(&g, cfg);
+                assert!(
+                    !session
+                        .plan()
+                        .dispatches
+                        .iter()
+                        .any(|d| d.shader == ShaderEntry::SwiGLUConcat),
+                    "{format:?} norm={with_norm}: SwiGLUConcat should be folded into GEMV"
+                );
+                let gemv = session
+                    .plan()
+                    .dispatches
+                    .iter()
+                    .find(|d| d.shader == ShaderEntry::MatMulGemv)
+                    .expect("fused MatMulGemv");
+                assert!(gemv.gemv_swiglu);
+                assert_eq!(gemv.gemv_rmsnorm.is_some(), with_norm);
+                assert_eq!(gemv.workgroups, [half_n as u32 / 4, 1, 1]);
+
+                session.set_input("x", &x);
+                if with_norm {
+                    session.set_parameter("norm", &norm_w);
+                }
+                session.set_parameter_packed("w", &packed);
+                session.step();
+                session.wait();
+                let fused = session.read_output(half_n);
+                assert!(fused.iter().all(|v| v.is_finite()));
+                let scale = unfused.iter().fold(1e-6f32, |m, v| m.max(v.abs()));
+                let max_diff = fused
+                    .iter()
+                    .zip(&unfused)
+                    .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+                assert!(
+                    max_diff <= scale * 1e-4,
+                    "{format:?} k={k} half_n={half_n} norm={with_norm} shape={shape:?}: max_diff={max_diff} (scale={scale})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn swiglu_fusion_skips_externally_visible_intermediate() {
+    let (k, half_n) = (64usize, 16usize);
+    let mut g = Graph::new();
+    let x = g.input("x", &[1, k]);
+    let w = g.parameter_q40("w", &[k, half_n * 2]);
+    let mm = g.matmul(x, w);
+    let out = g.swiglu_concat(mm);
+    g.set_outputs(vec![mm, out]);
+
+    let mut cfg = crate::support::gpu::inference_config();
+    cfg.options.quantized_activations = true;
+    let (session, _) = meganeura::build(&g, cfg);
+    assert!(
+        session
+            .plan()
+            .dispatches
+            .iter()
+            .any(|d| d.shader == ShaderEntry::SwiGLUConcat),
+        "must not drop SwiGLUConcat when concat intermediate is a graph output"
+    );
+}

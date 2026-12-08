@@ -959,17 +959,19 @@ enum Variant {
     ),
     /// The Q8_1-activation, integer-dot K-split GEMV at a measured shape,
     /// with the weight format selecting between the GGML Q4_0 and Meganeura
-    /// Q8 kernels.
+    /// Q8 kernels, and the trailing flag selecting fused Gate+Up SwiGLU.
     GemvIntDot(
         ShaderEntry,
         crate::compile::WeightFormat,
         crate::codegen::GemvShape,
+        bool,
     ),
     /// Same, with the source RmsNorm folded into the prologue.
     GemvRmsNormIntDot(
         ShaderEntry,
         crate::compile::WeightFormat,
         crate::codegen::GemvShape,
+        bool,
     ),
     /// A K-split GEMV at a measured workgroup width and reduction, for the
     /// weight format it reads. Every other axis of the GEMV family — fused
@@ -1030,8 +1032,8 @@ impl Variant {
             | Variant::ScalarMatmul(ref e, _, _)
             | Variant::GemvRmsNorm(ref e, _, _)
             | Variant::Gemv(ref e, _, _)
-            | Variant::GemvIntDot(ref e, _, _)
-            | Variant::GemvRmsNormIntDot(ref e, _, _)
+            | Variant::GemvIntDot(ref e, _, _, _)
+            | Variant::GemvRmsNormIntDot(ref e, _, _, _)
             | Variant::Weight(ref e, _)
             | Variant::Coop(ref e, _)
             | Variant::Horizontal(ref e, _, _)
@@ -1090,11 +1092,13 @@ impl Variant {
             Variant::GemvRmsNorm(ref e, format, shape) => {
                 format!("{e:?}:rmsnorm-{format:?}-{shape:?}")
             }
-            Variant::GemvIntDot(ref e, format, shape) => {
-                format!("{e:?}:gemv-intdot-{format:?}-{shape:?}")
+            Variant::GemvIntDot(ref e, format, shape, swiglu) => {
+                let glu = if swiglu { "-swiglu" } else { "" };
+                format!("{e:?}:gemv-intdot{glu}-{format:?}-{shape:?}")
             }
-            Variant::GemvRmsNormIntDot(ref e, format, shape) => {
-                format!("{e:?}:gemv-rmsnorm-intdot-{format:?}-{shape:?}")
+            Variant::GemvRmsNormIntDot(ref e, format, shape, swiglu) => {
+                let glu = if swiglu { "-swiglu" } else { "" };
+                format!("{e:?}:gemv-rmsnorm-intdot{glu}-{format:?}-{shape:?}")
             }
             Variant::Gemv(ref e, format, shape) => format!("{e:?}:gemv-{format:?}-{shape:?}"),
             Variant::Weight(ref e, format) => format!("{e:?}:weight-{format:?}"),
@@ -2287,9 +2291,9 @@ impl Pipelines {
                 tuning::tile_module(dispatch, tile, matmul_knobs, &capabilities)
             }
             Variant::Gemv(_, _, shape)
-            | Variant::GemvIntDot(_, _, shape)
+            | Variant::GemvIntDot(_, _, shape, _)
             | Variant::GemvRmsNorm(_, _, shape)
-            | Variant::GemvRmsNormIntDot(_, _, shape) => {
+            | Variant::GemvRmsNormIntDot(_, _, shape, _) => {
                 if dispatch.gemv_rmsnorm.is_some() {
                     layout = <MatMulRmsNormData as blade_graphics::ShaderData>::layout();
                 }
@@ -2640,9 +2644,14 @@ impl Pipelines {
                 .unwrap_or_else(|| crate::codegen::GemvShape::initial(entry.shader_group()));
             return if dispatch.gemv_int_dot() {
                 if dispatch.gemv_rmsnorm.is_some() {
-                    Variant::GemvRmsNormIntDot(entry, dispatch.weight_format, shape)
+                    Variant::GemvRmsNormIntDot(
+                        entry,
+                        dispatch.weight_format,
+                        shape,
+                        dispatch.gemv_swiglu,
+                    )
                 } else {
-                    Variant::GemvIntDot(entry, dispatch.weight_format, shape)
+                    Variant::GemvIntDot(entry, dispatch.weight_format, shape, dispatch.gemv_swiglu)
                 }
             } else {
                 Variant::GemvRmsNorm(entry, dispatch.weight_format, shape)

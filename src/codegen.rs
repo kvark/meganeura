@@ -3122,10 +3122,17 @@ pub(crate) fn generate_module_gemv_int_dot(
     shape: GemvShape,
     packed_dot: bool,
     norm: bool,
+    swiglu: bool,
 ) -> ShaderModule {
     assert!(
-        shape.column_groups == 1 || format == WeightFormat::Q8,
-        "grouped integer-dot GEMV requires Q8 weights",
+        shape.column_groups == 1 || (format == WeightFormat::Q8 && !swiglu),
+        "grouped integer-dot GEMV requires non-SwiGLU Q8 weights",
+    );
+    assert!(
+        !swiglu
+            || (group == ShaderGroup::MatMulGemv
+                && matches!(format, WeightFormat::Q40 | WeightFormat::Q8)),
+        "SwiGLU integer-dot GEMV requires MatMulGemv with Q40 or Q8 weights",
     );
     let dot_helpers = if packed_dot {
         include_str!("shaders/matmul_gemv_int_dot_packed.wgsl")
@@ -3138,7 +3145,9 @@ pub(crate) fn generate_module_gemv_int_dot(
         _ => panic!("no int-dot variant for {group:?}"),
     };
     let base = match format {
+        WeightFormat::Q40 if swiglu => include_str!("shaders/matmul_gemv_q40_q8_swiglu.wgsl"),
         WeightFormat::Q40 => include_str!("shaders/matmul_gemv_q40_q8.wgsl"),
+        WeightFormat::Q8 if swiglu => include_str!("shaders/matmul_gemv_q8_q8_swiglu.wgsl"),
         WeightFormat::Q8 if shape.column_groups > 1 => {
             include_str!("shaders/matmul_gemv_q8_q8_grouped.wgsl")
         }
@@ -5429,7 +5438,7 @@ mod tests {
                         for packed_dot in [true, false] {
                             for norm in [false, true] {
                                 let module = generate_module_gemv_int_dot(
-                                    group, format, shape, packed_dot, norm,
+                                    group, format, shape, packed_dot, norm, false,
                                 );
                                 let caps = naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32
                                     | match reduction {
@@ -5476,6 +5485,49 @@ mod tests {
                                     "{group:?} {format:?}: wrong norm prologue"
                                 );
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn swiglu_int_dot_gemv_variants_validate() {
+        let flags = naga::valid::ValidationFlags::all() ^ naga::valid::ValidationFlags::BINDINGS;
+        for format in [WeightFormat::Q40, WeightFormat::Q8] {
+            for threads in GemvShape::WIDTHS {
+                for reduction in [GemvReduction::Tree, GemvReduction::Subgroup] {
+                    let shape = GemvShape {
+                        threads,
+                        reduction,
+                        bt_rows: 1,
+                        column_groups: 1,
+                    };
+                    let caps = naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32
+                        | match reduction {
+                            GemvReduction::Tree => naga::valid::Capabilities::empty(),
+                            GemvReduction::Subgroup => naga::valid::Capabilities::SUBGROUP,
+                        };
+                    for packed_dot in [true, false] {
+                        for norm in [false, true] {
+                            let module = generate_module_gemv_int_dot(
+                                ShaderGroup::MatMulGemv,
+                                format,
+                                shape,
+                                packed_dot,
+                                norm,
+                                true,
+                            );
+                            naga::valid::Validator::new(flags, caps)
+                                .validate(&module.module)
+                                .unwrap_or_else(|e| {
+                                    panic!(
+                                        "{format:?} {shape:?} packed={packed_dot} norm={norm}: {e:#?}"
+                                    )
+                                });
+                            assert!(module.source.contains("exp(-gate)"));
+                            assert_eq!(module.source.contains("params.eps_bits"), norm);
                         }
                     }
                 }
