@@ -1,0 +1,263 @@
+% Bibliography for paper/iwocl27/main.tex.
+% The first group is copied unchanged from paper/references.bib and
+% paper/p3hpc/references.bib, where those entries were checked for the P3HPC paper.
+
+@article{malyshau2026meganeura,
+  author  = {Dzmitry Malyshau},
+  title   = {{Meganeura}: Portable {GPU} Training and Inference through
+             {Vulkan} and {Metal}},
+  journal = {arXiv preprint arXiv:2608.01563},
+  year    = {2026},
+  doi     = {10.48550/arXiv.2608.01563},
+  url     = {https://arxiv.org/abs/2608.01563}
+}
+
+@manual{nvidia2026wgmma,
+  author = {{NVIDIA}},
+  title = {{PTX ISA} 9.0: Asynchronous Warpgroup Level Matrix Instructions},
+  note = {{CUDA} 13.0, Section 9.7.15; accessed September 14, 2026},
+  url = {https://docs.nvidia.com/cuda/archive/13.0.0/parallel-thread-execution/index.html}
+}
+
+@misc{khronos2024cooperative2,
+  author = {{Khronos Vulkan Working Group}},
+  title = {{VK\_NV\_cooperative\_matrix2}},
+  year = {2024},
+  note = {Extension revision 1, August 1, 2024; accessed September 14, 2026},
+  url = {https://github.com/KhronosGroup/Vulkan-Docs/blob/v1.4.321/appendices/VK_NV_cooperative_matrix2.adoc}
+}
+
+@inproceedings{tillet2019triton,
+  author = {Philippe Tillet and H. T. Kung and David Cox},
+  title = {Triton: An Intermediate Language and Compiler for Tiled Neural Network Computations},
+  booktitle = {Proceedings of the 3rd ACM SIGPLAN International Workshop on Machine Learning and Programming Languages},
+  year = {2019},
+  pages = {10--19},
+  doi = {10.1145/3315508.3329973}
+}
+
+@article{benallal2025smollm2,
+  author = {Ben Allal, Loubna and Anton Lozhkov and Elie Bakouch and others},
+  title = {{SmolLM2}: When Smol Goes Big---Data-Centric Training of a Small Language Model},
+  journal = {arXiv preprint arXiv:2502.02737},
+  year = {2025},
+  doi = {10.48550/arXiv.2502.02737},
+  url = {https://arxiv.org/abs/2502.02737}
+}
+
+@article{radford2022whisper,
+  author = {Alec Radford and Jong Wook Kim and Tao Xu and Greg Brockman and Christine McLeavey and Ilya Sutskever},
+  title = {Robust Speech Recognition via Large-Scale Weak Supervision},
+  journal = {arXiv preprint arXiv:2212.04356},
+  year = {2022},
+  url = {https://arxiv.org/abs/2212.04356}
+}
+
+@misc{ggml2026llamacpp,
+  author = {{ggml-org Contributors}},
+  title = {llama.cpp},
+  year = {2026},
+  howpublished = {Software repository},
+  url = {https://github.com/ggml-org/llama.cpp}
+}
+
+@misc{tencent2026ncnn,
+  author = {{Tencent}},
+  title = {ncnn},
+  year = {2026},
+  howpublished = {Software repository},
+  url = {https://github.com/Tencent/ncnn}
+}
+
+@inproceedings{pennycook2016metric,
+  author = {Simon J. Pennycook and Jason D. Sewall and Victor W. Lee},
+  title = {A Metric for Performance Portability},
+  booktitle = {Proceedings of the 7th International Workshop in Performance
+               Modeling, Benchmarking and Simulation of High Performance
+               Computer Systems (PMBS)},
+  year = {2016},
+  eprint = {1611.07409},
+  archivePrefix = {arXiv}
+}
+
+@inproceedings{pennycook2021revisiting,
+  author    = {S. John Pennycook and Jason D. Sewall},
+  title     = {Revisiting a Metric for Performance Portability},
+  booktitle = {2021 International Workshop on Performance, Portability and
+               Productivity in HPC (P3HPC)},
+  pages     = {1--9},
+  year      = {2021},
+  doi       = {10.1109/P3HPC54578.2021.00004}
+}
+
+@article{edwards2014kokkos,
+  author  = {H. Carter Edwards and Christian R. Trott and Daniel Sunderland},
+  title   = {{Kokkos}: Enabling Manycore Performance Portability through
+             Polymorphic Memory Access Patterns},
+  journal = {Journal of Parallel and Distributed Computing},
+  volume  = {74},
+  number  = {12},
+  pages   = {3202--3216},
+  year    = {2014},
+  doi     = {10.1016/j.jpdc.2014.07.003}
+}
+
+@inproceedings{beckingsale2019raja,
+  author    = {David A. Beckingsale and Thomas R. W. Scogland and Jason Burmark and
+               Rich Hornung and Holger Jones and William Killian and Adam J. Kunen and
+               Olga Pearce and Peter Robinson and Brian S. Ryujin},
+  title     = {{RAJA}: Portable Performance for Large-Scale Scientific Applications},
+  booktitle = {2019 IEEE/ACM International Workshop on Performance, Portability and
+               Productivity in HPC (P3HPC)},
+  pages     = {71--81},
+  year      = {2019},
+  doi       = {10.1109/P3HPC49587.2019.00012}
+}
+
+@misc{khronos2020sycl,
+  author       = {{Khronos SYCL Working Group}},
+  title        = {{SYCL} 2020 Specification},
+  year         = {2020},
+  howpublished = {Revision 12, accessed September 5, 2026},
+  url          = {https://registry.khronos.org/SYCL/specs/sycl-2020/html/sycl-2020.html}
+}
+
+@misc{openai2026codex,
+  author       = {{OpenAI}},
+  title        = {Codex},
+  year         = {2026},
+  howpublished = {Generative AI system},
+  url          = {https://openai.com/codex/}
+}
+
+@misc{anthropic2026claude,
+  author       = {{Anthropic}},
+  title        = {Claude},
+  year         = {2026},
+  howpublished = {Generative AI system},
+  url          = {https://www.anthropic.com/claude}
+}
+
+% ---- Entries added for the IWOCL paper. A note says UNVERIFIED where fields
+% ---- were written from memory and still need checking against the source.
+
+@misc{khronos2023spvcoop,
+  author       = {{Khronos SPIR-V Working Group}},
+  title        = {{SPV\_KHR\_cooperative\_matrix}},
+  year         = {2023},
+  howpublished = {SPIR-V extension specification},
+  url          = {https://github.khronos.org/SPIRV-Registry/extensions/KHR/SPV_KHR_cooperative_matrix.html}
+}
+
+@misc{khronos2023vkcoop,
+  author       = {{Khronos Vulkan Working Group}},
+  title        = {{VK\_KHR\_cooperative\_matrix}},
+  year         = {2023},
+  howpublished = {Vulkan extension specification},
+  url          = {https://registry.khronos.org/vulkan/specs/latest/man/html/VK_KHR_cooperative_matrix.html}
+}
+
+@misc{intel2026jointmatrix,
+  author       = {{Intel Corporation}},
+  title        = {{sycl\_ext\_oneapi\_matrix}: Joint Matrix Extension for {SYCL}},
+  year         = {2026},
+  howpublished = {Experimental {DPC++} extension specification},
+  url          = {https://github.com/intel/llvm/blob/sycl/sycl/doc/extensions/experimental/sycl_ext_matrix/sycl_ext_oneapi_matrix.asciidoc}
+}
+
+@manual{nvidia2026ptx,
+  author = {{NVIDIA}},
+  title  = {Parallel Thread Execution {ISA}},
+  year   = {2026},
+  note   = {{CUDA} 13.1},
+  url    = {https://docs.nvidia.com/cuda/parallel-thread-execution/index.html}
+}
+
+@misc{nvidia2026hopper,
+  author       = {{NVIDIA}},
+  title        = {{NVIDIA} {Hopper} Tuning Guide},
+  year         = {2026},
+  howpublished = {{CUDA} documentation},
+  url          = {https://docs.nvidia.com/cuda/hopper-tuning-guide/index.html}
+}
+
+@misc{nvidia2026cutlass,
+  author       = {{NVIDIA}},
+  title        = {{CUTLASS}: {CUDA} Templates for Linear Algebra Subroutines},
+  year         = {2026},
+  howpublished = {Software repository},
+  url          = {https://github.com/NVIDIA/cutlass}
+}
+
+@misc{nvidia2026cublas,
+  author       = {{NVIDIA}},
+  title        = {{cuBLAS} Library},
+  year         = {2026},
+  howpublished = {{CUDA} documentation},
+  url          = {https://docs.nvidia.com/cuda/cublas/index.html}
+}
+
+@misc{intel2026onednn,
+  author       = {{oneDNN Contributors}},
+  title        = {{oneAPI} Deep Neural Network Library ({oneDNN})},
+  year         = {2026},
+  howpublished = {Software repository},
+  url          = {https://github.com/uxlfoundation/oneDNN}
+}
+
+@inproceedings{malyshau2026p3hpc,
+  author    = {Dzmitry Malyshau},
+  title     = {{Meganeura}: {Vulkan} and {Metal} as a Performance-Portability
+               Layer for {GPU} Training and Inference},
+  booktitle = {2026 International Workshop on Performance, Portability and
+               Productivity in HPC (P3HPC)},
+  year      = {2026},
+  note      = {Pages and DOI to be added from the published proceedings}
+}
+
+@inproceedings{khaldi2021amx,
+  author    = {Dounia Khaldi and Yuanke Luo and Bing Yu and Alexey Sotkin and
+               Bruno Morais and Milind Girkar},
+  title     = {Extending {LLVM} {IR} for {DPC++} Matrix Support: A Case Study
+               with {Intel} Advanced Matrix Extensions ({Intel} {AMX})},
+  booktitle = {2021 IEEE/ACM 7th Workshop on the LLVM Compiler Infrastructure
+               in HPC (LLVM-HPC)},
+  year      = {2021},
+  pages     = {20--26},
+  doi       = {10.1109/LLVMHPC54804.2021.00008},
+  note      = {UNVERIFIED: authors, pages and DOI written from memory}
+}
+
+@inproceedings{markidis2018tensor,
+  author    = {Stefano Markidis and Steven Wei Der Chien and Erwin Laure and
+               Ivy Bo Peng and Jeffrey S. Vetter},
+  title     = {{NVIDIA} Tensor Core Programmability, Performance \& Precision},
+  booktitle = {2018 IEEE International Parallel and Distributed Processing
+               Symposium Workshops (IPDPSW)},
+  year      = {2018},
+  pages     = {522--531},
+  doi       = {10.1109/IPDPSW.2018.00091},
+  note      = {UNVERIFIED: pages and DOI written from memory}
+}
+
+@inproceedings{shah2024fa3,
+  author    = {Jay Shah and Ganesh Bikshandi and Ying Zhang and Vijay Thakkar
+               and Pradeep Ramani and Tri Dao},
+  title     = {{FlashAttention-3}: Fast and Accurate Attention with Asynchrony
+               and Low-precision},
+  booktitle = {Advances in Neural Information Processing Systems 37 (NeurIPS)},
+  year      = {2024},
+  note      = {UNVERIFIED: venue details written from memory}
+}
+
+@article{goto2008anatomy,
+  author  = {Kazushige Goto and Robert A. van de Geijn},
+  title   = {Anatomy of High-Performance Matrix Multiplication},
+  journal = {ACM Transactions on Mathematical Software},
+  volume  = {34},
+  number  = {3},
+  articleno = {12},
+  year    = {2008},
+  doi     = {10.1145/1356052.1356053},
+  note    = {UNVERIFIED: DOI written from memory}
+}

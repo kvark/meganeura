@@ -1,6 +1,7 @@
 # IWOCL slide draft: what Vulkan does not expose
 
-Text and numbers for two or three slides. GeForce RTX 5070, CUDA 13.1, driver
+Text and numbers for two or three slides, now talk material for Sections 4.2
+and 4.3 of the [paper](main.tex). GeForce RTX 5070, CUDA 13.1, driver
 595.91; F16 operands, F32 accumulation; medians of three fresh processes.
 Evidence and reproduction: [CUDA twins](missing-features/cuda-twins/README.md)
 and [Vulkan disassembly](missing-features/vulkan-sass/README.md).

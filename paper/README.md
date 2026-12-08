@@ -1,5 +1,14 @@
 # Meganeura papers
 
+## IWOCL 2027
+
+[iwocl27/main.tex](iwocl27/main.tex) is the draft of a full research paper on
+which GPU features matter for portable matrix multiplication, with its
+evidence beside it. See the [directory's README](iwocl27/README.md) for the
+build and the source of each number, and
+[submission.md](iwocl27/submission.md) for the call's requirements and the
+open items.
+
 ## P3HPC (SC26 workshop)
 
 The current paper is [p3hpc/main.tex](p3hpc/main.tex). It and the
