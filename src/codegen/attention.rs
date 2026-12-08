@@ -166,45 +166,66 @@ pub(crate) fn generate_cached_attention_module(
     head_dim: Option<u32>,
     f16_kv: bool,
 ) -> ShaderModule {
-    let template = match (group, f16_kv) {
-        (ShaderGroup::CachedBlockAttention, false) => {
-            include_str!("../shaders/cached_block_attention.wgsl")
-        }
-        (ShaderGroup::CachedBlockAttention, true) => {
-            include_str!("../shaders/cached_block_attention_f16.wgsl")
-        }
-        (ShaderGroup::CachedBlockAttentionSplit, false) => {
+    let template = match group {
+        ShaderGroup::CachedBlockAttention => include_str!("../shaders/cached_block_attention.wgsl"),
+        ShaderGroup::CachedBlockAttentionSplit => {
             include_str!("../shaders/cached_block_attention_split.wgsl")
         }
-        (ShaderGroup::CachedBlockAttentionSplit, true) => {
-            include_str!("../shaders/cached_block_attention_split_f16.wgsl")
-        }
-        (ShaderGroup::CachedBlockAttentionCombine, _) => {
+        ShaderGroup::CachedBlockAttentionCombine => {
             include_str!("../shaders/cached_block_attention_combine.wgsl")
         }
         _ => unreachable!("not cached attention: {group:?}"),
     };
-    let (dimension, values, pairs) = match head_dim {
+    let (dimension, values) = match head_dim {
         Some(hd) => {
             assert!((1..=512).contains(&hd));
             if f16_kv {
                 assert!(hd.is_multiple_of(2), "F16 KV requires even head_dim");
+                (format!("{hd}u"), (hd / 2).div_ceil(64).max(1))
+            } else {
+                (format!("{hd}u"), hd.div_ceil(64))
             }
-            (
-                format!("{hd}u"),
-                hd.div_ceil(64),
-                (hd / 2).div_ceil(64).max(1),
-            )
         }
-        None => ("params.head_dim".to_string(), 8, 4),
+        None => ("params.head_dim".to_string(), if f16_kv { 4 } else { 8 }),
     };
+    let (kv_storage, kv_stride, acc_type, acc_zero, k_dot, v_load, out_store, part_store) =
+        if f16_kv {
+            (
+                "u32",
+                format!("({dimension} / 2u)"),
+                "vec2<f32>",
+                "vec2<f32>(0.0)",
+                "let kv = unpack2x16float(src_b[k_base + d]); partial += src_a[q_base + d * 2u] * kv.x + src_a[q_base + d * 2u + 1u] * kv.y;",
+                "unpack2x16float(bias[v_base + d])",
+                "let pair_out = my_out[lane] / safe_sum; dst[dst_base + d * 2u] = pair_out.x; dst[dst_base + d * 2u + 1u] = pair_out.y;",
+                "let pair_out = my_out[lane]; dst[part + d * 2u] = pair_out.x; dst[part + d * 2u + 1u] = pair_out.y;",
+            )
+        } else {
+            (
+                "f32",
+                dimension.clone(),
+                "f32",
+                "0.0",
+                "partial += src_a[q_base + d] * src_b[k_base + d];",
+                "bias[v_base + d]",
+                "dst[dst_base + d] = my_out[lane] / safe_sum;",
+                "dst[part + d] = my_out[lane];",
+            )
+        };
     ShaderModule::new(&preprocess(
         template,
         &[
             ("$SCORE_REDUCE", &attention_score_reduce(64, "BKV")),
             ("$HEAD_DIM", &dimension),
             ("$VALUES_PER_THREAD", &format!("{values}u")),
-            ("$PAIRS_PER_THREAD", &format!("{pairs}u")),
+            ("$KV_STORAGE", kv_storage),
+            ("$KV_STRIDE_DIM", &kv_stride),
+            ("$ACC_TYPE", acc_type),
+            ("$ACC_ZERO", acc_zero),
+            ("$K_DOT", k_dot),
+            ("$V_LOAD", v_load),
+            ("$OUT_STORE", out_store),
+            ("$PART_STORE", part_store),
         ],
     ))
 }
