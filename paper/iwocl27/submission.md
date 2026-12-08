@@ -112,6 +112,38 @@ cores, matrix multiplication, performance portability.
    appendix. Bring the two result sets that are outside the repository into
    the archive.
 
+## Plan to January 15
+
+Five weeks, in the order the work depends on itself. Items in brackets refer to
+the list above.
+
+- **December 9–14, a measurement base.** Pin a Meganeura revision. Move the
+  operator probe into this directory as its own crate, next to the Vulkan
+  machine-code probe. Collect Tables 1, 6 and 7 again in one pass on both
+  GPUs with the installed drivers, three fresh processes per cell, and
+  disassemble the kernels main selects now. Rerun the CUDA twins and the
+  sweep finalists in the same sessions so that every table shares one cuBLAS
+  anchor. Settle the Arc B570 selection question. [1, 3]
+- **December 15–23, the SYCL and OpenCL side.** A tuned `joint_matrix` kernel
+  on the Arc through Level Zero and the OpenCL backend, an OpenCL C kernel
+  with Intel's built-ins, and the `joint_matrix` kernel on the RTX 5070
+  through DPC++'s CUDA backend, each with machine-code counts. The CUDA
+  backend may need a DPC++ build from source. [2]
+- **December 26 – January 3, the remaining evidence.** The Hopper probe if an
+  H100 is available. The model-level check at the pinned revision. Two
+  figures. [4, 6]
+- **January 4–10, writing.** Replace every TODO with the collected numbers,
+  rewrite Sections 5.5, 6 and 7 around them, and settle related work. Archive
+  the artifact and tag the revisions. Post the Mesa findings if that is the
+  decision. [5, 7, 9]
+- **January 11–14, submission.** Page budget, a read-through against the ACM
+  template, the acknowledgment, ORCID and the EasyChair form. Submit on the
+  14th. [8]
+
+The fusion pull requests and a whole-model cohort are outside this plan. The
+paper times single matrix products and can be pinned to current main; a
+cohort is better gathered after the fusion stack merges.
+
 ## History
 
 The first version of this file (November 19–21) was a 900-word abstract for
