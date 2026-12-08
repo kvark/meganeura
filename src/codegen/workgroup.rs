@@ -361,6 +361,15 @@ impl WorkgroupMatmulShape {
         self.stage_operands || storage != multiply
     }
 
+    /// Whether a cooperative load reads an operand from its storage buffer:
+    /// a workgroup-scope tile with a native operand it does not stage.
+    /// Ragged rows stage A through shared memory whatever its type.
+    pub(crate) fn loads_storage(self, types: MatrixTypes, row_bounds: bool) -> bool {
+        self.subgroup_rows == 0
+            && (!self.stages(types.b, types.multiply)
+                || !(row_bounds || self.stages(types.a, types.multiply)))
+    }
+
     fn pitch(self, cols: u32) -> Option<u32> {
         // Eight half elements rotate the shared-memory bank assignment.
         cols.checked_add(if self.stage_operands { 8 } else { 0 })
@@ -415,11 +424,21 @@ pub fn generate_workgroup_matmul(
         SUBGROUP_WIDTH,
         row_bounds,
         None,
+        None,
     )
 }
 
 /// [`generate_workgroup_matmul`] specialized to a device's `(native, subgroup)`
 /// and optional unary [`crate::compile::MatMulEpilogue`].
+///
+/// `dimensions` makes the product's `[m, n, k]` constants of a workgroup-scope
+/// kernel, and with them the stride of every cooperative load from a storage
+/// buffer. NVIDIA's compiler reads a matrix whose stride is a run-time value
+/// one element at a time. Given a constant stride it reads 16 bytes at a time
+/// and stages the tile through shared memory itself: a 1024-cubed F16 product
+/// on the 128x64 tile takes 41 us instead of 98 on an RTX 5070 (driver 595),
+/// against 47 for the kernel that stages its operands here.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn generate_workgroup_matmul_for_device(
     group: ShaderGroup,
     shape: WorkgroupMatmulShape,
@@ -427,9 +446,14 @@ pub(crate) fn generate_workgroup_matmul_for_device(
     native: [u32; 3],
     subgroup: u32,
     row_bounds: bool,
+    dimensions: Option<[u32; 3]>,
     epilogue: Option<&crate::compile::MatMulEpilogue>,
 ) -> ShaderModule {
     types.validate();
+    assert!(
+        dimensions.is_none() || shape.loads_storage(types, row_bounds),
+        "only cooperative loads from storage take constant dimensions"
+    );
     if shape.subgroup_rows != 0 {
         assert!(matches!(
             types.multiply,
@@ -489,8 +513,12 @@ pub(crate) fn generate_workgroup_matmul_for_device(
     if types.output != DType::F32 || row_bounds {
         source += &format!("var<workgroup> result: array<f32, {}>;\n", m * n);
     }
+    let product = match dimensions {
+        Some([m, n, k]) => format!("let m = {m}u;\nlet n = {n}u;\nlet k = {k}u;\n"),
+        None => "let m = params.m;\nlet n = params.n;\nlet k = params.k;\n".to_owned(),
+    };
     source += &format!(
-        "@compute @workgroup_size({threads})\nfn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{\nlet m = params.m;\nlet n = params.n;\nlet k = params.k;\nlet row = group.x * {m}u;\nlet col = group.y * {n}u;\nlet blocks = k / {k}u;\nlet base = blocks / params.splits;\nlet extra = blocks % params.splits;\nlet first = (group.z * base + min(group.z, extra)) * {k}u;\nlet end = first + (base + select(0u, 1u, group.z < extra)) * {k}u;\nvar acc = coop_mat{n}x{m}<f32,C,workgroup>();\nfor (var t = first; t < end; t += {k}u) {{\n"
+        "@compute @workgroup_size({threads})\nfn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{\n{product}let row = group.x * {m}u;\nlet col = group.y * {n}u;\nlet blocks = k / {k}u;\nlet base = blocks / params.splits;\nlet extra = blocks % params.splits;\nlet first = (group.z * base + min(group.z, extra)) * {k}u;\nlet end = first + (base + select(0u, 1u, group.z < extra)) * {k}u;\nvar acc = coop_mat{n}x{m}<f32,C,workgroup>();\nfor (var t = first; t < end; t += {k}u) {{\n"
     );
     for (a, storage) in [(true, types.a), (false, types.b)] {
         let transpose = if a {
@@ -2519,6 +2547,7 @@ mod tests {
         let shapes: Vec<_> = WorkgroupMatmulShape::all().collect();
         let outputs = [DType::F32, DType::F16, DType::BF16];
         let mut index = 0;
+        let mut constant = 0;
         for (g, group) in [
             ShaderGroup::MatMul,
             ShaderGroup::MatMulAT,
@@ -2556,6 +2585,42 @@ mod tests {
                             (1, 6),
                         )
                         .unwrap_or_else(|error| panic!("{group:?} {types:?} {shape:?}: {error}"));
+                        assert!(module.source.contains("let k = params.k;"));
+                        // Constant product dimensions wherever a cooperative
+                        // load reads storage, and only there.
+                        let direct = shape.subgroup_rows == 0
+                            && !stage_operands
+                            && (!b_f32 || !(a_f32 || row_bounds));
+                        assert_eq!(shape.loads_storage(types, row_bounds), direct);
+                        if !direct {
+                            continue;
+                        }
+                        constant += 1;
+                        let mut module = generate_workgroup_matmul_for_device(
+                            group,
+                            shape,
+                            types,
+                            [16, 16, 16],
+                            SUBGROUP_WIDTH,
+                            row_bounds,
+                            Some([1500, 768, 384]),
+                            None,
+                        );
+                        super::super::validate_shader_for_test(
+                            &mut module.module,
+                            capabilities,
+                            (1, 6),
+                        )
+                        .unwrap_or_else(|error| panic!("{group:?} {types:?} {shape:?}: {error}"));
+                        assert!(
+                            module
+                                .source
+                                .contains("let m = 1500u;\nlet n = 768u;\nlet k = 384u;\n")
+                        );
+                        for dimension in ["params.m", "params.n", "params.k"] {
+                            assert!(!module.source.contains(dimension), "{dimension}");
+                        }
+                        assert!(module.source.contains("params.splits"));
                     }
                 }
             }
@@ -2565,6 +2630,10 @@ mod tests {
             index / 2 >= shapes.len(),
             "{index} slots for {} shapes",
             shapes.len()
+        );
+        assert!(
+            constant >= 16,
+            "{constant} kernels with constant dimensions"
         );
     }
 
@@ -2712,6 +2781,7 @@ mod tests {
                         native,
                         subgroup,
                         idx % 2 == 1,
+                        None,
                         epi,
                     );
                     super::super::validate_shader_for_test(

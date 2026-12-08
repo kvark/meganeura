@@ -391,6 +391,10 @@ pub(crate) enum CodeImpl {
         shape: WorkgroupMatmulShape,
         types: MatrixTypes,
         row_bounds: bool,
+        /// The product's `[m, n, k]` as shader constants, for a tile whose
+        /// cooperative loads read storage. Such a pipeline serves one product
+        /// size; every other workgroup kernel keeps uniform dimensions.
+        dimensions: Option<[u32; 3]>,
     },
 }
 
@@ -494,6 +498,7 @@ impl Code {
                         shape,
                         types,
                         row_bounds,
+                        dimensions: dims.filter(|_| shape.loads_storage(types, row_bounds)),
                     },
                     WeightFormat::F32,
                     epilogue,
@@ -590,6 +595,7 @@ impl Code {
                 shape,
                 types,
                 row_bounds,
+                dimensions,
             } => {
                 let suffix = if row_bounds { "-row-bounds" } else { "" };
                 let epi = if self.epilogue.is_some() {
@@ -597,7 +603,10 @@ impl Code {
                 } else {
                     ""
                 };
-                format!("{e:?}:workgroup-{shape:?}-{types:?}{suffix}{epi}")
+                let constant = dimensions
+                    .map(|[m, n, k]| format!("-{m}x{n}x{k}"))
+                    .unwrap_or_default();
+                format!("{e:?}:workgroup-{shape:?}-{types:?}{suffix}{epi}{constant}")
             }
             CodeImpl::CooperativeTyped { types, staging } => {
                 let multiply = MatrixTypes::name(types.multiply);
@@ -853,6 +862,7 @@ pub(crate) fn module(
             shape,
             types,
             row_bounds,
+            dimensions,
         } => {
             if !epi
                 .as_ref()
@@ -870,6 +880,7 @@ pub(crate) fn module(
                 native,
                 subgroup,
                 row_bounds,
+                dimensions,
                 epi.as_ref(),
             )
         }
@@ -1747,6 +1758,80 @@ mod tests {
             .expect("default scalar module");
             assert!(!shader.source.is_empty());
             assert_eq!(entry_point, layout.entry_ref().entry_point());
+        }
+    }
+
+    /// A workgroup tile whose cooperative loads read storage has the
+    /// product's dimensions in its pipeline key. Tiles that stage both
+    /// operands, and subgroup tiles, keep one pipeline for every size.
+    #[test]
+    fn workgroup_keys_carry_dimensions_only_for_storage_loads() {
+        let caps = blade_graphics::Capabilities::default();
+        let direct = WorkgroupMatmulShape {
+            rows: 128,
+            columns: 64,
+            k_stage: 32,
+            threads: 128,
+            stage_operands: false,
+            subgroup_rows: 0,
+            prefetch: false,
+        };
+        let staged = WorkgroupMatmulShape {
+            stage_operands: true,
+            ..direct
+        };
+        let subgroup = WorkgroupMatmulShape {
+            rows: 64,
+            subgroup_rows: 2,
+            ..direct
+        };
+        let f16 = MatrixTypes::reduced(crate::DType::F16);
+        let converted_b = MatrixTypes {
+            b: crate::DType::F32,
+            ..f16
+        };
+        let code = |shape, types, [m, n, k]: [u32; 3]| {
+            let dispatch = Dispatch {
+                shader: Layout::Plain.entry_ref().clone(),
+                params: Layout::Plain.params_words(m, n, k),
+                kernel: Kernel::CooperativeWorkgroup {
+                    shape,
+                    types: Some(types),
+                    splits: 1,
+                },
+                ..Default::default()
+            };
+            Code::from_dispatch(&dispatch, &caps).expect("dense product code")
+        };
+        let dimensions = |code: &Code| match code.implementation {
+            CodeImpl::CooperativeWorkgroup { dimensions, .. } => dimensions,
+            ref other => panic!("{other:?}"),
+        };
+        let (whole, ragged) = ([256, 512, 384], [200, 512, 384]);
+        // Ragged rows stage A, and B still loads from storage.
+        for dims in [whole, ragged] {
+            let code = code(direct, f16, dims);
+            assert_eq!(dimensions(&code), Some(dims));
+            let [m, n, k] = dims;
+            assert!(code.label().ends_with(&format!("-{m}x{n}x{k}")));
+        }
+        assert_eq!(
+            dimensions(&code(direct, converted_b, whole)),
+            Some(whole),
+            "A loads from storage"
+        );
+        assert_ne!(code(direct, f16, whole), code(direct, f16, [256, 512, 512]));
+        for (shape, types, dims) in [
+            (direct, MatrixTypes::F32_AS_F16, whole),
+            (direct, converted_b, ragged),
+            (staged, f16, whole),
+            (subgroup, f16, whole),
+        ] {
+            let key = code(shape, types, dims);
+            assert_eq!(dimensions(&key), None, "{shape:?} {types:?} {dims:?}");
+            // Sizes with the same row raggedness share the pipeline.
+            let [m, n, k] = dims;
+            assert_eq!(key, code(shape, types, [m + 128, n * 2, k * 2]));
         }
     }
 }

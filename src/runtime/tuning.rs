@@ -5139,6 +5139,7 @@ mod tests {
             16,
             false,
             None,
+            None,
         );
         let req = m_pinned
             .subgroup
