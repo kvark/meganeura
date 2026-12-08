@@ -2948,13 +2948,10 @@ pub fn fuse_rmsnorm_into_gemv(plan: &mut ExecutionPlan) {
         // quantizer runs inside the same workgroup as the prologue, so the
         // integer arithmetic sees exactly the row the unfused path would.
         //
-        // For wide integer-dot GEMVs (`N >= 8192`, e.g. vocab heads and wide
-        // MLPs), repeating the K-reduction prologue across thousands of
-        // workgroups outweighs the single RmsNorm dispatch on both Blackwell
-        // (-13%..-49% cold) and Xe2 (-6%..-8% tuned, -22%..-31% untuned).
-        // Keep dense F16/F32 and transposed-B GEMVs folding: unfusing F16
-        // MatMulGemvBT regresses +24%..+41% on Xe2.
-        const WIDE_INT_DOT_RMSNORM_N: u32 = 8192;
+        // For wide integer-dot GEMVs (`workgroups >= MAX_INT_DOT_RMSNORM_WORKGROUPS`,
+        // i.e. `N >= 8192` at 4 cols/WG), repeating the K-reduction prologue
+        // across thousands of workgroups costs more than one standalone RmsNorm
+        // dispatch. Keep dense F16/F32 and transposed-B GEMVs folding.
         if consumers.is_empty()
             || consumers.iter().any(|&c| {
                 let d = &plan.dispatches[c];
@@ -2963,7 +2960,8 @@ pub fn fuse_rmsnorm_into_gemv(plan: &mut ExecutionPlan) {
                     ShaderEntry::MatMulGemv | ShaderEntry::MatMulGemvBT
                 ) || d.input_buffers.first() != Some(&normed)
                     || (d.gemv_int_dot()
-                        && d.mnk().is_some_and(|(_, n, _)| n >= WIDE_INT_DOT_RMSNORM_N))
+                        && d.workgroups[0]
+                            >= crate::kernels::occupancy::MAX_INT_DOT_RMSNORM_WORKGROUPS)
             })
         {
             continue;
@@ -4752,25 +4750,30 @@ mod tests {
 
     #[test]
     fn fuse_rmsnorm_skips_wide_int_dot_but_keeps_narrow_and_bt() {
-        let build = |n: usize, kind: &str| {
+        #[derive(Clone, Copy, Debug)]
+        enum Kind {
+            Q40,
+            Q8,
+            F16Bt,
+        }
+        let build = |n: usize, kind: Kind| {
             let mut g = Graph::new();
             let x = g.input("x", &[1, 64]);
             let nw = g.parameter("nw", &[64]);
             let normed = g.rms_norm(x, nw, 1e-6);
             let out = match kind {
-                "q40" => {
+                Kind::Q40 => {
                     let w = g.parameter_q40("w", &[64, n]);
                     g.matmul(normed, w)
                 }
-                "q8" => {
+                Kind::Q8 => {
                     let w = g.parameter_q8("w", &[64, n]);
                     g.matmul(normed, w)
                 }
-                "f16_bt" => {
+                Kind::F16Bt => {
                     let w = g.parameter_f16("w", &[n, 64]);
                     g.matmul_bt(normed, w)
                 }
-                _ => unreachable!(),
             };
             g.set_outputs(vec![out]);
             let mut plan = compile_with_caps(
@@ -4786,7 +4789,7 @@ mod tests {
             plan
         };
 
-        let narrow_q40 = build(512, "q40");
+        let narrow_q40 = build(512, Kind::Q40);
         assert!(
             narrow_q40
                 .dispatches
@@ -4794,15 +4797,15 @@ mod tests {
                 .any(|d| d.gemv_rmsnorm.is_some())
         );
 
-        for (kind, n) in [("q40", 8192), ("q8", 16384)] {
+        for (kind, n) in [(Kind::Q40, 8192), (Kind::Q8, 16384)] {
             let plan = build(n, kind);
             assert!(
                 plan.dispatches.iter().all(|d| d.gemv_rmsnorm.is_none()),
-                "{kind} N={n}: wide int-dot GEMV should keep RmsNorm unfused"
+                "{kind:?} N={n}: wide int-dot GEMV should keep RmsNorm unfused"
             );
         }
 
-        let wide_f16_bt = build(16384, "f16_bt");
+        let wide_f16_bt = build(16384, Kind::F16Bt);
         assert!(
             wide_f16_bt
                 .dispatches

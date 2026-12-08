@@ -42,6 +42,14 @@ pub(crate) const MIN_GRAD_INPUT_WORKGROUPS: u64 = 16;
 /// 32-wide tiles (four times as many workgroups) to occupy GPUs with many SMs.
 pub(crate) const SMALL_TILE_BELOW_WORKGROUPS: u32 = 16;
 
+/// Workgroup count at or above which folding `RmsNorm` into an integer-dot
+/// `MatMulGemv` costs more in redundant per-workgroup K reductions than one
+/// standalone `RmsNorm` dispatch (2048 workgroups = `N >= 8192` at 4 cols/WG).
+/// Measured L2-cold at `K = 576` on RTX 5070 (-13%..-49%) and Arc B570
+/// (-6%..-8% tuned, -22%..-31% untuned). Dense F16/F32 and `MatMulGemvBT`
+/// keep folding (unfusing F16 BT regresses +24%..+41% on Arc B570).
+pub(crate) const MAX_INT_DOT_RMSNORM_WORKGROUPS: u32 = 2048;
+
 /// Target concurrent workgroups scaled by `parallel_width`
 /// (`MachineProfile::parallel_width`, typically concurrent workgroups across
 /// all compute units) when known, falling back to `default` otherwise.
