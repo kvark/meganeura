@@ -1134,12 +1134,19 @@ fn small_batch_int_dot_matches_model_and_bounds_f32_error() {
                         ..crate::support::gpu::config()
                     },
                 );
+                let expected_shader = if with_addend {
+                    ShaderEntry::FusedMatMulAdd
+                } else {
+                    ShaderEntry::MatMul
+                };
                 let dispatch = session
                     .plan()
                     .dispatches
                     .iter()
-                    .find(|d| matches!(d.shader, ShaderEntry::MatMul | ShaderEntry::FusedMatMulAdd))
-                    .expect("small-batch graph should compile to MatMul or FusedMatMulAdd");
+                    .find(|d| d.shader == expected_shader)
+                    .unwrap_or_else(|| {
+                        panic!("expected {expected_shader:?} for with_addend={with_addend}")
+                    });
                 assert_eq!(
                     dispatch.is_small_batch_int_dot(),
                     quantized_activations,

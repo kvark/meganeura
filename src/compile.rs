@@ -201,9 +201,13 @@ pub struct CompileOptions {
     /// changes reduction order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conv_weight_splits: Option<ConvWeightSplits>,
-    /// Quantize the activation row to Q8_1 inside the K-split GEMV and do
-    /// the inner product with integer dot products, for the weight formats
-    /// that have an int-dot kernel (GGML Q4_0 and Meganeura Q8).
+    /// Quantize activation rows to Q8_1 and do inner products with packed
+    /// integer dot products:
+    /// - `M = 1` K-split GEMVs against GGML Q4_0, Meganeura Q8, and GGML
+    ///   K-quants (`Q4K`, `Q5K`, `Q6K`, `Q3K`).
+    /// - Small-batch (`M` in `2..=8`) plain `MatMul` / `FusedMatMulAdd`
+    ///   against GGML Q4_0 and Meganeura Q8 (`M >= 9` and K-quants at `M > 1`
+    ///   stay on the F32-activation tiled kernel).
     ///
     /// On by default: a model that ships quantized weights is being decoded
     /// quantized, so its activations join them (llama.cpp's Q8_1 policy),

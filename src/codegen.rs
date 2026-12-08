@@ -3227,17 +3227,80 @@ pub(crate) fn generate_module_small_batch_int_dot(
         ShaderGroup::MatMulAdd => ("var<storage> src: array<f32>;", " + src[r * n + col]"),
         _ => panic!("no small-batch int-dot variant for {group:?}"),
     };
-    let base = match format {
-        WeightFormat::Q40 => include_str!("shaders/matmul_small_batch_q40_q8.wgsl"),
-        WeightFormat::Q8 => include_str!("shaders/matmul_small_batch_q8_q8.wgsl"),
+    const Q40_LOAD_BLOCK: &str = r#"
+fn load_block(col: u32, blocks: u32, blk: u32) -> BlockW {
+    let byte_base = (col * blocks + blk) * 18u;
+    let v0 = q40_nibbles(byte_base, 0u);
+    let v1 = q40_nibbles(byte_base, 1u);
+    let v2 = q40_nibbles(byte_base, 2u);
+    let v3 = q40_nibbles(byte_base, 3u);
+    return BlockW(
+        q40_scale(byte_base),
+        v0 & 0x0F0F0F0Fu,
+        v1 & 0x0F0F0F0Fu,
+        v2 & 0x0F0F0F0Fu,
+        v3 & 0x0F0F0F0Fu,
+        (v0 >> 4u) & 0x0F0F0F0Fu,
+        (v1 >> 4u) & 0x0F0F0F0Fu,
+        (v2 >> 4u) & 0x0F0F0F0Fu,
+        (v3 >> 4u) & 0x0F0F0F0Fu,
+    );
+}
+"#;
+    const Q8_LOAD_BLOCK: &str = r#"
+fn load_block(col: u32, blocks: u32, blk: u32) -> BlockW {
+    let base = (col * blocks + blk) * 9u;
+    return BlockW(
+        unpack2x16float(matrix_b[base] & 0xFFFFu).x,
+        matrix_b[base + 1u],
+        matrix_b[base + 2u],
+        matrix_b[base + 3u],
+        matrix_b[base + 4u],
+        matrix_b[base + 5u],
+        matrix_b[base + 6u],
+        matrix_b[base + 7u],
+        matrix_b[base + 8u],
+    );
+}
+"#;
+    let (weight_helpers, a_s8_decl, s8_init, s8_accum, s8_store, dot_fn, scale_term) = match format
+    {
+        WeightFormat::Q40 => (
+            format!(
+                "{}{Q40_LOAD_BLOCK}",
+                include_str!("shaders/matmul_gemv_q40_helpers.wgsl")
+            ),
+            "var<workgroup> a_s8: array<f32, MAX_M * LANES>;",
+            "            var qsum = 0;",
+            "                    qsum += q;",
+            "            a_s8[slot] = d8 * f32(qsum);",
+            "dot_q4_q8_packed",
+            "a_d8[slot] * f32(sumi) - 8.0 * a_s8[slot]",
+        ),
+        WeightFormat::Q8 => (
+            Q8_LOAD_BLOCK.to_string(),
+            "",
+            "",
+            "",
+            "",
+            "dot_q8_q8_packed",
+            "a_d8[slot] * f32(sumi)",
+        ),
         _ => panic!("no small-batch int-dot variant for {format:?}"),
     };
     let source = preprocess(
-        base,
+        include_str!("shaders/matmul_small_batch_int_dot.wgsl"),
         &[
             ("$PACKED_DOT_HELPER", dot_helpers),
+            ("$WEIGHT_HELPERS", &weight_helpers),
             ("$ADDEND_DECL", addend_decl),
             ("$ADDEND", addend),
+            ("$A_S8_DECL", a_s8_decl),
+            ("$QUANT_S8_INIT", s8_init),
+            ("$QUANT_S8_ACCUM", s8_accum),
+            ("$QUANT_S8_STORE", s8_store),
+            ("$DOT_FN", dot_fn),
+            ("$SCALE_TERM", scale_term),
         ],
     );
     ShaderModule::new(&source)

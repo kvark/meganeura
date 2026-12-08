@@ -9,6 +9,8 @@ use std::{io, path::Path};
 
 /// Increment whenever the serialized execution plan or build pipeline changes
 /// in a way that can make an older plan unsafe to reuse.
+// Version 51 routes small-batch (M in 2..=8) plain Q4_0/Q8 products to
+// `Kernel::SmallBatchIntDot` when `quantized_activations` is enabled.
 // Version 50 adds Dispatch::gemv_swiglu for fusing SwiGLUConcat into Q4_0
 // integer-dot MatMulGemv (an older reader ignores the field and drops the gate).
 // Version 49 keeps RmsNorm out of the cooperative load of a transposed A. An
@@ -72,7 +74,7 @@ use std::{io, path::Path};
 // Version 13 reduces loss partials into a scalar, lowers LayerNorm to the
 // two-pass kernel, carries RoPE's static offset into the dynamic kernels, and
 // changes which dispatches fusion may merge.
-const CACHE_FORMAT_VERSION: u32 = 50;
+const CACHE_FORMAT_VERSION: u32 = 51;
 
 /// Cached execution plan with a graph fingerprint for invalidation.
 #[derive(Serialize, Deserialize)]

@@ -966,9 +966,6 @@ enum Variant {
         crate::codegen::GemvShape,
         bool,
     ),
-    /// Small-batch (`M` in `2..=8`) Q8_1-activation integer-dot matmul against
-    /// GGML Q4_0 or Meganeura Q8 weights.
-    SmallBatchIntDot(ShaderEntry, crate::compile::WeightFormat),
     /// Same, with the source RmsNorm folded into the prologue.
     GemvRmsNormIntDot(
         ShaderEntry,
@@ -976,6 +973,9 @@ enum Variant {
         crate::codegen::GemvShape,
         bool,
     ),
+    /// Small-batch (`M` in `2..=8`) Q8_1-activation integer-dot matmul against
+    /// GGML Q4_0 or Meganeura Q8 weights.
+    SmallBatchIntDot(ShaderEntry, crate::compile::WeightFormat),
     /// A K-split GEMV at a measured workgroup width and reduction, for the
     /// weight format it reads. Every other axis of the GEMV family — fused
     /// add, transposed B, f16, block-packed — is already in the entry and

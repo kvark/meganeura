@@ -235,13 +235,21 @@ impl Session {
             | ShaderEntry::MatMulAT
             | ShaderEntry::MatMulBT
             | ShaderEntry::MatMulGemvBT => {
+                let params = dense_params(dispatch);
+                if dispatch.is_small_batch_int_dot() {
+                    assert!(
+                        params.m <= 8,
+                        "SmallBatchIntDot supports M <= 8, got {}",
+                        params.m
+                    );
+                }
                 pc.bind(
                     0,
                     &MatMulData {
                         matrix_a: buf(dispatch.input_buffers[0]),
                         matrix_b: buf(dispatch.input_buffers[1]),
                         matrix_c: buf(dispatch.output_buffer),
-                        params: dense_params(dispatch),
+                        params,
                     },
                 );
             }
@@ -250,6 +258,14 @@ impl Session {
             | ShaderEntry::FusedMatMulATAdd
             | ShaderEntry::FusedMatMulBTAdd
             | ShaderEntry::MatMulGemvBTAdd => {
+                let params = dense_params(dispatch);
+                if dispatch.is_small_batch_int_dot() {
+                    assert!(
+                        params.m <= 8,
+                        "SmallBatchIntDot supports M <= 8, got {}",
+                        params.m
+                    );
+                }
                 pc.bind(
                     0,
                     &FusedMatMulAddData {
@@ -257,7 +273,7 @@ impl Session {
                         matrix_b: buf(dispatch.input_buffers[1]),
                         matrix_c: buf(dispatch.output_buffer),
                         src: buf(dispatch.input_buffers[2]), // addend
-                        params: dense_params(dispatch),
+                        params,
                     },
                 );
             }
