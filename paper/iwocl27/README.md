@@ -64,5 +64,5 @@ square product although the specialized candidate's median was 20% lower in
 the race (0.090 against 0.112 ms). The baseline samples were bimodal, 0.103
 and 0.123 ms, and the race reported a noise margin of 0.020 ms. In November
 the tuner chose the specialized kernel in all nine repeat races. These are
-single runs and are not used in the paper. The probe and outputs are in
-`~/studies/iwocl-probe-20261208`.
+single runs and are not used in the paper. The probe and its outputs are kept
+on the development machine until the probe moves into the repository.

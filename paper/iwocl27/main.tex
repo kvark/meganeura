@@ -155,9 +155,18 @@ every stack involved, including NVIDIA's Vulkan driver, whose code we recover
 from its shader cache. The Vulkan kernels come from \system{}, an open-source
 training and inference engine that generates and tunes its matrix kernels on
 the device~\cite{malyshau2026meganeura}. Hand-written CUDA, Triton and SYCL
-kernels serve as controls. Our earlier study compared whole models with
-PyTorch on seven GPUs~\cite{malyshau2026p3hpc}; here we stay inside one
-operation on two of them.
+kernels serve as controls.
+
+The paper starts where our earlier study stopped. That work compared whole
+models with compiled PyTorch on seven GPUs and found that reduced precision
+sped up \system{}'s inference by a median factor of 1.26 where it sped up
+PyTorch's by 1.50, although a matrix kernel was selected on every
+GPU~\cite{malyshau2026p3hpc}. It concluded that selecting a matrix path does
+not make it efficient and that attributing the difference would require
+inspecting the executed kernels. Its own single-operation measurements were
+in strict single precision with cooperative matrices disabled. Here we take up
+the half-precision products it left unexplained, on two of those GPUs, at the
+level of instructions.
 
 The findings, in the order the paper presents them:
 
@@ -210,7 +219,7 @@ $16{\times}16$ and $16{\times}8$ operand fragments in their registers, and one
 the accumulator~\cite{nvidia2026ptx}. Hopper added \code{wgmma}, an
 asynchronous form for a group of four warps that reads its operands directly
 from shared memory, and datacenter Blackwell added
-\code{tcgen05}~\cite{nvidia2026wgmma}. On Intel GPUs since Xe-HPG, \code{dpas}
+\code{tcgen05}~\cite{nvidia2026ptx}. On Intel GPUs since Xe-HPG, \code{dpas}
 multiplies packed operands held in the registers of one hardware thread, and a
 kernel issues several per step to cover a tile.
 
@@ -392,7 +401,10 @@ failure is the point.
 The cuBLAS kernel selected for the \cube{1024} product reserves exactly
 48\,KiB of shared memory per block, the most a Vulkan workgroup may use on this
 GPU. The variant cuBLAS selects when F16 accumulation is allowed reserves
-96\,KiB. It is natural to suspect that the portable kernel is boxed in.
+96\,KiB. It is natural to suspect that the portable kernel is boxed in. Our
+earlier paper noted that one Intel kernel stayed well below the limit, which
+says nothing about the kernels that were never generated because they would
+not fit.
 
 We test the value of the extra capacity directly, inside CUDA, where the limit
 can be moved without changing compilers. A Triton kernel with fixed
@@ -945,8 +957,9 @@ Portability metrics~\cite{pennycook2016metric,pennycook2021revisiting} and
 portability layers such as Kokkos, RAJA and
 SYCL~\cite{edwards2014kokkos,beckingsale2019raja,khronos2020sycl} frame the
 question at the level of applications. Our earlier work measured it for whole
-models through Vulkan and Metal~\cite{malyshau2026p3hpc}. This paper explains
-one line of that study's results at the level of instructions.
+models through Vulkan and Metal and could only bound what the interface
+withholds~\cite{malyshau2026p3hpc}. This paper replaces that bound with
+measurements for one operation.
 
 \paragraph{Matrix kernels.}
 The tiling and packing vocabulary we use descends from Goto and van de
@@ -999,9 +1012,10 @@ content.
 
 The probes, kernels, scripts and raw timings for every table are in the
 \system{} repository under \code{paper/iwocl27}: the shared-memory sweep and
-SYCL stride test (\code{capacity-and-stride}), the CUDA twins and the Vulkan
-machine-code probe (\code{missing-features}), and the Mesa study with its
-patches (\code{intel-mesa}). \todo{archive with a DOI and name the pinned
+SYCL stride test (\code{capacity-\allowbreak and-\allowbreak stride}), the
+CUDA twins and the Vulkan machine-code probe
+(\code{missing-\allowbreak features}), and the Mesa study with its patches
+(\code{intel-\allowbreak mesa}). \todo{archive with a DOI and name the pinned
 revisions}
 
 \end{document}

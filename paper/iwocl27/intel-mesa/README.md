@@ -161,4 +161,5 @@ the original study directory and belong in the paper's archived artifact.
   [`../missing-features/vulkan-sass`](../missing-features/vulkan-sass/README.md).
 - Bisects: `bisect.sh` (instruction signature) and `bisect-time.sh` (measured
   time with `LOW`/`HIGH` thresholds).
-- Quality: `run_quality_align.py` and `quality-validation.json` (112 cases).
+- Quality: `run_quality_align.py` and `quality-validation.jsonl` (112 cases,
+  one per line).
