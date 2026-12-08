@@ -2947,6 +2947,14 @@ pub fn fuse_rmsnorm_into_gemv(plan: &mut ExecutionPlan) {
         // fused-add remains separate. Int-dot GEMVs fold too: their activation
         // quantizer runs inside the same workgroup as the prologue, so the
         // integer arithmetic sees exactly the row the unfused path would.
+        //
+        // For wide integer-dot GEMVs (`N >= 8192`, e.g. vocab heads and wide
+        // MLPs), repeating the K-reduction prologue across thousands of
+        // workgroups outweighs the single RmsNorm dispatch on both Blackwell
+        // (-13%..-49% cold) and Xe2 (-6%..-8% tuned, -22%..-31% untuned).
+        // Keep dense F16/F32 and transposed-B GEMVs folding: unfusing F16
+        // MatMulGemvBT regresses +24%..+41% on Xe2.
+        const WIDE_INT_DOT_RMSNORM_N: u32 = 8192;
         if consumers.is_empty()
             || consumers.iter().any(|&c| {
                 let d = &plan.dispatches[c];
@@ -2954,6 +2962,8 @@ pub fn fuse_rmsnorm_into_gemv(plan: &mut ExecutionPlan) {
                     d.shader,
                     ShaderEntry::MatMulGemv | ShaderEntry::MatMulGemvBT
                 ) || d.input_buffers.first() != Some(&normed)
+                    || (d.gemv_int_dot()
+                        && d.mnk().is_some_and(|(_, n, _)| n >= WIDE_INT_DOT_RMSNORM_N))
             })
         {
             continue;
@@ -4738,6 +4748,68 @@ mod tests {
                 assert!(plan.dispatches.contains(&normalized));
             }
         }
+    }
+
+    #[test]
+    fn fuse_rmsnorm_skips_wide_int_dot_but_keeps_narrow_and_bt() {
+        let build = |n: usize, kind: &str| {
+            let mut g = Graph::new();
+            let x = g.input("x", &[1, 64]);
+            let nw = g.parameter("nw", &[64]);
+            let normed = g.rms_norm(x, nw, 1e-6);
+            let out = match kind {
+                "q40" => {
+                    let w = g.parameter_q40("w", &[64, n]);
+                    g.matmul(normed, w)
+                }
+                "q8" => {
+                    let w = g.parameter_q8("w", &[64, n]);
+                    g.matmul(normed, w)
+                }
+                "f16_bt" => {
+                    let w = g.parameter_f16("w", &[n, 64]);
+                    g.matmul_bt(normed, w)
+                }
+                _ => unreachable!(),
+            };
+            g.set_outputs(vec![out]);
+            let mut plan = compile_with_caps(
+                &g,
+                &CompileOptions {
+                    quantized_activations: true,
+                    ..CompileOptions::default()
+                },
+                crate::codegen::CoopCaps::default(),
+                0,
+            );
+            fuse_rmsnorm_into_gemv(&mut plan);
+            plan
+        };
+
+        let narrow_q40 = build(512, "q40");
+        assert!(
+            narrow_q40
+                .dispatches
+                .iter()
+                .any(|d| d.gemv_rmsnorm.is_some())
+        );
+
+        for (kind, n) in [("q40", 8192), ("q8", 16384)] {
+            let plan = build(n, kind);
+            assert!(
+                plan.dispatches.iter().all(|d| d.gemv_rmsnorm.is_none()),
+                "{kind} N={n}: wide int-dot GEMV should keep RmsNorm unfused"
+            );
+        }
+
+        let wide_f16_bt = build(16384, "f16_bt");
+        assert!(
+            wide_f16_bt
+                .dispatches
+                .iter()
+                .any(|d| d.gemv_rmsnorm.is_some()),
+            "wide F16 MatMulGemvBT should still fold RmsNorm"
+        );
     }
 
     /// `old = add(cache, relu(x))` beside `cache_write(row, cache, position)`,
