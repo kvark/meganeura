@@ -3299,6 +3299,18 @@ impl Graph {
             assert_eq!(ty.shape, vec![1], "{name} must be a scalar buffer");
         }
         let ty = self.node(cache).ty.clone();
+        assert!(
+            matches!(ty.dtype, DType::F32 | DType::F16),
+            "cache_write_prefix supports F32 or F16 caches, got {:?}",
+            ty.dtype
+        );
+        if ty.dtype == DType::F16 {
+            assert!(
+                c_shape[1].is_multiple_of(2),
+                "F16 KV cache requires even dim, got {}",
+                c_shape[1]
+            );
+        }
         self.add_node(
             Op::CacheWritePrefix,
             vec![new_kv, cache, kv_pos, valid_len],
@@ -3389,6 +3401,19 @@ impl Graph {
             (num_kv_heads * head_dim) as usize,
             "cache dim mismatch"
         );
+        let k_dtype = self.node(k_cache).ty.dtype;
+        let v_dtype = self.node(v_cache).ty.dtype;
+        assert_eq!(k_dtype, v_dtype, "K/V cache dtypes must match");
+        assert!(
+            matches!(k_dtype, DType::F32 | DType::F16),
+            "cached_block_attention supports F32 or F16 caches, got {k_dtype:?}"
+        );
+        if k_dtype == DType::F16 {
+            assert!(
+                head_dim.is_multiple_of(2),
+                "F16 KV cache requires even head_dim, got {head_dim}"
+            );
+        }
         for (name, input) in [("kv_pos", kv_pos), ("valid_len", valid_len)] {
             let ty = &self.node(input).ty;
             assert_eq!(ty.dtype, DType::U32, "{name} must be U32");

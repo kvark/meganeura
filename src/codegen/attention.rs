@@ -158,29 +158,45 @@ pub fn generate_attention_module(head_dim: u32) -> ShaderModule {
 }
 
 pub fn generate_module_block_attention() -> ShaderModule {
-    generate_cached_attention_module(ShaderGroup::CachedBlockAttention, None)
+    generate_cached_attention_module(ShaderGroup::CachedBlockAttention, None, false)
 }
 
 pub(crate) fn generate_cached_attention_module(
     group: ShaderGroup,
     head_dim: Option<u32>,
+    f16_kv: bool,
 ) -> ShaderModule {
-    let template = match group {
-        ShaderGroup::CachedBlockAttention => include_str!("../shaders/cached_block_attention.wgsl"),
-        ShaderGroup::CachedBlockAttentionSplit => {
+    let template = match (group, f16_kv) {
+        (ShaderGroup::CachedBlockAttention, false) => {
+            include_str!("../shaders/cached_block_attention.wgsl")
+        }
+        (ShaderGroup::CachedBlockAttention, true) => {
+            include_str!("../shaders/cached_block_attention_f16.wgsl")
+        }
+        (ShaderGroup::CachedBlockAttentionSplit, false) => {
             include_str!("../shaders/cached_block_attention_split.wgsl")
         }
-        ShaderGroup::CachedBlockAttentionCombine => {
+        (ShaderGroup::CachedBlockAttentionSplit, true) => {
+            include_str!("../shaders/cached_block_attention_split_f16.wgsl")
+        }
+        (ShaderGroup::CachedBlockAttentionCombine, _) => {
             include_str!("../shaders/cached_block_attention_combine.wgsl")
         }
         _ => unreachable!("not cached attention: {group:?}"),
     };
-    let (dimension, values) = match head_dim {
+    let (dimension, values, pairs) = match head_dim {
         Some(hd) => {
             assert!((1..=512).contains(&hd));
-            (format!("{hd}u"), hd.div_ceil(64))
+            if f16_kv {
+                assert!(hd.is_multiple_of(2), "F16 KV requires even head_dim");
+            }
+            (
+                format!("{hd}u"),
+                hd.div_ceil(64),
+                (hd / 2).div_ceil(64).max(1),
+            )
         }
-        None => ("params.head_dim".to_string(), 8),
+        None => ("params.head_dim".to_string(), 8, 4),
     };
     ShaderModule::new(&preprocess(
         template,
@@ -188,6 +204,7 @@ pub(crate) fn generate_cached_attention_module(
             ("$SCORE_REDUCE", &attention_score_reduce(64, "BKV")),
             ("$HEAD_DIM", &dimension),
             ("$VALUES_PER_THREAD", &format!("{values}u")),
+            ("$PAIRS_PER_THREAD", &format!("{pairs}u")),
         ],
     ))
 }

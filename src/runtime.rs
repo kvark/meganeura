@@ -2449,7 +2449,7 @@ impl Pipelines {
                 ShaderGroup::CachedBlockAttention
                 | ShaderGroup::CachedBlockAttentionSplit
                 | ShaderGroup::CachedBlockAttentionCombine => {
-                    crate::codegen::generate_cached_attention_module(group, Some(hd))
+                    crate::codegen::generate_cached_attention_module(group, Some(hd), f16_tiles)
                 }
                 _ => unreachable!("non-parameterized attention group {group:?}"),
             },
@@ -2722,7 +2722,16 @@ impl Pipelines {
             };
             // Policy and pins are already on the dispatch. The device flag
             // only says whether the generated source can use f16 tiles.
-            let f16_tiles = dispatch.attention_f16_tiles && caps.shader_float16;
+            // Cached block attention reuses this slot for packed-u32 f16 KV
+            // storage (which uses standard unpack2x16float, no f16 extension).
+            let f16_tiles = if matches!(
+                entry,
+                ShaderEntry::CachedBlockAttention | ShaderEntry::CachedBlockAttentionSplit
+            ) {
+                dispatch.weight_format == crate::compile::WeightFormat::F16
+            } else {
+                dispatch.attention_f16_tiles && caps.shader_float16
+            };
             return Variant::Attention(entry, dim, ept, f16_tiles);
         }
         if let Some(shape) = dispatch.gemv_shape() {

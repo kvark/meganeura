@@ -122,6 +122,17 @@ pub fn build(
     block_size: usize,
     max_seq_len: usize,
 ) -> Result<ModelGraph, GgufError> {
+    build_with_kv_cache(g, model, config, block_size, max_seq_len, false)
+}
+
+pub(crate) fn build_with_kv_cache(
+    g: &mut Graph,
+    model: &GgufModel,
+    config: &ModelConfig,
+    block_size: usize,
+    max_seq_len: usize,
+    f16_kv_cache: bool,
+) -> Result<ModelGraph, GgufError> {
     check_expressible(model, config)?;
     if block_size == 0 {
         return Err(GgufError::BadMetadata("block_size must be > 0".into()));
@@ -332,8 +343,16 @@ pub fn build(
                 }
                 None => g.rope_dynamic_offset(k, layer_theta, position, head_dim),
             };
-            let k_cache = g.parameter(&ModelGraph::k_cache_name(layer), &[max_seq_len, kv_dim]);
-            let v_cache = g.parameter(&ModelGraph::v_cache_name(layer), &[max_seq_len, kv_dim]);
+            let k_cache = if f16_kv_cache {
+                g.parameter_f16(&ModelGraph::k_cache_name(layer), &[max_seq_len, kv_dim])
+            } else {
+                g.parameter(&ModelGraph::k_cache_name(layer), &[max_seq_len, kv_dim])
+            };
+            let v_cache = if f16_kv_cache {
+                g.parameter_f16(&ModelGraph::v_cache_name(layer), &[max_seq_len, kv_dim])
+            } else {
+                g.parameter(&ModelGraph::v_cache_name(layer), &[max_seq_len, kv_dim])
+            };
             // Only the valid rows enter the cache, and attention must read
             // the *written* caches: with no data dependency the scheduler
             // may order this block's write after the attention that should

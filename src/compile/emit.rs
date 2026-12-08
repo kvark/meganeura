@@ -3107,15 +3107,21 @@ impl<'a> Compiler<'a> {
                 let block_len = new_shape[0] as u32;
                 let dim = new_shape[1] as u32;
                 let max_seq = cache_shape[0] as u32;
+                let wf = WeightFormat::from_dtype(self.graph.node(node.inputs[1]).ty.dtype);
+                let work_items = if wf == WeightFormat::F16 {
+                    block_len * (dim / 2)
+                } else {
+                    block_len * dim
+                };
                 debug_assert_eq!(out_buf, cache);
                 self.plan.dispatches.push(Dispatch {
                     shader: ShaderEntry::CacheWritePrefix,
-                    workgroups: [(block_len * dim).div_ceil(256), 1, 1],
+                    workgroups: [work_items.div_ceil(256), 1, 1],
                     input_buffers: vec![new_kv, cache, kv_pos_input, valid_len_input],
                     output_buffer: cache,
                     extra_outputs: vec![],
                     params: vec![dim, block_len, max_seq, 0],
-
+                    weight_format: wf,
                     ..Default::default()
                 });
             }
@@ -3232,6 +3238,7 @@ impl<'a> Compiler<'a> {
                 let valid_len_input = self.get_buffer(node.inputs[4]);
                 let block_len = self.graph.node(node.inputs[0]).ty.shape[0] as u32;
                 let max_seq = self.graph.node(node.inputs[1]).ty.shape[0] as u32;
+                let kv_wf = WeightFormat::from_dtype(self.graph.node(node.inputs[1]).ty.dtype);
                 let mut params = CachedBlockAttentionParams {
                     window_size,
                     num_heads,
@@ -3271,7 +3278,7 @@ impl<'a> Compiler<'a> {
                         output_buffer: partials,
                         extra_outputs: vec![],
                         params: params.to_words(),
-
+                        weight_format: kv_wf,
                         ..Default::default()
                     });
                     self.plan.dispatches.push(Dispatch {
@@ -3292,7 +3299,7 @@ impl<'a> Compiler<'a> {
                         output_buffer: out_buf,
                         extra_outputs: vec![],
                         params: params.to_words(),
-
+                        weight_format: kv_wf,
                         ..Default::default()
                     });
                 }
