@@ -966,6 +966,9 @@ enum Variant {
         crate::codegen::GemvShape,
         bool,
     ),
+    /// Small-batch (`M` in `2..=8`) Q8_1-activation integer-dot matmul against
+    /// GGML Q4_0 or Meganeura Q8 weights.
+    SmallBatchIntDot(ShaderEntry, crate::compile::WeightFormat),
     /// Same, with the source RmsNorm folded into the prologue.
     GemvRmsNormIntDot(
         ShaderEntry,
@@ -1033,6 +1036,7 @@ impl Variant {
             | Variant::GemvRmsNorm(ref e, _, _)
             | Variant::Gemv(ref e, _, _)
             | Variant::GemvIntDot(ref e, _, _, _)
+            | Variant::SmallBatchIntDot(ref e, _)
             | Variant::GemvRmsNormIntDot(ref e, _, _, _)
             | Variant::Weight(ref e, _)
             | Variant::Coop(ref e, _)
@@ -1095,6 +1099,9 @@ impl Variant {
             Variant::GemvIntDot(ref e, format, shape, swiglu) => {
                 let glu = if swiglu { "-swiglu" } else { "" };
                 format!("{e:?}:gemv-intdot{glu}-{format:?}-{shape:?}")
+            }
+            Variant::SmallBatchIntDot(ref e, format) => {
+                format!("{e:?}:small-batch-intdot-{format:?}")
             }
             Variant::GemvRmsNormIntDot(ref e, format, shape, swiglu) => {
                 let glu = if swiglu { "-swiglu" } else { "" };
@@ -2290,6 +2297,13 @@ impl Pipelines {
                     .expect("specialized convolution");
                 tuning::tile_module(dispatch, tile, matmul_knobs, &capabilities)
             }
+            Variant::SmallBatchIntDot(ref entry, format) => {
+                crate::codegen::generate_module_small_batch_int_dot(
+                    entry.shader_group(),
+                    format,
+                    matmul_knobs.integer_dot,
+                )
+            }
             Variant::Gemv(_, _, shape)
             | Variant::GemvIntDot(_, _, shape, _)
             | Variant::GemvRmsNorm(_, _, shape)
@@ -2637,6 +2651,9 @@ impl Pipelines {
         }
         if let Some(shape) = dispatch.scalar_matmul() {
             return Variant::ScalarMatmul(entry, dispatch.weight_format, shape);
+        }
+        if dispatch.is_small_batch_int_dot() {
+            return Variant::SmallBatchIntDot(entry, dispatch.weight_format);
         }
         if dispatch.gemv_int_dot() || dispatch.gemv_rmsnorm.is_some() {
             let shape = dispatch

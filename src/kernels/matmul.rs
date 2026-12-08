@@ -485,7 +485,7 @@ impl Code {
         };
         let (implementation, weights, epilogue, prologue) = match dispatch.kernel {
             // Its own pipeline, shared with batch-major products.
-            Kernel::RegisterMatmul(_) => return None,
+            Kernel::RegisterMatmul(_) | Kernel::SmallBatchIntDot => return None,
             Kernel::CooperativeWorkgroup { shape, types, .. } => {
                 let types = types.unwrap_or(MatrixTypes::F32_AS_F16);
                 let row_bounds = dims.is_some_and(|[m, _, _]| shape.ragged_rows(m));
@@ -924,6 +924,9 @@ impl Problem {
 
     /// The product `dispatch` computes, if it is a dense one.
     pub(crate) fn of(dispatch: &Dispatch) -> Option<Self> {
+        if dispatch.is_small_batch_int_dot() {
+            return None;
+        }
         let product = dispatch.product()?;
         Some(Self {
             layout: product.layout,

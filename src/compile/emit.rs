@@ -1008,6 +1008,15 @@ impl<'a> Compiler<'a> {
             (Layout::TransposedBAdd, false) => ShaderEntry::FusedMatMulBTAdd,
             (Layout::TransposedBAdd, true) => ShaderEntry::MatMulGemvBTAdd,
         };
+        // Small-batch (M in 2..=8) Q8_1-activation integer-dot path for GGML
+        // Q4_0 and Meganeura Q8 weights: quantizes all M activation rows once
+        // per 32-column tile in workgroup memory and reuses each loaded weight
+        // block across all M rows.
+        let small_batch_int_dot = plain
+            && (2..=8).contains(&m)
+            && self.options.quantized_activations
+            && matches!(wf, WeightFormat::Q40 | WeightFormat::Q8)
+            && k.is_multiple_of(32);
         let mut dispatch = Dispatch {
             shader,
             input_buffers,
@@ -1016,7 +1025,10 @@ impl<'a> Compiler<'a> {
             weight_format: wf,
             ..Default::default()
         };
-        dispatch.workgroups = if !gemv {
+        dispatch.workgroups = if small_batch_int_dot {
+            dispatch.kernel = Kernel::SmallBatchIntDot;
+            [n.div_ceil(32), 1, 1]
+        } else if !gemv {
             dispatch
                 .product()
                 .expect("dense product")

@@ -3209,6 +3209,40 @@ pub(crate) fn generate_module_gemv_int_dot(
     }
 }
 
+/// Generate the small-batch (`M` in `2..=8`) Q8_1-activation integer-dot
+/// matmul for GGML Q4_0 or Meganeura Q8 weights, optionally fusing a residual
+/// addend (`ShaderGroup::MatMulAdd`).
+pub(crate) fn generate_module_small_batch_int_dot(
+    group: ShaderGroup,
+    format: WeightFormat,
+    packed_dot: bool,
+) -> ShaderModule {
+    let dot_helpers = if packed_dot {
+        include_str!("shaders/matmul_gemv_int_dot_packed.wgsl")
+    } else {
+        include_str!("shaders/matmul_gemv_int_dot_scalar.wgsl")
+    };
+    let (addend_decl, addend) = match group {
+        ShaderGroup::MatMul => ("", ""),
+        ShaderGroup::MatMulAdd => ("var<storage> src: array<f32>;", " + src[r * n + col]"),
+        _ => panic!("no small-batch int-dot variant for {group:?}"),
+    };
+    let base = match format {
+        WeightFormat::Q40 => include_str!("shaders/matmul_small_batch_q40_q8.wgsl"),
+        WeightFormat::Q8 => include_str!("shaders/matmul_small_batch_q8_q8.wgsl"),
+        _ => panic!("no small-batch int-dot variant for {format:?}"),
+    };
+    let source = preprocess(
+        base,
+        &[
+            ("$PACKED_DOT_HELPER", dot_helpers),
+            ("$ADDEND_DECL", addend_decl),
+            ("$ADDEND", addend),
+        ],
+    );
+    ShaderModule::new(&source)
+}
+
 /// Generate coop matmul with an optional [`crate::compile::MatMulPrologue`],
 /// specialized to `subgroup`-wide subgroups (8, 16, 32, or 64; `0` defaults to 32).
 pub fn gen_matmul_coop_with_prologue(
@@ -5531,6 +5565,34 @@ mod tests {
                             assert_eq!(module.source.contains("params.eps_bits"), norm);
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn small_batch_int_dot_variants_validate() {
+        let caps = naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32;
+        let flags = naga::valid::ValidationFlags::all() ^ naga::valid::ValidationFlags::BINDINGS;
+        for group in [ShaderGroup::MatMul, ShaderGroup::MatMulAdd] {
+            for format in [WeightFormat::Q40, WeightFormat::Q8] {
+                for packed_dot in [true, false] {
+                    let module = generate_module_small_batch_int_dot(group, format, packed_dot);
+                    naga::valid::Validator::new(flags, caps)
+                        .validate(&module.module)
+                        .unwrap_or_else(|e| {
+                            panic!("{group:?} {format:?} packed={packed_dot}: {e:#?}")
+                        });
+                    assert_eq!(
+                        module.source.contains("dot4I8Packed("),
+                        packed_dot,
+                        "{group:?} {format:?}: packed-dot mismatch"
+                    );
+                    assert_eq!(
+                        module.source.contains("src[r * n + col]"),
+                        group == ShaderGroup::MatMulAdd,
+                        "{group:?} {format:?}: residual add mismatch"
+                    );
                 }
             }
         }

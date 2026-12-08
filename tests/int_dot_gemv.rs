@@ -1080,3 +1080,152 @@ fn swiglu_fusion_skips_externally_visible_intermediate() {
         "Q8 SwiGLUConcat must stay separate to preserve grouped Q8 GEMV tuning"
     );
 }
+
+#[test]
+fn small_batch_int_dot_matches_model_and_bounds_f32_error() {
+    for format in [Format::Q40, Format::Q8] {
+        for &(m, k, n, with_addend, zero_row) in &[
+            (2usize, 64usize, 5usize, false, false),
+            (3, 96, 33, true, true),
+            (4, 576, 64, false, false),
+            (7, 256, 37, true, false),
+            (8, 288, 65, false, true),
+        ] {
+            let (packed, _) = weight(format, k, n, 409 + m as u32);
+            let mut rng = crate::support::data::Pcg::new(71 + m as u32 * 13);
+            let mut a: Vec<f32> = (0..m * k)
+                .map(|_| ((rng.next_u32() % 2001) as f32 - 1000.0) * 0.002)
+                .collect();
+            if zero_row {
+                for v in &mut a[k..2 * k] {
+                    *v = 0.0;
+                }
+            }
+            let addend: Option<Vec<f32>> = with_addend.then(|| {
+                (0..m * n)
+                    .map(|i| ((i % 19) as f32 - 9.0) * 0.125)
+                    .collect()
+            });
+
+            let run_batch = |quantized_activations: bool| -> Vec<f32> {
+                let mut g = Graph::new();
+                let x = g.input("x", &[m, k]);
+                let w = match format {
+                    Format::Q40 => g.parameter_q40("w", &[k, n]),
+                    Format::Q8 => g.parameter_q8("w", &[k, n]),
+                    _ => unreachable!(),
+                };
+                let y = g.matmul(x, w);
+                let y = if addend.is_some() {
+                    let d = g.input("d", &[m, n]);
+                    g.add(y, d)
+                } else {
+                    y
+                };
+                g.set_outputs(vec![y]);
+                let (mut session, _): (Session, _) = meganeura::train::build(
+                    &g,
+                    SessionConfig {
+                        mode: Mode::Inference,
+                        options: CompileOptions {
+                            quantized_activations,
+                            ..CompileOptions::from_env()
+                        },
+                        ..crate::support::gpu::config()
+                    },
+                );
+                let dispatch = session
+                    .plan()
+                    .dispatches
+                    .iter()
+                    .find(|d| matches!(d.shader, ShaderEntry::MatMul | ShaderEntry::FusedMatMulAdd))
+                    .expect("small-batch graph should compile to MatMul or FusedMatMulAdd");
+                assert_eq!(
+                    dispatch.is_small_batch_int_dot(),
+                    quantized_activations,
+                    "{format:?} m={m} k={k} n={n}: unexpected kernel {:?}",
+                    dispatch.kernel
+                );
+                session.set_input("x", &a);
+                if let Some(ref d) = addend {
+                    session.set_input("d", d);
+                }
+                session.set_parameter_packed("w", &packed);
+                session.step();
+                session.wait();
+                session.read_output(m * n)
+            };
+
+            let got = run_batch(true);
+            let f32_out = run_batch(false);
+            let mut scale = 0.0f32;
+            let mut max_vs_f32 = 0.0f32;
+            for r in 0..m {
+                let row_a = &a[r * k..(r + 1) * k];
+                let (_, mut lo, mut hi) = int_dot_reference(format, row_a, &packed, k, n);
+                if let Some(ref d) = addend {
+                    for c in 0..n {
+                        lo[c] += d[r * n + c];
+                        hi[c] += d[r * n + c];
+                    }
+                }
+                let got_row = &got[r * n..(r + 1) * n];
+                let noise = 1e-4 * (k as f32).sqrt();
+                if let Some(msg) = within_envelope(got_row, &lo, &hi, noise) {
+                    panic!("{format:?} m={m} k={k} n={n} row={r}: {msg}");
+                }
+                for c in 0..n {
+                    let fv = f32_out[r * n + c];
+                    scale = scale.max(fv.abs());
+                    max_vs_f32 = max_vs_f32.max((got_row[c] - fv).abs());
+                }
+            }
+            assert!(
+                max_vs_f32 <= scale.max(1e-3) * 0.03,
+                "{format:?} m={m} k={k} n={n}: drifted too far from f32 path ({max_vs_f32} vs scale {scale})"
+            );
+        }
+    }
+}
+
+#[test]
+fn small_batch_int_dot_keeps_unary_epilogue_separate() {
+    let (m, k, n) = (4usize, 128usize, 37usize);
+    let (packed, _) = weight(Format::Q40, k, n, 911);
+    let a: Vec<f32> = (0..m * k)
+        .map(|i| ((i % 23) as f32 - 11.0) * 0.05)
+        .collect();
+    let mut g = Graph::new();
+    let x = g.input("x", &[m, k]);
+    let w = g.parameter_q40("w", &[k, n]);
+    let y = g.matmul(x, w);
+    let y = g.relu(y);
+    g.set_outputs(vec![y]);
+
+    let mut config = crate::support::gpu::inference_config();
+    config.options.quantized_activations = true;
+    let (mut session, _) = meganeura::build(&g, config);
+    let mm = session
+        .plan()
+        .dispatches
+        .iter()
+        .find(|d| d.shader == ShaderEntry::MatMul)
+        .expect("MatMul dispatch");
+    assert!(mm.is_small_batch_int_dot());
+    assert!(mm.matmul_epilogue.is_none());
+
+    session.set_input("x", &a);
+    session.set_parameter_packed("w", &packed);
+    session.step();
+    session.wait();
+    let got = session.read_output(m * n);
+    for r in 0..m {
+        let (_, lo, hi) = int_dot_reference(Format::Q40, &a[r * k..(r + 1) * k], &packed, k, n);
+        let lo_relu: Vec<f32> = lo.into_iter().map(|v| v.max(0.0)).collect();
+        let hi_relu: Vec<f32> = hi.into_iter().map(|v| v.max(0.0)).collect();
+        let noise = 1e-4 * (k as f32).sqrt();
+        if let Some(msg) = within_envelope(&got[r * n..(r + 1) * n], &lo_relu, &hi_relu, noise) {
+            panic!("relu epilogue row={r}: {msg}");
+        }
+    }
+}

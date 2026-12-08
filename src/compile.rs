@@ -1374,6 +1374,10 @@ pub enum Kernel {
         /// Precision policy, never enabled by measurement.
         integer_dot: bool,
     },
+    /// Small-batch (`M` in `2..=8`) Q8_1-activation integer-dot matmul against
+    /// GGML Q4_0 or Meganeura Q8 weights. Precision policy: selected when
+    /// `quantized_activations` is enabled, never switched by measurement.
+    SmallBatchIntDot,
     Pointwise(PointwiseDAG),
     Reduction(ReductionKernel),
     AttentionBackward {
@@ -1486,6 +1490,10 @@ impl Dispatch {
                 ..
             }
         )
+    }
+
+    pub fn is_small_batch_int_dot(&self) -> bool {
+        matches!(self.kernel, Kernel::SmallBatchIntDot)
     }
 
     pub fn pointwise(&self) -> Option<&PointwiseDAG> {
@@ -3477,7 +3485,7 @@ fn fuse_epilogues(plan: &mut ExecutionPlan) {
                 | ShaderEntry::FusedMatMulATAdd
                 | ShaderEntry::FusedMatMulBTAdd
         );
-        if !is_matmul || prod.use_coop() || prod.fusion_barrier {
+        if !is_matmul || prod.use_coop() || prod.is_small_batch_int_dot() || prod.fusion_barrier {
             continue;
         }
 
