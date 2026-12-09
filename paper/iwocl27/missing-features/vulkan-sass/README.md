@@ -8,6 +8,17 @@ register reallocation without the API exposing them, for example to implement
 the tensor-addressed loads of `VK_NV_cooperative_matrix2`. It does not, in any
 shader we tried.
 
+## Repeated under driver 595.112 (December 9)
+
+`run.sh 1024 1024 1024` three times and `llama.sh` once after the driver
+update; files in `results-595.112/` in the layout of `results/`, with the
+three timings per variant in `times.tsv`. The paper's Table 5 uses this set.
+All eleven pipelines have the same register counts, shared memory sizes,
+instruction counts and load forms as under 595.91, and none contains a TMA
+operation, a bulk copy, `cp.async`, a transaction barrier or `setmaxnreg`.
+Medians: 59.85, 120.13, 120.35, 113.87, 82.81, 79.22 and 74.60 µs in the
+order of the table below, each within 1% of the November time.
+
 ## Method
 
 `cm2probe` (this directory, Rust and `ash`) creates one compute pipeline with a

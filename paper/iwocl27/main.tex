@@ -360,9 +360,8 @@ All measurements run on one desktop with a Core i5-12400F, Ubuntu~26.04 and
 Linux~7.0, holding both GPUs. The GeForce RTX~5070 (Blackwell, 48
 multiprocessors) runs Vulkan and CUDA~13.1, with cuBLAS, PyTorch~2.13 and
 Triton~3.7.1~\cite{tillet2019triton} as the vendor-side controls. Its
-driver was 595.91 for Section~\ref{sec:capacity}, the Triton control of
-Section~\ref{sec:twins} and Table~\ref{tab:sass}, and 595.112 for
-everything else. The Arc B570 (Xe2) runs Vulkan
+driver was 595.91 for Section~\ref{sec:capacity} and the Triton control of
+Section~\ref{sec:twins}, and 595.112 for everything else. The Arc B570 (Xe2) runs Vulkan
 through Mesa's ANV driver, in versions 26.0.3 and 26.3.1 that we build
 ourselves so that patched and unpatched drivers differ only in the patch,
 and SYCL through Intel's LLVM release 7.2.0 on Level Zero, with oneDNN
@@ -617,23 +616,24 @@ shader cache.
 
 \begin{table}[t]
 \caption{Machine code of NVIDIA's Vulkan compiler for cooperative matrix
-products (driver 595.91). None of the eleven pipelines contains a tensor copy,
-bulk copy, asynchronous copy, transaction barrier or register reallocation.
-Times in \textmu s for \cube{1024}; llama.cpp pipelines were only created and
-disassembled.}
+products (driver 595.112; driver 595.91 emits the same instructions). None of
+the eleven pipelines contains a tensor copy, bulk copy, asynchronous copy,
+transaction barrier or register reallocation. Times in \textmu s for
+\cube{1024}, medians of three fresh processes; llama.cpp pipelines were only
+created and disassembled.}
 \label{tab:sass}
 \small
 \begin{tabular}{@{}lrrl@{}}
 \toprule
 Shader & KiB & Time & Operand path \\
 \midrule
-workgroup $128{\times}128$, tensor, clamped & 18.5 & 59.6 & U16, shared \\
-workgroup $128{\times}128$, tensor & 0 & 119.5 & U16 \\
-workgroup $128{\times}128$, strided & 0 & 119.8 & U16 \\
-workgroup $256{\times}128$, tensor & 27 & 113.3 & U16 \\
-workgroup $64{\times}128$, tensor & 0 & 82.4 & U16 \\
-subgroup $64{\times}64$, tensor & 2.4 & 78.7 & U16 \\
-subgroup $64{\times}64$, strided & 5.9 & 74.2 & U16 \\
+workgroup $128{\times}128$, tensor, clamped & 18.5 & 59.9 & U16, shared \\
+workgroup $128{\times}128$, tensor & 0 & 120.1 & U16 \\
+workgroup $128{\times}128$, strided & 0 & 120.4 & U16 \\
+workgroup $256{\times}128$, tensor & 27 & 113.9 & U16 \\
+workgroup $64{\times}128$, tensor & 0 & 82.8 & U16 \\
+subgroup $64{\times}64$, tensor & 2.4 & 79.2 & U16 \\
+subgroup $64{\times}64$, strided & 5.9 & 74.6 & U16 \\
 llama.cpp, three tile sizes & 18--47 & -- & 128-bit, shared \\
 \bottomrule
 \end{tabular}
@@ -1159,12 +1159,13 @@ measure the features and say little about the best kernel. The SYCL kernel is mi
 experiments on Intel change compiler options whose effects are coupled to
 tiling. Timings come from several sets of processes over three weeks and are
 compared only within a set. Driver versions matter, as Section~\ref{sec:align}
-shows at length. Section~\ref{sec:capacity}, the Triton control and the
-machine-code survey of Table~\ref{tab:sass} ran under NVIDIA driver 595.91
-and everything else on the GeForce under 595.112. The CUDA twins ran under
-both, and their feature differences agree within 1.5 percentage points. The
-Intel results hold for the Mesa versions named. \todo{repeat the Triton
-sweep under the current driver}
+shows at length. Section~\ref{sec:capacity} and the Triton control ran
+under NVIDIA driver 595.91 and everything else on the GeForce under 595.112.
+The CUDA twins and the machine-code survey of Table~\ref{tab:sass} ran under
+both: the twins' feature differences agree within 1.5 percentage points, and
+the eleven pipelines compile to the same instructions. The Intel results
+hold for the Mesa versions named. \todo{repeat the Triton sweep under the
+current driver}
 
 \section{Conclusion}
 

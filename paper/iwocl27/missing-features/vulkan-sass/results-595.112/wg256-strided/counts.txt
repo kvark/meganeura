@@ -1,0 +1,1 @@
+LDG:768 HMMA.16816.F32:256 STG:64 (frames 1)

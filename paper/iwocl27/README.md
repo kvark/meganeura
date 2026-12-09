@@ -32,7 +32,7 @@ into the tree by hand.
 | Table 3, capacity; the reservation experiment | [capacity-and-stride](capacity-and-stride/README.md) | Nov 21 | NVIDIA 595.91, PyTorch 2.13.0, Triton 3.7.1 |
 | Three stages of `cp.async` against one stage, 37.5 → 40.8 µs | `instruction-gap-20261115` (outside the repository) | Nov 15–16 | Meganeura `e3215fa2`, PyTorch 2.13.0, NVIDIA 595.91 |
 | Table 4, CUDA twins | [missing-features/cuda-twins](missing-features/cuda-twins/README.md), the `-595.112` result files | Dec 9 | CUDA 13.1, NVIDIA 595.112; the November 30 set under 595.91 is kept beside it |
-| Table 5, NVIDIA Vulkan machine code | [missing-features/vulkan-sass](missing-features/vulkan-sass/README.md) | Nov 30 | NVIDIA 595.91, llama.cpp `779b413a` |
+| Table 5, NVIDIA Vulkan machine code | [missing-features/vulkan-sass](missing-features/vulkan-sass/README.md), `results-595.112` | Dec 9 | NVIDIA 595.112, llama.cpp `779b413a`, three processes per timed cell; the November 30 set under 595.91 is kept beside it |
 | Table 6, the stride and the load code | shader and runner in [external-anchor](external-anchor/README.md), timings in [operator-recollection](operator-recollection/README.md) (`variants.tsv`) | Dec 8 | NVIDIA 595.112, three processes per cell |
 | The public benchmark paragraph | [external-anchor](external-anchor/README.md) | Dec 8 | NVIDIA 595.112, Mesa 26.0.3, benchmark `6ed40b4`, one process per cell |
 | Table 7, three ways to load a tile, the tuned kernel and cuBLAS | [operator-recollection](operator-recollection/README.md) | Dec 8 | Meganeura `c6b236c0` (PR #445) and main `444da34e`, NVIDIA 595.112, three processes per cell |
@@ -52,8 +52,8 @@ per-process timings, without binaries, output matrices or listings.
 
 Tables 1, 6, 7 and 8, the Arc's operator timings and Section 6 come from
 passes on December 8 and 9 at the head of pull request #445, which is open:
-the revision the paper names will change when it is merged. Table 4 was
-repeated under NVIDIA driver 595.112 on December 9. Tables 3 and 5 and the
+the revision the paper names will change when it is merged. Tables 4 and 5
+were repeated under NVIDIA driver 595.112 on December 9. Table 3 and the
 Triton control ran under 595.91 and have not been repeated. The
 November 30 Mesa table, measured with a probe built from PR #350's head, is
 kept in `intel-mesa`; the December pass agrees with it within 3% in every

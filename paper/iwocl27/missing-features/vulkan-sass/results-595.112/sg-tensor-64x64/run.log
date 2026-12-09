@@ -1,0 +1,4 @@
+pipeline created in 475.3 ms
+stats: Register Count=255, Binary Size=78336, Stack Size=0, Local Memory Size=68719476736, Shared Memory Size=2432
+NVIDIA GeForce RTX 5070 1024x1024x1024: median 79.28 us per GEMM (27.1 TFLOP/s), 30 samples of 30 after 418 submissions
+worst sampled |error| / sum|terms| = 2.28e-7
