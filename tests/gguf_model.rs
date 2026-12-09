@@ -971,6 +971,12 @@ fn f16_kv_cache_matches_f32_across_prefill_and_split_decode() {
         .unwrap();
         let after_prompt = g.feed(&prompt).unwrap();
         let after_step = g.feed(&[1]).unwrap();
+        g.reset();
+        let after_reset = g.feed(&prompt).unwrap();
+        assert_eq!(
+            after_reset, after_prompt,
+            "reset() should reproduce prompt logits"
+        );
         (after_prompt, after_step)
     };
     let (f32_prompt, f32_step) = run(false);
