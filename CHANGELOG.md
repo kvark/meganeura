@@ -28,7 +28,8 @@
   - The generic typed kernel, K-partitioned products and products without
     tuning keep the grid of every tile. Racing any of the shapes above
     needs `TuneOptions::max_scratch_bytes` raised from its 64 MiB default.
-    Kernel memos of earlier revisions are discarded.
+    Kernel memos of earlier revisions are discarded, and the plan cache
+    format moves to 48, so that an older reader never runs a blocked grid.
 
 - When the measured search's queued blocked-attention trial lands on a graph
   form without attention the blocked kernel takes, it runs on the first form

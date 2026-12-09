@@ -1174,9 +1174,10 @@ pub struct TypedMatmulLayout {
     /// Shape-specialized alternative to uniform dimensions. Part of pipeline identity.
     pub dimensions: Option<[u32; 3]>,
     /// `[blocks along the rows, tile rows, tile columns]`: the grid is one
-    /// block of 32x32 output tiles with a layer per block, the blocks in
-    /// row-major order. Requires an unsplit product whose tiles the blocks
-    /// cover exactly. Part of pipeline identity.
+    /// block of 32x32 output tiles with a layer per block. Consecutive
+    /// layers walk down one strip of tile columns before the next strip
+    /// (column-major block order). Requires an unsplit product whose tiles
+    /// the blocks cover exactly. Part of pipeline identity.
     pub blocks: Option<[u32; 3]>,
 }
 

@@ -292,8 +292,9 @@ impl Product {
     /// is over [`BLOCKED_OPERAND_BYTES`]. A grid of every tile advances the
     /// tile row fastest, so each column of tiles reads all of A again. In a
     /// block, a few rows of A meet a strip of B that stays cached while the
-    /// blocks below it follow, and A passes once per strip. The sizes divide
-    /// the tile counts, so that every workgroup holds a tile of the product.
+    /// blocks below it in the same strip follow, and A passes once per
+    /// strip. The sizes divide the tile counts, so that every workgroup holds
+    /// a tile of the product.
     fn typed_blocks(self) -> Option<[u32; 2]> {
         let types = self.types?;
         let bytes = |elements: u64, dtype: crate::DType| elements * dtype.size_bytes() as u64;
