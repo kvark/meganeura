@@ -803,9 +803,23 @@ Table~\ref{tab:gap}, on the distribution's Mesa~26.0.3, the kernel
 42.4, a factor of 2.2. The factor is 2.8 at \cube{2048} and 5.7 at
 \cube{4096}, where the Vulkan kernel's rate has fallen from 23 to
 9\,TFLOP/s while oneDNN holds 51--54. The small U-Net projection is the one
-product where the two are level, 10.1 against 10.8\us. \todo{read the
-machine code of the \cube{4096} kernel on the Arc and find what the large
-products add}
+product where the two are level, 10.1 against 10.8\us.
+
+The growth beyond \cube{2048} comes from the order in which a dispatch
+visits the output tiles. The kernel takes its tile's row from the first
+coordinate of the dispatch grid, which the GPU advances fastest, so every
+column of tiles reads the whole left operand again. That is free while the
+operand stays in the GPU's cache. Of nine shapes, the four with a left
+operand of 18\,MiB or more run at about 7\,TFLOP/s whatever the size of the
+right operand and the five with at most 8\,MiB at 14--23, while oneDNN holds
+50--55 on all nine. Dispatching the same kernel over blocks of two tile rows
+by 32 tile columns, with the block index in the grid's third coordinate,
+gives the same output bits and takes \cube{4096} from 18.9 to 7.6\,ms, 3.0
+times oneDNN; the tuner's selection takes 14.6\,ms. The blocked grid is an
+experiment on the pinned revision
+(\code{intel-\allowbreak mesa/\allowbreak tile-order}) that the tuner does
+not offer yet, and it gains nothing on the RTX~5070. oneDNN's driver splits a
+product into blocks along all three dimensions~\cite{intel2026onednn}.
 
 \subsection{How much could loads matter?}
 

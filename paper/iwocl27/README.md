@@ -37,6 +37,7 @@ into the tree by hand.
 | The public benchmark paragraph | [external-anchor](external-anchor/README.md) | Dec 8 | NVIDIA 595.112, Mesa 26.0.3, benchmark `6ed40b4`, one process per cell |
 | Table 7, three ways to load a tile, the tuned kernel and cuBLAS | [operator-recollection](operator-recollection/README.md) | Dec 8 | Meganeura `c6b236c0` (PR #445) and main `444da34e`, NVIDIA 595.112, three processes per cell |
 | Table 8 and the times in Sections 5.2–5.3 | [operator-recollection](operator-recollection/README.md) (`mesa.tsv`); drivers and patches from [intel-mesa](intel-mesa/README.md) | Dec 9 | Meganeura `c6b236c0` (PR #445), self-built Mesa 26.0.3 and 26.3.1, three processes per cell |
+| Section 5's opening, tile order of large products on the Arc | [intel-mesa/tile-order](intel-mesa/tile-order/README.md) | Dec 9 | Meganeura `c6b236c0` with an experiment patch, Ubuntu's Mesa 26.0.3, PyTorch 2.13.0 XPU, three processes per cell |
 | Sections 5.3–5.4: machine code, bisect, validation matrix, Jay | [intel-mesa](intel-mesa/README.md) | Nov 30 | probe at PR #350's head, Mesa 26.0.3 and 26.3.1 |
 | Section 5.1, Triton on the Arc and oneDNN | `instruction-gap-20261115` | Nov 15–16 | PyTorch 2.13.0 XPU |
 | Section 5.5, SYCL stride | [capacity-and-stride/sycl](capacity-and-stride/README.md) | Nov 21 | Intel LLVM v7.2.0, Level Zero 1.14.37020 |

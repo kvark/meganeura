@@ -1,0 +1,135 @@
+diff --git a/src/codegen/cooperative.rs b/src/codegen/cooperative.rs
+index 2ce7e4ce..716f356d 100644
+--- a/src/codegen/cooperative.rs
++++ b/src/codegen/cooperative.rs
+@@ -356,8 +356,35 @@ pub(super) fn generate_with_params(
+     } else {
+         128
+     };
+-    ShaderModule::new(&preprocess(
+-        super::template_section(template, "main"),
++    // EXPERIMENT (not for merge): ARCGAP_ORDER=gx,bx,by walks the output in
++    // blocks of bx by by tiles instead of one tile column at a time.
++    let main_template = super::template_section(template, "main").to_owned();
++    let main_template = match std::env::var("ARCGAP_ORDER") {
++        Ok(spec) => {
++            let old = "let row = group.x * 32u;\n    let col = group.y * 32u;";
++            assert!(main_template.contains(old));
++            if let Some(rest) = spec.strip_prefix("z,") {
++                // z,blocks_x,bx,by: the grid is [bx, by, blocks].
++                let d: Vec<u32> = rest.split(',').map(|s| s.parse().unwrap()).collect();
++                return_z(&main_template, old, d[0], d[1], d[2])
++            } else {
++            let d: Vec<u32> = spec.split(',').map(|s| s.parse().unwrap()).collect();
++            let (gx, bx, by) = (d[0], d[1], d[2]);
++            assert!(gx % bx == 0);
++            main_template.replace(
++                old,
++                &format!(
++                    "let og_flat = group.x + group.y * {gx}u;\n    let og_block = og_flat / {pb}u;\n    let og_in = og_flat % {pb}u;\n    let row = ((og_block % {blocks_x}u) * {bx}u + og_in % {bx}u) * 32u;\n    let col = ((og_block / {blocks_x}u) * {by}u + og_in / {bx}u) * 32u;",
++                    pb = bx * by,
++                    blocks_x = gx / bx
++                ),
++            )
++            }
++        }
++        Err(_) => main_template,
++    };
++    let og_source = preprocess(
++        &main_template,
+         &[
+             ("$STAGE", &stage),
+             (
+@@ -503,7 +530,14 @@ pub(super) fn generate_with_params(
+             ("$TILE_N", &n.to_string()),
+             ("$TILE_K", &k.to_string()),
+         ],
+-    ))
++    );
++    // EXPERIMENT: ARCGAP_ORDER=z,... takes the block from the grid's third axis.
++    let og_source = if std::env::var("ARCGAP_ORDER").is_ok_and(|s| s.starts_with('z')) {
++        og_source.replace("group.z", "0u").replace("OG_BLOCK", "group.z")
++    } else {
++        og_source
++    };
++    ShaderModule::new(&og_source)
+     .with_subgroup(0, [threads, 1, 1])
+ }
+ 
+@@ -772,3 +806,13 @@ mod tests {
+         }
+     }
+ }
++
++/// EXPERIMENT: block index on the grid's third axis.
++fn return_z(template: &str, old: &str, blocks_x: u32, bx: u32, by: u32) -> String {
++    template.replace(
++        old,
++        &format!(
++            "let row = ((OG_BLOCK % {blocks_x}u) * {bx}u + group.x) * 32u;\n    let col = ((OG_BLOCK / {blocks_x}u) * {by}u + group.y) * 32u;"
++        ),
++    )
++}
+diff --git a/src/codegen/workgroup.rs b/src/codegen/workgroup.rs
+index 699a6f60..d370064b 100644
+--- a/src/codegen/workgroup.rs
++++ b/src/codegen/workgroup.rs
+@@ -517,8 +517,27 @@ pub(crate) fn generate_workgroup_matmul_for_device(
+         Some([m, n, k]) => format!("let m = {m}u;\nlet n = {n}u;\nlet k = {k}u;\n"),
+         None => "let m = params.m;\nlet n = params.n;\nlet k = params.k;\n".to_owned(),
+     };
++    // EXPERIMENT (not for merge): ARCGAP_ORDER=gx,bx,by, as in the
++    // subgroup-tiled generator below.
++    let origin = match std::env::var("ARCGAP_ORDER")
++        .ok()
++        .filter(|s| !s.starts_with('z'))
++    {
++        Some(spec) => {
++            let d: Vec<u32> = spec.split(',').map(|s| s.parse().unwrap()).collect();
++            let (gx, bx, by) = (d[0], d[1], d[2]);
++            assert!(gx % bx == 0);
++            eprintln!("ARCGAP_ORDER applied to the workgroup-scope kernel: {gx},{bx},{by}");
++            format!(
++                "let og_flat = group.x + group.y * {gx}u;\nlet og_block = og_flat / {pb}u;\nlet og_in = og_flat % {pb}u;\nlet row = ((og_block % {blocks_x}u) * {bx}u + og_in % {bx}u) * {m}u;\nlet col = ((og_block / {blocks_x}u) * {by}u + og_in / {bx}u) * {n}u;\n",
++                pb = bx * by,
++                blocks_x = gx / bx
++            )
++        }
++        None => format!("let row = group.x * {m}u;\nlet col = group.y * {n}u;\n"),
++    };
+     source += &format!(
+-        "@compute @workgroup_size({threads})\nfn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{\n{product}let row = group.x * {m}u;\nlet col = group.y * {n}u;\nlet blocks = k / {k}u;\nlet base = blocks / params.splits;\nlet extra = blocks % params.splits;\nlet first = (group.z * base + min(group.z, extra)) * {k}u;\nlet end = first + (base + select(0u, 1u, group.z < extra)) * {k}u;\nvar acc = coop_mat{n}x{m}<f32,C,workgroup>();\nfor (var t = first; t < end; t += {k}u) {{\n"
++        "@compute @workgroup_size({threads})\nfn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{\n{product}{origin}let blocks = k / {k}u;\nlet base = blocks / params.splits;\nlet extra = blocks % params.splits;\nlet first = (group.z * base + min(group.z, extra)) * {k}u;\nlet end = first + (base + select(0u, 1u, group.z < extra)) * {k}u;\nvar acc = coop_mat{n}x{m}<f32,C,workgroup>();\nfor (var t = first; t < end; t += {k}u) {{\n"
+     );
+     for (a, storage) in [(true, types.a), (false, types.b)] {
+         let transpose = if a {
+@@ -2024,13 +2043,27 @@ let first = (group.z * base + min(group.z, extra)) * {ks}u;
+ let end = min(k, first + (base + select(0u, 1u, group.z < extra)) * {ks}u);"
+         )
+     };
++    // EXPERIMENT (not for merge): ARCGAP_ORDER=gx,bx,by walks the output in
++    // blocks of bx by by tiles instead of one tile column at a time.
++    let tile_origin_map = match std::env::var("ARCGAP_ORDER").ok().filter(|s| !s.starts_with('z')) {
++        Some(spec) => {
++            let d: Vec<u32> = spec.split(',').map(|s| s.parse().unwrap()).collect();
++            let (gx, bx, by) = (d[0], d[1], d[2]);
++            assert!(gx % bx == 0);
++            format!(
++                "let og_flat = group.x + group.y * {gx}u;\nlet og_block = og_flat / {pb}u;\nlet og_in = og_flat % {pb}u;\nlet row = ((og_block % {blocks_x}u) * {bx}u + og_in % {bx}u) * {bm}u;\nlet col = ((og_block / {blocks_x}u) * {by}u + og_in / {bx}u) * {bn}u;",
++                pb = bx * by,
++                blocks_x = gx / bx
++            )
++        }
++        None => format!("let row = group.x * {bm}u;\nlet col = group.y * {bn}u;"),
++    };
+     let emit_body = |b_buf: &str, c_buf: &str| -> String {
+         let mut body = String::new();
+         let _ = writeln!(
+             body,
+             "{dimensions}
+-let row = group.x * {bm}u;
+-let col = group.y * {bn}u;
++{tile_origin_map}
+ {prologue_cache_init}{range}
+ let a_base = {a_off};
+ let b_base = {b_off};

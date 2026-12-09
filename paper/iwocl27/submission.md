@@ -112,8 +112,13 @@ cores, matrix multiplication, performance portability.
      change.
    The pass also found that the Arc falls behind with size: the tuned Vulkan
    kernel is 2.2 times slower than oneDNN at 1024³ and 5.7 times at 4096³.
-   Section 5 states it with a TODO; reading that kernel's machine code is
-   the next step on the Intel side.
+   Explained December 9 (`intel-mesa/tile-order/`): on a row-major dispatch
+   grid every column of tiles reads the whole left operand, which stops being
+   free once that operand exceeds the GPU's cache (between 8 and 18 MiB). A
+   grid blocked on its third coordinate takes 4096³ from 18.9 ms to 7.6 ms
+   with the same output bits, 3.0 times oneDNN. Section 5 states this. The
+   blocked grid is an experiment patch; if it lands in the engine as a tuner
+   candidate, re-time the row of Table 1 and the paragraph with it.
 2. **Give the SYCL and OpenCL side real kernels.** On the Arc: a
    `joint_matrix` product with several tiles per subgroup, on the four shapes,
    compared with the Vulkan kernel and oneDNN at equal tiling and with the

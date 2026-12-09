@@ -1,0 +1,42 @@
+--- /x/Code/meganeura-iwocl/paper/iwocl27/operator-recollection/iwocl_probe.rs	2026-12-09 01:44:10.939873023 +0000
++++ eng/examples/iwocl_probe.rs	2026-12-09 05:46:14.688118916 +0000
+@@ -209,6 +209,29 @@
+         drop(session);
+         session = meganeura::Session::with_context_opts(plan, gpu, runtime_options.clone());
+     }
++    if let Ok(grid) = std::env::var("GAP_GRID") {
++        // EXPERIMENT: replace the dispatch grid (used with ARCGAP_ORDER=z,...).
++        let d: Vec<u32> = grid.split(',').map(|s| s.parse().unwrap()).collect();
++        let mut plan = session.plan().clone();
++        let mut changed = 0;
++        for dispatch in &mut plan.dispatches {
++            if matches!(
++                dispatch.kernel,
++                meganeura::compile::Kernel::CooperativeTyped { .. }
++            ) {
++                assert_eq!(
++                    dispatch.workgroups.iter().product::<u32>(),
++                    d.iter().product::<u32>()
++                );
++                dispatch.workgroups = [d[0], d[1], d[2]];
++                changed += 1;
++            }
++        }
++        assert_eq!(changed, 1);
++        let gpu = session.context();
++        drop(session);
++        session = meganeura::Session::with_context_opts(plan, gpu, runtime_options.clone());
++    }
+     if splits > 1 {
+         assert_eq!(output_storage, "f32");
+         assert!(!addend);
+@@ -338,6 +361,9 @@
+             max_scratch_bytes: std::env::var("GAP_TUNE_SCRATCH_MB")
+                 .map(|mb| mb.parse::<usize>().unwrap() << 20)
+                 .unwrap_or(meganeura::tune::TuneOptions::default().max_scratch_bytes),
++            warmup_runs: std::env::var("GAP_TUNE_WARMUP")
++                .map(|n| n.parse().unwrap())
++                .unwrap_or(meganeura::tune::TuneOptions::default().warmup_runs),
+             ..Default::default()
+         };
+         let report = session.tune_with(options).unwrap();

@@ -1,0 +1,12 @@
+rtx5070	wg-64,64,32,64,0,0	sq4096	none	2087.03	[64, 64, 1] wg 64x64 k32 t64 st=false sg0	applied=0
+rtx5070	wg-64,64,32,64,0,0	sq4096	64,64,8	2090.65	[64, 64, 1] wg 64x64 k32 t64 st=false sg0	applied=1
+rtx5070	wg-64,64,32,64,0,0	sq4096	64,8,8	2135.02	[64, 64, 1] wg 64x64 k32 t64 st=false sg0	applied=1
+rtx5070	wg-64,64,32,64,0,0	sq4096	64,16,16	2137.90	[64, 64, 1] wg 64x64 k32 t64 st=false sg0	applied=1
+rtx5070	wg-64,64,32,64,0,0	sq4096	64,4,16	2148.14	[64, 64, 1] wg 64x64 k32 t64 st=false sg0	applied=1
+rtx5070	wg-64,64,32,64,0,0	sq4096	64,8,32	2138.50	[64, 64, 1] wg 64x64 k32 t64 st=false sg0	applied=1
+rtx5070	wg-64,64,32,64,0,0	sq4096	64,16,64	2160.28	[64, 64, 1] wg 64x64 k32 t64 st=false sg0	applied=1
+rtx5070	wg-64,64,32,64,0,0	sq4096	none	2111.08	[64, 64, 1] wg 64x64 k32 t64 st=false sg0	applied=0
+rtx5070	wg-64,64,32,64,0,0	sq4096	64,16,16	2153.32	[64, 64, 1] wg 64x64 k32 t64 st=false sg0	applied=1
+rtx5070	wg-64,64,32,64,0,0	sq4096	64,8,8	2154.66	[64, 64, 1] wg 64x64 k32 t64 st=false sg0	applied=1
+rtx5070	wg-64,64,32,64,0,0	sq4096	none	2112.13	[64, 64, 1] wg 64x64 k32 t64 st=false sg0	applied=0
+rtx5070	wg-64,64,32,64,0,0	sq4096	64,64,8	2112.30	[64, 64, 1] wg 64x64 k32 t64 st=false sg0	applied=1
