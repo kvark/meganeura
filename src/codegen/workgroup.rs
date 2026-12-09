@@ -2933,6 +2933,7 @@ mod tests {
                         ShaderGroup::MatMul,
                         copies,
                         Some(&config),
+                        crate::codegen::MatMulTile::Large,
                         subgroup,
                     );
                     super::super::validate_shader_for_test(
