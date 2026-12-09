@@ -28,5 +28,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let position = kv_pos_buf[0] + row;
     if row >= valid_len || position >= params.max_seq { return; }
     let src_idx = pair * 2u;
-    dst[position * half_dim + col2] = pack2x16float(vec2<f32>(src[src_idx], src[src_idx + 1u]));
+    let clamped = clamp(vec2<f32>(src[src_idx], src[src_idx + 1u]), vec2<f32>(-65504.0), vec2<f32>(65504.0));
+    dst[position * half_dim + col2] = pack2x16float(clamped);
 }

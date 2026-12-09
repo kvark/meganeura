@@ -3267,6 +3267,16 @@ impl Graph {
     /// old value through [`Self::materialize`] in those cases.
     #[track_caller]
     pub fn cache_write(&mut self, new_kv: NodeId, cache: NodeId, kv_pos: NodeId) -> NodeId {
+        assert_eq!(
+            self.node(new_kv).ty.dtype,
+            DType::F32,
+            "cache_write requires F32 new_kv"
+        );
+        assert_eq!(
+            self.node(cache).ty.dtype,
+            DType::F32,
+            "cache_write only supports F32 caches (use cache_write_prefix for F16)"
+        );
         let nk_shape = &self.node(new_kv).ty.shape;
         let c_shape = &self.node(cache).ty.shape;
         assert_eq!(nk_shape.len(), 2, "new_kv must be 2D");
@@ -3288,6 +3298,11 @@ impl Graph {
         kv_pos: NodeId,
         valid_len: NodeId,
     ) -> NodeId {
+        assert_eq!(
+            self.node(new_kv).ty.dtype,
+            DType::F32,
+            "cache_write_prefix requires F32 source data"
+        );
         let nk_shape = &self.node(new_kv).ty.shape;
         let c_shape = &self.node(cache).ty.shape;
         assert_eq!(nk_shape.len(), 2, "new_kv must be 2D");
@@ -3334,6 +3349,21 @@ impl Graph {
         num_kv_heads: u32,
         head_dim: u32,
     ) -> NodeId {
+        assert_eq!(
+            self.node(q).ty.dtype,
+            DType::F32,
+            "cached_attention requires F32 queries"
+        );
+        assert_eq!(
+            self.node(k_cache).ty.dtype,
+            DType::F32,
+            "cached_attention only supports F32 caches (use cached_block_attention for F16)"
+        );
+        assert_eq!(
+            self.node(v_cache).ty.dtype,
+            DType::F32,
+            "cached_attention only supports F32 caches (use cached_block_attention for F16)"
+        );
         let q_shape = &self.node(q).ty.shape;
         assert_eq!(q_shape.len(), 2, "q must be 2D");
         assert!(q_shape[0] > 0, "cached attention needs a query");
@@ -3384,6 +3414,11 @@ impl Graph {
         assert!(
             head_dim <= 512,
             "cached attention supports head dimensions up to 512"
+        );
+        assert_eq!(
+            self.node(q).ty.dtype,
+            DType::F32,
+            "cached_block_attention requires F32 queries"
         );
         let q_shape = &self.node(q).ty.shape;
         let k_shape = &self.node(k_cache).ty.shape;
@@ -3548,6 +3583,21 @@ impl Graph {
         head_dim: u32,
         scale: f32,
     ) -> NodeId {
+        assert_eq!(
+            self.node(q).ty.dtype,
+            DType::F32,
+            "biased_cached_attention requires F32 queries"
+        );
+        assert_eq!(
+            self.node(k_cache).ty.dtype,
+            DType::F32,
+            "biased_cached_attention only supports F32 caches"
+        );
+        assert_eq!(
+            self.node(v_cache).ty.dtype,
+            DType::F32,
+            "biased_cached_attention only supports F32 caches"
+        );
         let ty = self.attention_type(q, k_cache, v_cache, num_heads, num_kv_heads, head_dim);
         let max_seq = self.node(k_cache).ty.shape[0];
         assert!(

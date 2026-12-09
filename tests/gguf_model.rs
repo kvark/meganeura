@@ -1099,5 +1099,146 @@ fn f16_kv_cache_halves_buffer_bytes_and_matches_f32_head_dim_128() {
             close(&out16, &out32, 5.0e-3),
             "splits={splits}: F16 KV attention drifted from F32"
         );
+
+        // Logical readback of additional F16 cache outputs must widen packed
+        // halves cleanly instead of panicking or reinterpreting bytes as F32.
+        let mut k32_out = vec![0.0f32; max_seq * kv_dim];
+        let mut k16_out = vec![0.0f32; max_seq * kv_dim];
+        s32.read_output_by_index(1, &mut k32_out);
+        s16.read_output_by_index(1, &mut k16_out);
+        assert!(
+            close(&k16_out, &k32_out, 5.0e-3),
+            "splits={splits}: read_output_by_index on F16 K cache drifted from F32"
+        );
+        let mut v32_out = vec![0.0f32; max_seq * kv_dim];
+        let mut v16_out = vec![0.0f32; max_seq * kv_dim];
+        s32.read_output_by_index(2, &mut v32_out);
+        s16.read_output_by_index(2, &mut v16_out);
+        assert!(
+            close(&v16_out, &v32_out, 5.0e-3),
+            "splits={splits}: read_output_by_index on F16 V cache drifted from F32"
+        );
+    }
+}
+
+#[test]
+fn f16_kv_cache_wide_heads_live_splits_and_window_match_f32() {
+    use meganeura::Graph;
+    use meganeura::compile::{CompileOptions, ShaderEntry, WeightFormat};
+    use meganeura::train::{Mode, SessionConfig};
+
+    // Exercise MAX_PAIRS_PER_THREAD > 1 (head_dim 256, 512), non-power-of-two
+    // head_dim (96), multiple live splits (kv_len=80 with splits=4), and a
+    // sliding attention window (window_size=48).
+    let (max_seq, heads, kv_heads, block, kv_len, window_size) =
+        (96usize, 4u32, 2u32, 8usize, 80usize, 48u32);
+
+    for &head_dim in &[96u32, 256, 512] {
+        let q_dim = (heads * head_dim) as usize;
+        let kv_dim = (kv_heads * head_dim) as usize;
+        let build = |f16: bool, splits: u32| {
+            let mut g = Graph::new();
+            let q = g.input("q", &[block, q_dim]);
+            let k = g.input("k", &[block, kv_dim]);
+            let v = g.input("v", &[block, kv_dim]);
+            let pos = g.input_u32("pos", &[1]);
+            let valid = g.input_u32("valid", &[1]);
+            let kc = if f16 {
+                g.parameter_f16("k_cache", &[max_seq, kv_dim])
+            } else {
+                g.parameter("k_cache", &[max_seq, kv_dim])
+            };
+            let vc = if f16 {
+                g.parameter_f16("v_cache", &[max_seq, kv_dim])
+            } else {
+                g.parameter("v_cache", &[max_seq, kv_dim])
+            };
+            let kw = g.cache_write_prefix(k, kc, pos, valid);
+            let vw = g.cache_write_prefix(v, vc, pos, valid);
+            let out = g.cached_block_attention(
+                q,
+                kw,
+                vw,
+                pos,
+                valid,
+                heads,
+                kv_heads,
+                head_dim,
+                window_size,
+            );
+            g.set_outputs(vec![out, kw, vw]);
+            let (mut session, _) = meganeura::build(
+                &g,
+                SessionConfig {
+                    mode: Mode::Inference,
+                    options: CompileOptions {
+                        cached_attention_splits: Some(splits),
+                        ..CompileOptions::from_env()
+                    },
+                    ..Default::default()
+                },
+            );
+            let expected_wf = if f16 {
+                WeightFormat::F16
+            } else {
+                WeightFormat::F32
+            };
+            let attn_shader = if splits > 1 {
+                ShaderEntry::CachedBlockAttentionSplit
+            } else {
+                ShaderEntry::CachedBlockAttention
+            };
+            assert!(
+                session
+                    .plan()
+                    .dispatches
+                    .iter()
+                    .any(|d| { d.shader == attn_shader && d.weight_format == expected_wf })
+            );
+            session.set_parameter("k_cache", &vec![0.0; max_seq * kv_dim]);
+            session.set_parameter("v_cache", &vec![0.0; max_seq * kv_dim]);
+            session
+        };
+
+        let steps = kv_len / block;
+        let q_data: Vec<f32> = (0..block * q_dim)
+            .map(|i| ((i * 17 % 97) as f32 - 48.0) * 0.015)
+            .collect();
+        let k_steps: Vec<Vec<f32>> = (0..steps)
+            .map(|s| {
+                (0..block * kv_dim)
+                    .map(|i| (((i * 23 + s * 13) % 89) as f32 - 44.0) * 0.015)
+                    .collect()
+            })
+            .collect();
+        let v_steps: Vec<Vec<f32>> = (0..steps)
+            .map(|s| {
+                (0..block * kv_dim)
+                    .map(|i| (((i * 31 + s * 7) % 83) as f32 - 41.0) * 0.015)
+                    .collect()
+            })
+            .collect();
+
+        for splits in [1u32, 4] {
+            let mut s32 = build(false, splits);
+            let mut s16 = build(true, splits);
+            for s in [&mut s32, &mut s16] {
+                for step in 0..steps {
+                    s.set_input("q", &q_data);
+                    s.set_input("k", &k_steps[step]);
+                    s.set_input("v", &v_steps[step]);
+                    s.set_input_u32("pos", &[(step * block) as u32]);
+                    s.set_input_u32("valid", &[block as u32]);
+                    s.step();
+                    s.wait();
+                }
+            }
+            let out32 = s32.read_output(block * q_dim);
+            let out16 = s16.read_output(block * q_dim);
+            assert!(
+                close(&out16, &out32, 5.0e-3),
+                "head_dim={head_dim} splits={splits}: F16 KV attention drifted from F32"
+            );
+        }
     }
 }

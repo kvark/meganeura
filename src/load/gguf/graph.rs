@@ -140,6 +140,16 @@ pub(crate) fn build_with_kv_cache(
     if max_seq_len == 0 {
         return Err(GgufError::BadMetadata("max_seq_len must be > 0".into()));
     }
+    if f16_kv_cache {
+        for layer in 0..config.num_layers {
+            let head_dim = config.head_dim_at(layer);
+            if !head_dim.is_multiple_of(2) {
+                return Err(GgufError::BadMetadata(format!(
+                    "f16_kv_cache requires even head_dim, got {head_dim} at layer {layer}"
+                )));
+            }
+        }
+    }
 
     let arch = config.architecture;
     let hidden = config.hidden_size;

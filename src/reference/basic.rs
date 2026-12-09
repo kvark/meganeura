@@ -791,7 +791,14 @@ pub(super) fn eval(node: &Node, ins: &[&Tensor]) -> Result<Vec<f64>, Error> {
                 return Err(invalid(node, "cache write runs past the cache"));
             }
             let mut out = cache.data.clone();
-            out[pos * dim..(pos + count) * dim].copy_from_slice(&new_kv.data[..count * dim]);
+            let dst = &mut out[pos * dim..(pos + count) * dim];
+            if node.ty.dtype == crate::graph::DType::F16 {
+                for (d, &s) in dst.iter_mut().zip(&new_kv.data[..count * dim]) {
+                    *d = super::round_f16(s.clamp(-65504.0, 65504.0));
+                }
+            } else {
+                dst.copy_from_slice(&new_kv.data[..count * dim]);
+            }
             out
         }
         Op::PrefixLast => {
