@@ -9,6 +9,8 @@ use std::{io, path::Path};
 
 /// Increment whenever the serialized execution plan or build pipeline changes
 /// in a way that can make an older plan unsafe to reuse.
+// Version 49 keeps RmsNorm out of the cooperative load of a transposed A. An
+// older plan can carry that prologue, which scales the wrong axis of A.
 // Version 48 visits a large typed product's output tiles in blocks, with one
 // grid layer per block. An older reader would pair that grid with the
 // kernel of every tile, whose layers are K partitions, and write outside
@@ -68,7 +70,7 @@ use std::{io, path::Path};
 // Version 13 reduces loss partials into a scalar, lowers LayerNorm to the
 // two-pass kernel, carries RoPE's static offset into the dynamic kernels, and
 // changes which dispatches fusion may merge.
-const CACHE_FORMAT_VERSION: u32 = 48;
+const CACHE_FORMAT_VERSION: u32 = 49;
 
 /// Cached execution plan with a graph fingerprint for invalidation.
 #[derive(Serialize, Deserialize)]

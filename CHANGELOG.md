@@ -4,7 +4,8 @@
   reads it as a transposed A (`MatMulAT`, `FusedMatMulATAdd`). The fold's
   factors index the rows and K columns of a plain A, so
   `matmul_at(rms_norm(x), w)` returned wrong values on devices with
-  cooperative matrices. The product now reads the normalized tensor.
+  cooperative matrices. The product now reads the normalized tensor. The
+  plan cache format moves to 49, which discards plans that carry the fold.
 
 - A kernel race that reads GPU timestamps opens every timed submission with
   one more pass, which runs the first candidate once and whose time is
