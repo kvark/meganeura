@@ -3129,16 +3129,6 @@ pub fn fuse_rmsnorm_prologues(plan: &mut ExecutionPlan) {
         {
             continue;
         }
-        // Skip GEMV variants (M=1) — those use a different kernel path.
-        if matches!(
-            d.shader,
-            ShaderEntry::MatMulGemv
-                | ShaderEntry::MatMulGemvAdd
-                | ShaderEntry::MatMulGemvBT
-                | ShaderEntry::MatMulGemvBTAdd
-        ) {
-            continue;
-        }
         if d.input_buffers.is_empty() {
             continue;
         }
@@ -4861,6 +4851,46 @@ mod tests {
         assert_eq!(prologue.factors.len(), 2);
         for &(factor, _) in &prologue.factors {
             assert!(matmul.input_buffers.contains(&factor));
+        }
+    }
+
+    /// A transposed A keeps its materialized RmsNorm on every device, with
+    /// or without an addend: its rows are the product's reduction axis.
+    #[test]
+    fn rmsnorm_prologue_skips_a_transposed_a() {
+        for add in [false, true] {
+            let mut g = Graph::new();
+            let x = g.input("x", &[32, 64]);
+            let w_norm = g.parameter("w_norm", &[64]);
+            let normalized = g.rms_norm(x, w_norm, 1e-5);
+            let projection = g.parameter("projection", &[32, 48]);
+            let product = g.matmul_at(normalized, projection);
+            let output = if add {
+                let bias = g.parameter("bias", &[64, 48]);
+                g.add(product, bias)
+            } else {
+                product
+            };
+            g.set_outputs(vec![output]);
+
+            let mut plan = compile(&crate::optimize::optimize(&g));
+            let expected = if add {
+                ShaderEntry::FusedMatMulATAdd
+            } else {
+                ShaderEntry::MatMulAT
+            };
+            let index = plan
+                .dispatches
+                .iter()
+                .position(|dispatch| dispatch.shader == expected)
+                .unwrap_or_else(|| panic!("no {expected:?} dispatch"));
+            plan.dispatches[index].kernel = Kernel::Cooperative;
+            fuse_rmsnorm_prologues(&mut plan);
+            assert!(plan.dispatches.iter().any(is_plain_rmsnorm), "{expected:?}");
+            assert!(
+                plan.dispatches[index].matmul_prologue.is_none(),
+                "{expected:?}"
+            );
         }
     }
 
