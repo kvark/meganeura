@@ -2948,10 +2948,11 @@ pub fn fuse_rmsnorm_into_gemv(plan: &mut ExecutionPlan) {
         // quantizer runs inside the same workgroup as the prologue, so the
         // integer arithmetic sees exactly the row the unfused path would.
         //
-        // For wide integer-dot GEMVs (`workgroups >= MAX_INT_DOT_RMSNORM_WORKGROUPS`,
-        // i.e. `N >= 8192` at 4 cols/WG), repeating the K-reduction prologue
-        // across thousands of workgroups costs more than one standalone RmsNorm
-        // dispatch. Keep dense F16/F32 and transposed-B GEMVs folding.
+        // For wide Q4_0/Q8 integer-dot GEMVs (`N >= WIDE_INT_DOT_RMSNORM_N`),
+        // repeating the K-reduction prologue across thousands of columns costs
+        // more than one standalone RmsNorm dispatch (including grouped Q8 where
+        // `column_groups = 8` reduces workgroups/8). Keep dense F16/F32,
+        // transposed-B GEMVs, and unmeasured K-quants folding.
         if consumers.is_empty()
             || consumers.iter().any(|&c| {
                 let d = &plan.dispatches[c];
@@ -2960,8 +2961,10 @@ pub fn fuse_rmsnorm_into_gemv(plan: &mut ExecutionPlan) {
                     ShaderEntry::MatMulGemv | ShaderEntry::MatMulGemvBT
                 ) || d.input_buffers.first() != Some(&normed)
                     || (d.gemv_int_dot()
-                        && d.workgroups[0]
-                            >= crate::kernels::occupancy::MAX_INT_DOT_RMSNORM_WORKGROUPS)
+                        && matches!(d.weight_format, WeightFormat::Q40 | WeightFormat::Q8)
+                        && d.mnk().is_some_and(|(_, n, _)| {
+                            n >= crate::kernels::occupancy::WIDE_INT_DOT_RMSNORM_N
+                        }))
             })
         {
             continue;
@@ -4754,32 +4757,52 @@ mod tests {
         enum Kind {
             Q40,
             Q8,
+            Q8Grouped,
+            Q4K,
             F16Bt,
         }
         let build = |n: usize, kind: Kind| {
+            let k = match kind {
+                Kind::Q4K => 256,
+                _ => 64,
+            };
             let mut g = Graph::new();
-            let x = g.input("x", &[1, 64]);
-            let nw = g.parameter("nw", &[64]);
+            let x = g.input("x", &[1, k]);
+            let nw = g.parameter("nw", &[k]);
             let normed = g.rms_norm(x, nw, 1e-6);
             let out = match kind {
                 Kind::Q40 => {
-                    let w = g.parameter_q40("w", &[64, n]);
+                    let w = g.parameter_q40("w", &[k, n]);
                     g.matmul(normed, w)
                 }
-                Kind::Q8 => {
-                    let w = g.parameter_q8("w", &[64, n]);
+                Kind::Q8 | Kind::Q8Grouped => {
+                    let w = g.parameter_q8("w", &[k, n]);
+                    g.matmul(normed, w)
+                }
+                Kind::Q4K => {
+                    let w = g.parameter_q4k("w", &[k, n]);
                     g.matmul(normed, w)
                 }
                 Kind::F16Bt => {
-                    let w = g.parameter_f16("w", &[n, 64]);
+                    let w = g.parameter_f16("w", &[n, k]);
                     g.matmul_bt(normed, w)
                 }
             };
             g.set_outputs(vec![out]);
+            let gemv_shape = match kind {
+                Kind::Q8Grouped => Some(crate::codegen::GemvShape {
+                    threads: 32,
+                    column_groups: 8,
+                    bt_rows: 1,
+                    reduction: crate::codegen::GemvReduction::Tree,
+                }),
+                _ => None,
+            };
             let mut plan = compile_with_caps(
                 &g,
                 &CompileOptions {
                     quantized_activations: true,
+                    gemv_shape,
                     ..CompileOptions::default()
                 },
                 crate::codegen::CoopCaps::default(),
@@ -4797,22 +4820,33 @@ mod tests {
                 .any(|d| d.gemv_rmsnorm.is_some())
         );
 
-        for (kind, n) in [(Kind::Q40, 8192), (Kind::Q8, 16384)] {
+        for (kind, n) in [
+            (Kind::Q40, 8192),
+            (Kind::Q8, 16384),
+            (Kind::Q8Grouped, 16384),
+        ] {
             let plan = build(n, kind);
+            if matches!(kind, Kind::Q8Grouped) {
+                let gemv = plan
+                    .dispatches
+                    .iter()
+                    .find(|d| d.shader == ShaderEntry::MatMulGemv)
+                    .expect("grouped Q8 GEMV dispatch");
+                assert_eq!(gemv.workgroups[0], (n / 32) as u32);
+            }
             assert!(
                 plan.dispatches.iter().all(|d| d.gemv_rmsnorm.is_none()),
                 "{kind:?} N={n}: wide int-dot GEMV should keep RmsNorm unfused"
             );
         }
 
-        let wide_f16_bt = build(16384, Kind::F16Bt);
-        assert!(
-            wide_f16_bt
-                .dispatches
-                .iter()
-                .any(|d| d.gemv_rmsnorm.is_some()),
-            "wide F16 MatMulGemvBT should still fold RmsNorm"
-        );
+        for (kind, n) in [(Kind::F16Bt, 16384), (Kind::Q4K, 16384)] {
+            let plan = build(n, kind);
+            assert!(
+                plan.dispatches.iter().any(|d| d.gemv_rmsnorm.is_some()),
+                "{kind:?} N={n}: should still fold RmsNorm"
+            );
+        }
     }
 
     /// `old = add(cache, relu(x))` beside `cache_write(row, cache, position)`,
