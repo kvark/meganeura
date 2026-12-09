@@ -9,7 +9,8 @@
   for an F16 product goes from 47.2 to 44.5 us at 1024 cubed and from 314 to
   275 us at 2048 cubed. Such a pipeline serves one product size. Tiles that
   stage both operands, subgroup tiles and converted F32 operands keep one
-  pipeline for every size.
+  pipeline for every size. Kernel memos of earlier revisions are discarded,
+  so a tile that lost a race with a run-time stride is raced again.
 
 - Fuses `M=1` `SwiGLUConcat` into `Q4_0` integer-dot `MatMulGemv` dispatches
   (`fuse_swiglu_into_gemv`), reusing the horizontally concatenated gate+up
