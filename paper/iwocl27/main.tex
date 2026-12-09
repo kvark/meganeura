@@ -41,7 +41,7 @@
 Vulkan cooperative matrices and SYCL joint matrices give portable kernels the
 matrix multiply-accumulate instructions that cuBLAS and oneDNN use. A
 half-precision matrix product written with Vulkan cooperative matrices was
-still 2.3 to 3.3 times slower than the vendor library on a GeForce RTX~5070 and an Arc~B570. We ask
+still 2.3 to 3.1 times slower than the vendor library on a GeForce RTX~5070 and an Arc~B570. We ask
 which GPU features the portable interfaces lack that account for the distance.
 We hold arithmetic and storage fixed, change one feature at a time, read the
 machine code each stack emits, and time the alternatives in fresh processes
@@ -53,7 +53,9 @@ never emits, are worth 6--11\% together inside one kernel family. How ordinary
 loads compile is worth more. NVIDIA's Vulkan compiler turns a cooperative
 matrix load whose stride is a run-time value into scalar 16-bit loads. A
 constant stride, or staging vectors in the shader, roughly halves the time of
-a product. On Intel, a stride known at compile time, a
+a product. With constant strides our tuned Vulkan kernel finishes \cube{2048}
+and \cube{4096} products within 4\% of cuBLAS; smaller products remain 1.2
+to 2.3 times slower. On Intel, a stride known at compile time, a
 two-dimensional block read and an alignment the specification already
 guarantees each move a product by 13--37\% in Mesa, while Intel's SYCL compiler
 issues block reads for the same SPIR-V operations without help. We provide the
@@ -113,25 +115,26 @@ Finding it there does not make the kernel fast. Table~\ref{tab:gap} times a
 half-precision product written with Vulkan cooperative matrices against the
 vendor library on two consumer GPUs. Both columns execute the same multiply
 instruction, \code{HMMA.16816.F32} on the GeForce and \code{dpas.8x8} on the
-Arc, and the portable kernel still takes 2.3 to 3.3 times as long. The
+Arc, and the portable kernel still takes 2.3 to 3.1 times as long. The
 distance comes from everything around the instruction: how operands travel
 from global memory to it, how the work is tiled, and what the compiler does
 with the registers.
 
 \begin{table}[t]
 \caption{A half-precision product (F16 operands, F32 accumulation) through
-Vulkan cooperative matrices and through the vendor library, before this
-work. Times in \textmu s. Both sides run the same multiply-accumulate
-instruction. \todo{re-collect at the pinned revision}}
+the general Vulkan cooperative matrix kernel \system{} had before this work
+and through the vendor library, cuBLAS or oneDNN. Both sides run the same
+multiply-accumulate instruction. Times in \textmu s, medians of three fresh
+processes.}
 \label{tab:gap}
 \begin{tabular}{llrrr}
 \toprule
 GPU & Product $M{\times}K{\times}N$ & Vulkan & Library & Ratio \\
 \midrule
-RTX 5070 & \product{1024}{1024}{1024} & 86.6 & 37.5 & 2.3 \\
-RTX 5070 & \product{1500}{384}{1536}  & 71.9 & 30.0 & 2.4 \\
-Arc B570 & \product{1024}{1024}{1024} & 111.2 & 44.2 & 2.5 \\
-Arc B570 & \product{1500}{384}{1536}  & 155.7 & 47.5 & 3.3 \\
+RTX 5070 & \product{1024}{1024}{1024} & 88.5 & 37.6 & 2.4 \\
+RTX 5070 & \product{1500}{384}{1536}  & 72.3 & 31.2 & 2.3 \\
+Arc B570 & \product{1024}{1024}{1024} & 111.0 & 42.4 & 2.6 \\
+Arc B570 & \product{1500}{384}{1536}  & 155.3 & 49.6 & 3.1 \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -200,8 +203,10 @@ tensor-addressed loads of \code{VK\_NV\_cooperative\_matrix2}
 turns a cooperative matrix load from a buffer into scalar 16-bit loads when
 the stride is a run-time value. With a constant stride it emits 128-bit loads
 and stages the tile through shared memory itself, 120 to 52\us{} for the
-square product (Section~\ref{sec:sass}); loading vectors into shared memory
-in the shader takes our own kernel from 86 to 47\us{}
+square product (Section~\ref{sec:sass}). In our own kernel, loading vectors
+into shared memory in the shader takes that product from 98 to 47\us, and a
+constant stride takes it to 41\us. The tuned kernel then finishes
+\cube{2048} and \cube{4096} within 4\% of cuBLAS
 (Section~\ref{sec:staging}). In Mesa's Intel
 compiler, a constant stride, a block read and a declared alignment are worth
 14\%, 13\% and 37\% (Section~\ref{sec:intel}).
@@ -210,8 +215,9 @@ DPC++ lowers \code{joint\_matrix} to the SPIR-V cooperative matrix operations a
 Vulkan shader uses. Intel's compiler issues block reads for them whether or
 not the stride is a constant; Mesa needs the constant and a patch
 (Section~\ref{sec:sycl}).
-\item \textbf{A faster kernel is not yet a faster model.} In the two models we
-checked, the selected program did not dispatch the improved kernel
+\item \textbf{A faster kernel is not yet a faster model.} In the four models
+we checked, the selected programs rarely dispatch the improved kernel, and
+no timing moves by more than the variation between runs
 (Section~\ref{sec:models}).
 \end{itemize}
 
@@ -352,13 +358,16 @@ Register file size (Intel) & n/a & compiler & compiler \\
 \paragraph{Platforms.}
 All measurements run on one desktop with a Core i5-12400F, Ubuntu~26.04 and
 Linux~7.0, holding both GPUs. The GeForce RTX~5070 (Blackwell, 48
-multiprocessors) uses driver 595.91 for Vulkan and CUDA~13.1, with cuBLAS,
-PyTorch~2.13 and Triton~3.7.1~\cite{tillet2019triton} as the vendor-side
-controls. The Arc B570 (Xe2) runs Vulkan through Mesa's ANV driver, in
-versions 26.0.3 and 26.3.1 that we build ourselves so that patched and
-unpatched drivers differ only in the patch, and SYCL through Intel's LLVM
-release 7.2.0 on Level Zero, with oneDNN reached through PyTorch's XPU
-backend.
+multiprocessors) runs Vulkan and CUDA~13.1, with cuBLAS, PyTorch~2.13 and
+Triton~3.7.1~\cite{tillet2019triton} as the vendor-side controls. Its
+driver was 595.91 for Sections~\ref{sec:capacity} and~\ref{sec:twins} and
+Table~\ref{tab:sass}, and 595.112 for Tables~\ref{tab:gap},
+\ref{tab:stride} and~\ref{tab:staging}. The Arc B570 (Xe2) runs Vulkan
+through Mesa's ANV driver, in versions 26.0.3 and 26.3.1 that we build
+ourselves so that patched and unpatched drivers differ only in the patch,
+and SYCL through Intel's LLVM release 7.2.0 on Level Zero, with oneDNN
+reached through PyTorch's XPU backend. The Arc rows of
+Table~\ref{tab:gap} use the distribution's build of Mesa~26.0.3.
 
 \paragraph{Products.}
 We write a product as $M{\times}K{\times}N$: an $M{\times}K$ left operand, a
@@ -368,8 +377,8 @@ are feed-forward projections taken from models in our earlier cohort:
 \product{512}{576}{1536} from SmolLM2-135M at 512
 tokens~\cite{benallal2025smollm2}, \product{1500}{384}{1536} from the Whisper
 encoder~\cite{radford2022whisper}, and \product{64}{256}{1024} from a small
-diffusion U-Net. A \cube{4096} product checks whether a conclusion survives a
-larger problem.
+diffusion U-Net. Products of \cube{2048} and \cube{4096} check whether a
+conclusion survives a larger problem.
 
 \paragraph{Twins.}
 The unit of the study is a pair of kernels that differ in one feature. In the
@@ -646,21 +655,20 @@ of them with the dimensions compiled in. The compiler then emits 128-bit
 global loads, stores the tile to shared memory, synchronizes and reads the
 cooperative matrices from the shared copy: it does the staging that
 Section~\ref{sec:staging} writes by hand. The time of the square product
-falls from 120 to 52\us. A constant stride alone is enough (55\us), and a
+falls from 120 to 52\us. A constant stride alone is enough (56\us), and a
 constant loop bound alone changes nothing. Declaring the operand buffers as
 arrays of 16-byte vectors instead of 2-byte elements has no effect in either
 case. With a \product{128}{64}{32} tile the constant-stride shader takes
-41\us, about a tenth more than cuBLAS in Table~\ref{tab:gap}, and at
-\cube{4096} the constant-stride shaders take 2115--2186\us, in the range of
-cuBLAS and the best Triton kernel (Section~\ref{sec:twins}). At subgroup scope the constant stride
-helps less: half of the 2-byte loads become 32-bit loads and the time falls by
-a fifth. \todo{re-collect Table~\ref{tab:stride} in three processes together
-with cuBLAS; separate what the workgroup scope of the NVIDIA extension
-contributes}
+41\us, a tenth more than cuBLAS in Table~\ref{tab:gap}, and at
+\cube{4096} the constant-stride shaders take 2115--2165\us, where cuBLAS
+takes 2144\us{} in the same set of processes. At subgroup scope the constant
+stride helps less: half of the 2-byte loads become 32-bit loads and the time
+falls by a fifth. \todo{separate what the workgroup scope of the NVIDIA
+extension contributes, with equal tiles at both scopes}
 
 \begin{table}[t]
 \caption{The stride of a cooperative matrix load and the code NVIDIA's Vulkan
-compiler emits for it (driver 595.112, one process per cell, December 2026).
+compiler emits for it (driver 595.112, medians of three fresh processes).
 Times in \textmu s; wg.\ and sg.\ are workgroup and subgroup scope.
 ``Staged'' means the compiler itself copies the tile to shared memory with the
 loads shown and reads matrices from there.}
@@ -670,15 +678,15 @@ loads shown and reads matrices from there.}
 \toprule
 Shader and stride & Global loads & \cube{1024} & \cube{4096} \\
 \midrule
-wg.\ $128{\times}128$, tensor, run time & 2-byte & 120.1 & 5109 \\
-wg.\ $128{\times}128$, tensor, constant & 128-bit, staged & 56.6 & 2402 \\
+wg.\ $128{\times}128$, tensor, run time & 2-byte & 120.7 & 5109 \\
+wg.\ $128{\times}128$, tensor, constant & 128-bit, staged & 56.8 & 2401 \\
 wg.\ $128{\times}128$, strided, run time & 2-byte & 120.4 & -- \\
 \quad constant loop bound only & 2-byte & 123.1 & -- \\
-\quad constant stride only & 128-bit, staged & 55.4 & -- \\
-\quad both constant & 128-bit, staged & 51.8 & 2115 \\
-wg.\ $128{\times}64$, strided, constant & 128-bit, staged & 41.4 & 2186 \\
+\quad constant stride only & 128-bit, staged & 55.7 & -- \\
+\quad both constant & 128-bit, staged & 52.0 & 2115 \\
+wg.\ $128{\times}64$, strided, constant & 128-bit, staged & 41.4 & 2165 \\
 sg.\ $64{\times}64$, strided, run time & 2-byte & 74.9 & -- \\
-sg.\ $64{\times}64$, strided, constant & 2-byte, 32-bit & 59.1 & -- \\
+sg.\ $64{\times}64$, strided, constant & 2-byte, 32-bit & 59.0 & -- \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -698,57 +706,85 @@ about a tenth of \system{}'s kernel on the same GPU. We have not investigated
 why. \todo{repeat in three processes at the pinned revision; find the cause
 on the Arc}
 
-\subsection{Ordinary loads, done by the shader}
+\subsection{Ordinary loads in our own kernel}
 \label{sec:staging}
 
-That observation is the largest effect in this paper. \system{}'s fastest
-workgroup kernel in Table~\ref{tab:gap} loaded cooperative matrices straight
-from the operand buffers, and its disassembly showed the same scalar 16-bit
-global loads. We added tile configurations that read both operands through
-four-component vector bindings into shared memory, padding each row, and load
-the cooperative matrices from the shared copy. The disassembly then shows
-64-bit global loads and stores and \code{ldmatrix}-style reads in place of
-the scalar loads, with the same multiply instruction.
+That observation is the largest effect in this paper, and it applied to our
+own kernel. \system{}'s workgroup kernel loaded cooperative matrices straight
+from the operand buffers with a stride read from a uniform buffer, and its
+disassembly showed the same scalar 16-bit global loads. We changed it twice.
+
+The first change came before we knew what the stride does. It adds tile
+configurations that read both operands through four-component vector bindings
+into shared memory, padding each row, and load the cooperative matrices from
+the shared copy. The disassembly then shows 64-bit global loads and stores
+and \code{ldmatrix}-style reads in place of the scalar loads, with the same
+multiply instruction. The second change applies Table~\ref{tab:stride}. Where
+a tile loads an operand from its buffer, the kernel is generated with the
+dimensions of the product as constants, one pipeline per shape, and the
+compiler does the staging. For the \cube{1024} kernel it emits 48 128-bit
+global loads where the run-time form has 768 16-bit ones.
 
 \begin{table}[t]
-\caption{\system{}'s tuned Vulkan kernel on the RTX~5070 before and after it
-may stage operands through vector loads. The third row is Whisper's
-down-projection. One tuned process per cell; times in \textmu s.
-\todo{re-collect at the pinned revision and current driver}}
+\caption{\system{}'s workgroup kernel on the RTX~5070 with one
+$128{\times}64$ tile loaded in three ways, the kernel its tuner selects, and
+cuBLAS. Medians of three fresh processes in one set (driver 595.112); times
+in \textmu s. The tuner serves the last two products with subgroup-tiled
+kernels, which the two changes do not touch.}
 \label{tab:staging}
-\begin{tabular}{lrrr}
+\small
+\begin{tabular}{@{}lrrrrr@{}}
 \toprule
-Product & Direct & With staging & Change \\
+ & \multicolumn{3}{c}{One tile, loaded with} & & \\
+\cmidrule(lr){2-4}
+ & run-time & shader & constant & & \\
+Product & stride & staging & stride & Tuned & cuBLAS \\
 \midrule
-\product{1024}{1024}{1024} & 86.20 & 47.17 & $-45\%$ \\
-\product{512}{576}{1536}   & 36.79 & 24.81 & $-33\%$ \\
-\product{1500}{1536}{384}  & 75.08 & 53.82 & $-28\%$ \\
-\product{64}{256}{1024}    & 8.16  & 8.16  & direct kept \\
+\cube{1024}               & 98.4 & 47.2 & 41.4 & 44.7 & 37.6 \\
+\product{512}{576}{1536}  & 41.0 & 28.7 & 20.5 & 20.4 & 15.6 \\
+\cube{2048}               & 665  & 338  & 279  & 286  & 274 \\
+\cube{4096}               & 5095 & 2798 & 2194 & 2226 & 2144 \\
+\product{1500}{384}{1536} & --   & --   & --   & 43.0 & 31.2 \\
+\product{64}{256}{1024}   & --   & --   & --   & 6.2  & 2.7 \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-Table~\ref{tab:staging} shows what the tuner selects once it has the choice.
-Three products get 28--45\% faster. The smallest keeps direct loading:
-copying a tile and synchronizing the workgroup has a cost, and at 64 output
-rows it is not repaid. Nothing here is asynchronous. The staged kernel is the
+Table~\ref{tab:staging} holds one tile fixed for four products. Staging in
+the shader removes 30--52\% of the time and a constant stride 50--58\%. The
+compiler's staging, with 128-bit loads, is 12--28\% faster than ours with
+64-bit loads. Nothing here is asynchronous. The staged kernel is the
 \code{sync} twin of Section~\ref{sec:twins} written in a shading language, and
 at 47\us{} it is in the range of the best twins (50--54\us{} in their own
 processes).
 
-It also bounds what remains. After staging, the Vulkan kernel is 16--26\%
-behind cuBLAS, depending on which set of processes supplies the cuBLAS time,
-and 30\% behind the best Triton kernel. The Triton control with one stage and
-no asynchronous copies runs at 40.8\us, so a kernel using nothing Vulkan lacks
-can be within 13\% of the best. We have not closed that part, and the evidence
-of Section~\ref{sec:twins} says the missing features would close at most a
-similar amount. The constant-stride shader of Table~\ref{tab:stride} already
-stands at 41\us{} without staging in the shader. \system{} does not generate
-that form on NVIDIA, and at \cube{4096} its tuner declines every staged
-candidate for lack of scratch memory and keeps the direct kernel at
-5040\us{}; forced onto its staged tile it takes 2508\us. \todo{generate
-constant-stride loads on NVIDIA, lift the tuner's limit, and re-collect
-Tables~\ref{tab:gap} and~\ref{tab:staging}}
+The tuner chooses among tiles and loading forms by racing them on the device.
+Before the second change it selected kernels that stage in the shader for
+these four products and took 47.2, 22.5, 322 and 2456\us. With constant
+strides it selects a directly loaded tile for all four and is 5--11\% faster.
+It does not always find the best tile. To avoid chasing noise it keeps the
+first candidate within 5\% of the fastest, and at \cube{1024} two of three
+processes settled on a $32{\times}64$ tile at 45\us{} where the
+$128{\times}64$ tile takes 41. At \cube{4096} the race needs 193\,MiB of
+scratch memory against a default limit of 64\,MiB, which we raised for this
+product. Under the default the tuner declines every candidate and keeps the
+general kernel at 5196\us.
+
+What remains depends on the size. At \cube{2048} and \cube{4096} the tuned
+kernel is 4\% behind cuBLAS and the fixed tile 2\%. cuBLAS returns an F16
+result in these rows. Asked for the F32 result our kernel writes, it takes
+281 and 2216\us, and the tuned kernel is within 2\% of that. At \cube{1024}
+the fixed tile is 10\% behind and the tuned kernel 19\%, and the
+language-model projection is 31\% behind. The Triton control of
+Section~\ref{sec:twins} with one stage and no asynchronous copies runs at
+40.8\us{} in its own set of processes, level with the constant-stride tile,
+and the distance from there to cuBLAS is about what that section attributes
+to the features Vulkan lacks. The last two rows are a different case. For the
+Whisper and U-Net projections the tuner selects kernels that tile by subgroup
+and already stage their operands in the shader, so a constant has nothing to
+act on, and they take 1.4 and 2.3 times as long as cuBLAS. We have not
+studied what cuBLAS does differently for a product with few rows or a short
+inner dimension.
 
 \section{Intel: strides, block reads and alignment}
 \label{sec:intel}
@@ -760,6 +796,17 @@ owe them to a compiler: the library emits its matrix kernels for Intel GPUs
 directly in assembly from a run-time generator~\cite{intel2026onednn}. The
 shader compiled by Mesa reads its operands with ordinary messages, one address
 per lane.
+
+The sections below study products of the size of \cube{1024}. The distance
+to oneDNN grows beyond it. In the set of processes behind
+Table~\ref{tab:gap}, on the distribution's Mesa~26.0.3, the kernel
+\system{}'s tuner selects takes 93.6\us{} at \cube{1024} against oneDNN's
+42.4, a factor of 2.2. The factor is 2.8 at \cube{2048} and 5.7 at
+\cube{4096}, where the Vulkan kernel's rate has fallen from 23 to
+9\,TFLOP/s while oneDNN holds 51--54. The small U-Net projection is the one
+product where the two are level, 10.1 against 10.8\us. \todo{read the
+machine code of the \cube{4096} kernel on the Arc and find what the large
+products add}
 
 \subsection{How much could loads matter?}
 
@@ -908,22 +955,34 @@ compared on equal tiling}
 \section{From kernels to models}
 \label{sec:models}
 
-A matrix kernel earns its keep inside a model, so we followed the staged
-kernel of Section~\ref{sec:staging} back into two. In SmolLM2-135M on the
-RTX~5070, the program the search selects keeps its operands in F32 buffers
-and converts inside the kernel. Staging applies to native half-precision
-operands, so the selected program never dispatches the staged kernel, and the
-sum of its dispatch times moves from 5.10 to 4.98\,ms, which is inside the
-variation between runs. For Whisper, paired inference timings overlap
-(3.52 and 3.53\,ms against 3.77 and 3.52\,ms), and so do training timings. Neither model shows a consistent gain.
+A matrix kernel earns its keep inside a model, so we followed the
+constant-stride kernel of Section~\ref{sec:staging} back into four:
+ResNet-50~\cite{he2016resnet}, SmolLM2-135M, Whisper-tiny and
+SmolVLA~\cite{shukor2025smolvla}, each compiled by
+\system{}'s measured search on the RTX~5070 before and after the change, in
+three measured processes per side. Inference, latency and training-step
+times after the change are 0.988 to 1.014 of those before, and with one
+exception processes of one side differ by up to 2.8\%. No model shows a
+gain. The exception is SmolLM2-135M inference, where one process on each
+side ended its search on a half-precision program, 21\% slower than its
+siblings before the change and level with them after it. The two programs
+differ in more than the kernel, so that pair does not measure the change.
+
+The kernels each program selects explain it. In three of the models no class
+of products selects a tile that loads from storage. In SmolLM2-135M such
+tiles win nine races, all for products whose left operand is stored in half
+precision, but five of the six measured processes end on a program that
+keeps its operands in F32 buffers and converts inside the kernel. The
+conversion passes through shared memory, and no cooperative load reads a
+buffer. The staged kernel met the same fate in November: the selected
+SmolLM2-135M program never dispatched it.
 
 The lesson is procedural. A product timed alone tells what a kernel can do.
 Whether a model benefits depends on the storage types the surrounding graph
 chooses and on whether the tuner, under its time budget, reaches the kernel.
 The check that settles it is cheap: list the kernels the application
 dispatches and look for the one that was improved.
-\todo{repeat with the pinned revision; report which storage choices dispatch
-the staged and specialized kernels}
+\todo{the same check for the specialized kernel on the Arc}
 
 \section{Discussion}
 \label{sec:discussion}
@@ -942,8 +1001,8 @@ Asynchronous copies, three stages for one & Triton pair & $-8\%$ & no \\
 Tensor copies (TMA) at the same tile & CUDA twins & $-4$ to $-10\%$ & no \\
 Warp specialization on top of TMA & CUDA twins & $-0.5$ to $-2.4\%$ & no \\
 Cluster multicast & CUDA twins & emulated, $10^4$ times slower & no \\
-Vector loads staged by the shader & Vulkan & $-45\%$ & yes, in the shader \\
-Stride as a constant & Vulkan & $-53$ to $-57\%$ & yes, by specialization \\
+Vector loads staged by the shader & Vulkan & $-52\%$ & yes, in the shader \\
+Stride as a constant & Vulkan & $-53$ to $-58\%$ & yes, by specialization \\
 \midrule
 \multicolumn{4}{@{}l}{\emph{Arc B570}} \\
 Stride as a constant & Vulkan, Mesa 26.0.3 & $-14\%$ & yes, by specialization \\
@@ -1101,9 +1160,11 @@ measure the features and say little about the best kernel. The SYCL kernel is mi
 experiments on Intel change compiler options whose effects are coupled to
 tiling. Timings come from several sets of processes over three weeks and are
 compared only within a set. Driver versions matter, as Section~\ref{sec:align}
-shows at length: the NVIDIA results hold for driver 595.91 and the Intel
-results for the two Mesa versions named. \todo{one collection pass at a
-pinned revision and the current drivers will replace this caveat}
+shows at length. The CUDA and Triton experiments ran under NVIDIA driver
+595.91 and the Vulkan timings of Tables~\ref{tab:gap}, \ref{tab:stride}
+and~\ref{tab:staging} under 595.112, and the Intel results hold for the Mesa
+versions named. \todo{repeat the CUDA and Triton experiments under the
+current driver}
 
 \section{Conclusion}
 
@@ -1112,7 +1173,8 @@ not where the time goes. On the two GPUs we studied, the largest differences
 between a portable matrix product and the vendor library came from how the
 compiler lowers an ordinary tile load, and they could be recovered in the
 shader or with small compiler patches: about half on NVIDIA from a constant
-stride or from staging vector loads, and 13--37\% on Intel from a constant
+stride or from staging vector loads, which brings large products within 4\%
+of cuBLAS, and 13--37\% on Intel from a constant
 stride, a block read and an alignment the specification already guarantees. The features that Vulkan and SYCL
 cannot express were worth 6--11\% on consumer hardware, and extra shared
 memory nothing. The practical advice follows from the method: before asking

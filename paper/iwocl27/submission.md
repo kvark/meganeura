@@ -54,7 +54,7 @@ machine code behind Vulkan cooperative matrices and SYCL joint matrices**
 Vulkan cooperative matrices and SYCL joint matrices give portable kernels the
 matrix multiply-accumulate instructions that cuBLAS and oneDNN use. A
 half-precision matrix product written with Vulkan cooperative matrices was
-still 2.3 to 3.3 times slower than the vendor library on a GeForce RTX 5070 and an Arc B570. We ask
+still 2.3 to 3.1 times slower than the vendor library on a GeForce RTX 5070 and an Arc B570. We ask
 which GPU features the portable interfaces lack that account for the distance.
 We hold arithmetic and storage fixed, change one feature at a time, read the
 machine code each stack emits, and time the alternatives in fresh processes
@@ -63,9 +63,12 @@ it: in a sweep of 78 CUDA kernels per shape, every winner fits within Vulkan's
 48 KiB. Asynchronous tensor copies, warp specialization and register
 reallocation, which no Khronos interface exposes and NVIDIA's Vulkan compiler
 never emits, are worth 6–11% together inside one kernel family. How ordinary
-loads compile is worth more. NVIDIA's Vulkan compiler turns cooperative matrix
-loads into scalar 16-bit loads, and staging operands through vector loads cuts a
-product from 86 to 47 µs. On Intel, a stride known at compile time, a
+loads compile is worth more. NVIDIA's Vulkan compiler turns a cooperative
+matrix load whose stride is a run-time value into scalar 16-bit loads. A
+constant stride, or staging vectors in the shader, roughly halves the time of
+a product. With constant strides our tuned Vulkan kernel finishes 2048³ and
+4096³ products within 4% of cuBLAS; smaller products remain 1.2 to 2.3 times
+slower. On Intel, a stride known at compile time, a
 two-dimensional block read and an alignment the specification already
 guarantees each move a product by 13–37% in Mesa, while Intel's SYCL compiler
 issues block reads for the same SPIR-V operations without help. We provide the
@@ -86,24 +89,30 @@ cores, matrix multiplication, performance portability.
    stride is a run-time value. With a constant stride it emits 128-bit loads
    and stages through shared memory itself (120 → 52 µs at 1024³; 41 µs with a
    128×64 tile, within about 10% of cuBLAS). Three things follow:
-   - **Meganeura** has no constant-stride direct candidate on NVIDIA, and at
-     4096³ its tuner refuses every candidate (`ScratchLimit`) and keeps a
-     kernel 2.3 times slower than the benchmark. Both are engine work that
-     the re-collection in item 1 should include.
-   - **Sections 4.3 and 4.4 need restructuring** around the stride, once
-     three-process numbers exist. The draft carries the single-process table
-     and TODO notes for now, and Table 1's Vulkan column describes the engine
-     before these findings.
+   - **Meganeura** now generates the constant-stride form: pull request
+     #445, open and unmerged. The tuner's refusal at 4096³ is a scratch limit
+     (193 MiB needed, 64 MiB allowed by default); the probe raises it and the
+     engine's default is unchanged.
+   - **Sections 4.3 and 4.4 were rewritten around the stride on December 9**
+     with three-process numbers (item 1).
    - **On the Arc B570 the benchmark's kernel runs at 1.9 TFLOP/s**, a tenth
      of ours. The cause is open and worth a day: it is either a register-file
      effect or a load-lowering one, and both belong in Section 5.
-1. **Re-collect the Vulkan-side tables at one pinned revision.** Tables 1, 6,
-   7 and 8 and Section 6 were measured November 15–30 on three different
-   Meganeura revisions. Main has since gained subgroup-tiled kernels that win
-   three of the four products on the RTX 5070, the NVIDIA driver moved from
-   595.91 to 595.112, and Table 8 used a probe binary from PR #350's head. The
-   probe has to move into the repository and every table be collected in one
-   pass. README.md has a first look at current main.
+1. **Re-collect the Vulkan-side tables at one pinned revision.** Done
+   December 8 for Tables 1, 6 and 7, the Arc's operator timings and Section 6,
+   in one pass per GPU at the head of pull request #445 with NVIDIA 595.112
+   and the distribution's Mesa 26.0.3; data and scripts are in
+   `operator-recollection/`. Still to do at the same revision:
+   - Table 8 and Sections 5.2–5.4, which need the two self-built Mesa
+     versions and used a probe binary from PR #350's head;
+   - the public benchmark paragraph of Section 4.3, in three processes;
+   - the CUDA twins and the Triton sweep under driver 595.112;
+   - name the final revision once #445 is merged, since the commit will
+     change.
+   The pass also found that the Arc falls behind with size: the tuned Vulkan
+   kernel is 2.2 times slower than oneDNN at 1024³ and 5.7 times at 4096³.
+   Section 5 states it with a TODO; reading that kernel's machine code is
+   the next step on the Intel side.
 2. **Give the SYCL and OpenCL side real kernels.** On the Arc: a
    `joint_matrix` product with several tiles per subgroup, on the four shapes,
    compared with the Vulkan kernel and oneDNN at equal tiling and with the
@@ -118,7 +127,9 @@ cores, matrix multiplication, performance portability.
    time, the paper has its clearest result: the same SPIR-V operations, two
    compilers, a factor of two.
 3. **Look at the Arc B570 selection on main.** In one run the tuner kept the
-   generic kernel although the specialized one measured 20% faster.
+   generic kernel although the specialized one measured 20% faster. In the
+   December 8 pass all five tuned processes selected the specialized kernel,
+   so the paper's numbers do not depend on it.
 4. **Time the Hopper probe.** The runner and build script are in
    `capacity-and-stride/hopper`. Without an H100 the paper can only say that
    datacenter parts depend on these features more.

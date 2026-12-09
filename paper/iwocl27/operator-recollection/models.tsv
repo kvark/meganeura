@@ -1,0 +1,41 @@
+model	arm	process	measured	inference_ms	latency_ms	training_ms	final_programs
+ResNet-50	main	1	no	1.788	1.003	5.877	inference: 54 cooperative, 0 half-precision; inference: 48 cooperative, 0 half-precision; training: 159 cooperative, 0 half-precision
+ResNet-50	constant-stride	1	no	1.759	1.009	6.168	inference: 54 cooperative, 0 half-precision; inference: 48 cooperative, 0 half-precision; training: 159 cooperative, 0 half-precision
+ResNet-50	main	2	no	1.839	1.012	5.748	inference: 54 cooperative, 0 half-precision; inference: 48 cooperative, 0 half-precision; training: 159 cooperative, 0 half-precision
+ResNet-50	constant-stride	2	no	1.779	1.05	5.701	inference: 54 cooperative, 0 half-precision; inference: 48 cooperative, 0 half-precision; training: 159 cooperative, 0 half-precision
+ResNet-50	main	3	yes	1.822	1.007	5.981	inference: 54 cooperative, 0 half-precision; inference: 48 cooperative, 0 half-precision; training: 159 cooperative, 0 half-precision
+ResNet-50	constant-stride	3	yes	1.828	1.008	5.833	inference: 54 cooperative, 0 half-precision; inference: 48 cooperative, 0 half-precision; training: 159 cooperative, 0 half-precision
+ResNet-50	main	4	yes	1.845	0.994	5.93	inference: 54 cooperative, 0 half-precision; inference: 48 cooperative, 0 half-precision; training: 159 cooperative, 0 half-precision
+ResNet-50	constant-stride	4	yes	1.831	1.011	5.861	inference: 54 cooperative, 0 half-precision; inference: 48 cooperative, 0 half-precision; training: 159 cooperative, 0 half-precision
+ResNet-50	main	5	yes	1.86	1.007	5.884	inference: 54 cooperative, 0 half-precision; inference: 48 cooperative, 0 half-precision; training: 159 cooperative, 0 half-precision
+ResNet-50	constant-stride	5	yes	1.835	1.007	5.922	inference: 54 cooperative, 0 half-precision; inference: 48 cooperative, 0 half-precision; training: 159 cooperative, 0 half-precision
+SmolLM2-135M	main	1	no	3.948	1.335	22.115	inference: 151 cooperative, 151 half-precision on 64x64 k16 t128 sg1; inference: 0 cooperative, 0 half-precision; training: 31 cooperative, 0 half-precision
+SmolLM2-135M	constant-stride	1	no	3.991	1.331	22.094	inference: 151 cooperative, 151 half-precision on 64x64 k32 t128 sg2; inference: 0 cooperative, 0 half-precision; training: 31 cooperative, 0 half-precision
+SmolLM2-135M	main	2	no	3.021	1.331	16.905	inference: 181 cooperative, 0 half-precision; inference: 0 cooperative, 0 half-precision; training: 1 cooperative, 0 half-precision
+SmolLM2-135M	constant-stride	2	no	2.953	1.329	16.865	inference: 181 cooperative, 0 half-precision; inference: 0 cooperative, 0 half-precision; training: 1 cooperative, 0 half-precision
+SmolLM2-135M	main	3	yes	3.583	1.333	16.882	inference: 121 cooperative, 121 half-precision on 64x32 k32 t128 sg2, 64x64 k16 t128 sg1, 64x64 k32 t128 sg2; inference: 0 cooperative, 0 half-precision; training: 1 cooperative, 0 half-precision
+SmolLM2-135M	constant-stride	3	yes	2.938	1.332	16.997	inference: 181 cooperative, 181 half-precision on 64x32 k32 t128 sg2, 64x32 k32 t64 direct, 64x64 k32 t128 sg2; inference: 0 cooperative, 0 half-precision; training: 1 cooperative, 0 half-precision
+SmolLM2-135M	main	4	yes	2.953	1.337	16.897	inference: 181 cooperative, 0 half-precision; inference: 0 cooperative, 0 half-precision; training: 1 cooperative, 0 half-precision
+SmolLM2-135M	constant-stride	4	yes	2.946	1.331	16.909	inference: 181 cooperative, 0 half-precision; inference: 0 cooperative, 0 half-precision; training: 1 cooperative, 0 half-precision
+SmolLM2-135M	main	5	yes	2.96	1.33	16.905	inference: 181 cooperative, 0 half-precision; inference: 0 cooperative, 0 half-precision; training: 1 cooperative, 0 half-precision
+SmolLM2-135M	constant-stride	5	yes	2.97	1.337	16.967	inference: 181 cooperative, 0 half-precision; inference: 0 cooperative, 0 half-precision; training: 1 cooperative, 0 half-precision
+Whisper-tiny	main	1	no	1.716	1.736	10.066	inference: 26 cooperative, 0 half-precision; training: 16 cooperative, 0 half-precision
+Whisper-tiny	constant-stride	1	no	1.711	1.719	9.964	inference: 26 cooperative, 0 half-precision; training: 16 cooperative, 0 half-precision
+Whisper-tiny	main	2	no	1.317	1.344	10.283	inference: 26 cooperative, 0 half-precision; training: 24 cooperative, 0 half-precision
+Whisper-tiny	constant-stride	2	no	1.337	1.331	10.311	inference: 26 cooperative, 0 half-precision; training: 16 cooperative, 0 half-precision
+Whisper-tiny	main	3	yes	1.342	1.35	10.465	inference: 26 cooperative, 0 half-precision; training: 16 cooperative, 0 half-precision
+Whisper-tiny	constant-stride	3	yes	1.355	1.355	10.44	inference: 26 cooperative, 0 half-precision; training: 24 cooperative, 0 half-precision
+Whisper-tiny	main	4	yes	1.337	1.356	10.596	inference: 26 cooperative, 0 half-precision; training: 16 cooperative, 0 half-precision
+Whisper-tiny	constant-stride	4	yes	1.36	1.365	10.502	inference: 26 cooperative, 0 half-precision; training: 16 cooperative, 0 half-precision
+Whisper-tiny	main	5	yes	1.354	1.371	10.303	inference: 26 cooperative, 0 half-precision; training: 24 cooperative, 0 half-precision
+Whisper-tiny	constant-stride	5	yes	1.365	1.358	10.525	inference: 26 cooperative, 0 half-precision; training: 16 cooperative, 0 half-precision
+SmolVLA	main	1	no	1.503	0.963	6.134	inference: 98 cooperative, 0 half-precision; training: 0 cooperative, 0 half-precision; inference: 16 cooperative, 16 half-precision on 32x16 k64 t64 sg2
+SmolVLA	constant-stride	1	no	1.459	1.0	6.473	inference: 98 cooperative, 0 half-precision; training: 0 cooperative, 0 half-precision; inference: 16 cooperative, 16 half-precision on 32x16 k64 t64 sg2
+SmolVLA	main	2	no	1.464	0.968	5.833	inference: 98 cooperative, 0 half-precision; training: 66 cooperative, 0 half-precision; inference: 16 cooperative, 16 half-precision on 32x16 k64 t64 sg2
+SmolVLA	constant-stride	2	no	1.452	0.962	5.828	inference: 98 cooperative, 0 half-precision; training: 66 cooperative, 0 half-precision; inference: 16 cooperative, 16 half-precision on 32x16 k64 t64 sg2
+SmolVLA	main	3	yes	1.445	0.967	4.754	inference: 98 cooperative, 0 half-precision; training: 247 cooperative, 247 half-precision on 64x32 k32 t128 sg2, 64x32 k32 t128 sg2 pf, 64x64 k16 t128 sg1, 64x64 k32 t128 sg2; inference: 16 cooperative, 16 half-precision on 32x16 k64 t64 sg2
+SmolVLA	constant-stride	3	yes	1.451	0.968	5.841	inference: 98 cooperative, 0 half-precision; training: 66 cooperative, 0 half-precision; inference: 16 cooperative, 16 half-precision on 32x16 k64 t64 sg2
+SmolVLA	main	4	yes	1.454	0.97	4.713	inference: 98 cooperative, 0 half-precision; training: 247 cooperative, 181 half-precision on 64x64 k16 t128 sg1, 64x64 k32 t128 sg2; inference: 16 cooperative, 16 half-precision on 32x16 k64 t64 sg2
+SmolVLA	constant-stride	4	yes	1.453	0.962	4.781	inference: 98 cooperative, 0 half-precision; training: 247 cooperative, 247 half-precision on 64x32 k32 t128 sg2, 64x64 k16 t128 sg1, 64x64 k32 t128 sg2; inference: 16 cooperative, 16 half-precision on 32x16 k64 t64 sg2
+SmolVLA	main	5	yes	1.449	0.959	4.711	inference: 98 cooperative, 0 half-precision; training: 247 cooperative, 181 half-precision on 64x64 k16 t128 sg1, 64x64 k32 t128 sg2; inference: 16 cooperative, 16 half-precision on 32x16 k64 t64 sg2
+SmolVLA	constant-stride	5	yes	1.445	0.968	4.756	inference: 98 cooperative, 0 half-precision; training: 247 cooperative, 181 half-precision on 64x64 k16 t128 sg1, 64x64 k32 t128 sg2; inference: 16 cooperative, 16 half-precision on 32x16 k64 t64 sg2

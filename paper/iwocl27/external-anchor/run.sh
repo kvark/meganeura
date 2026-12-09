@@ -1,7 +1,7 @@
 #!/bin/bash
 # Time the cooperative matrix GEMM variants of gemm.comp on the RTX 5070 with
 # operand buffers declared as float16_t or as uvec4, and disassemble each.
-# usage: run.sh M N K   (results in out/<M>x<K>x<N>/<variant>/)
+# usage: [REP=n] [ONLY=glob] run.sh M N K   (results in out/[<REP>/]<M>x<K>x<N>/<variant>/)
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 probe=$HOME/studies/coopmat2-tma-20261130
@@ -40,7 +40,7 @@ variants=(
 for v in "${variants[@]}"; do
   read -r name bm bn bk wg scope tensor clamp v4 static <<<"$v"
   [ -n "${ONLY:-}" ] && [[ "$name" != $ONLY ]] && continue
-  out=$here/out/${M}x${K}x${N}/$name
+  out=$here/out/${REP:+$REP/}${M}x${K}x${N}/$name
   mkdir -p "$out/cache"
   if ! $glslang -V --target-env vulkan1.3 -S comp -DBM=$bm -DBN=$bn -DBK=$bk -DWG=$wg -DSCOPE=$scope \
       -DTENSOR=$tensor -DCLAMP=$clamp -DV4=$v4 -DSTATIC=$static -DDM=$M -DDN=$N -DDK=$K \

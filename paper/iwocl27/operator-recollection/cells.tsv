@@ -1,0 +1,211 @@
+gpu	product	arm	cell	process	us	kernel
+5070	square-1024	new	untuned	1	88.31	CooperativeTyped specialize=false x1
+5070	square-1024	new	tuned	1	41.16	wg 128x64 k32 t128 direct x1
+5070	square-1024	base	tuned	1	47.17	wg 128x64 k32 t128 staged x1
+5070	square-1024	new	direct	1	41.15	wg 128x64 k32 t128 direct x1
+5070	square-1024	base	direct	1	98.36	wg 128x64 k32 t128 direct x1
+5070	square-1024	new	staged	1	47.17	wg 128x64 k32 t128 staged x1
+5070	square-1024	lib	cublas	1	37.53	NVIDIA GeForce RTX 5070 err=2.1e-04
+5070	square-1024	lib	cublas-f32out	1	37.90	NVIDIA GeForce RTX 5070 err=1.1e-06
+5070	llm-ff-up	new	untuned	1	37.82	CooperativeTyped specialize=false x1
+5070	llm-ff-up	new	tuned	1	20.44	wg 64x64 k32 t64 direct x1
+5070	llm-ff-up	base	tuned	1	22.48	wg 64x64 k32 t128 sg2 pf x1
+5070	llm-ff-up	new	direct	1	20.51	wg 128x64 k32 t128 direct x1
+5070	llm-ff-up	base	direct	1	41.01	wg 128x64 k32 t128 direct x1
+5070	llm-ff-up	new	staged	1	28.65	wg 128x64 k32 t128 staged x1
+5070	llm-ff-up	lib	cublas	1	15.47	NVIDIA GeForce RTX 5070 err=2.1e-04
+5070	llm-ff-up	lib	cublas-f32out	1	15.92	NVIDIA GeForce RTX 5070 err=6.1e-07
+5070	whisper-ff-up	new	untuned	1	72.53	CooperativeTyped specialize=false x1
+5070	whisper-ff-up	new	tuned	1	42.95	wg 64x64 k32 t128 sg2 x1
+5070	whisper-ff-up	base	tuned	1	43.00	wg 64x64 k32 t128 sg2 x1
+5070	whisper-ff-up	new	direct	1	92.32	wg 128x64 k32 t128 direct x1
+5070	whisper-ff-up	base	direct	1	100.51	wg 128x64 k32 t128 direct x1
+5070	whisper-ff-up	new	staged	1	71.77	CooperativeTyped specialize=false x1
+5070	whisper-ff-up	lib	cublas	1	31.18	NVIDIA GeForce RTX 5070 err=2.0e-04
+5070	whisper-ff-up	lib	cublas-f32out	1	32.46	NVIDIA GeForce RTX 5070 err=4.7e-07
+5070	unet-ff-up	new	untuned	1	10.21	CooperativeTyped specialize=false x1
+5070	unet-ff-up	new	tuned	1	6.17	wg 64x32 k32 t128 sg2 x1
+5070	unet-ff-up	base	tuned	1	6.17	wg 64x32 k32 t128 sg2 x1
+5070	unet-ff-up	new	direct	1	18.45	wg 128x64 k32 t128 direct x1
+5070	unet-ff-up	base	direct	1	20.44	wg 128x64 k32 t128 direct x1
+5070	unet-ff-up	new	staged	1	10.21	CooperativeTyped specialize=false x1
+5070	unet-ff-up	lib	cublas	1	2.75	NVIDIA GeForce RTX 5070 err=2.1e-04
+5070	unet-ff-up	lib	cublas-f32out	1	2.80	NVIDIA GeForce RTX 5070 err=4.7e-07
+5070	square-2048	new	untuned	1	593.69	CooperativeTyped specialize=false x1
+5070	square-2048	new	tuned	1	282.46	wg 64x64 k32 t64 direct x1
+5070	square-2048	base	tuned	1	318.25	wg 64x64 k32 t128 sg2 x1
+5070	square-2048	new	direct	1	279.26	wg 128x64 k32 t128 direct x1
+5070	square-2048	base	direct	1	664.71	wg 128x64 k32 t128 direct x1
+5070	square-2048	new	staged	1	338.33	wg 128x64 k32 t128 staged x1
+5070	square-2048	lib	cublas	1	273.94	NVIDIA GeForce RTX 5070 err=2.0e-04
+5070	square-2048	lib	cublas-f32out	1	281.42	NVIDIA GeForce RTX 5070 err=2.3e-06
+5070	square-4096	new	untuned	1	5196.46	CooperativeTyped specialize=false x1
+5070	square-4096	new	tuned	1	2225.81	wg 64x64 k32 t64 direct x1
+5070	square-4096	base	tuned	1	2456.47	wg 64x64 k32 t128 sg2 x1
+5070	square-4096	new	direct	1	2193.22	wg 128x64 k32 t128 direct x1
+5070	square-4096	base	direct	1	5095.38	wg 128x64 k32 t128 direct x1
+5070	square-4096	new	staged	1	2798.36	wg 128x64 k32 t128 staged x1
+5070	square-4096	lib	cublas	1	2161.45	NVIDIA GeForce RTX 5070 err=2.1e-04
+5070	square-4096	lib	cublas-f32out	1	2215.67	NVIDIA GeForce RTX 5070 err=4.1e-06
+5070	square-4096	new	untuned	2	5205.27	CooperativeTyped specialize=false x1
+5070	square-4096	new	tuned	2	2234.03	wg 64x64 k32 t64 direct x1
+5070	square-4096	base	tuned	2	2469.28	wg 64x64 k32 t128 sg2 x1
+5070	square-4096	new	direct	2	2193.84	wg 128x64 k32 t128 direct x1
+5070	square-4096	base	direct	2	5095.13	wg 128x64 k32 t128 direct x1
+5070	square-4096	new	staged	2	2804.65	wg 128x64 k32 t128 staged x1
+5070	square-4096	lib	cublas	2	2144.47	NVIDIA GeForce RTX 5070 err=2.1e-04
+5070	square-4096	lib	cublas-f32out	2	2218.48	NVIDIA GeForce RTX 5070 err=4.1e-06
+5070	square-2048	new	untuned	2	611.61	CooperativeTyped specialize=false x1
+5070	square-2048	new	tuned	2	289.41	wg 64x64 k32 t64 direct x1
+5070	square-2048	base	tuned	2	327.33	wg 128x64 k64 t128 staged x1
+5070	square-2048	new	direct	2	278.38	wg 128x64 k32 t128 direct x1
+5070	square-2048	base	direct	2	666.54	wg 128x64 k32 t128 direct x1
+5070	square-2048	new	staged	2	338.39	wg 128x64 k32 t128 staged x1
+5070	square-2048	lib	cublas	2	273.27	NVIDIA GeForce RTX 5070 err=2.0e-04
+5070	square-2048	lib	cublas-f32out	2	280.63	NVIDIA GeForce RTX 5070 err=2.3e-06
+5070	unet-ff-up	new	untuned	2	10.21	CooperativeTyped specialize=false x1
+5070	unet-ff-up	new	tuned	2	6.18	wg 64x32 k32 t128 sg2 x1
+5070	unet-ff-up	base	tuned	2	6.17	wg 64x32 k32 t128 sg2 x1
+5070	unet-ff-up	new	direct	2	18.45	wg 128x64 k32 t128 direct x1
+5070	unet-ff-up	base	direct	2	20.45	wg 128x64 k32 t128 direct x1
+5070	unet-ff-up	new	staged	2	10.21	CooperativeTyped specialize=false x1
+5070	unet-ff-up	lib	cublas	2	2.72	NVIDIA GeForce RTX 5070 err=2.1e-04
+5070	unet-ff-up	lib	cublas-f32out	2	2.77	NVIDIA GeForce RTX 5070 err=4.7e-07
+5070	whisper-ff-up	new	untuned	2	71.78	CooperativeTyped specialize=false x1
+5070	whisper-ff-up	new	tuned	2	42.93	wg 64x64 k32 t128 sg2 x1
+5070	whisper-ff-up	base	tuned	2	42.95	wg 64x64 k32 t128 sg2 x1
+5070	whisper-ff-up	new	direct	2	92.28	wg 128x64 k32 t128 direct x1
+5070	whisper-ff-up	base	direct	2	100.58	wg 128x64 k32 t128 direct x1
+5070	whisper-ff-up	new	staged	2	72.26	CooperativeTyped specialize=false x1
+5070	whisper-ff-up	lib	cublas	2	31.09	NVIDIA GeForce RTX 5070 err=2.0e-04
+5070	whisper-ff-up	lib	cublas-f32out	2	32.21	NVIDIA GeForce RTX 5070 err=4.7e-07
+5070	llm-ff-up	new	untuned	2	38.84	CooperativeTyped specialize=false x1
+5070	llm-ff-up	new	tuned	2	20.44	wg 64x64 k32 t64 direct x1
+5070	llm-ff-up	base	tuned	2	22.55	wg 64x64 k32 t128 sg2 pf x1
+5070	llm-ff-up	new	direct	2	20.51	wg 128x64 k32 t128 direct x1
+5070	llm-ff-up	base	direct	2	41.02	wg 128x64 k32 t128 direct x1
+5070	llm-ff-up	new	staged	2	28.69	wg 128x64 k32 t128 staged x1
+5070	llm-ff-up	lib	cublas	2	15.57	NVIDIA GeForce RTX 5070 err=2.1e-04
+5070	llm-ff-up	lib	cublas-f32out	2	15.83	NVIDIA GeForce RTX 5070 err=6.1e-07
+5070	square-1024	new	untuned	2	88.51	CooperativeTyped specialize=false x1
+5070	square-1024	new	tuned	2	44.98	wg 32x64 k64 t64 direct x1
+5070	square-1024	base	tuned	2	47.24	wg 128x64 k32 t128 staged x1
+5070	square-1024	new	direct	2	41.44	wg 128x64 k32 t128 direct x1
+5070	square-1024	base	direct	2	98.35	wg 128x64 k32 t128 direct x1
+5070	square-1024	new	staged	2	47.22	wg 128x64 k32 t128 staged x1
+5070	square-1024	lib	cublas	2	37.67	NVIDIA GeForce RTX 5070 err=2.1e-04
+5070	square-1024	lib	cublas-f32out	2	37.84	NVIDIA GeForce RTX 5070 err=1.1e-06
+5070	square-1024	new	untuned	3	88.45	CooperativeTyped specialize=false x1
+5070	square-1024	new	tuned	3	44.72	wg 32x64 k64 t64 direct x1
+5070	square-1024	base	tuned	3	47.17	wg 128x64 k32 t128 staged x1
+5070	square-1024	new	direct	3	41.45	wg 128x64 k32 t128 direct x1
+5070	square-1024	base	direct	3	98.39	wg 128x64 k32 t128 direct x1
+5070	square-1024	new	staged	3	47.19	wg 128x64 k32 t128 staged x1
+5070	square-1024	lib	cublas	3	37.60	NVIDIA GeForce RTX 5070 err=2.1e-04
+5070	square-1024	lib	cublas-f32out	3	38.13	NVIDIA GeForce RTX 5070 err=1.1e-06
+5070	llm-ff-up	new	untuned	3	38.84	CooperativeTyped specialize=false x1
+5070	llm-ff-up	new	tuned	3	20.44	wg 64x64 k32 t64 direct x1
+5070	llm-ff-up	base	tuned	3	20.86	wg 64x64 k16 t128 sg1 pf x1
+5070	llm-ff-up	new	direct	3	20.51	wg 128x64 k32 t128 direct x1
+5070	llm-ff-up	base	direct	3	41.02	wg 128x64 k32 t128 direct x1
+5070	llm-ff-up	new	staged	3	28.64	wg 128x64 k32 t128 staged x1
+5070	llm-ff-up	lib	cublas	3	15.58	NVIDIA GeForce RTX 5070 err=2.1e-04
+5070	llm-ff-up	lib	cublas-f32out	3	15.80	NVIDIA GeForce RTX 5070 err=6.1e-07
+5070	whisper-ff-up	new	untuned	3	72.27	CooperativeTyped specialize=false x1
+5070	whisper-ff-up	new	tuned	3	43.68	wg 64x64 k32 t128 sg2 x1
+5070	whisper-ff-up	base	tuned	3	43.70	wg 64x64 k32 t128 sg2 x1
+5070	whisper-ff-up	new	direct	3	92.32	wg 128x64 k32 t128 direct x1
+5070	whisper-ff-up	base	direct	3	100.51	wg 128x64 k32 t128 direct x1
+5070	whisper-ff-up	new	staged	3	72.31	CooperativeTyped specialize=false x1
+5070	whisper-ff-up	lib	cublas	3	31.61	NVIDIA GeForce RTX 5070 err=2.0e-04
+5070	whisper-ff-up	lib	cublas-f32out	3	32.49	NVIDIA GeForce RTX 5070 err=4.7e-07
+5070	unet-ff-up	new	untuned	3	10.21	CooperativeTyped specialize=false x1
+5070	unet-ff-up	new	tuned	3	6.17	wg 64x32 k32 t128 sg2 x1
+5070	unet-ff-up	base	tuned	3	6.16	wg 64x32 k32 t128 sg2 x1
+5070	unet-ff-up	new	direct	3	18.45	wg 128x64 k32 t128 direct x1
+5070	unet-ff-up	base	direct	3	20.45	wg 128x64 k32 t128 direct x1
+5070	unet-ff-up	new	staged	3	10.21	CooperativeTyped specialize=false x1
+5070	unet-ff-up	lib	cublas	3	2.73	NVIDIA GeForce RTX 5070 err=2.1e-04
+5070	unet-ff-up	lib	cublas-f32out	3	2.78	NVIDIA GeForce RTX 5070 err=4.7e-07
+5070	square-2048	new	untuned	3	596.31	CooperativeTyped specialize=false x1
+5070	square-2048	new	tuned	3	285.72	wg 64x64 k32 t64 direct x1
+5070	square-2048	base	tuned	3	322.15	wg 128x64 k64 t128 staged x1
+5070	square-2048	new	direct	3	279.61	wg 128x64 k32 t128 direct x1
+5070	square-2048	base	direct	3	664.70	wg 128x64 k32 t128 direct x1
+5070	square-2048	new	staged	3	337.02	wg 128x64 k32 t128 staged x1
+5070	square-2048	lib	cublas	3	273.89	NVIDIA GeForce RTX 5070 err=2.0e-04
+5070	square-2048	lib	cublas-f32out	3	276.22	NVIDIA GeForce RTX 5070 err=2.3e-06
+5070	square-4096	new	untuned	3	5180.35	CooperativeTyped specialize=false x1
+5070	square-4096	new	tuned	3	2223.87	wg 64x64 k32 t64 direct x1
+5070	square-4096	base	tuned	3	2452.96	wg 64x64 k32 t128 sg2 x1
+5070	square-4096	new	direct	3	2193.83	wg 128x64 k32 t128 direct x1
+5070	square-4096	base	direct	3	5095.13	wg 128x64 k32 t128 direct x1
+5070	square-4096	new	staged	3	2793.97	wg 128x64 k32 t128 staged x1
+5070	square-4096	lib	cublas	3	2136.02	NVIDIA GeForce RTX 5070 err=2.1e-04
+5070	square-4096	lib	cublas-f32out	3	2202.59	NVIDIA GeForce RTX 5070 err=4.1e-06
+b570	square-1024	new	untuned	1	108.94	CooperativeTyped specialize=false x1
+b570	square-1024	new	tuned	1	93.04	CooperativeTyped specialize=true x1
+b570	square-1024	lib	onednn	1	42.50	Intel(R) Arc(TM) B570 Graphics err=2.1e-04
+b570	llm-ff-up	new	untuned	1	49.54	CooperativeTyped specialize=false x1
+b570	llm-ff-up	new	tuned	1	43.02	CooperativeTyped specialize=true x1
+b570	llm-ff-up	lib	onednn	1	27.21	Intel(R) Arc(TM) B570 Graphics err=2.1e-04
+b570	whisper-ff-up	new	untuned	1	156.46	CooperativeTyped specialize=false x1
+b570	whisper-ff-up	new	tuned	1	139.71	wg 32x32 k32 t128 sg2 x1
+b570	whisper-ff-up	lib	onednn	1	49.55	Intel(R) Arc(TM) B570 Graphics err=2.0e-04
+b570	unet-ff-up	new	untuned	1	10.03	CooperativeTyped specialize=false x1
+b570	unet-ff-up	new	tuned	1	10.10	CooperativeTyped specialize=false x1
+b570	unet-ff-up	lib	onednn	1	10.76	Intel(R) Arc(TM) B570 Graphics err=2.1e-04
+b570	square-2048	new	untuned	1	1102.96	CooperativeTyped specialize=false x1
+b570	square-2048	new	tuned	1	924.72	CooperativeTyped specialize=true x1
+b570	square-2048	lib	onednn	1	328.29	Intel(R) Arc(TM) B570 Graphics err=2.0e-04
+b570	square-4096	new	untuned	1	23388.37	CooperativeTyped specialize=false x1
+b570	square-4096	new	tuned	1	14562.64	wg 32x64 k32 t128 sg2 x1
+b570	square-4096	lib	onednn	1	2567.62	Intel(R) Arc(TM) B570 Graphics err=2.1e-04
+b570	square-4096	new	untuned	2	23388.68	CooperativeTyped specialize=false x1
+b570	square-4096	new	tuned	2	14566.10	wg 32x64 k32 t128 sg2 x1
+b570	square-4096	lib	onednn	2	2566.38	Intel(R) Arc(TM) B570 Graphics err=2.1e-04
+b570	square-2048	new	untuned	2	1103.86	CooperativeTyped specialize=false x1
+b570	square-2048	new	tuned	2	925.16	CooperativeTyped specialize=true x1
+b570	square-2048	lib	onednn	2	329.69	Intel(R) Arc(TM) B570 Graphics err=2.0e-04
+b570	unet-ff-up	new	untuned	2	10.03	CooperativeTyped specialize=false x1
+b570	unet-ff-up	new	tuned	2	10.10	CooperativeTyped specialize=false x1
+b570	unet-ff-up	lib	onednn	2	11.13	Intel(R) Arc(TM) B570 Graphics err=2.1e-04
+b570	whisper-ff-up	new	untuned	2	155.28	CooperativeTyped specialize=false x1
+b570	whisper-ff-up	new	tuned	2	138.91	wg 32x64 k16 t128 sg1 x1
+b570	whisper-ff-up	lib	onednn	2	49.41	Intel(R) Arc(TM) B570 Graphics err=2.0e-04
+b570	llm-ff-up	new	untuned	2	49.58	CooperativeTyped specialize=false x1
+b570	llm-ff-up	new	tuned	2	42.96	CooperativeTyped specialize=true x1
+b570	llm-ff-up	lib	onednn	2	27.25	Intel(R) Arc(TM) B570 Graphics err=2.1e-04
+b570	square-1024	new	untuned	2	111.27	CooperativeTyped specialize=false x1
+b570	square-1024	new	tuned	2	94.36	CooperativeTyped specialize=true x1
+b570	square-1024	lib	onednn	2	42.41	Intel(R) Arc(TM) B570 Graphics err=2.1e-04
+b570	square-1024	new	untuned	3	110.99	CooperativeTyped specialize=false x1
+b570	square-1024	new	tuned	3	93.58	CooperativeTyped specialize=true x1
+b570	square-1024	lib	onednn	3	42.01	Intel(R) Arc(TM) B570 Graphics err=2.1e-04
+b570	llm-ff-up	new	untuned	3	49.54	CooperativeTyped specialize=false x1
+b570	llm-ff-up	new	tuned	3	43.01	CooperativeTyped specialize=true x1
+b570	llm-ff-up	lib	onednn	3	27.37	Intel(R) Arc(TM) B570 Graphics err=2.1e-04
+b570	whisper-ff-up	new	untuned	3	155.33	CooperativeTyped specialize=false x1
+b570	whisper-ff-up	new	tuned	3	138.92	wg 32x64 k16 t128 sg1 x1
+b570	whisper-ff-up	lib	onednn	3	49.94	Intel(R) Arc(TM) B570 Graphics err=2.0e-04
+b570	unet-ff-up	new	untuned	3	10.03	CooperativeTyped specialize=false x1
+b570	unet-ff-up	new	tuned	3	10.10	CooperativeTyped specialize=false x1
+b570	unet-ff-up	lib	onednn	3	10.70	Intel(R) Arc(TM) B570 Graphics err=2.1e-04
+b570	square-2048	new	untuned	3	1103.58	CooperativeTyped specialize=false x1
+b570	square-2048	new	tuned	3	924.99	CooperativeTyped specialize=true x1
+b570	square-2048	lib	onednn	3	329.47	Intel(R) Arc(TM) B570 Graphics err=2.0e-04
+b570	square-4096	new	untuned	3	23390.19	CooperativeTyped specialize=false x1
+b570	square-4096	new	tuned	3	14564.57	wg 32x64 k32 t128 sg2 x1
+b570	square-4096	lib	onednn	3	2564.99	Intel(R) Arc(TM) B570 Graphics err=2.1e-04
+b570	square-4096	new	tuned	4	14562.90	wg 32x64 k32 t128 sg2 x1
+b570	square-2048	new	tuned	4	925.06	CooperativeTyped specialize=true x1
+b570	unet-ff-up	new	tuned	4	10.10	CooperativeTyped specialize=false x1
+b570	whisper-ff-up	new	tuned	4	138.92	wg 32x64 k16 t128 sg1 x1
+b570	llm-ff-up	new	tuned	4	42.99	CooperativeTyped specialize=true x1
+b570	square-1024	new	tuned	4	94.76	CooperativeTyped specialize=true x1
+b570	square-1024	new	tuned	5	92.84	CooperativeTyped specialize=true x1
+b570	llm-ff-up	new	tuned	5	43.02	CooperativeTyped specialize=true x1
+b570	whisper-ff-up	new	tuned	5	138.84	wg 32x64 k16 t128 sg1 x1
+b570	unet-ff-up	new	tuned	5	10.10	CooperativeTyped specialize=false x1
+b570	square-2048	new	tuned	5	924.91	CooperativeTyped specialize=true x1
+b570	square-4096	new	tuned	5	14564.83	wg 32x64 k32 t128 sg2 x1
