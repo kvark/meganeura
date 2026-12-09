@@ -623,12 +623,30 @@ impl Scratch<'_, '_> {
     /// sequence `reps` times inside it. Explicit barriers order EVERY dispatch:
     /// repeated output writes need synchronization too, even for identical data.
     /// Returns milliseconds per sequence, or `None` without complete timestamps.
+    ///
+    /// The submission opens with one more pass, which runs the first entry's
+    /// sequence once and whose time is dropped. A GPU that went idle since the
+    /// previous submission charges its wake-up to the first pass: on an Arc
+    /// B570 that pass reads 55-90 us long, and the round order puts the
+    /// incumbent there in two or three rounds of six. Its samples then scatter
+    /// by 20-30%, and the noise margin swallows a challenger's 15% lead.
     fn run_timed(
         &mut self,
         entries: &[(&[(&bg::ComputePipeline, &Dispatch)], u32)],
     ) -> Option<Vec<f64>> {
         let mut pieces: Vec<bg::BufferPiece> = self.buffers.iter().map(|&b| b.into()).collect();
         self.encoder.start();
+        let lead_in = usize::from(!entries.is_empty());
+        if let Some(&(sequence, _)) = entries.first() {
+            encode_repetitions(
+                &mut self.encoder.compute("tune_lead_in"),
+                &mut pieces,
+                &self.buffers,
+                &self.input_b_copies,
+                sequence,
+                1,
+            );
+        }
         for &(sequence, reps) in entries {
             encode_repetitions(
                 &mut self.encoder.compute("tune_race"),
@@ -644,12 +662,13 @@ impl Scratch<'_, '_> {
             crate::runtime::wait_for_timed_encoder(self.gpu, &sync, &mut self.encoder, true)
                 .ok()
                 .flatten()?;
-        if timings.passes.len() != entries.len() {
+        if timings.passes.len() != entries.len() + lead_in {
             return None;
         }
         Some(
             timings
                 .pass_durations()
+                .skip(lead_in)
                 .zip(entries)
                 .map(|((_, duration), &(_, reps))| duration.as_secs_f64() * 1e3 / f64::from(reps))
                 .collect(),

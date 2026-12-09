@@ -1,5 +1,14 @@
 # Unreleased
 
+- A kernel race that reads GPU timestamps opens every timed submission with
+  one more pass, which runs the first candidate once and whose time is
+  dropped. On an Arc B570 the first pass after the GPU wakes from idle reads
+  55-90 us long, and the round order puts the incumbent there in two or three
+  rounds of six. With a cold or disabled shader cache the race then kept the
+  generic typed kernel where the specialized one is 14% faster, in 12 of 16
+  processes; with the lead-in pass it selects the specialized kernel in 16 of
+  16. Races on the host clock are unchanged.
+
 - The ONNX importer ranks `TopK` rows instead of taking the maximum k times
   when every row's pairwise comparisons fit in 2^22 elements (16 MB),
   through existing kernels only:
