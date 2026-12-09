@@ -3078,7 +3078,7 @@ pub fn fuse_swiglu_into_gemv(plan: &mut ExecutionPlan) {
         };
         if prod.shader != ShaderEntry::MatMulGemv
             || !prod.gemv_int_dot()
-            || !matches!(prod.weight_format, WeightFormat::Q40 | WeightFormat::Q8)
+            || prod.weight_format != WeightFormat::Q40
             || shape.column_groups != 1
             || prod.params.get(2).copied() != Some(half_n * 2)
             || prod.gemv_swiglu

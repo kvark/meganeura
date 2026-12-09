@@ -868,7 +868,8 @@ fn grouped_q8_sharing_preserves_tails_norm_and_residual() {
 
 #[test]
 fn swiglu_fused_int_dot_gemv_matches_unfused_and_composes_with_rmsnorm() {
-    for format in [Format::Q40, Format::Q8] {
+    let format = Format::Q40;
+    {
         for &(k, half_n, with_norm) in &[(64usize, 16usize, false), (576, 64, true)] {
             let wide = half_n * 2;
             let (packed, _) = weight(format, k, wide, 503 + half_n as u32);
@@ -1058,5 +1059,24 @@ fn swiglu_fusion_skips_externally_visible_intermediate() {
             .iter()
             .any(|d| d.shader == ShaderEntry::SwiGLUConcat),
         "must not drop SwiGLUConcat when concat intermediate is a graph output"
+    );
+
+    // Q8 stays unfused so grouped Q8 (`column_groups > 1`) remains available to tuning.
+    let mut g_q8 = Graph::new();
+    let x8 = g_q8.input("x", &[1, k]);
+    let w8 = g_q8.parameter_q8("w", &[k, half_n * 2]);
+    let mm8 = g_q8.matmul(x8, w8);
+    let out8 = g_q8.swiglu_concat(mm8);
+    g_q8.set_outputs(vec![out8]);
+    let mut cfg8 = crate::support::gpu::inference_config();
+    cfg8.options.quantized_activations = true;
+    let (session8, _) = meganeura::build(&g_q8, cfg8);
+    assert!(
+        session8
+            .plan()
+            .dispatches
+            .iter()
+            .any(|d| d.shader == ShaderEntry::SwiGLUConcat),
+        "Q8 SwiGLUConcat must stay separate to preserve grouped Q8 GEMV tuning"
     );
 }

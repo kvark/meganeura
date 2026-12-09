@@ -1,6 +1,6 @@
 // Fused Gate+Up dual K-split GEMV + SwiGLU for M=1 against a horizontally
-// concatenated GGML Q4_0 or Meganeura Q8 weight `[K, 2*half_n]`, where columns
-// `0..half_n` hold `gate` and columns `half_n..2*half_n` hold `up`.
+// concatenated GGML Q4_0 weight `[K, 2*half_n]`, where columns `0..half_n`
+// hold `gate` and columns `half_n..2*half_n` hold `up`.
 //
 // Each workgroup quantizes each 32-element activation block once into
 // registers, accumulates paired gate and up vec4s, reduces both through one
@@ -27,6 +27,17 @@ $PACKED_DOT_HELPER
 $A_FN_DECL
 $WEIGHT_HELPERS
 
+fn q40_col_dot(col: u32, blocks: u32, blk: u32, d8: f32, s8: f32, u: array<u32, 8>) -> f32 {
+    let byte_base = (col * blocks + blk) * 18u;
+    var sumi = 0;
+    for (var i = 0u; i < 4u; i++) {
+        let vi = q40_nibbles(byte_base, i);
+        sumi += dot_q4_q8_packed(vi & 0x0F0F0F0Fu, u[i]);
+        sumi += dot_q4_q8_packed((vi >> 4u) & 0x0F0F0F0Fu, u[4u + i]);
+    }
+    return q40_scale(byte_base) * (d8 * f32(sumi) - 8.0 * s8);
+}
+
 @compute @workgroup_size(LANES)
 fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>$SUBGROUP_ARGS) {
     let col4 = wgid.x;
@@ -52,22 +63,22 @@ $NORM_PROLOGUE
         let d8 = amax / 127.0;
         let inv = select(0.0, 1.0 / d8, amax > 0.0);
         var u: array<u32, 8>;
-$QUANT_S8_INIT
+        var qsum = 0;
         for (var j = 0u; j < 8u; j++) {
             var word = 0u;
             for (var b = 0u; b < 4u; b++) {
                 let q = clamp(i32(round(a_val(abase + j * 4u + b) * inv)), -127, 127);
-$QUANT_S8_ACCUM
+                qsum += q;
                 word |= (bitcast<u32>(q) & 0xFFu) << (b * 8u);
             }
             u[j] = word;
         }
-$QUANT_S8_FIN
+        let s8 = d8 * f32(qsum);
 
         let col = col4 * 4u;
         for (var c = 0u; c < 4u; c++) {
-            acc_gate[c] += block_col_dot(col + c, blocks, blk, d8, $S8_ARG, u);
-            acc_up[c] += block_col_dot(half_n + col + c, blocks, blk, d8, $S8_ARG, u);
+            acc_gate[c] += q40_col_dot(col + c, blocks, blk, d8, s8, u);
+            acc_up[c] += q40_col_dot(half_n + col + c, blocks, blk, d8, s8, u);
         }
         blk += LANES;
     }
