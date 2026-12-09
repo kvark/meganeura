@@ -55,10 +55,15 @@
   it came last within the 15 s budget.
 
 - A graph form that loses to the incumbent's by less than 3% at the same
-  choice, with a plan of a different size, is measured once more with the
-  incumbent's choice after a win that changes the precision of products, once
-  no queued trial would first reduce another input kind. Forms are compared
-  before precision, which can favour one form far more than another.
+  choice, with a plan of a different size, is a near-tie. After a win that
+  changes the precision of products, once no queued trial would first reduce
+  another input kind, the narrowest near-tie is measured once more with the
+  incumbent's choice. Forms are compared before precision, which can favour
+  one form far more than another. A near-tie whose plan has as many
+  dispatches as the incumbent's current one is passed over for the next:
+  in SmolVLA training on RX 7900 XT the incumbent can change to a form with
+  the narrowest tie's plan, and retrying that form kept the search from the
+  other near-tie, which F16 takes to 4.51-4.67 ms instead of 4.87-5.01.
 
 - The generic cooperative matmul and convolution paths use rectangular
   hardware shapes. `CoopCaps::f16_shape` picks `16×16×16`, `8×16×16` or

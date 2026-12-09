@@ -899,7 +899,7 @@ fn implementations(
         block_form: None,
         redirected: None,
         dispatches: collections::HashMap::new(),
-        runner_up: None,
+        near_ties: Vec::new(),
         runner_up_tried: false,
     }
 }
@@ -928,10 +928,10 @@ struct Implementations {
     redirected: Option<(usize, usize)>,
     /// Dispatches of each program built, to tell graph forms' plans apart.
     dispatches: collections::HashMap<(usize, usize), usize>,
-    /// The graph form that lost most narrowly at the incumbent's choice,
-    /// its choice then, and its time over the incumbent's. See `lost`.
-    runner_up: Option<(usize, usize, f64)>,
-    /// The runner-up's second comparison, once per search, has been queued.
+    /// Each graph form that lost narrowly at the incumbent's choice, with
+    /// that choice and its narrowest time over the incumbent's. See `lost`.
+    near_ties: Vec<(usize, usize, f64)>,
+    /// A near-tie's second comparison, once per search, has been queued.
     runner_up_tried: bool,
 }
 
@@ -1014,19 +1014,15 @@ impl Implementations {
         self.order.choice_order = (0..self.choices.len()).collect();
     }
 
-    /// The runner-up form with the incumbent's choice, once that choice has
-    /// changed the precision of products since the forms were compared and
-    /// no queued trial still lowers a precision the incumbent keeps full.
+    /// The narrowest near-tie form with the incumbent's choice, once that
+    /// choice has changed the precision of products since the forms were
+    /// compared and no queued trial still lowers a precision the incumbent
+    /// keeps full.
     fn runner_up_entry(&mut self, incumbent: (usize, usize)) -> Option<(usize, usize)> {
-        let (form, choice, _) = self.runner_up?;
-        if form == incumbent.0 {
-            self.runner_up = None;
+        if self.near_ties.is_empty() {
             return None;
         }
-        let (then, now) = (self.choices[choice], self.choices[incumbent.1]);
-        if then.matrix_inputs == now.matrix_inputs && then.gradient_inputs == now.gradient_inputs {
-            return None;
-        }
+        let now = self.choices[incumbent.1];
         // The re-measure must not take the place of a trial that first lowers
         // the precision of an input kind. SmolLM2 training on RX 7900 XT fits
         // 13-16 trials: run right after the matrix-input win, it pushed reduced
@@ -1042,15 +1038,39 @@ impl Implementations {
         }) {
             return None;
         }
-        // A pair the order has run already is no second comparison: drop
-        // it and leave the retry to a later near-tie.
-        self.runner_up = None;
-        let entry = (form, incumbent.1);
-        if !self.order.tried.insert(entry) {
-            return None;
+        // The incumbent may have changed form since a tie was recorded.
+        // SmolVLA training on RX 7900 XT: graph 2 ties graph 0 in F32, then
+        // graph 13 (graph 2's plan with other tiles, 739 dispatches each)
+        // wins with blocked attention. Retrying graph 2 with F16 compared
+        // the same plan twice, lost, and graph 8 (771 dispatches), tied
+        // just behind it, was never tried: 4.87-5.01 ms against 4.51-4.67
+        // in the searches that retried graph 8.
+        let size = self.dispatches.get(&incumbent).copied();
+        self.near_ties.sort_by(|a, b| a.2.total_cmp(&b.2));
+        let mut index = 0;
+        while let Some(&(form, choice, _)) = self.near_ties.get(index) {
+            if form == incumbent.0
+                || size.is_some_and(|size| self.dispatches.get(&(form, choice)) == Some(&size))
+            {
+                self.near_ties.remove(index);
+                continue;
+            }
+            let then = self.choices[choice];
+            if then.matrix_inputs == now.matrix_inputs
+                && then.gradient_inputs == now.gradient_inputs
+            {
+                index += 1;
+                continue;
+            }
+            // A pair the order has run already is no second comparison.
+            self.near_ties.remove(index);
+            let entry = (form, incumbent.1);
+            if self.order.tried.insert(entry) {
+                self.runner_up_tried = true;
+                return Some(entry);
+            }
         }
-        self.runner_up_tried = true;
-        Some(entry)
+        None
     }
 
     fn enable_block_attention(&mut self) {
@@ -2099,11 +2119,10 @@ impl measure::Frontier for Implementations {
         if count(origin.form, origin.choice) == count(incumbent.form, incumbent.choice) {
             return;
         }
-        if self
-            .runner_up
-            .is_none_or(|(_, _, narrowest)| ratio < narrowest)
-        {
-            self.runner_up = Some((origin.form, origin.choice, ratio));
+        match self.near_ties.iter_mut().find(|tie| tie.0 == origin.form) {
+            Some(tie) if ratio < tie.2 => *tie = (origin.form, origin.choice, ratio),
+            Some(_) => {}
+            None => self.near_ties.push((origin.form, origin.choice, ratio)),
         }
     }
 
@@ -3715,10 +3734,10 @@ mod tests {
         frontier.lost(origin(1, 0), origin(0, 0), 1.05);
         frontier.dispatches.insert((1, 0), 40);
         frontier.lost(origin(1, 0), origin(0, 0), 1.01);
-        assert!(frontier.runner_up.is_none());
+        assert!(frontier.near_ties.is_empty());
         frontier.dispatches.insert((1, 0), 48);
         frontier.lost(origin(1, 0), origin(0, 0), 1.01);
-        assert_eq!(frontier.runner_up, Some((1, 0, 1.01)));
+        assert_eq!(frontier.near_ties, [(1, 0, 1.01)]);
         // A win that keeps the products' precision does not bring it back.
         let blocked = frontier.choices.len();
         frontier.choices.push(AxisChoice {
@@ -3751,7 +3770,7 @@ mod tests {
         assert_eq!(frontier.runner_up_entry((0, f16)), Some((1, f16)));
         assert_eq!(frontier.runner_up_entry((0, f16)), None);
         frontier.lost(origin(1, 0), origin(0, 0), 1.0);
-        assert!(frontier.runner_up.is_none());
+        assert!(frontier.near_ties.is_empty());
     }
 
     #[test]
@@ -3776,17 +3795,38 @@ mod tests {
             }
         }
         frontier.lost(origin(1, 0), origin(0, 0), f64::NAN);
-        assert!(frontier.runner_up.is_none());
+        assert!(frontier.near_ties.is_empty());
         frontier.lost(origin(1, 0), origin(0, 0), 1.01);
         // The order ran form 1 with F16 before the incumbent's F16 win.
         frontier.order.tried.insert((1, f16));
         assert_eq!(frontier.runner_up_entry((0, f16)), None);
-        assert!(frontier.runner_up.is_none());
+        assert!(frontier.near_ties.is_empty());
         frontier.lost(origin(2, f16), origin(0, f16), 1.02);
         assert_eq!(
             frontier.runner_up_entry((0, gradients)),
             Some((2, gradients))
         );
+    }
+
+    #[test]
+    fn a_near_tie_with_the_incumbents_plan_size_gives_way_to_the_next() {
+        use measure::Frontier as _;
+        let mut frontier = attention_forms(4);
+        let origin = |form, choice| measure::Origin { form, choice };
+        let f16 = frontier.choices.len();
+        frontier.choices.push(AxisChoice {
+            matrix_inputs: Some(crate::DType::F16),
+            ..frontier.choices[0]
+        });
+        frontier.order.choices = frontier.choices.len();
+        // SmolVLA training on RX 7900 XT: forms 1 and 3 share a plan size
+        // and 3 takes the lead after both tied form 0.
+        for (form, choice, count) in [(0, 0, 555), (1, 0, 739), (2, 0, 771), (3, f16, 739)] {
+            frontier.dispatches.insert((form, choice), count);
+        }
+        frontier.lost(origin(1, 0), origin(0, 0), 0.987);
+        frontier.lost(origin(2, 0), origin(0, 0), 0.993);
+        assert_eq!(frontier.runner_up_entry((3, f16)), Some((2, f16)));
     }
 
     #[test]
