@@ -1,5 +1,11 @@
 # Unreleased
 
+- A RmsNorm is no longer folded into the cooperative load of a product that
+  reads it as a transposed A (`MatMulAT`, `FusedMatMulATAdd`). The fold's
+  factors index the rows and K columns of a plain A, so
+  `matmul_at(rms_norm(x), w)` returned wrong values on devices with
+  cooperative matrices. The product now reads the normalized tensor.
+
 - A kernel race that reads GPU timestamps opens every timed submission with
   one more pass, which runs the first candidate once and whose time is
   dropped. On an Arc B570 the first pass after the GPU wakes from idle reads
