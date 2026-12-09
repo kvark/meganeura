@@ -1,7 +1,8 @@
 # One collection pass for the operator tables
 
-Timings behind Tables 1, 6 and 7, the size paragraph that opens Section 5 and
-Section 6 of the paper, collected on December 8, 2026 in one pass per GPU.
+Timings behind Tables 1, 6, 7 and 8, the size paragraph that opens Section 5
+and Section 6 of the paper, collected on December 8 and 9, 2026 in one pass
+per GPU and one more on the Arc for the Mesa table.
 
 | | |
 |---|---|
@@ -40,6 +41,12 @@ Section 6 of the paper, collected on December 8, 2026 in one pass per GPU.
   ended on, how many dispatches use cooperative matrices, how many of those
   have half-precision operands, and their tiles. The harness is Inferena,
   which is outside this repository.
+- `mesa.tsv`: Table 8. Four products under six self-built Mesa drivers (the
+  builds and patches of [`../intel-mesa`](../intel-mesa)), each with the
+  generic kernel, the specialized kernel (`GAP_STATIC_DIMENSIONS=1`) and the
+  kernel the tuner selects, three processes per cell with the shader cache
+  disabled. Four more rows record that Mesa 26.3.1's default compiler, Jay,
+  fails the engine's F16 qualification. `run_mesa.py` is the runner.
 - `iwocl_probe.rs`: the operator probe, an example program for the engine.
   Copy it into `examples/` of a Meganeura checkout and build it with
   `cargo build --release --example iwocl_probe`.
@@ -67,6 +74,15 @@ baseline samples were bimodal and the race's noise margin covered the
 difference.
 
 ## What the set shows beyond the paper's tables
+
+- On the Arc the tuner often keeps the generic kernel where the specialized
+  one is 13 to 21% faster: in three of three processes on self-built Mesa
+  26.0.3 for the square product and the language-model projection, and on
+  26.3.1 with both patches. Its race takes six sample pairs of a few
+  milliseconds; the baseline samples scatter between 0.092 and 0.146 ms and
+  the noise margin exceeds the lead, so it stops after 0.13 s of a 15 s
+  budget. On Ubuntu's build with the shader cache on, five of five processes
+  selected the specialized kernel.
 
 - On the RTX 5070 this pass runs large products 3 to 4% slower than the
   processes of earlier in the day, the library included. Compare within the

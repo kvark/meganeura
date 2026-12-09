@@ -30,7 +30,9 @@ Best tile per kernel, median of three fresh processes, C operand off
 
 The talk's figures are reproduced with F16 accumulation. With F32
 accumulation, which is what the paper times, the benchmark is level with
-cuBLAS at 4096³ (2202–2345 µs in November) and behind it at 1024³ (37.5 µs).
+cuBLAS at 4096³ (2202–2345 µs in November; 2144 µs in the pass of the same
+day in `../operator-recollection`, 2216 µs with an F32 result) and behind it
+at 1024³ (37.6 µs).
 The benchmark passes its correctness mode on both GPUs (214 cases on the
 RTX 5070, 32 on the B570).
 

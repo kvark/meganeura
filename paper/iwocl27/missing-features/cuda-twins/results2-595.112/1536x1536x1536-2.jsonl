@@ -1,0 +1,10 @@
+{"variant":"sync-256","M":1536,"N":1536,"K":1536,"us":165.863,"tflops":43.70,"max_abs_err_rel":0,"regs":225,"local_bytes":0,"smem":50272,"threads":256,"samples":30}
+{"variant":"sync-d2-256","M":1536,"N":1536,"K":1536,"us":157.295,"tflops":46.08,"max_abs_err_rel":0,"regs":242,"local_bytes":0,"smem":50272,"threads":256,"samples":30}
+{"variant":"cpasync-256","M":1536,"N":1536,"K":1536,"us":164.914,"tflops":43.95,"max_abs_err_rel":0,"regs":199,"local_bytes":0,"smem":99456,"threads":256,"samples":30}
+{"variant":"tma-256","M":1536,"N":1536,"K":1536,"us":148.800,"tflops":48.71,"max_abs_err_rel":0,"regs":186,"local_bytes":0,"smem":99456,"threads":256,"samples":30}
+{"variant":"tma-256-s2","M":1536,"N":1536,"K":1536,"us":149.776,"tflops":48.39,"max_abs_err_rel":0,"regs":184,"local_bytes":0,"smem":50272,"threads":256,"samples":30}
+{"variant":"ws","M":1536,"N":1536,"K":1536,"us":146.705,"tflops":49.40,"max_abs_err_rel":0,"regs":168,"local_bytes":8,"smem":99456,"threads":384,"samples":30}
+{"variant":"sync","M":1536,"N":1536,"K":1536,"us":132.403,"tflops":54.74,"max_abs_err_rel":0,"regs":142,"local_bytes":0,"smem":33888,"threads":256,"samples":30}
+{"variant":"sync-d2","M":1536,"N":1536,"K":1536,"us":123.676,"tflops":58.60,"max_abs_err_rel":0,"regs":154,"local_bytes":0,"smem":33888,"threads":256,"samples":30}
+{"variant":"tma","M":1536,"N":1536,"K":1536,"us":120.873,"tflops":59.96,"max_abs_err_rel":0,"regs":114,"local_bytes":0,"smem":50288,"threads":256,"samples":30}
+{"variant":"tma-s2","M":1536,"N":1536,"K":1536,"us":111.451,"tflops":65.03,"max_abs_err_rel":0,"regs":119,"local_bytes":0,"smem":33888,"threads":256,"samples":30}

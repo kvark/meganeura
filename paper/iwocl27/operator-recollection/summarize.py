@@ -66,7 +66,30 @@ def models():
                   f"{statistics.median(new) / median:8.3f}")
 
 
+def mesa():
+    times = collections.defaultdict(list)
+    picks = collections.defaultdict(collections.Counter)
+    for row in read("mesa.tsv"):
+        if row["us"] in ("FAILED", "TIMEOUT"):
+            continue
+        key = (row["product"], row["kernel_form"], row["mesa"])
+        times[key].append(float(row["us"]))
+        picks[key][row["kernel"]] += 1
+    drivers = ["26.0.3", "26.0.3+B", "26.3.1", "26.3.1+A", "26.3.1+B", "26.3.1+A+B"]
+    print("\nArc B570 under self-built Mesa: median us")
+    print("product".ljust(15) + "kernel".ljust(13) + "".join(d.ljust(12) for d in drivers))
+    for product in ("square-1024", "llm-ff-up", "unet-ff-up", "whisper-ff-up"):
+        for form in ("generic", "specialized", "tuned"):
+            print(product.ljust(15) + form.ljust(13)
+                  + "".join(f"{statistics.median(times[(product, form, d)]):.1f}".ljust(12) for d in drivers))
+    print("\nArc B570 under self-built Mesa: kernel selected by tuning")
+    for product in ("square-1024", "llm-ff-up", "unet-ff-up", "whisper-ff-up"):
+        for d in drivers:
+            print(f"  {product:15s}{d:12s}{dict(picks[(product, 'tuned', d)])}")
+
+
 if __name__ == "__main__":
     cells()
     variants()
     models()
+    mesa()

@@ -1,0 +1,14 @@
+{"variant":"ws192-realloc","M":4096,"N":4096,"K":4096,"skipped":"tile does not divide"}
+{"variant":"ws192","M":4096,"N":4096,"K":4096,"skipped":"tile does not divide"}
+{"variant":"tma-192","M":4096,"N":4096,"K":4096,"skipped":"tile does not divide"}
+{"variant":"ws-realloc","M":4096,"N":4096,"K":4096,"us":2075.135,"tflops":66.23,"max_abs_err_rel":0,"regs":168,"local_bytes":0,"smem":99456,"threads":384,"samples":30}
+{"variant":"ws","M":4096,"N":4096,"K":4096,"us":2075.414,"tflops":66.22,"max_abs_err_rel":0,"regs":168,"local_bytes":8,"smem":99456,"threads":384,"samples":30}
+{"variant":"tma-256-s2","M":4096,"N":4096,"K":4096,"us":2150.930,"tflops":63.90,"max_abs_err_rel":0,"regs":184,"local_bytes":0,"smem":50272,"threads":256,"samples":30}
+{"variant":"tma-256","M":4096,"N":4096,"K":4096,"us":2133.404,"tflops":64.42,"max_abs_err_rel":0,"regs":186,"local_bytes":0,"smem":99456,"threads":256,"samples":30}
+{"variant":"tma-s2","M":4096,"N":4096,"K":4096,"us":2117.625,"tflops":64.90,"max_abs_err_rel":0,"regs":119,"local_bytes":0,"smem":33888,"threads":256,"samples":30}
+{"variant":"tma","M":4096,"N":4096,"K":4096,"us":2255.529,"tflops":60.93,"max_abs_err_rel":0,"regs":114,"local_bytes":0,"smem":50288,"threads":256,"samples":30}
+{"variant":"cpasync","M":4096,"N":4096,"K":4096,"us":2446.331,"tflops":56.18,"max_abs_err_rel":0,"regs":128,"local_bytes":0,"smem":50288,"threads":256,"samples":30}
+{"variant":"sync-d2-256","M":4096,"N":4096,"K":4096,"us":2239.558,"tflops":61.37,"max_abs_err_rel":0,"regs":242,"local_bytes":0,"smem":50272,"threads":256,"samples":30}
+{"variant":"sync-d2","M":4096,"N":4096,"K":4096,"us":2365.409,"tflops":58.10,"max_abs_err_rel":0,"regs":154,"local_bytes":0,"smem":33888,"threads":256,"samples":30}
+{"variant":"sync","M":4096,"N":4096,"K":4096,"us":2481.188,"tflops":55.39,"max_abs_err_rel":0,"regs":142,"local_bytes":0,"smem":33888,"threads":256,"samples":30}
+{"variant":"cublas","M":4096,"N":4096,"K":4096,"us":2218.013,"tflops":61.96,"max_abs_err_rel":0,"regs":0,"local_bytes":0,"smem":0,"threads":0,"samples":30}

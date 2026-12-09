@@ -70,7 +70,7 @@ a product. With constant strides our tuned Vulkan kernel finishes 2048³ and
 4096³ products within 4% of cuBLAS; smaller products remain 1.2 to 2.3 times
 slower. On Intel, a stride known at compile time, a
 two-dimensional block read and an alignment the specification already
-guarantees each move a product by 13–37% in Mesa, while Intel's SYCL compiler
+guarantees each move a product by 12–37% in Mesa, while Intel's SYCL compiler
 issues block reads for the same SPIR-V operations without help. We provide the
 probes, the driver patches and a procedure for asking the same question of
 another stack.
@@ -102,11 +102,12 @@ cores, matrix multiplication, performance portability.
    December 8 for Tables 1, 6 and 7, the Arc's operator timings and Section 6,
    in one pass per GPU at the head of pull request #445 with NVIDIA 595.112
    and the distribution's Mesa 26.0.3; data and scripts are in
-   `operator-recollection/`. Still to do at the same revision:
-   - Table 8 and Sections 5.2–5.4, which need the two self-built Mesa
-     versions and used a probe binary from PR #350's head;
-   - the public benchmark paragraph of Section 4.3, in three processes;
-   - the CUDA twins and the Triton sweep under driver 595.112;
+   `operator-recollection/`. Table 8 followed on December 9 with the six
+   self-built Mesa drivers in one set; it agrees with the November table
+   within 3% in every cell. Still to do at the same revision:
+   - the Triton sweep of Table 3 under driver 595.112 (the CUDA twins were
+     repeated on December 9 and their feature differences held within 1.5
+     percentage points);
    - name the final revision once #445 is merged, since the commit will
      change.
    The pass also found that the Arc falls behind with size: the tuned Vulkan
@@ -128,8 +129,17 @@ cores, matrix multiplication, performance portability.
    compilers, a factor of two.
 3. **Look at the Arc B570 selection on main.** In one run the tuner kept the
    generic kernel although the specialized one measured 20% faster. In the
-   December 8 pass all five tuned processes selected the specialized kernel,
-   so the paper's numbers do not depend on it.
+   December 8 pass on Ubuntu's Mesa all five tuned processes selected the
+   specialized kernel. In the December 9 pass on the self-built drivers, with
+   the shader cache disabled, the tuner kept the generic kernel in three of
+   three processes on Mesa 26.0.3 (109.5 µs where the specialized kernel takes
+   92.9) and on 26.3.1 with both patches (94.5 against 82.4, and 41.0 against
+   32.3 for the language-model projection). The race reports show why: six
+   sample pairs of a few milliseconds, baseline samples between 0.092 and
+   0.146 ms, and a noise margin larger than a 26% lead; the race ends after
+   0.13 s of a 15 s budget. The paper's tables force the kernel and do not
+   depend on it, but an Arc user of the engine does. `mesa.tsv` in
+   `operator-recollection/` has the tuned rows.
 4. **Time the Hopper probe.** The runner and build script are in
    `capacity-and-stride/hopper`. Without an H100 the paper can only say that
    datacenter parts depend on these features more.

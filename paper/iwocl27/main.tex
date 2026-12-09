@@ -57,7 +57,7 @@ a product. With constant strides our tuned Vulkan kernel finishes \cube{2048}
 and \cube{4096} products within 4\% of cuBLAS; smaller products remain 1.2
 to 2.3 times slower. On Intel, a stride known at compile time, a
 two-dimensional block read and an alignment the specification already
-guarantees each move a product by 13--37\% in Mesa, while Intel's SYCL compiler
+guarantees each move a product by 12--37\% in Mesa, while Intel's SYCL compiler
 issues block reads for the same SPIR-V operations without help. We provide the
 probes, the driver patches and a procedure for asking the same question of
 another stack.
@@ -191,7 +191,7 @@ Vulkan allows, every winner fits in 12 to 32\,KiB
 (Section~\ref{sec:capacity}).
 \item \textbf{The features a portable kernel cannot express are worth
 6--11\%} on consumer Blackwell inside one kernel family: asynchronous tensor
-copies 4--10\%, warp specialization up to 2.4\% more, and register
+copies 4--11\%, warp specialization up to 2.4\% more, and register
 reallocation only as the enabler of a larger tile. Cluster multicast is
 emulated in software on this GPU (Section~\ref{sec:twins}).
 \item \textbf{The driver does not use them on the program's behalf.}
@@ -209,7 +209,7 @@ constant stride takes it to 41\us. The tuned kernel then finishes
 \cube{2048} and \cube{4096} within 4\% of cuBLAS
 (Section~\ref{sec:staging}). In Mesa's Intel
 compiler, a constant stride, a block read and a declared alignment are worth
-14\%, 13\% and 37\% (Section~\ref{sec:intel}).
+15\%, 12\% and 37\% (Section~\ref{sec:intel}).
 \item \textbf{Two compilers disagree about the same SPIR-V operations.}
 DPC++ lowers \code{joint\_matrix} to the SPIR-V cooperative matrix operations a
 Vulkan shader uses. Intel's compiler issues block reads for them whether or
@@ -360,9 +360,9 @@ All measurements run on one desktop with a Core i5-12400F, Ubuntu~26.04 and
 Linux~7.0, holding both GPUs. The GeForce RTX~5070 (Blackwell, 48
 multiprocessors) runs Vulkan and CUDA~13.1, with cuBLAS, PyTorch~2.13 and
 Triton~3.7.1~\cite{tillet2019triton} as the vendor-side controls. Its
-driver was 595.91 for Sections~\ref{sec:capacity} and~\ref{sec:twins} and
-Table~\ref{tab:sass}, and 595.112 for Tables~\ref{tab:gap},
-\ref{tab:stride} and~\ref{tab:staging}. The Arc B570 (Xe2) runs Vulkan
+driver was 595.91 for Section~\ref{sec:capacity}, the Triton control of
+Section~\ref{sec:twins} and Table~\ref{tab:sass}, and 595.112 for
+everything else. The Arc B570 (Xe2) runs Vulkan
 through Mesa's ANV driver, in versions 26.0.3 and 26.3.1 that we build
 ourselves so that patched and unpatched drivers differ only in the patch,
 and SYCL through Intel's LLVM release 7.2.0 on Level Zero, with oneDNN
@@ -514,43 +514,43 @@ shape. $^\dagger$ produces wrong results intermittently; see text.}
 Variant & In Vulkan? & Registers & \cube{1024} & \cube{1536} &
 \product{3072}{4096}{4096} & \cube{4096} \\
 \midrule
-\code{sync}            & yes & 142 & 58.75 & 135.1 & 1901 & 2558 \\
-\code{sync-d2}         & yes & 154 & 55.91 & 128.6 & 1803 & 2428 \\
-\code{sync-d2-256}     & yes & 242 & 53.62 & 156.2 & 1718 & 2315 \\
-\code{cpasync}         & no  & 128 & 58.15 & 133.1 & 1882 & 2513 \\
-\code{tma}             & no  & 114 & 54.18 & 122.5 & 1750 & 2356 \\
-\code{tma-s2}          & no  & 119 & 50.46 & 116.3 & 1634 & 2207 \\
-\code{tma-256}         & no  & 186 & 51.03 & 149.2 & 1639 & 2180 \\
-\code{ws}              & no  & 168 & 49.98 & 145.7 & 1603 & 2168 \\
-\code{ws-realloc}      & no  & 40 / 232 & 49.58 & 146.5 & 1605 & 2168 \\
-\code{tma-192}         & no  & 242 & --    & 116.5 & 1767 & -- \\
-\code{ws192}           & no  & 168, spills & -- & 347.3 & 5195$^\dagger$ & -- \\
-\code{ws192-realloc}   & no  & 40 / 232 & --    & 114.0 & 1749 & -- \\
-\code{tma-mc}          & no  & 124 & 646\,480 & 1\,462\,305 & -- & -- \\
+\code{sync}            & yes & 142 & 58.27 & 132.3 & 1836 & 2481 \\
+\code{sync-d2}         & yes & 154 & 55.51 & 123.7 & 1748 & 2356 \\
+\code{sync-d2-256}     & yes & 242 & 53.20 & 155.7 & 1655 & 2240 \\
+\code{cpasync}         & no  & 128 & 57.70 & 131.0 & 1829 & 2446 \\
+\code{tma}             & no  & 114 & 53.80 & 120.8 & 1683 & 2256 \\
+\code{tma-s2}          & no  & 119 & 50.06 & 111.5 & 1584 & 2126 \\
+\code{tma-256}         & no  & 186 & 50.66 & 148.8 & 1589 & 2133 \\
+\code{ws}              & no  & 168 & 49.58 & 145.2 & 1556 & 2092 \\
+\code{ws-realloc}      & no  & 40 / 232 & 49.23 & 144.6 & 1550 & 2096 \\
+\code{tma-192}         & no  & 242 & --    & 113.4 & 1748 & -- \\
+\code{ws192}           & no  & 168, spills & -- & 343.4 & 5013$^\dagger$ & -- \\
+\code{ws192-realloc}   & no  & 40 / 232 & --    & 110.4 & 1702 & -- \\
+\code{tma-mc}          & no  & 124 & 642\,910 & 1\,459\,464 & -- & -- \\
 \midrule
-Best expressible in Vulkan   & & & 53.62 & 128.6 & 1718 & 2315 \\
-Best using the features      & & & 49.58 & 114.0 & 1603 & 2168 \\
-Difference                   & & & $-7.5\%$ & $-11.4\%$ & $-6.7\%$ & $-6.3\%$ \\
+Best expressible in Vulkan   & & & 53.20 & 123.7 & 1655 & 2240 \\
+Best using the features      & & & 49.23 & 110.4 & 1550 & 2092 \\
+Difference                   & & & $-7.5\%$ & $-10.8\%$ & $-6.3\%$ & $-6.6\%$ \\
 \midrule
-cuBLAS                 &     &     & 40.83 & 122.6 & 1732 & 2333 \\
+cuBLAS                 &     &     & 38.42 & 114.4 & 1663 & 2218 \\
 \bottomrule
 \end{tabular}
 \end{table*}
 
 \paragraph{Asynchronous tensor copies.}
 At the same tile and with the best pipeline depth for each side, TMA is
-9--10\% faster than ordinary loads at $128{\times}128$ (\code{sync-d2} to
-\code{tma-s2}) and 4--6\% faster at $128{\times}256$, in the processes of
+9--11\% faster than ordinary loads at $128{\times}128$ (\code{sync-d2} to
+\code{tma-s2}) and 4--5\% faster at $128{\times}256$, in the processes of
 Table~\ref{tab:twins} and in a second set of equal-tile controls. Ordinary
 loads need a second tile held in registers to come that close: 242 registers
 per thread at $128{\times}256$ against 186 for TMA. \code{cp.async} gains
-1--2\% over single-tile ordinary loads in this family. A separate Triton
+about 1\% over single-tile ordinary loads in this family. A separate Triton
 control, which changes pipeline depth and copy instruction together, loses
 8.9\% on the square product when it goes from three stages of asynchronous
 copies to one stage of ordinary loads (37.5 to 40.8\us).
 
 \paragraph{Warp specialization and register reallocation.}
-On top of TMA at the same tile, the specialized kernel is another 0.5--2.4\%
+On top of TMA at the same tile, the specialized kernel is another 1.4--2.4\%
 faster. Its larger role is to make a bigger tile possible. At
 $128{\times}256$ the consumers fit in the 168 registers a 384-thread block
 allows and reallocation changes nothing. At $192{\times}256$ they do not fit.
@@ -560,7 +560,7 @@ at \cube{1536}.
 
 The spilling kernel also taught us something about validation. At
 \product{3072}{4096}{4096} it computed wrong results in one of the three timed
-processes, and then in 7 of 10 further ones: a few hundred to 1800 wrong
+processes under each driver version, and in 7 of 10 further ones: a few hundred to 1800 wrong
 elements per failing launch. In the launch we mapped they formed a 16-row band
 in the accumulators of several warps, in 3 of the 256 blocks. It never failed at \cube{1536}, and never under NVIDIA's race and
 memory checker, where all 20 instrumented launches were correct. The
@@ -584,7 +584,7 @@ that only the machine code reveals.
 \paragraph{Clusters.}
 Cluster launch and reading a neighbour's shared memory work on the RTX~5070.
 TMA multicast compiles to a call into a driver routine, with a warning that it
-will be slow, and takes 646\,ms for the square product against 54\us{} for
+will be slow, and takes 643\,ms for the square product against 54\us{} for
 plain TMA. The assembler rejects \code{wgmma} and \code{tcgen05} for this GPU.
 What clusters offer a matrix product cannot be measured as a speedup here.
 
@@ -696,15 +696,15 @@ The author of the cooperative matrix extensions publishes a benchmark with
 two kernels, one that stages operands in the shader and one that uses
 tensor-addressed loads with constant dimensions~\cite{bolz2025coopmat2}. On
 our RTX~5070 both reach 61--63\,TFLOP/s at \cube{4096} with F32 accumulation
-(2181--2244\us), where cuBLAS takes 2202--2345\us, and 40\,TFLOP/s at
-\cube{1024} (53\us). Their machine code has 128-bit global loads and no
+(2181--2244\us), where cuBLAS took 2144\us{} the same day and 2216\us{}
+when asked for an F32 result (Section~\ref{sec:staging}), and 40\,TFLOP/s
+at \cube{1024} (53\us). Their machine code has 128-bit global loads and no
 asynchronous copy. With F16 accumulation the same kernels reach
 96--107\,TFLOP/s, which matches the rates the talk reports for an RTX~4070;
 those rates do not apply to the F32-accumulating products this paper times. The benchmark passes its own correctness mode on the Arc~B570, where
 its staged kernel reaches 1.9\,TFLOP/s at \cube{1024} through Mesa~26.0.3,
 about a tenth of \system{}'s kernel on the same GPU. We have not investigated
-why. \todo{repeat in three processes at the pinned revision; find the cause
-on the Arc}
+why. \todo{find the cause on the Arc}
 
 \subsection{Ordinary loads in our own kernel}
 \label{sec:staging}
@@ -755,8 +755,8 @@ the shader removes 30--52\% of the time and a constant stride 50--58\%. The
 compiler's staging, with 128-bit loads, is 12--28\% faster than ours with
 64-bit loads. Nothing here is asynchronous. The staged kernel is the
 \code{sync} twin of Section~\ref{sec:twins} written in a shading language, and
-at 47\us{} it is in the range of the best twins (50--54\us{} in their own
-processes).
+at 47\us{} it is ahead of every twin (49--58\us{} in their own processes),
+whose large tiles do not suit this size.
 
 The tuner chooses among tiles and loading forms by racing them on the device.
 Before the second change it selected kernels that stage in the shader for
@@ -830,13 +830,13 @@ which makes the right operand's stride a constant in the load. The tuner
 treats the specialized shader as one more candidate.
 
 On unmodified Mesa 26.0.3, specialization alone takes the square product from
-110.7 to 95.7\us. No block read is involved yet, and we did not isolate
+109.1 to 92.9\us. No block read is involved yet, and we did not isolate
 which simplification the constant dimensions enable. We then changed the compiler to lower a cooperative
 load of a row-major F16 right operand to a block read with the \code{dpas}
 packing when the stride is a suitable constant. Uniform strides, other
 layouts and bounds-checked buffers keep the ordinary path. The specialized
 kernel then contains two block reads feeding the same four \code{dpas}
-instructions and takes 83.1\us. The generic kernel contains none and is
+instructions and takes 82.1\us. The generic kernel contains none and is
 unchanged. Loading the left operand through block reads as well was slower,
 and so was a wider workgroup.
 
@@ -847,11 +847,10 @@ and so was a wider workgroup.
 \caption{Arc B570, F16 products through Vulkan cooperative matrices under
 Mesa's BRW compiler. ``+B'' adds our block-read patch, ``+A'' our alignment
 patch. Generic kernels read dimensions from a uniform buffer; specialized
-kernels embed them. Times in \textmu s, medians of three fresh processes; the
-first column comes from a separate set of processes on the same day, whose
-shared columns agree with this set within about 1\%. Mesa 26.3.1's default
-compiler, Jay, rejects all eight kernels (Section~\ref{sec:jay}).
-\todo{re-collect with the rectangular cooperative path now on main}}
+kernels embed them. Times in \textmu s, medians of three fresh processes in
+one set, at the \system{} revision of Table~\ref{tab:staging}. Mesa
+26.3.1's default compiler, Jay, rejects all eight kernels
+(Section~\ref{sec:jay}).}
 \label{tab:mesa}
 \begin{tabular}{llrrrrrr}
 \toprule
@@ -860,24 +859,24 @@ compiler, Jay, rejects all eight kernels (Section~\ref{sec:jay}).
 Product & Kernel & stock & +B & stock & +A & +B & +A+B \\
 \midrule
 \multirow{2}{*}{\product{1024}{1024}{1024}}
- & generic     & 110.7 & 111.1 & 148.4 & 93.4  & 148.5 & 92.4 \\
- & specialized & 95.7  & 83.2  & 126.7 & 100.3 & 110.2 & 82.9 \\
+ & generic     & 109.1 & 108.9 & 148.3 & 93.1  & 148.6 & 92.4 \\
+ & specialized & 92.9  & 82.1  & 126.5 & 100.2 & 109.8 & 82.4 \\
 \multirow{2}{*}{\product{512}{576}{1536}}
- & generic     & 50.3  & 49.7  & 66.8  & 40.7  & 67.1  & 40.7 \\
- & specialized & 42.1  & 36.7  & 38.7  & 38.7  & 32.2  & 32.2 \\
+ & generic     & 49.6  & 49.6  & 67.4  & 40.9  & 67.4  & 40.9 \\
+ & specialized & 42.1  & 36.8  & 38.7  & 38.7  & 32.2  & 32.3 \\
 \multirow{2}{*}{\product{64}{256}{1024}}
- & generic     & 10.1  & 10.2  & 11.5  & 7.3   & 11.5  & 7.3 \\
- & specialized & 10.1  & 8.9   & 6.7   & 6.7   & 5.7   & 5.7 \\
+ & generic     & 10.0  & 10.0  & 11.4  & 7.4   & 11.4  & 7.4 \\
+ & specialized & 10.2  & 9.0   & 6.7   & 6.7   & 5.7   & 5.7 \\
 \multirow{2}{*}{\product{1500}{384}{1536}}
- & generic     & 155.7 & 155.1 & 124.9 & 125.0 & 124.9 & 125.1 \\
- & specialized & 156.4 & 156.4 & 121.6 & 121.6 & 121.6 & 121.6 \\
+ & generic     & 155.3 & 155.3 & 124.7 & 124.6 & 124.7 & 124.7 \\
+ & specialized & 156.6 & 156.6 & 122.0 & 122.0 & 122.0 & 122.0 \\
 \bottomrule
 \end{tabular}
 \end{table*}
 
 Mesa 26.3 arrived while this study was under way, and repeating the
 measurements on it changed the picture (Table~\ref{tab:mesa}). Two products
-got faster. The square product got a third slower, 110.7 to 148.4\us{} for
+got faster. The square product got a third slower, 109.1 to 148.3\us{} for
 the generic kernel, with the same four \code{dpas} per iteration.
 
 The machine code shows the difference in the left operand. Under 26.0.3 it is
@@ -898,7 +897,7 @@ valid-usage rule requires the pointer and stride of a cooperative matrix load
 to be aligned to at least the lesser of 16 bytes and the natural alignment of
 a row or column. An 18-line patch declares that alignment in the cast. The
 left operand returns to eight 32-bit loads, the 26.3.1 regression disappears,
-and every generic kernel becomes 16--28\% faster than it was under 26.0.3.
+and every generic kernel becomes 15--26\% faster than it was under 26.0.3.
 With both patches each product is as fast as or faster than its best earlier
 configuration, and the specialized square kernel has 177 instructions where
 it had 208. Outputs are bit-identical to 26.0.3 across all four products and
@@ -998,15 +997,15 @@ Change & Measured in & Time & Within reach of a portable kernel? \\
 \multicolumn{4}{@{}l}{\emph{GeForce RTX 5070}} \\
 Shared memory beyond 48\,KiB & Triton sweep & no gain & not needed \\
 Asynchronous copies, three stages for one & Triton pair & $-8\%$ & no \\
-Tensor copies (TMA) at the same tile & CUDA twins & $-4$ to $-10\%$ & no \\
-Warp specialization on top of TMA & CUDA twins & $-0.5$ to $-2.4\%$ & no \\
+Tensor copies (TMA) at the same tile & CUDA twins & $-4$ to $-11\%$ & no \\
+Warp specialization on top of TMA & CUDA twins & $-1.4$ to $-2.4\%$ & no \\
 Cluster multicast & CUDA twins & emulated, $10^4$ times slower & no \\
 Vector loads staged by the shader & Vulkan & $-52\%$ & yes, in the shader \\
 Stride as a constant & Vulkan & $-53$ to $-58\%$ & yes, by specialization \\
 \midrule
 \multicolumn{4}{@{}l}{\emph{Arc B570}} \\
-Stride as a constant & Vulkan, Mesa 26.0.3 & $-14\%$ & yes, by specialization \\
-Block read of the right operand & Mesa patch & $-13\%$ & compiler \\
+Stride as a constant & Vulkan, Mesa 26.0.3 & $-15\%$ & yes, by specialization \\
+Block read of the right operand & Mesa patch & $-12$ to $-18\%$ & compiler \\
 Declared load alignment & Mesa patch, 26.3.1 & $-37\%$ & compiler \\
 Stride as a constant & SYCL, DPC++ & $-0.7\%$ & already handled \\
 Two-dimensional reads disabled & Triton pair & $+482\%$ & compiler \\
@@ -1160,11 +1159,12 @@ measure the features and say little about the best kernel. The SYCL kernel is mi
 experiments on Intel change compiler options whose effects are coupled to
 tiling. Timings come from several sets of processes over three weeks and are
 compared only within a set. Driver versions matter, as Section~\ref{sec:align}
-shows at length. The CUDA and Triton experiments ran under NVIDIA driver
-595.91 and the Vulkan timings of Tables~\ref{tab:gap}, \ref{tab:stride}
-and~\ref{tab:staging} under 595.112, and the Intel results hold for the Mesa
-versions named. \todo{repeat the CUDA and Triton experiments under the
-current driver}
+shows at length. Section~\ref{sec:capacity}, the Triton control and the
+machine-code survey of Table~\ref{tab:sass} ran under NVIDIA driver 595.91
+and everything else on the GeForce under 595.112. The CUDA twins ran under
+both, and their feature differences agree within 1.5 percentage points. The
+Intel results hold for the Mesa versions named. \todo{repeat the Triton
+sweep under the current driver}
 
 \section{Conclusion}
 
@@ -1174,7 +1174,7 @@ between a portable matrix product and the vendor library came from how the
 compiler lowers an ordinary tile load, and they could be recovered in the
 shader or with small compiler patches: about half on NVIDIA from a constant
 stride or from staging vector loads, which brings large products within 4\%
-of cuBLAS, and 13--37\% on Intel from a constant
+of cuBLAS, and 12--37\% on Intel from a constant
 stride, a block read and an alignment the specification already guarantees. The features that Vulkan and SYCL
 cannot express were worth 6--11\% on consumer hardware, and extra shared
 memory nothing. The practical advice follows from the method: before asking

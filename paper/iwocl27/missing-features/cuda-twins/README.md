@@ -3,6 +3,37 @@
 November 30, 2026. GeForce RTX 5070 (sm_120, 48 SMs), driver 595.91, CUDA 13.1.
 Evidence for the IWOCL talk's claim of which GPU features Vulkan lacks today.
 
+## Repeated under driver 595.112 (December 9)
+
+The same binary, `run.sh`, `run2.sh` and `run_form.sh` again after the driver
+update, three fresh processes each; raw files in `results-595.112/`,
+`results2-595.112/` and `results-form-595.112.jsonl`
+(`python3 summarize.py results-595.112`). The paper's Table 4 uses this set.
+The rest of this file describes the November 30 set under 595.91.
+
+| | 1024³ | 1536³ | 3072×4096×4096 | 4096³ |
+|---|---:|---:|---:|---:|
+| Best ordinary-load kernel, 595.91 | 53.62 | 128.6 | 1718 | 2315 |
+| Best kernel using the features, 595.91 | 49.58 | 114.0 | 1603 | 2168 |
+| Difference | −7.5% | −11.4% | −6.7% | −6.3% |
+| Best ordinary-load kernel, 595.112 | 53.20 | 123.7 | 1655 | 2240 |
+| Best kernel using the features, 595.112 | 49.23 | 110.4 | 1550 | 2092 |
+| Difference | −7.5% | −10.8% | −6.3% | −6.6% |
+| cuBLAS, 595.91 → 595.112 | 40.83 → 38.42 | 122.6 → 114.4 | 1732 → 1663 | 2333 → 2218 |
+
+- The main set runs up to 4% faster than in November and cuBLAS 4 to 7%
+  faster. The equal-tile controls of `run2.sh` agree with November within 1%
+  in every cell, so the shift in the main set is between sets of processes
+  as much as between drivers.
+- TMA against ordinary loads: 9.4 to 10.6% at 128×128 and 4.2 to 5.2% at
+  128×256 (November: 9.1 to 10.0% and 4.5 to 5.8%). Warp specialization on
+  top of TMA: 1.4 to 2.4% (November: 0.5 to 2.4%). `cp.async` against
+  single-tile ordinary loads at 128×128: 0.4 to 1.4%.
+- `ws192` produced wrong results in one of three processes at
+  3072×4096×4096 again.
+- `.shared::cta` against `.shared::cluster`: 2.5 to 7.5% faster for the three
+  kernels without specialization, 0.2 to 0.5% slower for `ws`, as before.
+
 ## Method
 
 `twins.cu` is one GEMM, C = A·Bᵀ with F16 operands (K contiguous), F32
