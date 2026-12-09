@@ -3094,7 +3094,10 @@ pub fn fuse_rmsnorm_into_add(plan: &mut ExecutionPlan) {
 }
 
 /// Replace a single-consumer plain RmsNorm with a row factor and cooperative
-/// matmul prologue. Scalar matmuls keep their materialized normalized input.
+/// matmul prologue. Scalar matmuls keep their materialized normalized input,
+/// and so do products that read A transposed: the prologue's factors index
+/// the rows and K columns of a plain A, and the rows a RmsNorm normalized are
+/// the reduction axis of a transposed one.
 pub fn fuse_rmsnorm_prologues(plan: &mut ExecutionPlan) {
     use std::collections::HashMap;
 
@@ -3122,13 +3125,8 @@ pub fn fuse_rmsnorm_prologues(plan: &mut ExecutionPlan) {
         if !matches!(
             d.kernel,
             Kernel::Cooperative | Kernel::CooperativeTiled { .. }
-        ) || !matches!(
-            d.shader,
-            ShaderEntry::MatMul
-                | ShaderEntry::MatMulAT
-                | ShaderEntry::FusedMatMulAdd
-                | ShaderEntry::FusedMatMulATAdd
-        ) {
+        ) || !matches!(d.shader, ShaderEntry::MatMul | ShaderEntry::FusedMatMulAdd)
+        {
             continue;
         }
         // Skip GEMV variants (M=1) — those use a different kernel path.
