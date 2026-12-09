@@ -98,6 +98,97 @@ fn typed_staging_handles_vector_tails_and_split_output() {
     }
 }
 
+/// A blocked grid holds one block of 32x32 output tiles and a layer per
+/// block, and the kernel's code follows from the grid. Every tile is still
+/// computed once: with direct and staged operands, ragged tails, each layout,
+/// an addend, and uniform or constant dimensions.
+#[test]
+fn typed_kernel_computes_every_tile_of_a_blocked_grid() {
+    let gpu = crate::support::gpu::gpu();
+    if !meganeura::runtime::typed_matrix_supported(&gpu, DType::F16) {
+        eprintln!("native F16 matrices unavailable; skipping device-specific coverage");
+        return;
+    }
+    // Four tile rows by six tile columns, in blocks of [rows, columns].
+    for ([m, n, k], blocked) in [
+        ([128, 192, 32], [2, 2, 6]),
+        ([100, 190, 31], [2, 3, 4]),
+        ([100, 190, 31], [1, 6, 4]),
+    ] {
+        for layout in 0..3 {
+            for add in [false, true] {
+                for specialize in [false, true] {
+                    let g = crate::support::data::layout_graph(
+                        DType::F16,
+                        layout,
+                        add,
+                        false,
+                        [m, n, k],
+                    );
+                    let mut plan = meganeura::compile::compile(&g);
+                    let product = plan
+                        .dispatches
+                        .iter_mut()
+                        .find(|d| matches!(d.kernel, Kernel::CooperativeTyped { .. }))
+                        .unwrap();
+                    assert_eq!(product.workgroups, [4, 6, 1]);
+                    let Kernel::CooperativeTyped {
+                        splits: 1,
+                        specialize: ref mut constant,
+                        ..
+                    } = product.kernel
+                    else {
+                        panic!("{:?}", product.kernel);
+                    };
+                    *constant = specialize;
+                    product.workgroups = blocked;
+                    // One element per row of A selects a row of B.
+                    let mut a = vec![0.0; m * k];
+                    let b: Vec<f32> = (0..k * n).map(|i| (i * 31 % 61 + 1) as f32 / 4.0).collect();
+                    let bias: Vec<f32> = (0..m * n).map(|i| (i % 7) as f32 / 4.0).collect();
+                    let mut session = meganeura::Session::with_context_opts(
+                        plan,
+                        gpu.clone(),
+                        meganeura::SessionOptions {
+                            poison: true,
+                            ..Default::default()
+                        },
+                    );
+                    for row in 0..m {
+                        let inner = (row * 137 + k - 1) % k;
+                        a[if layout == 1 {
+                            inner * m + row
+                        } else {
+                            row * k + inner
+                        }] = 1.0;
+                    }
+                    session.set_parameter("a", &a);
+                    session.set_parameter("b", &b);
+                    if add {
+                        session.set_parameter("bias", &bias);
+                    }
+                    session.step();
+                    session.wait();
+                    let actual = session.read_output(m * n);
+                    for (index, &actual) in actual.iter().enumerate() {
+                        let (row, col) = (index / n, index % n);
+                        let inner = (row * 137 + k - 1) % k;
+                        let expected = b[if layout == 2 {
+                            col * k + inner
+                        } else {
+                            inner * n + col
+                        }] + if add { bias[index] } else { 0.0 };
+                        assert_eq!(
+                            actual, expected,
+                            "{m}x{n}x{k} grid={blocked:?} layout={layout} add={add} specialize={specialize} index={index}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn graph(storage: DType, layout: usize) -> meganeura::Graph {
     crate::support::data::layout_graph(storage, layout, false, false, [M, N, K])
 }

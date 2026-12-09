@@ -13,8 +13,8 @@ fn main(@builtin(workgroup_id) group: vec3<u32>,
         @builtin(subgroup_size) subgroup_size: u32) {
     $DIMS
     $RANGE
-    let row = group.x * 32u;
-    let col = group.y * 32u;
+    let row = $GRID_ROW * 32u;
+    let col = $GRID_COLUMN * 32u;
     // Pair eight-row tiles when there are too few subgroups to cover all
     // row blocks in one pass. Eight-column tiles also compute the right half.
     let subgroups = $THREADSu / subgroup_size;

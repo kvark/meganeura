@@ -1173,12 +1173,19 @@ pub struct TypedMatmulLayout {
     pub direct_inputs: bool,
     /// Shape-specialized alternative to uniform dimensions. Part of pipeline identity.
     pub dimensions: Option<[u32; 3]>,
+    /// `[blocks along the rows, tile rows, tile columns]`: the grid is one
+    /// block of 32x32 output tiles with a layer per block. Consecutive
+    /// layers walk down one strip of tile columns before the next strip
+    /// (column-major block order). Requires an unsplit product whose tiles
+    /// the blocks cover exactly. Part of pipeline identity.
+    pub blocks: Option<[u32; 3]>,
 }
 
 impl TypedMatmulLayout {
     pub fn for_product(types: MatrixTypes, addend: bool, [m, n, k]: [u32; 3]) -> Self {
         Self {
             dimensions: None,
+            blocks: None,
             vectorized: (u64::from(m) * u64::from(k)).is_multiple_of(4)
                 && (u64::from(k) * u64::from(n)).is_multiple_of(4),
             direct_inputs: matches!(types.multiply, crate::DType::F16 | crate::DType::BF16)
@@ -1195,7 +1202,10 @@ impl TypedMatmulLayout {
     /// stored dense kernel, which stages every operand; all others use the
     /// checked generator.
     pub(crate) fn uses_stored_kernel(self, shape: [u32; 3]) -> bool {
-        shape == [16, 16, 16] && self.vectorized && self.dimensions.is_none()
+        shape == [16, 16, 16]
+            && self.vectorized
+            && self.dimensions.is_none()
+            && self.blocks.is_none()
     }
 }
 
