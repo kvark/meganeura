@@ -5,6 +5,41 @@
 > there, so `analyze.py` and `hopper/run.py` need those files restored or
 > rebuilt before they run. The SYCL timings are in `sycl/timings/`.
 
+# Repeated under NVIDIA driver 595.112, 9 December 2026
+
+The CUDA sweep, the 4096³ control and the reservation experiment were run
+again with the same scripts after the driver update; the paper's Table 3
+uses this set. Files are in `cuda-595.112/`, `cuda-stress-595.112/` and
+`reservation-595.112/`. Finalists were taken from the new screening pass by
+the rule below (the three leaders on each side of 48 KiB), and a winner is
+the finalist with the lowest median over the fresh processes; where two
+medians are equal, which the quantized event timer makes possible, the lower
+mean decides.
+
+| M × K × N | ≤48 KiB, µs | KiB | >48 KiB, µs | KiB |
+|---|---:|---:|---:|---:|
+| 1024 × 1024 × 1024 | 35.80 | 12 | 42.49 | 72 |
+| 512 × 576 × 1536 | 15.58 | 32 | 16.95 | 64 |
+| 1500 × 384 × 1536 | 28.63 | 16 | 36.28 | 64 |
+| 64 × 256 × 1024 | 2.04 | 18 | 3.06 | 64 |
+| 4096 × 4096 × 4096 | 2208 | 40 | 2204 | 96 |
+
+The five winners at or below 48 KiB are the tiles of November. Above it, the
+winners of two products changed to a tile that was a finalist then as well,
+at equal time, and the 4096³ winner changed to a 256×128 tile that was not;
+that control remains a tie, with two of three processes favouring the larger
+kernel.
+Reservation, six fresh processes: 12 → 72 KiB 1.52× (November 1.55×),
+16 → 64 KiB 1.36× (1.35×), 32 → 64 KiB 1.27× (32 → 96 KiB, 1.27×),
+18 → 64 KiB 1.00×.
+
+`triton-control/` holds the one-stage control quoted in Section 4.2 of the
+paper: the 64×64×32 Triton kernel with three stages of `cp.async` against
+one stage of ordinary loads, three fresh processes each in alternating
+order. Under 595.112: 37.56 → 41.02 µs at 1024³ (+9.2%) and 29.08 → 31.39 µs
+for 1500×384×1536 (+8.0%). `timings.tsv` also lists the November runs under
+595.91 (37.49 → 40.81 and 29.08 → 31.28).
+
 # IWOCL experiments, 21 November 2026
 
 ## RTX 5070 shared memory

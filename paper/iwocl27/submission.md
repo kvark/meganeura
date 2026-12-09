@@ -104,10 +104,10 @@ cores, matrix multiplication, performance portability.
    and the distribution's Mesa 26.0.3; data and scripts are in
    `operator-recollection/`. Table 8 followed on December 9 with the six
    self-built Mesa drivers in one set; it agrees with the November table
-   within 3% in every cell. Still to do at the same revision:
-   - the Triton sweep of Table 3 under driver 595.112 (the CUDA twins were
-     repeated on December 9 and their feature differences held within 1.5
-     percentage points);
+   within 3% in every cell. The NVIDIA experiments of Sections 4.1 to 4.3
+   (Triton sweep, reservation, CUDA twins, machine-code survey, Triton
+   control) were repeated under driver 595.112 the same day and no
+   conclusion changed. Still to do:
    - name the final revision once #445 is merged, since the commit will
      change.
    The pass also found that the Arc falls behind with size: the tuned Vulkan

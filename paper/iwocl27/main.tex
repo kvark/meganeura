@@ -358,10 +358,9 @@ Register file size (Intel) & n/a & compiler & compiler \\
 \paragraph{Platforms.}
 All measurements run on one desktop with a Core i5-12400F, Ubuntu~26.04 and
 Linux~7.0, holding both GPUs. The GeForce RTX~5070 (Blackwell, 48
-multiprocessors) runs Vulkan and CUDA~13.1, with cuBLAS, PyTorch~2.13 and
-Triton~3.7.1~\cite{tillet2019triton} as the vendor-side controls. Its
-driver was 595.91 for Section~\ref{sec:capacity} and the Triton control of
-Section~\ref{sec:twins}, and 595.112 for everything else. The Arc B570 (Xe2) runs Vulkan
+multiprocessors) uses driver 595.112 for Vulkan and CUDA~13.1, with cuBLAS,
+PyTorch~2.13 and Triton~3.7.1~\cite{tillet2019triton} as the vendor-side
+controls. The Arc B570 (Xe2) runs Vulkan
 through Mesa's ANV driver, in versions 26.0.3 and 26.3.1 that we build
 ourselves so that patched and unpatched drivers differ only in the patch,
 and SYCL through Intel's LLVM release 7.2.0 on Level Zero, with oneDNN
@@ -448,29 +447,29 @@ each winner reserves.}
 \cmidrule(lr){2-3}\cmidrule(lr){4-5}
 Product & Time & KiB & Time & KiB \\
 \midrule
-\product{1024}{1024}{1024} & 36.15 & 12 & 42.45 & 72 \\
-\product{512}{576}{1536}   & 15.61 & 32 & 16.95 & 96 \\
-\product{1500}{384}{1536}  & 28.66 & 16 & 36.25 & 64 \\
-\product{64}{256}{1024}    & 2.04  & 18 & 3.13  & 64 \\
+\product{1024}{1024}{1024} & 35.80 & 12 & 42.49 & 72 \\
+\product{512}{576}{1536}   & 15.58 & 32 & 16.95 & 64 \\
+\product{1500}{384}{1536}  & 28.63 & 16 & 36.28 & 64 \\
+\product{64}{256}{1024}    & 2.04  & 18 & 3.06  & 64 \\
 \midrule
-\product{4096}{4096}{4096} & 2150  & 40 & 2169  & 96 \\
+\product{4096}{4096}{4096} & 2208  & 40 & 2204  & 96 \\
 \bottomrule
 \end{tabular}
 \end{table}
 
 Table~\ref{tab:capacity} gives the outcome. For all four shapes the winner
 fits under the Vulkan limit with room to spare, and the best kernel above the
-limit is 9--53\% slower. The \cube{4096} control, which adds four larger
-tiles and screens 144 configurations, ends in a tie: 2.150\,ms at 40\,KiB
-against 2.169\,ms at 96\,KiB, with one of three paired processes favouring the
+limit is 9--50\% slower. The \cube{4096} control, which adds four larger
+tiles and screens 144 configurations, ends in a tie: 2.208\,ms at 40\,KiB
+against 2.204\,ms at 96\,KiB, with two of three paired processes favouring the
 larger kernel.
 
 Occupancy is the likely mechanism. The four winners leave room for 7, 3, 5 and
 5 resident blocks per multiprocessor, and every finalist above the limit
 allows one. A second experiment isolates this: we take the compiled winner
 and only raise the number of bytes it reserves. Padding the square winner from
-12 to 72\,KiB makes it 1.55 times slower, and the two model products 1.27 and
-1.35 times slower. A kernel that reserves more shared memory has to earn the
+12 to 72\,KiB makes it 1.52 times slower, and the two model products 1.27 and
+1.36 times slower. A kernel that reserves more shared memory has to earn the
 occupancy back through reuse or a deeper pipeline, and in this family none
 did. The conclusion is about this family and these shapes. It does remove the
 simplest explanation of Table~\ref{tab:gap}: a Vulkan workgroup has enough
@@ -545,8 +544,8 @@ loads need a second tile held in registers to come that close: 242 registers
 per thread at $128{\times}256$ against 186 for TMA. \code{cp.async} gains
 about 1\% over single-tile ordinary loads in this family. A separate Triton
 control, which changes pipeline depth and copy instruction together, loses
-8.9\% on the square product when it goes from three stages of asynchronous
-copies to one stage of ordinary loads (37.5 to 40.8\us).
+9.2\% on the square product when it goes from three stages of asynchronous
+copies to one stage of ordinary loads (37.6 to 41.0\us).
 
 \paragraph{Warp specialization and register reallocation.}
 On top of TMA at the same tile, the specialized kernel is another 1.4--2.4\%
@@ -592,10 +591,10 @@ Across four shapes, the best kernel using the features is 6--11\% faster than
 the best kernel a Vulkan shader could express. That is the value of the
 features \emph{inside this family}, whose large tiles suit them. It is not the
 distance between Vulkan and the best CUDA kernel. At \cube{1024} the Triton
-kernels of Section~\ref{sec:capacity} reach 36.2\us{} with a $32{\times}64$
+kernels of Section~\ref{sec:capacity} reach 35.8\us{} with a $32{\times}64$
 tile, four warps and \code{cp.async}, faster than every twin and than cuBLAS.
-At \cube{4096} the best twin (2168\us), the best Triton kernel (2150\us) and
-cuBLAS (2202--2345\us{} across processes) are within a few percent of each
+At \cube{4096} the best twin (2092\us), the best Triton kernel (2204\us) and
+cuBLAS (2144--2218\us{} across sets of processes) are within 6\% of each
 other. On this GPU, tile choice moves a product more than any feature in the
 table.
 
@@ -777,7 +776,7 @@ result in these rows. Asked for the F32 result our kernel writes, it takes
 the fixed tile is 10\% behind and the tuned kernel 19\%, and the
 language-model projection is 31\% behind. The Triton control of
 Section~\ref{sec:twins} with one stage and no asynchronous copies runs at
-40.8\us{} in its own set of processes, level with the constant-stride tile,
+41.0\us{} in its own set of processes, level with the constant-stride tile,
 and the distance from there to cuBLAS is about what that section attributes
 to the features Vulkan lacks. The last two rows are a different case. For the
 Whisper and U-Net projections the tuner selects kernels that tile by subgroup
@@ -1157,15 +1156,15 @@ and could not run it. We did not study an AMD GPU. The CUDA twins are one hand-w
 whose large tiles are not the best choice at \cube{1024} on this GPU, so they
 measure the features and say little about the best kernel. The SYCL kernel is minimal. The Triton
 experiments on Intel change compiler options whose effects are coupled to
-tiling. Timings come from several sets of processes over three weeks and are
-compared only within a set. Driver versions matter, as Section~\ref{sec:align}
-shows at length. Section~\ref{sec:capacity} and the Triton control ran
-under NVIDIA driver 595.91 and everything else on the GeForce under 595.112.
-The CUDA twins and the machine-code survey of Table~\ref{tab:sass} ran under
-both: the twins' feature differences agree within 1.5 percentage points, and
-the eleven pipelines compile to the same instructions. The Intel results
-hold for the Mesa versions named. \todo{repeat the Triton sweep under the
-current driver}
+tiling. Timings come from several sets of processes and are compared only
+within a set. Driver versions matter, as Section~\ref{sec:align} shows at
+length. The NVIDIA experiments of Sections~\ref{sec:capacity}
+and~\ref{sec:twins} and the machine-code survey of Table~\ref{tab:sass}
+were first run under driver 595.91 and repeated under 595.112, which the
+tables report. No conclusion changed: the kernels that win within 48\,KiB
+are the same, the value of the features agrees within 1.5 percentage points,
+and the eleven Vulkan pipelines compile to the same instructions. The Intel
+results hold for the Mesa versions named.
 
 \section{Conclusion}
 
