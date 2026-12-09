@@ -46,11 +46,21 @@ pub(super) fn generate_with_params(
     } else {
         coop_shape(group).map(|(_, variant)| variant)
     };
-    let split_range = SPLIT_RANGE.replace("wgid.", "group.");
     assert!(
-        layout.dimensions.is_none() || coop_shape(group).is_some(),
-        "only dense products specialize dimensions"
+        (layout.dimensions.is_none() && layout.blocks.is_none()) || coop_shape(group).is_some(),
+        "only dense products specialize dimensions or visit tiles in blocks"
     );
+    // A blocked grid spends its layers on blocks, so the product is whole.
+    let (layer, grid_row, grid_column) = match layout.blocks {
+        Some([across, rows, columns]) => (
+            "0u",
+            format!("((group.z % {across}u) * {rows}u + group.x)"),
+            format!("((group.z / {across}u) * {columns}u + group.y)"),
+        ),
+        None => ("group.z", "group.x".to_owned(), "group.y".to_owned()),
+    };
+    let split_range = SPLIT_RANGE.replace("wgid.z", layer);
+    let dense_index = format!("({layer} * m + r) * n + c");
     let dense_dimensions = match layout.dimensions {
         Some([rows, columns, depth]) => {
             format!("let m = {rows}u; let n = {columns}u; let k = {depth}u;")
@@ -101,7 +111,7 @@ pub(super) fn generate_with_params(
                 } else {
                     "$DENSE_B_NN"
                 },
-                "(group.z * m + r) * n + c",
+                dense_index.as_str(),
                 "matrix_c",
                 if addend { " + src[index]" } else { "" },
             )
@@ -207,7 +217,7 @@ pub(super) fn generate_with_params(
     let result_pointer = |rows: u32, columns: u32| {
         if direct_output {
             format!(
-                "&{destination}[(group.z * m + row + a_offset / 32u + {rows}u) * n + col + b_offset + {columns}u]"
+                "&{destination}[({layer} * m + row + a_offset / 32u + {rows}u) * n + col + b_offset + {columns}u]"
             )
         } else {
             format!("&result[a_offset + b_offset + {}u]", rows * 32 + columns)
@@ -435,6 +445,8 @@ pub(super) fn generate_with_params(
             ("$DECL", &declaration),
             ("$DIMS", dimensions),
             ("$RANGE", range),
+            ("$GRID_ROW", &grid_row),
+            ("$GRID_COLUMN", &grid_column),
             ("$A_LOAD", a),
             ("$B_LOAD", b),
             (
@@ -627,6 +639,8 @@ mod tests {
         for (group, types, shape, index) in cases {
             let layout = super::super::TypedMatmulLayout {
                 dimensions: (coop_shape(group).is_some() && index % 2 == 0).then_some([64, 96, 32]),
+                // A grid of [1, 3, 2]: two blocks of one tile row.
+                blocks: (coop_shape(group).is_some() && index % 5 == 0).then_some([2, 1, 3]),
                 ..[
                     super::super::TypedMatmulLayout::default(),
                     super::super::TypedMatmulLayout {
@@ -650,6 +664,17 @@ mod tests {
                     assert!(!module.source.contains(field));
                 }
                 assert!(module.source.contains("params.splits"));
+            }
+            if layout.blocks.is_some() {
+                // The layers are blocks, so no layer is a K partition.
+                for mapping in [
+                    "let row = ((group.z % 2u) * 1u + group.x) * 32u;",
+                    "let col = ((group.z / 2u) * 3u + group.y) * 32u;",
+                    "let first = (0u * base + min(0u, extra)) * 32u;",
+                ] {
+                    assert!(module.source.contains(mapping), "{mapping}");
+                }
+                assert!(!module.source.contains("group.z *"));
             }
             if shape[0] == 8 && group.is_checked_convolution() {
                 assert_eq!(

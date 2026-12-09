@@ -12,6 +12,24 @@
     of the time, with bit-identical outputs.
   - Longer rows keep the k passes, up to k = 512.
 
+- The specialized typed cooperative matmul visits a product's 32x32 output
+  tiles in blocks when the left operand is over 8 MiB. Its dispatch grid is
+  one block, up to four tile rows by a strip of tile columns that spans at
+  most 8 MiB of the right operand, with a layer per block, and the kernel's
+  code is read back from that grid:
+  - A grid of every tile advances the tile row fastest, so each column of
+    tiles reads all of the left operand again. An Arc B570 keeps 8 MiB of it
+    cached and re-reads 18 MiB.
+  - Tuned on the B570 with F16 operands, 3072-cubed takes 3.4 ms instead of
+    6.2, 4096-cubed 7.7 ms instead of 14.6, and a 4096x4096 left operand
+    with 1024 or 512 output columns 2.2 and 1.1 ms instead of 3.7 and 2.0,
+    with identical output bits. Products with a smaller left operand and
+    the RTX 5070's selections do not change.
+  - The generic typed kernel, K-partitioned products and products without
+    tuning keep the grid of every tile. Racing any of the shapes above
+    needs `TuneOptions::max_scratch_bytes` raised from its 64 MiB default.
+    Kernel memos of earlier revisions are discarded.
+
 - When the measured search's queued blocked-attention trial lands on a graph
   form without attention the blocked kernel takes, it runs on the first form
   that has some instead of being skipped. Training searches also measure F16

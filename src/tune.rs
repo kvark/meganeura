@@ -971,8 +971,14 @@ impl TuneClass {
             }
             Some(TuneConv2d::from_params(&dispatch.params)?)
         } else {
+            // A blocked typed product dispatches one Z layer per block.
+            let blocked = partitions == 1
+                && matrix_types.is_some()
+                && dispatch
+                    .product()
+                    .is_some_and(|p| p.grid_blocks(dispatch.workgroups).is_some());
             if dispatch.conv_k_tile().is_some()
-                || dispatch.workgroups[2] != partitions
+                || (dispatch.workgroups[2] != partitions && !blocked)
                 || dispatch.params.len() != 4
                 || dispatch.params[3] != 0
             {
@@ -2042,6 +2048,37 @@ mod tests {
             input_buffers: vec![crate::compile::BufferRef(0), crate::compile::BufferRef(1)],
             output_buffer: crate::compile::BufferRef(2),
             ..Default::default()
+        }
+    }
+
+    /// A specialized typed product on its blocked grid stays tunable, on
+    /// that grid only, and its generic challenger keeps every tile.
+    #[test]
+    fn blocked_typed_grids_stay_tunable() {
+        use crate::{DType, codegen::MatrixTypes, compile::Kernel};
+        let mut blocked = Dispatch {
+            params: vec![4096, 4096, 4096, 0],
+            workgroups: [4, 32, 128],
+            kernel: Kernel::CooperativeTyped {
+                types: MatrixTypes::reduced(DType::F16),
+                splits: 1,
+                specialize: true,
+            },
+            ..dispatch()
+        };
+        let class = TuneClass::from_dispatch(&blocked, None).unwrap();
+        let grid = |specialize| {
+            MatmulTile::CooperativeChecked {
+                splits: 1,
+                specialize,
+            }
+            .workgroups(&class)
+        };
+        assert_eq!(grid(true), [4, 32, 128]);
+        assert_eq!(grid(false), [128, 128, 1]);
+        for other in [[4, 32, 64], [2, 32, 256], [128, 128, 1]] {
+            blocked.workgroups = other;
+            assert!(TuneClass::from_dispatch(&blocked, None).is_none());
         }
     }
 

@@ -26,6 +26,11 @@ use serde::{Deserialize, Serialize};
 /// Scalar reductions this long use partial sums to limit F32 rounding error.
 pub(crate) const LONG_SCALAR_K: u32 = 8192;
 
+/// A left operand above this size has its product's output tiles visited in
+/// blocks, and a block's strip of the right operand stays within it. An Arc
+/// B570 keeps 8 MiB cached across a dispatch and re-reads 18 MiB.
+const BLOCKED_OPERAND_BYTES: u64 = 8 << 20;
+
 /// K partitions for a checked typed product: fill a small 32×32 output grid
 /// without making each partition mostly staging work. Storage and
 /// multiplication types do not change the partition contract.
@@ -257,8 +262,14 @@ impl Product {
                 self.n / shape.columns,
                 k_partitions,
             ],
-            Variant::CooperativeTyped { .. } => {
-                [self.m.div_ceil(32), self.n.div_ceil(32), k_partitions]
+            Variant::CooperativeTyped { specialize } => {
+                let tiles = [self.m.div_ceil(32), self.n.div_ceil(32)];
+                match self.typed_blocks() {
+                    Some([rows, columns]) if specialize && k_partitions == 1 => {
+                        [rows, columns, tiles[0] / rows * (tiles[1] / columns)]
+                    }
+                    _ => [tiles[0], tiles[1], k_partitions],
+                }
             }
             Variant::CooperativeWorkgroup(shape) => [
                 self.m.div_ceil(shape.rows),
@@ -274,6 +285,47 @@ impl Product {
             workgroups,
             params: [self.m, self.n, self.k, pad],
         }
+    }
+
+    /// `[tile rows, tile columns]` of the blocks in which a specialized typed
+    /// kernel visits the 32x32 output tiles of a product whose left operand
+    /// is over [`BLOCKED_OPERAND_BYTES`]. A grid of every tile advances the
+    /// tile row fastest, so each column of tiles reads all of A again. In a
+    /// block, a few rows of A meet a strip of B that stays cached while the
+    /// blocks below it follow, and A passes once per strip. The sizes divide
+    /// the tile counts, so that every workgroup holds a tile of the product.
+    fn typed_blocks(self) -> Option<[u32; 2]> {
+        let types = self.types?;
+        let bytes = |elements: u64, dtype: crate::DType| elements * dtype.size_bytes() as u64;
+        if bytes(u64::from(self.m) * u64::from(self.k), types.a) <= BLOCKED_OPERAND_BYTES {
+            return None;
+        }
+        let [tile_rows, tile_columns] = [self.m.div_ceil(32), self.n.div_ceil(32)];
+        let largest_divisor = |of: u32, limit: u64| {
+            (1..=u64::from(of).min(limit) as u32)
+                .rev()
+                .find(|size| of.is_multiple_of(*size))
+        };
+        let strip = BLOCKED_OPERAND_BYTES / bytes(32 * u64::from(self.k), types.b).max(1);
+        let columns = largest_divisor(tile_columns, strip)?;
+        let rows = largest_divisor(tile_rows, 4)?;
+        let blocks = u64::from(tile_rows / rows) * u64::from(tile_columns / columns);
+        // One column per block is the grid of every tile again.
+        (columns > 1 && (2..=65_535).contains(&blocks)).then_some([rows, columns])
+    }
+
+    /// `[blocks along the rows, tile rows, tile columns]` when `grid` holds
+    /// one block of an unsplit typed product's tiles and a layer per block.
+    pub(crate) fn grid_blocks(self, grid: [u32; 3]) -> Option<[u32; 3]> {
+        let [rows, columns, blocks] = grid;
+        let [tile_rows, tile_columns] = [self.m.div_ceil(32), self.n.div_ceil(32)];
+        (blocks > 1
+            && rows > 0
+            && columns > 0
+            && tile_rows.is_multiple_of(rows)
+            && tile_columns.is_multiple_of(columns)
+            && u64::from(tile_rows / rows) * u64::from(tile_columns / columns) == u64::from(blocks))
+        .then(|| [tile_rows / rows, rows, columns])
     }
 
     /// Uniform `[m, n, k, _pad]` words for a dispatch whose workgroups are
@@ -448,11 +500,18 @@ impl Code {
                 )
             }
             Kernel::CooperativeTyped {
-                types, specialize, ..
+                types,
+                splits,
+                specialize,
             } => {
                 let raw_layout = match dims {
                     Some(dims) => TypedMatmulLayout {
                         dimensions: specialize.then_some(dims),
+                        // The grid tells how its kernel maps a workgroup to a tile.
+                        blocks: dispatch
+                            .product()
+                            .filter(|_| splits == 1)
+                            .and_then(|product| product.grid_blocks(dispatch.workgroups)),
                         ..TypedMatmulLayout::for_product(types, layout.has_addend(), dims)
                     },
                     None => TypedMatmulLayout::default(),
@@ -1545,6 +1604,85 @@ mod tests {
         let geometry = cooperative_geometry(&add, &F32).unwrap();
         assert_eq!(geometry.grid, [4, 2, 1]);
         assert_eq!(geometry.output_bytes, 128 * 64 * 4);
+    }
+
+    /// The grid of a specialized typed kernel, and the pipeline key read
+    /// back from that grid.
+    #[test]
+    fn specialized_typed_kernels_visit_a_large_left_operand_in_blocks() {
+        let types = MatrixTypes::reduced(crate::DType::F16);
+        let blocks = |[m, n, k]: [u32; 3], types, specialize, splits| {
+            let kernel = Kernel::CooperativeTyped {
+                types,
+                splits,
+                specialize,
+            };
+            let mut dispatch = Dispatch {
+                shader: Layout::Plain.entry_ref().clone(),
+                params: Layout::Plain.params_words(m, n, k),
+                kernel,
+                ..Default::default()
+            };
+            let product = dispatch.product().unwrap();
+            dispatch.workgroups = product
+                .launch(Variant::CooperativeTyped { specialize }, splits)
+                .workgroups;
+            let caps = blade_graphics::Capabilities::default();
+            let CodeImpl::CooperativeTyped { staging, .. } = Code::from_dispatch(&dispatch, &caps)
+                .unwrap()
+                .implementation
+            else {
+                panic!("typed code");
+            };
+            assert_eq!(staging.dimensions.is_some(), specialize);
+            (dispatch.workgroups, staging.blocks)
+        };
+        // 32 MiB of A: four tile rows meet 32 tile columns, 8 MiB of B.
+        let cube = [4096; 3];
+        assert_eq!(
+            blocks(cube, types, true, 1),
+            ([4, 32, 128], Some([32, 4, 32]))
+        );
+        // The generic kernel and K partitions keep the grid of every tile.
+        assert_eq!(blocks(cube, types, false, 1), ([128, 128, 1], None));
+        assert_eq!(blocks(cube, types, true, 2), ([128, 128, 2], None));
+        // A grid that is no block of the tiles, an empty one included, names none.
+        let product = Product {
+            layout: Layout::Plain,
+            m: 4096,
+            n: 4096,
+            k: 4096,
+            weights: WeightFormat::F32,
+            types: Some(types),
+        };
+        for grid in [[0; 3], [4, 32, 64], [3, 32, 128], [4, 32, 0]] {
+            assert_eq!(product.grid_blocks(grid), None);
+        }
+        // 18 MiB of A against 6 MiB strips, and all of an 8 MiB B.
+        assert_eq!(
+            blocks([3072; 3], types, true, 1),
+            ([4, 32, 72], Some([24, 4, 32]))
+        );
+        assert_eq!(
+            blocks([4096, 1024, 4096], types, true, 1),
+            ([4, 32, 32], Some([32, 4, 32]))
+        );
+        // 8 MiB of A stays cached; the same elements in F32 do not.
+        assert_eq!(blocks([2048; 3], types, true, 1), ([64, 64, 1], None));
+        let wide = MatrixTypes {
+            a: crate::DType::F32,
+            ..types
+        };
+        assert_eq!(
+            blocks([2048; 3], wide, true, 1),
+            ([4, 64, 16], Some([16, 4, 64]))
+        );
+        // 127 tile columns divide into no strip, and 5 tile rows into single rows.
+        assert_eq!(blocks([4096, 4064, 4096], types, true, 1).1, None);
+        assert_eq!(
+            blocks([160, 128, 32768], types, true, 1),
+            ([1, 4, 5], Some([5, 1, 4]))
+        );
     }
 
     #[test]
