@@ -4852,45 +4852,34 @@ mod tests {
         for &(factor, _) in &prologue.factors {
             assert!(matmul.input_buffers.contains(&factor));
         }
-    }
 
-    /// A transposed A keeps its materialized RmsNorm on every device, with
-    /// or without an addend: its rows are the product's reduction axis.
-    #[test]
-    fn rmsnorm_prologue_skips_a_transposed_a() {
+        // A transposed A reduces over the rows the RmsNorm normalized, with
+        // or without an addend.
         for add in [false, true] {
             let mut g = Graph::new();
             let x = g.input("x", &[32, 64]);
             let w_norm = g.parameter("w_norm", &[64]);
             let normalized = g.rms_norm(x, w_norm, 1e-5);
             let projection = g.parameter("projection", &[32, 48]);
+            let bias = g.parameter("bias", &[64, 48]);
             let product = g.matmul_at(normalized, projection);
-            let output = if add {
-                let bias = g.parameter("bias", &[64, 48]);
-                g.add(product, bias)
-            } else {
-                product
-            };
+            let output = if add { g.add(product, bias) } else { product };
             g.set_outputs(vec![output]);
-
             let mut plan = compile(&crate::optimize::optimize(&g));
             let expected = if add {
                 ShaderEntry::FusedMatMulATAdd
             } else {
                 ShaderEntry::MatMulAT
             };
-            let index = plan
+            let product = plan
                 .dispatches
-                .iter()
-                .position(|dispatch| dispatch.shader == expected)
-                .unwrap_or_else(|| panic!("no {expected:?} dispatch"));
-            plan.dispatches[index].kernel = Kernel::Cooperative;
+                .iter_mut()
+                .find(|d| d.shader == expected)
+                .expect("transposed product");
+            product.kernel = crate::compile::Kernel::Cooperative;
             fuse_rmsnorm_prologues(&mut plan);
-            assert!(plan.dispatches.iter().any(is_plain_rmsnorm), "{expected:?}");
-            assert!(
-                plan.dispatches[index].matmul_prologue.is_none(),
-                "{expected:?}"
-            );
+            assert!(plan.dispatches.iter().any(is_plain_rmsnorm));
+            assert!(plan.dispatches.iter().all(|d| d.matmul_prologue.is_none()));
         }
     }
 
