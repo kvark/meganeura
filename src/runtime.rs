@@ -2468,11 +2468,12 @@ impl Pipelines {
                 kernel.lower_with_options(dispatch.pointwise_storage, use_subgroups, vec4)
             }
             Variant::Horizontal(_, count, kind) => {
-                use crate::codegen::MatMulTile;
                 let (coop, tile) = match kind {
-                    HorizMatMulKind::Scalar => (None, MatMulTile::Large),
-                    HorizMatMulKind::SmallScalar => (None, MatMulTile::Small),
-                    HorizMatMulKind::Coop => (Some(cooperative()), MatMulTile::Large),
+                    HorizMatMulKind::Scalar => (None, crate::codegen::MatMulTile::Large),
+                    HorizMatMulKind::SmallScalar => (None, crate::codegen::MatMulTile::Small),
+                    HorizMatMulKind::Coop => {
+                        (Some(cooperative()), crate::codegen::MatMulTile::Large)
+                    }
                 };
                 layout = horizontal_matmul_layout(count);
                 entry_point = "main";
