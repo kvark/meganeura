@@ -1,5 +1,17 @@
 # Unreleased
 
+- A workgroup-scope cooperative matmul tile that loads a native F16 or BF16
+  operand straight from its storage buffer compiles the product's dimensions
+  in as constants. NVIDIA's compiler reads a cooperative matrix one element
+  at a time when the load's stride is a run-time value; with a constant
+  stride it reads 16 bytes at a time and stages the tile through shared
+  memory itself. On an RTX 5070 (driver 595.112) the kernel tuning selects
+  for an F16 product goes from 47.2 to 44.5 us at 1024 cubed and from 314 to
+  275 us at 2048 cubed. Such a pipeline serves one product size. Tiles that
+  stage both operands, subgroup tiles and converted F32 operands keep one
+  pipeline for every size. Kernel memos of earlier revisions are discarded,
+  so a tile that lost a race with a run-time stride is raced again.
+
 - Fuses `M=1` `SwiGLUConcat` into `Q4_0` integer-dot `MatMulGemv` dispatches
   (`fuse_swiglu_into_gemv`), reusing the horizontally concatenated gate+up
   weight buffer so each workgroup computes gate and up columns side by side
