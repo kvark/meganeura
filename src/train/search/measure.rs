@@ -422,6 +422,7 @@ pub(super) fn select<P: Frontier>(
                             runtime.gpu_timing,
                             budget,
                             tuning.max_scratch_bytes,
+                            tuning.screen_margin.is_some(),
                         );
                         report.machine_profile = Some(profile.clone());
                         tuning.calibration = crate::tune::TuneCalibration::Profile(profile);

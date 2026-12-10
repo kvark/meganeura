@@ -1131,31 +1131,32 @@ impl TuneClass {
             .map(|ms| ms * correction)
     }
 
-    /// Pre-compile, zero-GPU hierarchical cache-aware roofline estimate for a
-    /// specific `(class, tile)` candidate.
+    /// Estimated time of one dispatch of this class with `tile`, from the
+    /// class and tile alone: nothing is compiled or run.
     ///
-    /// Unlike `predict_ms` (which uses logical binding bytes and one
-    /// F32 FLOP/s ceiling), this distinguishes candidates within a class via:
-    /// - per-operand tile re-reads vs calibrated `l2_working_set_bytes`,
-    /// - calibrated per-unit compute ceilings (scalar F32, coop F16/F32, DP4A),
-    /// - split-K partial write + `SumRows` reduction sequence cost, and
-    /// - static shared-memory residency + grid tail-wave utilization with
-    ///   saturating latency hiding (Little's Law, not linear occupancy).
+    /// The class prediction that orders classes gives every tile nearly the
+    /// same time, since it reads the class's binding sizes and one F32 rate.
+    /// This one tells the candidates of a class apart by
+    /// - how often each operand is read again, and whether it stays in cache
+    ///   meanwhile ([`MachineProfile::cache_working_set`]),
+    /// - the rate of the arithmetic the tile uses (scalar F32, cooperative
+    ///   F16 or F32, packed integer dot),
+    /// - split-K's partial writes and the `SumRows` dispatch that follows, and
+    /// - workgroup-memory residency and the idle tail of the last wave.
+    ///
+    /// The shape of the model is general; its constants were set on RTX 5070
+    /// and Arc B570 races. `None` when `profile` lacks a measurement the
+    /// estimate would read, rather than a guess in its place.
     pub fn estimate_tile(
         &self,
         profile: &MachineProfile,
         tile: MatmulTile,
         max_smem_bytes: u32,
-        correction: f64,
     ) -> Option<RooflineEstimate> {
-        let dram_bw = profile
-            .bandwidth
-            .filter(|&rate| rate.is_finite() && rate > 0.0)?;
-        let l2_bw = profile
-            .l2_bandwidth
-            .filter(|&rate| rate.is_finite() && rate > dram_bw)
-            .unwrap_or(dram_bw * 2.5);
-        let l2_cap = profile.l2_working_set_bytes.unwrap_or(8 << 20) as f64;
+        let measured = |rate: Option<f64>| rate.filter(|&rate| rate.is_finite() && rate > 0.0);
+        let dram_bw = measured(profile.dram_bandwidth)?;
+        let cache_bw = measured(profile.cache_bandwidth)?.max(dram_bw);
+        let cache_cap = profile.cache_working_set? as f64;
         let overhead_s = profile.dispatch_overhead.unwrap_or_default().as_secs_f64();
 
         let batch = f64::from(self.batch_dispatches());
@@ -1227,7 +1228,7 @@ impl TuneClass {
             IntDot,
         }
 
-        let wg = tile.workgroups(self);
+        let wg = tile.try_workgroups(self)?;
         let total_wgs: u64 = wg.iter().map(|&c| u64::from(c)).product();
 
         let (bm, bn, bk, splits, smem_bytes, threads, est_regs, unit) = match tile {
@@ -1421,23 +1422,23 @@ impl TuneClass {
             1.0
         };
 
-        // Per-operand hierarchical memory traffic (DRAM vs L2).
+        // Per-operand hierarchical memory traffic (DRAM or cache).
         let mut dram_bytes = 0.0f64;
-        let mut l2_bytes = 0.0f64;
+        let mut cache_bytes = 0.0f64;
 
         let mut gemv_lane_util = 1.0f64;
         let mut gemv_barrier_s = 0.0f64;
         if let MatmulTile::Gemv(shape) = tile {
             // Weights stream once; activation vector is re-read per workgroup.
-            if b_bytes <= l2_cap {
-                l2_bytes += b_bytes;
+            if b_bytes <= cache_cap {
+                cache_bytes += b_bytes;
             } else {
                 dram_bytes += b_bytes;
             }
             let wg_x = f64::from(wg[0].max(1));
             let act_reads = wg_x * if self.gemv_rmsnorm { 2.0 } else { 1.0 };
             dram_bytes += a_bytes;
-            l2_bytes += (act_reads - 1.0).max(0.0) * a_bytes;
+            cache_bytes += (act_reads - 1.0).max(0.0) * a_bytes;
             dram_bytes += c_bytes + addend_bytes;
 
             // K-split GEMV lane utilization: quantized int-dot GEMVs assign
@@ -1473,11 +1474,11 @@ impl TuneClass {
                 reuse_a = f64::from(self.n.div_ceil(strip_n).max(1));
             }
             for (op_bytes, reuse) in [(a_bytes, reuse_a), (b_bytes, reuse_b)] {
-                if op_bytes <= l2_cap {
+                if op_bytes <= cache_cap {
                     dram_bytes += op_bytes;
-                    l2_bytes += (reuse - 1.0).max(0.0) * op_bytes;
+                    cache_bytes += (reuse - 1.0).max(0.0) * op_bytes;
                 } else {
-                    // Operand spills L2: each tile-strip re-read hits DRAM.
+                    // The operand does not stay in cache: each re-read comes from DRAM.
                     dram_bytes += reuse * op_bytes;
                 }
             }
@@ -1491,9 +1492,9 @@ impl TuneClass {
         let mut extra_dispatches = 0u32;
         if splits > 1 {
             let partial_bytes = f64::from(splits) * m * n * 4.0 * batch;
-            if partial_bytes <= l2_cap {
-                l2_bytes += partial_bytes;
-                split_reduce_s = partial_bytes / l2_bw + (c_bytes + addend_bytes) / dram_bw;
+            if partial_bytes <= cache_cap {
+                cache_bytes += partial_bytes;
+                split_reduce_s = partial_bytes / cache_bw + (c_bytes + addend_bytes) / dram_bw;
             } else {
                 dram_bytes += partial_bytes;
                 split_reduce_s = (partial_bytes + c_bytes + addend_bytes) / dram_bw;
@@ -1501,18 +1502,13 @@ impl TuneClass {
             extra_dispatches = 1;
         }
 
-        let rate = match unit {
-            ComputeUnit::CoopF16 => profile.coop_f16_flops.or(profile.matmul_flops),
-            ComputeUnit::CoopF32 => profile.coop_f32_flops.or(profile.matmul_flops),
-            ComputeUnit::IntDot => profile.int_dot_ops.or(profile.matmul_flops),
+        let rate = measured(match unit {
+            ComputeUnit::CoopF16 => profile.coop_f16_flops,
+            ComputeUnit::CoopF32 => profile.coop_f32_flops,
+            ComputeUnit::IntDot => profile.int_dot_ops,
             ComputeUnit::ScalarF32 => profile.matmul_flops,
-        };
-        let compute_s = match rate {
-            Some(r) if r.is_finite() && r > 0.0 && flops > 0.0 => {
-                flops / (r * wave_util * hide_comp * gemv_lane_util)
-            }
-            _ => 0.0,
-        };
+        })?;
+        let compute_s = flops / (rate * wave_util * hide_comp * gemv_lane_util);
         // Small barrier cost per K-stage iteration for tiled kernels.
         let k_steps = f64::from(self.k.div_ceil(bk.max(1)));
         let barrier_s = if smem_bytes > 0 && !matches!(tile, MatmulTile::Gemv(_)) {
@@ -1522,35 +1518,72 @@ impl TuneClass {
         };
 
         let dram_s = (dram_bytes / dram_bw) / (wave_util * hide_mem);
-        let l2_s = (l2_bytes / l2_bw) / (wave_util * hide_mem);
-        let mem_s = (dram_s.max(l2_s) + 0.25 * dram_s.min(l2_s)) * reg_penalty;
+        let cache_s = (cache_bytes / cache_bw) / (wave_util * hide_mem);
+        let mem_s = (dram_s.max(cache_s) + 0.25 * dram_s.min(cache_s)) * reg_penalty;
         let alu_s = (compute_s + barrier_s) * reg_penalty;
 
         // Smooth roofline composition avoids under-predicting near the ridge.
         let exec_s = alu_s.max(mem_s) + 0.15 * alu_s.min(mem_s);
         let total_overhead_s = overhead_s * f64::from(1 + extra_dispatches);
-        let total_s = (exec_s + split_reduce_s + total_overhead_s) * correction;
-
-        let bottleneck = if total_overhead_s >= exec_s {
-            RooflineBottleneck::Overhead
-        } else if alu_s >= mem_s {
-            RooflineBottleneck::Compute
-        } else if dram_s >= l2_s {
-            RooflineBottleneck::Dram
-        } else {
-            RooflineBottleneck::L2
-        };
+        let total_s = exec_s + split_reduce_s + total_overhead_s;
 
         (total_s.is_finite() && total_s > 0.0).then_some(RooflineEstimate {
-            compute_ms: alu_s * 1e3 * correction,
-            dram_ms: dram_s * 1e3 * correction,
-            l2_ms: l2_s * 1e3 * correction,
-            split_reduce_ms: split_reduce_s * 1e3 * correction,
-            overhead_ms: total_overhead_s * 1e3 * correction,
+            compute_ms: alu_s * 1e3,
+            dram_ms: dram_s * 1e3,
+            cache_ms: cache_s * 1e3,
+            split_reduce_ms: split_reduce_s * 1e3,
+            overhead_ms: total_overhead_s * 1e3,
             total_ms: total_s * 1e3,
             wave_utilization: wave_util,
-            bottleneck,
         })
+    }
+
+    /// The challengers a search with [`TuneOptions::screen_margin`] still
+    /// measures, best estimate first: those estimated within `margin` of the
+    /// best candidate, the best-estimated one of each tile family, and any
+    /// the profile cannot estimate. The others are left unmeasured, not
+    /// decided, and a later search without the margin takes them up.
+    ///
+    /// Pass the class's whole candidate list. The result then does not move
+    /// as decisions are recorded, and a search that comes back to the class
+    /// finds nothing new to measure.
+    pub fn screen(
+        &self,
+        profile: &MachineProfile,
+        initial: MatmulTile,
+        challengers: &[MatmulTile],
+        max_smem_bytes: u32,
+        margin: f64,
+    ) -> Vec<MatmulTile> {
+        let estimate = |tile| {
+            self.estimate_tile(profile, tile, max_smem_bytes)
+                .map(|estimate| estimate.total_ms)
+        };
+        let mut ranked: Vec<(MatmulTile, Option<f64>)> = Vec::new();
+        for &tile in challengers {
+            if tile != initial && !ranked.iter().any(|&(seen, _)| seen == tile) {
+                ranked.push((tile, estimate(tile)));
+            }
+        }
+        // Stable, so equal estimates and tiles without one keep their order.
+        ranked.sort_by(|a, b| match (a.1, b.1) {
+            (Some(a), Some(b)) => a.total_cmp(&b),
+            (a, b) => b.is_some().cmp(&a.is_some()),
+        });
+        let best = ranked
+            .iter()
+            .filter_map(|&(_, ms)| ms)
+            .chain(estimate(initial))
+            .fold(f64::INFINITY, f64::min);
+        let mut families = Vec::new();
+        ranked.retain(|&(tile, ms)| {
+            let leads_family = !families.contains(&tile.family());
+            if leads_family {
+                families.push(tile.family());
+            }
+            leads_family || ms.is_none_or(|ms| ms <= best * margin)
+        });
+        ranked.into_iter().map(|(tile, _)| tile).collect()
     }
 
     /// A, B, optional addend, output sizes. Reject u32 shader-index overflow,
@@ -1952,26 +1985,22 @@ pub enum TuneCalibration {
     Profile(MachineProfile),
 }
 
-/// Dominant resource wall identified by [`TuneClass::estimate_tile`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RooflineBottleneck {
-    Compute,
-    Dram,
-    L2,
-    Overhead,
-}
-
-/// Decomposable pre-compile roofline estimate of one candidate tile.
+/// [`TuneClass::estimate_tile`]'s estimate of one candidate, and its parts.
+/// The total is the larger of arithmetic and memory time plus a share of the
+/// smaller, then the reduction and the dispatch overhead.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RooflineEstimate {
+    /// Arithmetic and workgroup barriers.
     pub compute_ms: f64,
+    /// Traffic that leaves the cache.
     pub dram_ms: f64,
-    pub l2_ms: f64,
+    /// Traffic served from cache.
+    pub cache_ms: f64,
+    /// Split-K only: the `SumRows` dispatch over the partial products.
     pub split_reduce_ms: f64,
     pub overhead_ms: f64,
     pub total_ms: f64,
     pub wave_utilization: f64,
-    pub bottleneck: RooflineBottleneck,
 }
 
 /// General properties of the machine that shape a search: how to time it and
@@ -1989,16 +2018,21 @@ pub struct MachineProfile {
     pub pass_overhead: Option<Duration>,
     /// Time one more trivial dispatch adds inside a pass.
     pub dispatch_overhead: Option<Duration>,
-    /// Achieved DRAM streaming bandwidth, in bytes per second.
+    /// Achieved streaming bandwidth, in bytes per second.
     pub bandwidth: Option<f64>,
-    /// Achieved cache-resident (L2 / infinity cache) streaming bandwidth, in
-    /// bytes per second.
+    /// Streaming bandwidth of a working set too large for the cache, in
+    /// bytes per second. This and the fields below it through `int_dot_ops`
+    /// are read only by [`TuneClass::estimate_tile`], and measured only for
+    /// a search that sets [`TuneOptions::screen_margin`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub l2_bandwidth: Option<f64>,
-    /// Approximate working-set knee (in bytes) where streaming bandwidth falls
-    /// from cache-resident toward DRAM.
+    pub dram_bandwidth: Option<f64>,
+    /// Streaming bandwidth of a working set that stays in cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub l2_working_set_bytes: Option<u64>,
+    pub cache_bandwidth: Option<f64>,
+    /// Largest working set, in bytes, that streamed nearer the cache rate
+    /// than the DRAM rate. The sweep quadruples sizes, so this is coarse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_working_set: Option<u64>,
     /// Achieved FLOP/s of the ordinary f32 matmul kernel, scaled to a fully
     /// occupied machine.
     pub matmul_flops: Option<f64>,
@@ -2097,11 +2131,13 @@ pub struct TuneOptions {
     /// predicted time, and visiting stops once the classes left are predicted
     /// to total less than 0.1% of the plan.
     pub calibration: TuneCalibration,
-    /// Optional pre-compile roofline screening margin (`> 1.0`): when set, a
-    /// class race orders challengers by predicted time and skips compiling
-    /// challengers predicted slower than `margin * best_predicted_ms` (always
-    /// keeping the incumbent and the best-predicted candidate per tile family).
-    /// `None` (default) compiles and races every challenger.
+    /// Leave unmeasured the challengers [`TuneClass::estimate_tile`] puts
+    /// more than this factor behind the class's best candidate; see
+    /// [`TuneClass::screen`]. They are neither compiled nor recorded as
+    /// decided. Calibration then also measures what the estimate reads,
+    /// which can take as long again and needs 128 MiB of
+    /// `max_scratch_bytes`; a tile without an estimate is measured. `None`,
+    /// the default, measures every challenger.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen_margin: Option<f64>,
 }
@@ -2162,7 +2198,8 @@ impl TuneOptions {
         if let TuneCalibration::Profile(ref profile) = self.calibration {
             if [
                 profile.bandwidth,
-                profile.l2_bandwidth,
+                profile.dram_bandwidth,
+                profile.cache_bandwidth,
                 profile.matmul_flops,
                 profile.coop_f16_flops,
                 profile.coop_f32_flops,
@@ -2312,8 +2349,9 @@ pub struct TuneOutcome<Class = TuneClass, Choice = MatmulTile> {
     pub sample_repetitions: Option<u32>,
     pub baseline_median_ms: Option<f64>,
     pub candidate_median_ms: Option<f64>,
-    /// Pre-compile roofline prediction for `candidate`, recorded before
-    /// compilation/racing for offline replay and accuracy auditing.
+    /// [`TuneClass::estimate_tile`] for `candidate`, when the machine
+    /// profile supports one. Recorded for checking the estimate against the
+    /// samples; it takes no part in the decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predicted_ms: Option<f64>,
     /// Twice the median absolute deviation of paired time differences.
@@ -2411,6 +2449,9 @@ pub struct TuneReport {
     /// Visiting stopped because the classes left were predicted to total less
     /// than 0.1% of the plan.
     pub share_cutoff: bool,
+    /// Challengers [`TuneOptions::screen_margin`] left unmeasured in this call.
+    #[serde(default)]
+    pub screened_candidates: usize,
     /// One record per raced class; challengers still report `outcomes`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub races: Vec<TuneRace>,
@@ -3534,171 +3575,123 @@ mod tests {
     }
 
     #[test]
-    fn estimate_tile_distinguishes_compute_memory_l2_cliff_and_split_k() {
+    fn estimates_tell_candidates_apart_and_the_screen_keeps_the_near_ones() {
         let profile = MachineProfile {
-            bandwidth: Some(250e9),
-            l2_bandwidth: Some(1500e9),
-            l2_working_set_bytes: Some(8 << 20),
+            dram_bandwidth: Some(250e9),
+            cache_bandwidth: Some(1500e9),
+            cache_working_set: Some(8 << 20),
             matmul_flops: Some(8e12),
             coop_f16_flops: Some(40e12),
-            coop_f32_flops: Some(12e12),
             int_dot_ops: Some(20e12),
             parallel_width: Some(160),
             dispatch_overhead: Some(Duration::from_micros(5)),
             ..Default::default()
         };
+        let typed = |m, n, k| {
+            let mut class = class(m, n, k);
+            class.matrix_types = Some(crate::codegen::MatrixTypes::reduced(crate::DType::F16));
+            class.binding_bytes = class.buffer_sizes().unwrap();
+            class
+        };
+        let checked = |splits| MatmulTile::CooperativeChecked {
+            splits,
+            specialize: false,
+        };
+        let square = typed(1024, 1024, 1024);
+        let estimate = |class: &TuneClass, tile| class.estimate_tile(&profile, tile, 49152);
+        let ms = |class: &TuneClass, tile| estimate(class, tile).unwrap().total_ms;
 
-        // 1. Cooperative F16 vs Scalar F32 on a compute-heavy 1024^3 product.
-        let mut c_f16 = class(1024, 1024, 1024);
-        c_f16.matrix_types = Some(crate::codegen::MatrixTypes::reduced(crate::DType::F16));
-        c_f16.binding_bytes = c_f16.buffer_sizes().unwrap();
-        let est_scalar = c_f16
-            .estimate_tile(&profile, MatmulTile::Tile64, 49152, 1.0)
-            .unwrap();
-        let est_coop = c_f16
-            .estimate_tile(
-                &profile,
-                MatmulTile::CooperativeChecked {
-                    splits: 1,
-                    specialize: false,
-                },
-                49152,
-                1.0,
-            )
-            .unwrap();
+        // No estimate without the measurements it reads: the rate of the
+        // tile's own arithmetic, and for any tile the DRAM rate.
+        let (unrated, unswept) = (
+            MachineProfile {
+                coop_f16_flops: None,
+                ..profile.clone()
+            },
+            MachineProfile {
+                dram_bandwidth: None,
+                ..profile.clone()
+            },
+        );
+        assert!(square.estimate_tile(&unrated, checked(1), 49152).is_none());
         assert!(
-            est_coop.total_ms < est_scalar.total_ms,
-            "coop F16 ({:.3} ms) should beat scalar F32 ({:.3} ms)",
-            est_coop.total_ms,
-            est_scalar.total_ms
+            square
+                .estimate_tile(&unrated, MatmulTile::Tile64, 49152)
+                .is_some()
+        );
+        assert!(
+            square
+                .estimate_tile(&unswept, MatmulTile::Tile64, 49152)
+                .is_none()
         );
 
-        // 2. Large-A L2 spill: 4096^3 F16 (A = 32 MiB > 8 MiB L2).
-        // Larger tile (128x64) or blocked grid cuts A re-reads dramatically vs 32x32 unblocked.
-        let mut c_big = class(4096, 4096, 4096);
-        c_big.matrix_types = Some(crate::codegen::MatrixTypes::reduced(crate::DType::F16));
-        c_big.binding_bytes = c_big.buffer_sizes().unwrap();
-        let est_unblocked = c_big
-            .estimate_tile(
-                &profile,
-                MatmulTile::CooperativeChecked {
-                    splits: 1,
-                    specialize: false,
-                },
-                49152,
-                1.0,
-            )
-            .unwrap();
-        let est_wide = c_big
-            .estimate_tile(
-                &profile,
-                MatmulTile::CooperativeWorkgroup {
-                    shape: crate::codegen::WorkgroupMatmulShape {
-                        rows: 64,
-                        columns: 128,
-                        k_stage: 32,
-                        threads: 256,
-                        stage_operands: true,
-                        subgroup_rows: 2,
-                        prefetch: false,
-                    },
-                    splits: 1,
-                },
-                49152,
-                1.0,
-            )
-            .unwrap();
-        assert_eq!(est_unblocked.bottleneck, RooflineBottleneck::Dram);
-        assert!(
-            est_wide.dram_ms < est_unblocked.dram_ms,
-            "wider tile should reduce DRAM re-reads on L2-spilling A: {:.3} vs {:.3}",
-            est_wide.dram_ms,
-            est_unblocked.dram_ms
+        // The tile's own arithmetic rate.
+        assert!(ms(&square, checked(1)) < ms(&square, MatmulTile::Tile64));
+        // Split-K pays for its partial products and one more dispatch.
+        let (whole, split) = (
+            estimate(&square, checked(1)).unwrap(),
+            estimate(&square, checked(4)).unwrap(),
         );
+        assert_eq!(whole.split_reduce_ms, 0.0);
+        assert!(split.split_reduce_ms > 0.0 && split.overhead_ms > whole.overhead_ms);
+        // A 32 MiB operand does not stay in an 8 MiB cache: a wider tile
+        // reads it again fewer times.
+        let large = typed(4096, 4096, 4096);
+        let wide = MatmulTile::CooperativeWorkgroup {
+            shape: crate::codegen::WorkgroupMatmulShape {
+                rows: 64,
+                columns: 128,
+                k_stage: 32,
+                threads: 256,
+                stage_operands: true,
+                subgroup_rows: 2,
+                prefetch: false,
+            },
+            splits: 1,
+        };
+        let narrow = estimate(&large, checked(1)).unwrap();
+        assert!(narrow.dram_ms > narrow.compute_ms.max(narrow.cache_ms));
+        assert!(estimate(&large, wide).unwrap().dram_ms < narrow.dram_ms);
+        // K = 576 is 18 quantized blocks: 256 lanes leave most of them idle.
+        let mut gemv = class(1, 49152, 576);
+        gemv.shader = ShaderEntry::MatMulGemv;
+        gemv.weight_format = crate::compile::WeightFormat::Q40;
+        gemv.gemv_int_dot = true;
+        gemv.binding_bytes = Vec::new();
+        let lanes = |threads| {
+            MatmulTile::Gemv(crate::codegen::GemvShape {
+                threads,
+                reduction: crate::codegen::GemvReduction::Tree,
+                bt_rows: 1,
+                column_groups: 1,
+            })
+        };
+        assert!(ms(&gemv, lanes(32)) < ms(&gemv, lanes(256)));
 
-        // 3. Split-K accounts for partial write + SumRows reduction + extra dispatch overhead.
-        let est_split1 = c_f16
-            .estimate_tile(
-                &profile,
-                MatmulTile::CooperativeChecked {
-                    splits: 1,
-                    specialize: false,
-                },
-                49152,
-                1.0,
-            )
-            .unwrap();
-        let est_split4 = c_f16
-            .estimate_tile(
-                &profile,
-                MatmulTile::CooperativeChecked {
-                    splits: 4,
-                    specialize: false,
-                },
-                49152,
-                1.0,
-            )
-            .unwrap();
-        assert_eq!(est_split1.split_reduce_ms, 0.0);
-        assert!(est_split4.split_reduce_ms > 0.0);
-        assert!(est_split4.overhead_ms > est_split1.overhead_ms);
-
-        // 4. K-split GEMV active-lane utilization ranks 32 lanes ahead of 256
-        // when K=576 has only 18 quantized blocks.
-        let mut c_gemv = class(1, 49152, 576);
-        c_gemv.shader = ShaderEntry::MatMulGemv;
-        c_gemv.weight_format = crate::compile::WeightFormat::Q40;
-        c_gemv.gemv_int_dot = true;
-        c_gemv.binding_bytes = Vec::new();
-        let est_t32 = c_gemv
-            .estimate_tile(
-                &profile,
-                MatmulTile::Gemv(crate::codegen::GemvShape {
-                    threads: 32,
-                    reduction: crate::codegen::GemvReduction::Tree,
-                    bt_rows: 1,
-                    column_groups: 1,
-                }),
-                49152,
-                1.0,
-            )
-            .unwrap();
-        let est_t256 = c_gemv
-            .estimate_tile(
-                &profile,
-                MatmulTile::Gemv(crate::codegen::GemvShape {
-                    threads: 256,
-                    reduction: crate::codegen::GemvReduction::Tree,
-                    bt_rows: 1,
-                    column_groups: 1,
-                }),
-                49152,
-                1.0,
-            )
-            .unwrap();
-        assert!(
-            est_t32.total_ms < est_t256.total_ms,
-            "GEMV t32 ({:.4} ms) should beat t256 ({:.4} ms) at K=576 (18 blocks)",
-            est_t32.total_ms,
-            est_t256.total_ms
+        // The screen keeps what is estimated within the margin and the best
+        // of each family, best first, and whatever has no estimate.
+        let challengers = [MatmulTile::Tile64, checked(4), checked(2), checked(1)];
+        let screen = |profile, margin| {
+            square.screen(profile, MatmulTile::Tile32, &challengers, 49152, margin)
+        };
+        assert_eq!(screen(&profile, 1.05), [checked(1), MatmulTile::Tile64]);
+        assert_eq!(
+            screen(&profile, 1e3),
+            [checked(1), checked(2), checked(4), MatmulTile::Tile64]
         );
+        assert_eq!(
+            screen(&unrated, 1.05),
+            [MatmulTile::Tile64, checked(4), checked(2), checked(1)]
+        );
+        assert_eq!(screen(&unswept, 1.05), challengers);
 
-        // 5. Screen margin validation rejects non-finite or <= 1.0 values.
-        for bad in [0.0, 0.5, 1.0, f64::NAN, f64::INFINITY] {
-            let bad_opts = TuneOptions {
-                screen_margin: Some(bad),
+        for margin in [0.0, 0.5, 1.0, f64::NAN, f64::INFINITY] {
+            let options = TuneOptions {
+                screen_margin: Some(margin),
                 ..TuneOptions::default()
             };
-            assert!(bad_opts.validate().is_err(), "expected error for {bad}");
+            assert!(options.validate().is_err(), "{margin}");
         }
-        assert!(
-            (TuneOptions {
-                screen_margin: Some(1.6),
-                ..TuneOptions::default()
-            })
-            .validate()
-            .is_ok()
-        );
     }
 
     #[test]

@@ -1,13 +1,18 @@
 # Unreleased
 
-- Extends `MachineProfile` calibration with a geometric streaming sweep
-  (`l2_bandwidth`, `l2_working_set_bytes`, and true DRAM `bandwidth`) and
-  per-unit compute ceilings (`coop_f16_flops`, `coop_f32_flops`, `int_dot_ops`),
-  adds a pre-compile, zero-GPU hierarchical cache-aware roofline estimator
-  (`TuneClass::estimate_tile` -> `RooflineEstimate`), records `predicted_ms` on
-  every `TuneOutcome`, and adds opt-in pre-compile candidate screening
-  (`TuneOptions::screen_margin`) that orders challengers by predicted time while
-  preserving the incumbent and one representative per `TileFamily`.
+- `TuneOptions::screen_margin` (off by default) leaves unmeasured the matmul
+  challengers that `TuneClass::estimate_tile` puts more than the given factor
+  behind the best candidate of their class. The best-estimated challenger of
+  each tile family and any tile without an estimate are always measured.
+  Screened challengers are not compiled and not recorded as decided, so a
+  later search without the margin measures them. `TuneClass::screen` is the
+  selection as a function, and `TuneReport::screened_candidates` counts what
+  it left out. With a margin set, calibration also measures a streaming sweep
+  (`MachineProfile::dram_bandwidth`, `cache_bandwidth`, `cache_working_set`)
+  and the cooperative and integer-dot rates (`coop_f16_flops`,
+  `coop_f32_flops`, `int_dot_ops`). The sweep needs 128 MiB of
+  `max_scratch_bytes`; without it nothing is screened. Every measured
+  challenger reports `TuneOutcome::predicted_ms`.
 - Kernel-tuning qualification now uses `reordered_outputs_agree` for K-split
   GEMV classes (`MatMulGemv*`), matching split-K matmuls. Different GEMV thread
   counts and Tree vs Subgroup reductions accumulate K in different orders, so

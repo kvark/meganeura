@@ -105,11 +105,15 @@ const MAX_STREAM_BYTES: usize = 64 << 20;
 struct Resources {
     budget: Duration,
     scratch_bytes: usize,
+    /// Also the measurements only a per-candidate estimate reads.
+    candidates: bool,
 }
 
 impl Resources {
     fn covers(self, other: Self) -> bool {
-        self.budget >= other.budget && self.scratch_bytes >= other.scratch_bytes
+        self.budget >= other.budget
+            && self.scratch_bytes >= other.scratch_bytes
+            && self.candidates >= other.candidates
     }
 }
 
@@ -144,7 +148,7 @@ impl ProfileCache {
         };
         let mut state = self.state.lock().unwrap();
         let mut profile = state.profile.get_or_insert_default().clone();
-        if complete(&profile)
+        if (complete(&profile) && !resources.candidates)
             || resources.budget.is_zero()
             || resources.scratch_bytes <= super::tuning::ENCODER_SCRATCH_BYTES
             || state.attempted.iter().any(|&old| old.covers(resources))
@@ -200,11 +204,16 @@ pub(super) fn cached_profile(gpu: &Arc<Gpu>, timestamps: bool) -> Option<Machine
 /// profile can fill missing measurements with a larger resource allowance;
 /// repeated short searches do not keep paying for the same unfinished work.
 /// Neither the global lock nor the profile-state lock is held during GPU work.
+///
+/// `candidates` adds what [`crate::TuneClass::estimate_tile`] reads: the
+/// streaming sweep and the cooperative and integer-dot rates. They get as
+/// long again as `budget`, after the ordinary measurements.
 pub(crate) fn machine_profile(
     gpu: &Arc<Gpu>,
     timestamps: bool,
     budget: Duration,
     max_scratch_bytes: usize,
+    candidates: bool,
 ) -> (MachineProfile, Duration) {
     // A listed `Weak` keeps its context address from being reused.
     let slot = {
@@ -226,10 +235,18 @@ pub(crate) fn machine_profile(
         Resources {
             budget,
             scratch_bytes: max_scratch_bytes,
+            candidates,
         },
         |profile| {
             let start = Instant::now();
-            calibrate(gpu, timestamps, budget, max_scratch_bytes, profile);
+            calibrate(
+                gpu,
+                timestamps,
+                budget,
+                max_scratch_bytes,
+                candidates,
+                profile,
+            );
             elapsed = start.elapsed();
             log::info!("machine profile: {profile:?}");
         },
@@ -242,6 +259,7 @@ fn calibrate(
     timestamps: bool,
     budget: Duration,
     max_scratch_bytes: usize,
+    candidates: bool,
     profile: &mut MachineProfile,
 ) {
     let Some(buffer_budget) = max_scratch_bytes.checked_sub(super::tuning::ENCODER_SCRATCH_BYTES)
@@ -272,20 +290,23 @@ fn calibrate(
     bench.deadline = start + budget / 2;
     // Retry a cold pipeline after the first short slice.
     bench.overheads(profile);
-    if profile.bandwidth.is_none() || profile.l2_bandwidth.is_none() {
-        bench.bandwidth_hierarchy(profile);
+    if profile.bandwidth.is_none() {
+        profile.bandwidth = bench.bandwidth();
     }
-    bench.deadline = start + budget * 2 / 3;
+    bench.deadline = start + budget;
     if profile.matmul_flops.is_none() {
         bench.matmul(profile);
     }
-    bench.deadline = start + budget * 5 / 6;
-    if profile.coop_f16_flops.is_none() || profile.coop_f32_flops.is_none() {
+    if candidates {
+        // After the ordinary measurements, which keep their own slices.
+        bench.deadline = start + budget * 2;
+        if profile.dram_bandwidth.is_none() {
+            bench.stream_sweep(profile);
+        }
         bench.coop_matmul(profile);
-    }
-    bench.deadline = start + budget;
-    if profile.int_dot_ops.is_none() {
-        bench.int_dot(profile);
+        if profile.int_dot_ops.is_none() {
+            bench.int_dot(profile);
+        }
     }
     // A round trip no slice could settle gets what is left of the allowance.
     bench.settle_round_trip();
@@ -617,24 +638,91 @@ impl<'a> Bench<'a> {
         result
     }
 
-    /// Geometric streaming bandwidth sweep (`256 KiB`..`128 MiB` total working
-    /// set) measuring cache-resident L2 bandwidth, DRAM streaming bandwidth,
-    /// and the working-set knee between them.
-    fn bandwidth_hierarchy(&mut self, profile: &mut MachineProfile) {
-        let Some(stream) = self.stream_pipeline() else {
-            return;
-        };
-        let mut points: Vec<(u64, f64)> = Vec::new();
-        for &bytes in &[
-            128usize << 10,
+    /// Streaming bandwidth at the first size worth timing.
+    fn bandwidth(&mut self) -> Option<f64> {
+        let stream = self.stream_pipeline()?;
+        let target = self.target_ms();
+        let mut bytes = 1 << 16;
+        let mut rate = None;
+        while bytes <= MAX_STREAM_BYTES && !self.expired() && self.fits_memory(2 * bytes) {
+            let (src, dst) = (
+                self.buffer("calibration_src", bytes),
+                self.buffer("calibration_dst", bytes),
+            );
+            let count = (bytes / 16) as u32;
+            let groups = count.div_ceil(256);
+            let columns_groups = groups.min(32768);
+            let data = StreamData {
+                src: src.into(),
+                dst: dst.into(),
+                params: StreamParams {
+                    count,
+                    columns: columns_groups * 256,
+                    pad0: 0,
+                    pad1: 0,
+                },
+            };
+            let measure = |bench: &mut Self, repeats: u32| {
+                bench.time(3, |encoder, pipelines| {
+                    Self::record_stream(
+                        encoder,
+                        pipelines,
+                        stream,
+                        &data,
+                        [columns_groups, groups.div_ceil(columns_groups), 1],
+                        repeats,
+                    );
+                })
+            };
+            let samples = measure(self, 1);
+            if samples.is_empty() {
+                self.release(&[src, dst]);
+                return rate;
+            }
+            let mut elapsed = median(&samples);
+            if elapsed == 0.0 && !self.timestamps {
+                // Amortize a stale cold-submit estimate over enough useful work
+                // to avoid clipping every host sample to zero.
+                const REPEATS: u32 = 32;
+                let samples = measure(self, REPEATS);
+                if !samples.is_empty() {
+                    elapsed = median(&samples) / f64::from(REPEATS);
+                }
+            }
+            self.release(&[src, dst]);
+            if elapsed > 0.0 {
+                rate = Some(2.0 * bytes as f64 / (elapsed / 1e3));
+            }
+            if elapsed >= target {
+                break;
+            }
+            bytes *= 4;
+        }
+        rate
+    }
+
+    /// Streaming rates over working sets of 256 KiB to 128 MiB: the rate
+    /// while the data stays in cache, the working set that still gets it, and
+    /// the rate once it does not. Nothing is recorded unless the sweep ran
+    /// its largest size: one cut short by the deadline or the scratch limit
+    /// has no sample past the cache, and a later call with more time or
+    /// scratch can finish it.
+    fn stream_sweep(&mut self, profile: &mut MachineProfile) {
+        const SIZES: [usize; 6] = [
+            128 << 10,
             512 << 10,
             2 << 20,
             8 << 20,
             24 << 20,
             MAX_STREAM_BYTES,
-        ] {
+        ];
+        let Some(stream) = self.stream_pipeline() else {
+            return;
+        };
+        let mut points: Vec<(u64, f64)> = Vec::new();
+        for bytes in SIZES {
             if self.expired() || !self.fits_memory(2 * bytes) {
-                break;
+                return;
             }
             let (src, dst) = (
                 self.buffer("calibration_src", bytes),
@@ -653,8 +741,8 @@ impl<'a> Bench<'a> {
                     pad1: 0,
                 },
             };
-            // Repeat small working sets inside one pass so L2-resident traffic
-            // stays hot and comfortably above timer granularity.
+            // Repeat a small working set inside one pass, so that it stays
+            // in cache and the pass is long enough to time.
             let repeats: u32 = if bytes <= (2 << 20) {
                 16
             } else if bytes <= (8 << 20) {
@@ -674,28 +762,30 @@ impl<'a> Bench<'a> {
             });
             self.release(&[src, dst]);
             if samples.is_empty() {
-                break;
+                return;
             }
+            // A host clock can clip a small working set to zero.
             let elapsed = median(&samples) / f64::from(repeats);
             if elapsed > 0.0 {
-                let rate = 2.0 * bytes as f64 / (elapsed / 1e3);
-                points.push(((2 * bytes) as u64, rate));
+                points.push(((2 * bytes) as u64, 2.0 * bytes as f64 / (elapsed / 1e3)));
             }
         }
-        let Some(&(_, dram_bw)) = points.last() else {
+        let Some(&(_, dram)) = points
+            .last()
+            .filter(|point| point.0 == 2 * MAX_STREAM_BYTES as u64)
+        else {
             return;
         };
-        let peak_bw = points.iter().map(|&(_, r)| r).fold(dram_bw, f64::max);
-        profile.bandwidth = Some(dram_bw);
-        profile.l2_bandwidth = Some(peak_bw);
-        if peak_bw > dram_bw * 1.15 {
-            let mid = (peak_bw + dram_bw) * 0.5;
-            profile.l2_working_set_bytes = points
-                .iter()
-                .rev()
-                .find(|&&(_, r)| r >= mid)
-                .map(|&(ws, _)| ws);
-        }
+        let cache = points.iter().map(|&(_, rate)| rate).fold(dram, f64::max);
+        profile.dram_bandwidth = Some(dram);
+        profile.cache_bandwidth = Some(cache);
+        // The largest working set still nearer the cache rate than the other.
+        let middle = (cache + dram) * 0.5;
+        profile.cache_working_set = points
+            .iter()
+            .rev()
+            .find(|&&(_, rate)| rate >= middle)
+            .map(|&(bytes, _)| bytes);
     }
 
     /// Throughput of native cooperative F16 and F32 matrix multiplication,
@@ -964,6 +1054,7 @@ mod tests {
         let resources = |ms, mib: usize| Resources {
             budget: Duration::from_millis(ms),
             scratch_bytes: mib << 20,
+            candidates: false,
         };
         let unused = |_: &mut MachineProfile| panic!("calibration must be reused");
         assert!(cache.get().is_none());
@@ -1047,13 +1138,27 @@ mod tests {
 
         let mut profile = MachineProfile::default();
         let resources = super::super::tuning::ENCODER_SCRATCH_BYTES + (64 << 10);
-        calibrate(&gpu, false, Duration::from_secs(1), resources, &mut profile);
+        calibrate(
+            &gpu,
+            false,
+            Duration::from_secs(1),
+            resources,
+            false,
+            &mut profile,
+        );
         let _ = super::super::wait_for_timed_encoder(&gpu, &sync, &mut busy.encoder, false);
         busy.release(&[src, dst]);
         busy.finish();
         // A round trip kept from behind the queued work would clip every
         // host sample of this calibration to zero, leaving it incomplete.
-        calibrate(&gpu, false, Duration::from_secs(60), 64 << 20, &mut profile);
+        calibrate(
+            &gpu,
+            false,
+            Duration::from_secs(60),
+            64 << 20,
+            false,
+            &mut profile,
+        );
         assert!(complete(&profile), "{profile:?}");
     }
 
@@ -1064,18 +1169,39 @@ mod tests {
         let gpu = crate::reference::gpu::shared_context();
         // An expired first slice must not record an unmeasured zero round trip.
         let mut profile = MachineProfile::default();
-        calibrate(&gpu, false, Duration::from_nanos(1), 64 << 20, &mut profile);
+        calibrate(
+            &gpu,
+            false,
+            Duration::from_nanos(1),
+            64 << 20,
+            false,
+            &mut profile,
+        );
         assert!(profile.submit_round_trip.is_none(), "{profile:?}");
         // Enough for overhead/width and the smallest matmul, but not even the
         // smallest bandwidth probe after reserving the encoder's scratch.
         let resources = super::super::tuning::ENCODER_SCRATCH_BYTES + (64 << 10);
-        calibrate(&gpu, false, Duration::from_secs(1), resources, &mut profile);
+        calibrate(
+            &gpu,
+            false,
+            Duration::from_secs(1),
+            resources,
+            false,
+            &mut profile,
+        );
         assert!(profile.bandwidth.is_none(), "{profile:?}");
         let first = profile.clone();
         // Each probe stops at its own target, so a long allowance costs
         // nothing here. A short one fails on a loaded runner, which then
         // misses the slice reserved for bandwidth.
-        calibrate(&gpu, false, Duration::from_secs(60), 64 << 20, &mut profile);
+        calibrate(
+            &gpu,
+            false,
+            Duration::from_secs(60),
+            64 << 20,
+            false,
+            &mut profile,
+        );
         let second = profile;
         assert!(complete(&second), "{second:?}");
         assert!(second.elapsed >= first.elapsed);
@@ -1098,18 +1224,19 @@ mod tests {
         let gpu = crate::reference::gpu::shared_context();
         let budget = Duration::from_millis(500);
         let mut profile = MachineProfile::default();
-        calibrate(
-            &gpu,
-            crate::GpuOptions::from_env().timing,
-            budget,
-            64 << 20,
-            &mut profile,
-        );
+        let timing = crate::GpuOptions::from_env().timing;
+        calibrate(&gpu, timing, budget, 64 << 20, false, &mut profile);
         eprintln!("{profile:#?}");
         // Calibration is soft-bounded: one in-flight measurement may overrun.
         assert!(profile.elapsed < budget * 4, "{profile:?}");
         assert!(profile.bandwidth.is_some_and(|rate| rate > 0.0));
         assert!(profile.matmul_flops.is_some_and(|rate| rate > 0.0));
         assert!(profile.parallel_width.is_some_and(|width| width >= 1));
+        assert!(profile.dram_bandwidth.is_none() && profile.int_dot_ops.is_none());
+        // What a screened search adds, in as long again.
+        let ordinary = profile.elapsed;
+        calibrate(&gpu, timing, budget, 64 << 20, true, &mut profile);
+        eprintln!("with candidate measurements: {profile:#?}");
+        assert!(profile.elapsed - ordinary < budget * 8, "{profile:?}");
     }
 }
