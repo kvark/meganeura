@@ -160,18 +160,22 @@ fn check_candidates(strategy: TuneStrategy, cases: &[Case]) {
                 "{storage:?} layout={layout} add={add} round={round}"
             );
             for outcome in &report.outcomes {
+                // A slow device (lavapipe on a loaded CI runner) can spend
+                // the class budget before the last candidates. Those are
+                // never measured and never installed.
                 assert!(
-                    if strategy == TuneStrategy::Sequential {
-                        outcome.qualified
-                    } else {
-                        matches!(
-                            outcome.decision,
-                            TuneDecision::FasterCandidate
-                                | TuneDecision::KeepBaseline
-                                | TuneDecision::Eliminated
-                        ) && (outcome.decision != TuneDecision::FasterCandidate
-                            || outcome.qualified)
-                    },
+                    outcome.decision == TuneDecision::TimeBudget
+                        || if strategy == TuneStrategy::Sequential {
+                            outcome.qualified
+                        } else {
+                            matches!(
+                                outcome.decision,
+                                TuneDecision::FasterCandidate
+                                    | TuneDecision::KeepBaseline
+                                    | TuneDecision::Eliminated
+                            ) && (outcome.decision != TuneDecision::FasterCandidate
+                                || outcome.qualified)
+                        },
                     "{storage:?} layout={layout} add={add} round={round}: {outcome:?}"
                 );
                 assert_eq!(outcome.class.matrix_types.is_some(), storage != DType::F32);
