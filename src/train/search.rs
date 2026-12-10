@@ -2096,6 +2096,31 @@ impl measure::Frontier for Implementations {
             .count()
     }
 
+    fn arithmetic_pending(&self, incumbent: Option<measure::Origin>) -> bool {
+        // Once the first graph forms have run, precision trials stop taking
+        // turns with submission probes. SmolLM2-135M and Whisper-tiny training
+        // on an RTX 5070 reached reduced-precision gradients, worth 25-29%, at
+        // trials 17 and 21: past what a 15 s search reaches.
+        let Some(incumbent) = incumbent else {
+            return false;
+        };
+        let visited = self.order.visited_forms.iter().filter(|&&v| v).count();
+        if visited < self.order.seeds.min(self.order.arithmetic_layouts) {
+            return false;
+        }
+        let active = self.choices[incumbent.choice];
+        self.order.priority_choices.iter().any(|&template| {
+            let index = self.order.candidate_choice(template);
+            let choice = self.choices[index];
+            self.order.available((incumbent.form, index))
+                && (choice.matrix_inputs != active.matrix_inputs
+                    || choice.gradient_inputs != active.gradient_inputs
+                    || choice.conv_gradient_inputs != active.conv_gradient_inputs
+                    || choice.winograd != active.winograd
+                    || choice.f16_attention != active.f16_attention)
+        })
+    }
+
     fn lost(&mut self, origin: measure::Origin, incumbent: measure::Origin, ratio: f64) {
         // Graph forms are compared before the precision choices, and those
         // can favour one form far more than another. SmolVLA training on
@@ -3771,6 +3796,31 @@ mod tests {
         assert_eq!(frontier.runner_up_entry((0, f16)), None);
         frontier.lost(origin(1, 0), origin(0, 0), 1.0);
         assert!(frontier.near_ties.is_empty());
+    }
+
+    #[test]
+    fn queued_precision_goes_ahead_of_probes_once_forms_are_covered() {
+        use measure::Frontier as _;
+        let mut frontier = attention_forms(ARITHMETIC_LAYOUTS);
+        let f16 = frontier.choices.len();
+        frontier.choices.push(AxisChoice {
+            matrix_inputs: Some(crate::DType::F16),
+            ..frontier.choices[0]
+        });
+        let layout = frontier.choices.len();
+        frontier.choices.push(AxisChoice {
+            backward_ept: Some(8),
+            ..frontier.choices[0]
+        });
+        frontier.order.choices = frontier.choices.len();
+        frontier.order.priority_choices.extend([layout, f16]);
+        let incumbent = Some(measure::Origin { form: 0, choice: 0 });
+        assert!(!frontier.arithmetic_pending(incumbent));
+        frontier.order.visited_forms.fill(true);
+        assert!(frontier.arithmetic_pending(incumbent));
+        // A layout alone keeps taking turns with the probes.
+        frontier.order.tried.insert((0, f16));
+        assert!(!frontier.arithmetic_pending(incumbent));
     }
 
     #[test]

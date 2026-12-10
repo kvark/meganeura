@@ -1,5 +1,14 @@
 # Unreleased
 
+- Once its first graph forms have run, the measured search tries queued
+  precision alternatives (F16 or BF16 matrix inputs, reduced-precision
+  gradients, Winograd and attention precision) ahead of its submission-chunk
+  probes. Before, the two took turns, and the reduced-precision gradients
+  came at trials 17 to 21 of a 30 s search on an RTX 5070. Training step
+  times with 15 s searches: Whisper-tiny 10.6-10.9 ms to 7.2-7.3 ms, SmolVLA
+  4.6-4.7 ms to 4.0 ms. SmolLM2-135M training still ends before its first
+  precision trial at 15 s.
+
 - A horizontal pack of scalar products that lowering sized for the 32-wide
   tile runs the 32-wide kernel. It ran the 64-wide one on the members'
   grid, so three workgroups in four computed tiles outside the output.
