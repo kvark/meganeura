@@ -984,8 +984,8 @@ enum Variant {
     Weight(ShaderEntry, crate::compile::WeightFormat),
     /// Cooperative-matrix implementation for non-product kernels (convolutions).
     Coop(ShaderEntry, crate::compile::WeightFormat),
-    /// Same-A matmul pack (D1). The kind is part of the key so scalar and
-    /// cooperative packs of the same arity cannot share a pipeline.
+    /// Same-A matmul pack (D1). The kind is part of the key so packs of the
+    /// same arity on different tiles cannot share a pipeline.
     Horizontal(ShaderEntry, u32, HorizMatMulKind),
     SmallTile(ShaderEntry),
     /// The unmodified pipeline.
@@ -995,12 +995,17 @@ enum Variant {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum HorizMatMulKind {
     Scalar,
+    /// The 32-wide scalar tile. A pack keeps its members' grid, so members
+    /// that lowering sized for 32-wide tiles need the 32-wide kernel.
+    SmallScalar,
     Coop,
 }
 
 fn horiz_kind(dispatch: &Dispatch) -> HorizMatMulKind {
     if dispatch.use_coop() {
         HorizMatMulKind::Coop
+    } else if dispatch.use_small_tiles() {
+        HorizMatMulKind::SmallScalar
     } else {
         HorizMatMulKind::Scalar
     }
@@ -2463,9 +2468,12 @@ impl Pipelines {
                 kernel.lower_with_options(dispatch.pointwise_storage, use_subgroups, vec4)
             }
             Variant::Horizontal(_, count, kind) => {
-                let coop = match kind {
-                    HorizMatMulKind::Scalar => None,
-                    HorizMatMulKind::Coop => Some(cooperative()),
+                let (coop, tile) = match kind {
+                    HorizMatMulKind::Scalar => (None, crate::codegen::MatMulTile::Large),
+                    HorizMatMulKind::SmallScalar => (None, crate::codegen::MatMulTile::Small),
+                    HorizMatMulKind::Coop => {
+                        (Some(cooperative()), crate::codegen::MatMulTile::Large)
+                    }
                 };
                 layout = horizontal_matmul_layout(count);
                 entry_point = "main";
@@ -2473,6 +2481,7 @@ impl Pipelines {
                     group,
                     count,
                     coop.as_ref(),
+                    tile,
                     gpu.capabilities().subgroup_size,
                 )
             }
@@ -6020,6 +6029,16 @@ mod variant_tests {
         assert_eq!(
             coop,
             Variant::Horizontal(ShaderEntry::MatMul, 3, HorizMatMulKind::Coop)
+        );
+        // A pack keeps its members' grid, so the tile that grid was sized
+        // for is part of the key.
+        let small = matmul(|d| {
+            d.horizontal_batch = 3;
+            d.kernel = crate::compile::Kernel::SmallTile;
+        });
+        assert_eq!(
+            small,
+            Variant::Horizontal(ShaderEntry::MatMul, 3, HorizMatMulKind::SmallScalar)
         );
     }
 

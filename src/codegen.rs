@@ -1429,6 +1429,7 @@ pub fn generate_horizontal_matmul(
     group: ShaderGroup,
     count: u32,
     coop: Option<&CoopConfig>,
+    tile: MatMulTile,
     subgroup: u32,
 ) -> ShaderModule {
     assert!((2..=3).contains(&count));
@@ -1448,7 +1449,16 @@ pub fn generate_horizontal_matmul(
                 subgroup,
             )
         }
-        None => generate_partitioned_matmul(group, None, MatMulOptions::default(), 1, count),
+        None => generate_partitioned_matmul(
+            group,
+            None,
+            MatMulOptions {
+                tile,
+                ..MatMulOptions::default()
+            },
+            1,
+            count,
+        ),
     }
 }
 
@@ -4316,19 +4326,38 @@ mod tests {
                 ShaderGroup::MatMulAT,
                 ShaderGroup::MatMulBT,
             ] {
-                let module =
-                    generate_horizontal_matmul(group, count, None, workgroup::SUBGROUP_WIDTH);
-                assert!(module.source.contains("matrix_b0"));
-                assert!(module.source.contains("horiz_0"));
-                Validator::new(flags, Capabilities::empty())
-                    .validate(&module.module)
-                    .unwrap_or_else(|e| panic!("horizontal {group:?} {count} failed: {e:#?}"));
+                for tile in [MatMulTile::Large, MatMulTile::Small] {
+                    let module = generate_horizontal_matmul(
+                        group,
+                        count,
+                        None,
+                        tile,
+                        workgroup::SUBGROUP_WIDTH,
+                    );
+                    assert!(module.source.contains("matrix_b0"));
+                    assert!(module.source.contains("horiz_0"));
+                    // A pack runs on its members' grid, so its staging has
+                    // to be as wide as the tile that grid was sized for.
+                    let k_stage = MatMulOptions::default().knobs.k_stage;
+                    assert!(
+                        module
+                            .source
+                            .contains(&format!("array<f32, {}>", tile.bm() * (k_stage + 1))),
+                        "horizontal {group:?} {count} {tile:?} stages another tile width"
+                    );
+                    Validator::new(flags, Capabilities::empty())
+                        .validate(&module.module)
+                        .unwrap_or_else(|e| {
+                            panic!("horizontal {group:?} {count} {tile:?} failed: {e:#?}")
+                        });
+                }
             }
             for coop in &coops {
                 let module = generate_horizontal_matmul(
                     ShaderGroup::MatMul,
                     count,
                     Some(coop),
+                    MatMulTile::Large,
                     workgroup::SUBGROUP_WIDTH,
                 );
                 assert!(module.source.contains("matrix_b0"));

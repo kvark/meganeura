@@ -1,5 +1,12 @@
 # Unreleased
 
+- A horizontal pack of scalar products that lowering sized for the 32-wide
+  tile runs the 32-wide kernel. It ran the 64-wide one on the members'
+  grid, so three workgroups in four computed tiles outside the output.
+  SmolVLA training has 14 such pairs: 45.6 → 24.8 µs and 22.5 → 12.3 µs
+  each on the RTX 5070, 163 → 73 µs and 72 → 35 µs on the Arc B570 (GPU
+  step time 0.987 and 0.976 of before).
+
 - A RmsNorm is no longer folded into the cooperative load of a product that
   reads it as a transposed A (`MatMulAT`, `FusedMatMulATAdd`). The fold's
   factors index the rows and K columns of a plain A, so
