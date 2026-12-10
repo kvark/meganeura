@@ -1134,7 +1134,7 @@ impl TuneClass {
     /// Pre-compile, zero-GPU hierarchical cache-aware roofline estimate for a
     /// specific `(class, tile)` candidate.
     ///
-    /// Unlike [`Self::predict_ms`] (which uses logical binding bytes and one
+    /// Unlike `predict_ms` (which uses logical binding bytes and one
     /// F32 FLOP/s ceiling), this distinguishes candidates within a class via:
     /// - per-operand tile re-reads vs calibrated `l2_working_set_bytes`,
     /// - calibrated per-unit compute ceilings (scalar F32, coop F16/F32, DP4A),
