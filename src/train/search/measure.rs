@@ -48,6 +48,11 @@ pub(super) trait Frontier {
     fn early_programs_remaining(&self, _incumbent: Option<Origin>) -> usize {
         0
     }
+    /// A queued precision alternative to measure before the next submission
+    /// probe. Unlike early programs, it reserves no kernel tuning time.
+    fn arithmetic_pending(&self, _incumbent: Option<Origin>) -> bool {
+        false
+    }
 }
 
 #[derive(Serialize)]
@@ -313,23 +318,25 @@ pub(super) fn select<P: Frontier>(
         let lowering = Instant::now();
         // Cover early arithmetic and the first layouts, then alternate so
         // submission probes cannot consume the budget before useful layouts arrive.
+        // Queued precision alternatives go ahead of the probes.
         let program = pending_tuned.take().or_else(|| {
             (programs.early_programs_remaining(incumbent_origin) > 0
                 || index < super::INITIAL_LAYOUTS + usize::from(initial_tuning_queued)
-                || !probe_submission)
-                .then(|| programs.next(incumbent_origin))
-                .flatten()
-                .or_else(|| {
-                    pending_submissions
-                        .pop_front()
-                        .map(|submission_chunks| Program {
-                            description: selected_description.clone(),
-                            plan: selected_plan.as_ref().unwrap().clone(),
-                            submission_chunks: Some(submission_chunks),
-                            origin: incumbent_origin,
-                        })
-                })
-                .or_else(|| programs.next(incumbent_origin))
+                || !probe_submission
+                || programs.arithmetic_pending(incumbent_origin))
+            .then(|| programs.next(incumbent_origin))
+            .flatten()
+            .or_else(|| {
+                pending_submissions
+                    .pop_front()
+                    .map(|submission_chunks| Program {
+                        description: selected_description.clone(),
+                        plan: selected_plan.as_ref().unwrap().clone(),
+                        submission_chunks: Some(submission_chunks),
+                        origin: incumbent_origin,
+                    })
+            })
+            .or_else(|| programs.next(incumbent_origin))
         });
         let Some(program) = program else {
             break;
