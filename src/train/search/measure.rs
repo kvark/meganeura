@@ -77,9 +77,34 @@ pub struct BuildSearchTrial {
     /// Pending early arithmetic programs sharing this trial's private kernel
     /// budget. Capped by the remaining program slots; all must still qualify.
     pub early_programs_reserved: usize,
-    /// Absent for the initial, untuned fallback.
+    /// Absent for the initial, untuned fallback. A submission probe keeps
+    /// the incumbent's kernels and reports a tuning that visited nothing.
     pub kernel_tuning: Option<TuneReport>,
     pub outcome: TuneOutcome<(), usize>,
+}
+
+impl BuildSearchTrial {
+    fn new(description: String, lowering_time: Duration, outcome: TuneOutcome<(), usize>) -> Self {
+        Self {
+            description,
+            lowering_time,
+            construction_time: Duration::ZERO,
+            initialization_time: Duration::ZERO,
+            input_refresh_time: Duration::ZERO,
+            state_copy_time: Duration::ZERO,
+            snapshot_bytes: 0,
+            qualification_time: Duration::ZERO,
+            qualifications: 0,
+            comparison_time_reserved: Duration::ZERO,
+            early_programs_reserved: 0,
+            kernel_tuning: None,
+            outcome: TuneOutcome {
+                // Whole-program trials do not time these phases.
+                phase_times: None,
+                ..outcome
+            },
+        }
+    }
 }
 
 fn plan_bytes(plan: &ExecutionPlan) -> Result<usize, String> {
@@ -184,80 +209,18 @@ fn validate_once(
         .map(|()| execution + trial.state_copy_time + trial.input_refresh_time - preparation_before)
 }
 
-/// Window within which recent whole-program timing keeps GPU clocks warm
-/// between consecutive trials.
-const GPU_WARM_WINDOW: Duration = Duration::from_secs(1);
-
-fn source_plan_completed(
-    completed: &[(ExecutionPlan, usize, bool)],
-    plan: &ExecutionPlan,
-    submission_chunks: usize,
-) -> Option<bool> {
-    completed.iter().find_map(|&(ref seen, chunks, qualified)| {
-        (chunks == submission_chunks
-            && seen.dispatches.len() == plan.dispatches.len()
-            && seen.buffers.len() == plan.buffers.len()
-            && seen == plan)
-            .then_some(qualified)
-    })
-}
-
-fn record_completed_source_plan(
-    completed: &mut Vec<(ExecutionPlan, usize, bool)>,
-    plan: &ExecutionPlan,
-    submission_chunks: usize,
-    qualified: bool,
-) {
-    if source_plan_completed(completed, plan, submission_chunks).is_none() {
-        completed.push((plan.clone(), submission_chunks, qualified));
-    }
-}
-
-fn plan_measured(
-    measured: &[(ExecutionPlan, usize)],
-    plan: &ExecutionPlan,
-    submission_chunks: usize,
-) -> bool {
-    measured.iter().any(|&(ref seen, chunks)| {
-        chunks == submission_chunks
-            && seen.dispatches.len() == plan.dispatches.len()
-            && seen.buffers.len() == plan.buffers.len()
-            && seen == plan
-    })
-}
-
-fn record_measured_plan(
-    measured: &mut Vec<(ExecutionPlan, usize)>,
-    plan: &ExecutionPlan,
-    submission_chunks: usize,
-) {
-    if !plan_measured(measured, plan, submission_chunks) {
-        measured.push((plan.clone(), submission_chunks));
-    }
-}
-
 fn comparison_reserve(
     options: &super::BuildSearchOptions,
     step: Duration,
     qualification: Duration,
-    incumbent_warmed: bool,
 ) -> Duration {
     // Allow each challenger execution twice the observed incumbent cost.
     // State restoration and input refresh are included in `step`;
     // readback/checking is not.
-    let challenger = step.saturating_mul(2);
     let pair = step.saturating_mul(3);
-    let warmup = if incumbent_warmed {
-        options
-            .warmup_time
-            .max(challenger.saturating_mul(options.warmup_runs))
-            .saturating_add(step)
-    } else {
-        options
-            .warmup_time
-            .max(pair.saturating_mul(options.warmup_runs))
-    };
-    warmup
+    options
+        .warmup_time
+        .max(pair.saturating_mul(options.warmup_runs))
         .saturating_add(pair.saturating_mul(options.tuning.sample_pairs as u32))
         // Post-tuning qualification and, if it wins, a post-timing checkpoint.
         .saturating_add(
@@ -267,83 +230,42 @@ fn comparison_reserve(
         )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compare_against_incumbent(
+/// Warm the incumbent and a challenger up in turn, then time them in ABBA
+/// pairs. `step` runs the challenger when given `true`. Sampling ends early
+/// at the deadline, and too few samples cannot select the challenger.
+fn time_pairs(
     options: &super::BuildSearchOptions,
-    selection: &crate::TuneOptions,
-    start: Instant,
-    search_time: Duration,
-    incumbent_warmed: bool,
-    gpu_still_warm: bool,
-    prime_baseline: bool,
+    expired: impl Fn() -> bool,
     trial: &mut BuildSearchTrial,
-    mut run_step: impl FnMut(bool, &mut BuildSearchTrial) -> Result<f64, String>,
+    mut step: impl FnMut(bool, &mut BuildSearchTrial) -> Result<f64, String>,
 ) -> Result<(), String> {
     let warmup_start = Instant::now();
     let mut warmed = 0;
-    if incumbent_warmed && gpu_still_warm {
-        // Both GPU clocks and the incumbent are already warm from recent
-        // execution: warm only the challenger for its half-share of the paired
-        // `warmup_time` (at least `warmup_runs`) so newly compiled pipelines
-        // and caches reach steady state without biasing against challengers,
-        // plus one priming step on the incumbent if private kernel tuning ran.
-        let challenger_warmup = options.warmup_time / 2;
-        while warmed < options.warmup_runs || warmup_start.elapsed() < challenger_warmup {
-            if start.elapsed() >= search_time {
-                break;
-            }
-            run_step(true, trial)?;
-            warmed += 1;
+    while warmed < options.warmup_runs || warmup_start.elapsed() < options.warmup_time {
+        if expired() {
+            break;
         }
-        if warmed >= options.warmup_runs && prime_baseline && start.elapsed() < search_time {
-            run_step(false, trial)?;
-        }
-    } else if incumbent_warmed {
-        // The incumbent was warmed earlier, but compilation or kernel probing
-        // may have let GPU clocks idle. Warm the challenger over `warmup_time`
-        // and prime the incumbent once before paired sampling.
-        while warmed < options.warmup_runs || warmup_start.elapsed() < options.warmup_time {
-            if start.elapsed() >= search_time {
-                break;
-            }
-            run_step(true, trial)?;
-            warmed += 1;
-        }
-        if start.elapsed() < search_time {
-            run_step(false, trial)?;
-        }
-    } else {
-        // First timed comparison: paired warmup of both incumbent and
-        // challenger brings GPU clocks and caches to steady state.
-        while warmed < options.warmup_runs || warmup_start.elapsed() < options.warmup_time {
-            if start.elapsed() >= search_time {
-                break;
-            }
-            run_step(false, trial)?;
-            run_step(true, trial)?;
-            warmed += 1;
-        }
+        step(false, trial)?;
+        step(true, trial)?;
+        warmed += 1;
     }
     let mut failure = None;
-    (trial.outcome.baseline_ms, trial.outcome.candidate_ms) =
-        measure_pairs(options.tuning.sample_pairs, |alternative| {
-            if start.elapsed() >= search_time {
-                return None;
+    let (baseline_ms, candidate_ms) = measure_pairs(options.tuning.sample_pairs, |alternative| {
+        if expired() {
+            return None;
+        }
+        match step(alternative, trial) {
+            Ok(ms) if !expired() => Some(ms),
+            Ok(_) => None,
+            Err(error) => {
+                failure = Some(error);
+                None
             }
-            match run_step(alternative, trial) {
-                Ok(ms) if start.elapsed() < search_time => Some(ms),
-                Ok(_) => None,
-                Err(error) => {
-                    failure = Some(error);
-                    None
-                }
-            }
-        });
-    if let Some(error) = failure {
-        return Err(error);
-    }
-    decide(&mut trial.outcome, selection);
-    Ok(())
+        }
+    });
+    trial.outcome.baseline_ms = baseline_ms;
+    trial.outcome.candidate_ms = candidate_ms;
+    failure.map_or(Ok(()), Err)
 }
 
 fn comparison_exceeds_deadline(
@@ -404,10 +326,6 @@ pub(super) fn select<P: Frontier>(
     let mut incumbent_step = Duration::ZERO;
     let mut incumbent_qualification = Duration::ZERO;
     let mut probe_submission = true;
-    let mut measured_plans: Vec<(ExecutionPlan, usize)> = Vec::new();
-    let mut completed_source_plans: Vec<(ExecutionPlan, usize, bool)> = Vec::new();
-    let mut incumbent_warmed = false;
-    let mut last_gpu_warm: Option<Instant> = None;
     let mut private = crate::runtime::KernelMemo::default();
     let mut shared = options.kernel_memo.as_ref().map(|memo| {
         memo.lock()
@@ -463,339 +381,289 @@ pub(super) fn select<P: Frontier>(
         // Cover early arithmetic and the first layouts, then alternate so
         // submission probes cannot consume the budget before useful layouts arrive.
         // Queued precision alternatives go ahead of the probes.
-        enum Candidate {
-            Program(Box<Program>),
-            SubmissionProbe(usize),
-        }
-        let pop_submission_probe =
-            |pending: &mut VecDeque<usize>,
-             incumbent: &Option<(Session, SearchState)>,
-             measured: &[(ExecutionPlan, usize)]| {
-                let baseline_plan = incumbent.as_ref()?.0.plan();
-                while let Some(chunks) = pending.pop_front() {
-                    if !plan_measured(measured, baseline_plan, chunks) {
-                        return Some(Candidate::SubmissionProbe(chunks));
-                    }
-                }
+        let scheduled = pending_tuned.take().or_else(|| {
+            (programs.early_programs_remaining(incumbent_origin) > 0
+                || index < super::INITIAL_LAYOUTS + usize::from(initial_tuning_queued)
+                || !probe_submission
+                || programs.arithmetic_pending(incumbent_origin))
+            .then(|| programs.next(incumbent_origin))
+            .flatten()
+        });
+        let probe = if scheduled.is_none() {
+            pending_submissions.pop_front()
+        } else {
+            None
+        };
+        let program = scheduled.or_else(|| {
+            if probe.is_none() {
+                programs.next(incumbent_origin)
+            } else {
                 None
-            };
-        let next_unseen_program =
-            |programs: &mut P,
-             incumbent_origin: Option<Origin>,
-             selected_chunks: usize,
-             completed: &[(ExecutionPlan, usize, bool)]| {
-                while let Some(program) = programs.next(incumbent_origin) {
-                    let chunks = program.submission_chunks.unwrap_or(selected_chunks);
-                    if let Some(origin) = program.origin
-                        && let Some(qualified) =
-                            source_plan_completed(completed, &program.plan, chunks)
-                    {
-                        log::debug!(
-                            "skipping already-measured lowered plan before session build: {}",
-                            program.description
-                        );
-                        programs.observe(origin, qualified);
-                        continue;
-                    }
-                    return Some(Candidate::Program(Box::new(program)));
-                }
-                None
-            };
-        let candidate = pending_tuned
-            .take()
-            .map(|program| Candidate::Program(Box::new(program)))
-            .or_else(|| {
-                (programs.early_programs_remaining(incumbent_origin) > 0
-                    || index < super::INITIAL_LAYOUTS + usize::from(initial_tuning_queued)
-                    || !probe_submission
-                    || programs.arithmetic_pending(incumbent_origin))
-                .then(|| {
-                    next_unseen_program(
-                        &mut programs,
-                        incumbent_origin,
-                        selected_chunks,
-                        &completed_source_plans,
-                    )
-                })
-                .flatten()
-                .or_else(|| {
-                    pop_submission_probe(&mut pending_submissions, &incumbent, &measured_plans)
-                })
-                .or_else(|| {
-                    next_unseen_program(
-                        &mut programs,
-                        incumbent_origin,
-                        selected_chunks,
-                        &completed_source_plans,
-                    )
-                })
+            }
+        });
+        if let Some(submission_chunks) = probe {
+            // Another chunk count is the incumbent's own program submitted
+            // differently. Step the incumbent through a second command
+            // encoder instead of building, initializing, snapshotting and
+            // tuning a copy of it.
+            probe_submission = false;
+            if start.elapsed() >= search_time {
+                report.truncated = true;
+                break;
+            }
+            let trial_start = Instant::now();
+            let &mut (ref mut session, ref state) = incumbent
+                .as_mut()
+                .expect("submission probes are queued by an incumbent");
+            let mut trial = BuildSearchTrial::new(
+                format!("{selected_description}, submission_chunks={submission_chunks}"),
+                lowering.elapsed(),
+                TuneOutcome::new((), session.plan().dispatches.len(), report.selected, index),
+            );
+            trial.kernel_tuning = Some(TuneReport {
+                options: crate::TuneOptions {
+                    max_time: Duration::ZERO,
+                    ..tuning.clone()
+                },
+                ..Default::default()
             });
-        let Some(candidate) = candidate else {
+            log::info!("program {index} begin: {}", trial.description);
+            let mut encoder = gpu.create_command_encoder(blade_graphics::CommandEncoderDesc {
+                name: "meganeura",
+                buffer_count: submission_chunks as u32 + 1,
+                manual_barriers: false,
+            });
+            let mut chunks = submission_chunks;
+            let result = (|| {
+                session.swap_submission_probe(&mut encoder, &mut chunks);
+                let qualified = validate(
+                    session,
+                    state,
+                    &mut trial,
+                    options.qualification_runs,
+                    &mut refresh_inputs,
+                    &mut qualify,
+                );
+                session.swap_submission_probe(&mut encoder, &mut chunks);
+                let step = qualified?;
+                trial.outcome.qualified = true;
+                let sampled = time_pairs(
+                    &options,
+                    || start.elapsed() >= search_time,
+                    &mut trial,
+                    |alternative, trial| {
+                        if !alternative {
+                            return run(session, state, trial, &mut refresh_inputs);
+                        }
+                        session.swap_submission_probe(&mut encoder, &mut chunks);
+                        let ms = run(session, state, trial, &mut refresh_inputs);
+                        session.swap_submission_probe(&mut encoder, &mut chunks);
+                        ms
+                    },
+                );
+                restore(session, state, &mut trial.state_copy_time)?;
+                sampled?;
+                decide(&mut trial.outcome, &selection);
+                if trial.outcome.selected == index {
+                    // A winner keeps the probe's encoder and chunk count,
+                    // once it passes the same check again.
+                    session.swap_submission_probe(&mut encoder, &mut chunks);
+                    let confirmed = validate(
+                        session,
+                        state,
+                        &mut trial,
+                        options.qualification_runs,
+                        &mut refresh_inputs,
+                        &mut qualify,
+                    );
+                    if confirmed.is_err() {
+                        session.swap_submission_probe(&mut encoder, &mut chunks);
+                    }
+                    confirmed?;
+                }
+                Ok::<_, String>(step)
+            })();
+            // Every swap waits for the session first, so the encoder left
+            // outside it has nothing in flight.
+            gpu.destroy_command_encoder(&mut encoder);
+            // The incumbent ran under another submission policy.
+            incumbent_checked = false;
+            match result {
+                Ok(step) if trial.outcome.selected == index => {
+                    incumbent_step = step;
+                    incumbent_qualification = trial.qualification_time / trial.qualifications;
+                    // Its last execution was its qualification.
+                    incumbent_checked = true;
+                    selected_chunks = submission_chunks;
+                    report.selected = index;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    restore(session, state, &mut trial.state_copy_time)?;
+                    log::warn!("program {index} qualification failed: {error}");
+                    trial.outcome.qualified = false;
+                    trial.outcome.selected = report.selected;
+                    trial.outcome.decision = TuneDecision::InvalidOutput;
+                    trial.outcome.failure = Some(error);
+                }
+            }
+            trial.outcome.elapsed = trial_start.elapsed();
+            log::info!(
+                "program {index}: {:?}, selected={}, {:?}/{:?} ms",
+                trial.outcome.decision,
+                trial.outcome.selected,
+                trial.outcome.baseline_median_ms,
+                trial.outcome.candidate_median_ms
+            );
+            report.trials.push(trial);
+            continue;
+        }
+        let Some(program) = program else {
             break;
         };
+        probe_submission = program.submission_chunks.is_none();
         let lowering_time = lowering.elapsed();
         if !fallback && start.elapsed() >= search_time {
             report.truncated = true;
             break;
         }
         let trial_start = Instant::now();
-        let mut record_comparison_cost = true;
-        let (mut trial, origin) = match candidate {
-            Candidate::SubmissionProbe(submission_chunks) => {
-                probe_submission = false;
-                record_comparison_cost = false;
-                let &mut (ref mut baseline, ref baseline_state) = incumbent
-                    .as_mut()
-                    .expect("submission probe needs incumbent");
-                let mut trial = BuildSearchTrial {
-                    description: format!(
-                        "{selected_description}, submission_chunks={submission_chunks}"
-                    ),
-                    lowering_time,
-                    construction_time: Duration::ZERO,
-                    initialization_time: Duration::ZERO,
-                    input_refresh_time: Duration::ZERO,
-                    state_copy_time: Duration::ZERO,
-                    snapshot_bytes: 0,
-                    qualification_time: Duration::ZERO,
-                    qualifications: 0,
-                    comparison_time_reserved: Duration::ZERO,
-                    early_programs_reserved: 0,
-                    kernel_tuning: None,
-                    outcome: TuneOutcome::new(
-                        (),
-                        baseline.plan().dispatches.len(),
-                        report.selected,
-                        index,
-                    ),
-                };
-                trial.outcome.phase_times = None;
-                log::info!("program {index} begin (in-place): {}", trial.description);
-                let mut probe_encoder =
-                    gpu.create_command_encoder(blade_graphics::CommandEncoderDesc {
-                        name: "meganeura",
-                        buffer_count: submission_chunks as u32 + 1,
-                        manual_barriers: false,
-                    });
-                let mut probe_chunks = submission_chunks;
-                let gpu_still_warm = last_gpu_warm.is_some_and(|t| t.elapsed() < GPU_WARM_WINDOW);
-                let result = (|| {
-                    baseline.swap_submission_probe(&mut probe_encoder, &mut probe_chunks);
-                    let validated = validate(
-                        baseline,
-                        baseline_state,
-                        &mut trial,
-                        options.qualification_runs,
-                        &mut refresh_inputs,
-                        &mut qualify,
-                    );
-                    baseline.swap_submission_probe(&mut probe_encoder, &mut probe_chunks);
-                    let step = validated?;
-                    trial.outcome.qualified = true;
-                    compare_against_incumbent(
-                        &options,
-                        &selection,
-                        start,
-                        search_time,
-                        incumbent_warmed,
-                        gpu_still_warm,
-                        false,
-                        &mut trial,
-                        |alternative, trial| {
-                            if alternative {
-                                baseline
-                                    .swap_submission_probe(&mut probe_encoder, &mut probe_chunks);
-                                let measured =
-                                    run(baseline, baseline_state, trial, &mut refresh_inputs);
-                                baseline
-                                    .swap_submission_probe(&mut probe_encoder, &mut probe_chunks);
-                                measured
-                            } else {
-                                run(baseline, baseline_state, trial, &mut refresh_inputs)
-                            }
-                        },
-                    )?;
-                    restore(baseline, baseline_state, &mut trial.state_copy_time)?;
-                    if trial.outcome.selected == index {
-                        baseline.swap_submission_probe(&mut probe_encoder, &mut probe_chunks);
-                        let post = validate(
-                            baseline,
-                            baseline_state,
+        let bytes = challenger_bytes(
+            &program.plan,
+            incumbent.as_ref().map(|entry| entry.0.plan()),
+        )?;
+        let submission_chunks = program.submission_chunks.unwrap_or(selected_chunks);
+        let mut trial = BuildSearchTrial::new(
+            format!(
+                "{}, {}submission_chunks={submission_chunks}",
+                program.description,
+                if incumbent.is_none() { "untuned, " } else { "" }
+            ),
+            lowering_time,
+            TuneOutcome::new((), program.plan.dispatches.len(), report.selected, index),
+        );
+        log::info!("program {index} begin: {}", trial.description);
+        if bytes
+            .checked_add(incumbent_bytes)
+            .is_none_or(|sum| sum > options.max_plan_bytes)
+        {
+            trial.outcome.decision = TuneDecision::ScratchLimit;
+        } else {
+            let build = Instant::now();
+            // The fallback's tuned challenger starts from its original kernel candidates.
+            let original_plan = incumbent.is_none().then(|| program.plan.clone());
+            let mut candidate = match incumbent {
+                Some((ref mut baseline, _)) => Session::with_context_opts_inheriting(
+                    program.plan,
+                    gpu.clone(),
+                    runtime.clone(),
+                    baseline,
+                ),
+                None => Session::with_context_opts(program.plan, gpu.clone(), runtime.clone()),
+            };
+            candidate.set_submission_chunks(submission_chunks);
+            log::debug!("program {index} constructed; initializing");
+            trial.construction_time = build.elapsed();
+            let result = (|| {
+                let init = Instant::now();
+                let initialized =
+                    initialize(&mut candidate, incumbent.as_mut().map(|entry| &mut entry.0));
+                trial.initialization_time = init.elapsed();
+                initialized?;
+                log::debug!("program {index} initialized; capturing state");
+                let copy_start = Instant::now();
+                let state = SearchState::capture(&mut candidate, options.max_plan_bytes)?;
+                trial.state_copy_time += copy_start.elapsed();
+                trial.snapshot_bytes = state.bytes();
+                if incumbent.is_some() {
+                    // Do not spend kernel probes on an invalid program.
+                    // Memoized winners still need whole-program acceptance.
+                    let mut step = incumbent_step;
+                    let pending = !tuning.max_time.is_zero()
+                        && candidate.kernel_probes_pending(&tuning, Some(kernels));
+                    if pending && tuning.calibration == crate::tune::TuneCalibration::Measure {
+                        // Measure the machine once, with the search's own
+                        // budget rather than a share of one trial's kernel
+                        // budget, and supply it to every later trial.
+                        let budget = (options.max_time / 20).min(Duration::from_millis(250));
+                        let (profile, _) = crate::runtime::machine_profile(
+                            &gpu,
+                            runtime.gpu_timing,
+                            budget,
+                            tuning.max_scratch_bytes,
+                        );
+                        report.machine_profile = Some(profile.clone());
+                        tuning.calibration = crate::tune::TuneCalibration::Profile(profile);
+                    }
+                    let mut policy = tuning.clone();
+                    if pending {
+                        step = step.max(validate(
+                            &mut candidate,
+                            &state,
                             &mut trial,
                             options.qualification_runs,
                             &mut refresh_inputs,
                             &mut qualify,
-                        );
-                        if post.is_ok() {
-                            // Keep the winning probe encoder and chunks on `baseline`;
-                            // `probe_encoder` now holds the displaced baseline encoder
-                            // for cleanup below.
-                            return Ok(step);
-                        }
-                        baseline.swap_submission_probe(&mut probe_encoder, &mut probe_chunks);
-                        post?;
+                        )?);
                     }
-                    Ok::<_, String>(step)
-                })();
-                gpu.destroy_command_encoder(&mut probe_encoder);
-                incumbent_checked = false;
-                let completed_pairs = trial.outcome.baseline_ms.len()
-                    == options.tuning.sample_pairs
-                    && trial.outcome.candidate_ms.len() == options.tuning.sample_pairs;
-                if completed_pairs {
-                    incumbent_warmed = true;
-                    last_gpu_warm = Some(Instant::now());
-                    if result.is_ok() {
-                        record_measured_plan(
-                            &mut measured_plans,
-                            baseline.plan(),
-                            submission_chunks,
-                        );
-                    }
+                    let qualification = incumbent_qualification
+                        .max(trial.qualification_time / trial.qualifications.max(1));
+                    trial.comparison_time_reserved =
+                        comparison_reserve(&options, step, qualification);
+                    trial.early_programs_reserved = programs
+                        .early_programs_remaining(incumbent_origin)
+                        .min(options.max_programs - index - 1);
+                    policy.max_time = policy.max_time.min(kernel_probe_budget(
+                        search_time.saturating_sub(start.elapsed()),
+                        trial.comparison_time_reserved,
+                        trial.early_programs_reserved,
+                    ));
+                    trial.kernel_tuning = Some(
+                        candidate
+                            .tune_with_memo(policy, Some(&mut *kernels))
+                            .map_err(|error| error.to_string())?,
+                    );
                 }
-                match result {
-                    Ok(step) if trial.outcome.selected == index => {
-                        incumbent_step = step;
-                        incumbent_qualification = trial.qualification_time / trial.qualifications;
-                        incumbent_checked = true;
-                        selected_chunks = submission_chunks;
-                        report.selected = index;
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        restore(baseline, baseline_state, &mut trial.state_copy_time)?;
-                        log::warn!("program {index} qualification failed: {error}");
-                        trial.outcome.qualified = false;
-                        trial.outcome.selected = report.selected;
-                        trial.outcome.decision = TuneDecision::InvalidOutput;
-                        trial.outcome.failure = Some(error);
-                    }
-                }
-                (trial, incumbent_origin)
-            }
-            Candidate::Program(program) => {
-                let program = *program;
-                probe_submission = program.submission_chunks.is_none();
-                let bytes = challenger_bytes(
-                    &program.plan,
-                    incumbent.as_ref().map(|entry| entry.0.plan()),
+                let step = validate(
+                    &mut candidate,
+                    &state,
+                    &mut trial,
+                    options.qualification_runs,
+                    &mut refresh_inputs,
+                    &mut qualify,
                 )?;
-                let submission_chunks = program.submission_chunks.unwrap_or(selected_chunks);
-                let mut trial = BuildSearchTrial {
-                    description: format!(
-                        "{}, {}submission_chunks={submission_chunks}",
-                        program.description,
-                        if incumbent.is_none() { "untuned, " } else { "" }
-                    ),
-                    lowering_time,
-                    construction_time: Duration::ZERO,
-                    initialization_time: Duration::ZERO,
-                    input_refresh_time: Duration::ZERO,
-                    state_copy_time: Duration::ZERO,
-                    snapshot_bytes: 0,
-                    qualification_time: Duration::ZERO,
-                    qualifications: 0,
-                    comparison_time_reserved: Duration::ZERO,
-                    early_programs_reserved: 0,
-                    kernel_tuning: None,
-                    outcome: TuneOutcome::new(
-                        (),
-                        program.plan.dispatches.len(),
-                        report.selected,
-                        index,
-                    ),
-                };
-                trial.outcome.phase_times = None;
-                log::info!("program {index} begin: {}", trial.description);
-                if bytes
-                    .checked_add(incumbent_bytes)
-                    .is_none_or(|sum| sum > options.max_plan_bytes)
-                {
-                    trial.outcome.decision = TuneDecision::ScratchLimit;
-                } else {
-                    let build = Instant::now();
-                    // Preserve the original kernel candidates for initial tuning of the fallback.
-                    let original_plan = program.plan.clone();
-                    let mut candidate = match incumbent {
-                        Some((ref mut baseline, _)) => Session::with_context_opts_inheriting(
-                            program.plan,
-                            gpu.clone(),
-                            runtime.clone(),
-                            baseline,
-                        ),
-                        None => {
-                            Session::with_context_opts(program.plan, gpu.clone(), runtime.clone())
-                        }
-                    };
-                    candidate.set_submission_chunks(submission_chunks);
-                    log::debug!("program {index} constructed; initializing");
-                    trial.construction_time = build.elapsed();
-                    let result = (|| {
-                        let init = Instant::now();
-                        let initialized = initialize(
-                            &mut candidate,
-                            incumbent.as_mut().map(|entry| &mut entry.0),
-                        );
-                        trial.initialization_time = init.elapsed();
-                        initialized?;
-                        log::debug!("program {index} initialized; capturing state");
-                        let copy_start = Instant::now();
-                        let state = SearchState::capture(&mut candidate, options.max_plan_bytes)?;
-                        trial.state_copy_time += copy_start.elapsed();
-                        trial.snapshot_bytes = state.bytes();
-                        if incumbent.is_some() {
-                            // Do not spend kernel probes on an invalid program.
-                            // Memoized winners still need whole-program acceptance.
-                            let mut step = incumbent_step;
-                            let pending = !tuning.max_time.is_zero()
-                                && candidate.kernel_probes_pending(&tuning, Some(kernels));
-                            if pending
-                                && tuning.calibration == crate::tune::TuneCalibration::Measure
-                            {
-                                // Measure the machine once, with the search's own
-                                // budget rather than a share of one trial's kernel
-                                // budget, and supply it to every later trial.
-                                let budget =
-                                    (options.max_time / 20).min(Duration::from_millis(250));
-                                let (profile, _) = crate::runtime::machine_profile(
-                                    &gpu,
-                                    runtime.gpu_timing,
-                                    budget,
-                                    tuning.max_scratch_bytes,
-                                );
-                                report.machine_profile = Some(profile.clone());
-                                tuning.calibration = crate::tune::TuneCalibration::Profile(profile);
+                trial.outcome.qualified = true;
+                if let Some((ref mut baseline, ref baseline_state)) = incumbent {
+                    if start.elapsed() < search_time
+                        // Dispatch geometry alone does not identify the program:
+                        // shader tuning knobs can change code without changing
+                        // any dispatch. Buffer layouts and constants matter too.
+                        && candidate.plan() == baseline.plan()
+                        && submission_chunks == selected_chunks
+                    {
+                        trial.outcome.decision = TuneDecision::KeepBaseline;
+                        return Ok((state, step));
+                    }
+                    let sampled = time_pairs(
+                        &options,
+                        || start.elapsed() >= search_time,
+                        &mut trial,
+                        |alternative, trial| {
+                            if alternative {
+                                run(&mut candidate, &state, trial, &mut refresh_inputs)
+                            } else {
+                                run(baseline, baseline_state, trial, &mut refresh_inputs)
                             }
-                            let mut policy = tuning.clone();
-                            if pending {
-                                step = step.max(validate(
-                                    &mut candidate,
-                                    &state,
-                                    &mut trial,
-                                    options.qualification_runs,
-                                    &mut refresh_inputs,
-                                    &mut qualify,
-                                )?);
-                            }
-                            let qualification = incumbent_qualification
-                                .max(trial.qualification_time / trial.qualifications.max(1));
-                            trial.comparison_time_reserved =
-                                comparison_reserve(&options, step, qualification, incumbent_warmed);
-                            trial.early_programs_reserved = programs
-                                .early_programs_remaining(incumbent_origin)
-                                .min(options.max_programs - index - 1);
-                            policy.max_time = policy.max_time.min(kernel_probe_budget(
-                                search_time.saturating_sub(start.elapsed()),
-                                trial.comparison_time_reserved,
-                                trial.early_programs_reserved,
-                            ));
-                            trial.kernel_tuning = Some(
-                                candidate
-                                    .tune_with_memo(policy, Some(&mut *kernels))
-                                    .map_err(|error| error.to_string())?,
-                            );
-                        }
-                        let step = validate(
+                        },
+                    );
+                    restore(baseline, baseline_state, &mut trial.state_copy_time)?;
+                    sampled?;
+                    decide(&mut trial.outcome, &selection);
+                    // A rejected challenger is discarded either way. Confirm a
+                    // winner after its repeated execution, before it replaces
+                    // the incumbent.
+                    if trial.outcome.selected == index {
+                        validate(
                             &mut candidate,
                             &state,
                             &mut trial,
@@ -803,167 +671,68 @@ pub(super) fn select<P: Frontier>(
                             &mut refresh_inputs,
                             &mut qualify,
                         )?;
-                        trial.outcome.qualified = true;
-                        if let Some((ref mut baseline, ref baseline_state)) = incumbent {
-                            if start.elapsed() < search_time
-                                // Dispatch geometry alone does not identify the program:
-                                // shader tuning knobs can change code without changing
-                                // any dispatch. Buffer layouts and constants matter too.
-                                && ((candidate.plan() == baseline.plan()
-                                    && submission_chunks == selected_chunks)
-                                    || plan_measured(
-                                        &measured_plans,
-                                        candidate.plan(),
-                                        submission_chunks,
-                                    ))
-                            {
-                                trial.outcome.decision = TuneDecision::KeepBaseline;
-                                return Ok((state, step));
-                            }
-                            let gpu_still_warm =
-                                last_gpu_warm.is_some_and(|t| t.elapsed() < GPU_WARM_WINDOW);
-                            let prime_baseline = trial
-                                .kernel_tuning
-                                .as_ref()
-                                .is_some_and(|t| !t.outcomes.is_empty());
-                            compare_against_incumbent(
-                                &options,
-                                &selection,
-                                start,
-                                search_time,
-                                incumbent_warmed,
-                                gpu_still_warm,
-                                prime_baseline,
-                                &mut trial,
-                                |alternative, trial| {
-                                    if alternative {
-                                        run(&mut candidate, &state, trial, &mut refresh_inputs)
-                                    } else {
-                                        run(baseline, baseline_state, trial, &mut refresh_inputs)
-                                    }
-                                },
-                            )?;
-                            restore(baseline, baseline_state, &mut trial.state_copy_time)?;
-                            // A rejected challenger is discarded either way. Confirm a
-                            // winner after its repeated execution, before it replaces
-                            // the incumbent.
-                            if trial.outcome.selected == index {
-                                validate(
-                                    &mut candidate,
-                                    &state,
-                                    &mut trial,
-                                    options.qualification_runs,
-                                    &mut refresh_inputs,
-                                    &mut qualify,
-                                )?;
-                            }
-                        } else {
-                            trial.outcome.selected = index;
-                        }
-                        Ok::<_, String>((state, step))
-                    })();
-                    // A challenger executed beside the incumbent, sharing its weights.
-                    incumbent_checked = false;
-                    let tuning_complete = tuning.max_time.is_zero()
-                        || !candidate.has_tunable_kernels(&options.tuning)
-                        || trial
-                            .kernel_tuning
-                            .as_ref()
-                            .is_some_and(|report| !report.time_budget_exhausted);
-                    let completed_pairs = trial.outcome.baseline_ms.len()
-                        == options.tuning.sample_pairs
-                        && trial.outcome.candidate_ms.len() == options.tuning.sample_pairs;
-                    if completed_pairs {
-                        incumbent_warmed = true;
-                        last_gpu_warm = Some(Instant::now());
-                        if result.is_ok() {
-                            record_measured_plan(
-                                &mut measured_plans,
-                                candidate.plan(),
-                                submission_chunks,
-                            );
-                        }
                     }
-                    if result.is_ok()
-                        && tuning_complete
-                        && trial.outcome.qualified
-                        && (incumbent.is_none()
-                            || trial.outcome.decision != TuneDecision::TimeBudget)
+                } else {
+                    trial.outcome.selected = index;
+                }
+                Ok::<_, String>((state, step))
+            })();
+            // A challenger executed beside the incumbent, sharing its weights.
+            incumbent_checked = false;
+            match result {
+                Ok((state, step)) if incumbent.is_none() || trial.outcome.selected == index => {
+                    // The first program is a qualified ordinary fallback.
+                    // Tuning it, including memo reuse, is a separate challenger
+                    // charged to the same program, time and memory bounds.
+                    if let Some(plan) = original_plan
+                        && candidate.has_tunable_kernels(&options.tuning)
                     {
-                        record_completed_source_plan(
-                            &mut completed_source_plans,
-                            &original_plan,
-                            submission_chunks,
-                            true,
+                        pending_tuned = Some(Program {
+                            description: program.description.clone(),
+                            plan,
+                            submission_chunks: program.submission_chunks,
+                            origin: program.origin,
+                        });
+                        initial_tuning_queued = true;
+                    }
+                    incumbent_step = step;
+                    incumbent_qualification = trial.qualification_time / trial.qualifications;
+                    // Its last execution was its qualification.
+                    incumbent_checked = true;
+                    incumbent_bytes = plan_bytes(candidate.plan())?;
+                    incumbent = Some((candidate, state));
+                    selected_chunks = submission_chunks;
+                    selected_description = program.description;
+                    // A program without an origin keeps the coordinate frontier
+                    // where it was.
+                    incumbent_origin = program.origin.or(incumbent_origin);
+                    if program.submission_chunks.is_none() {
+                        refresh_submission_probes(
+                            &mut pending_submissions,
+                            selected_chunks,
+                            options.max_submission_chunks,
                         );
                     }
-                    match result {
-                        Ok((state, step))
-                            if incumbent.is_none() || trial.outcome.selected == index =>
-                        {
-                            record_measured_plan(
-                                &mut measured_plans,
-                                candidate.plan(),
-                                submission_chunks,
-                            );
-                            // The first program is a qualified ordinary fallback.
-                            // Tuning it, including memo reuse, is a separate challenger
-                            // charged to the same program, time and memory bounds.
-                            if incumbent.is_none() && candidate.has_tunable_kernels(&options.tuning)
-                            {
-                                pending_tuned = Some(Program {
-                                    description: program.description.clone(),
-                                    plan: original_plan,
-                                    submission_chunks: program.submission_chunks,
-                                    origin: program.origin,
-                                });
-                                initial_tuning_queued = true;
-                            }
-                            incumbent_step = step;
-                            incumbent_qualification =
-                                trial.qualification_time / trial.qualifications;
-                            // Its last execution was its qualification.
-                            incumbent_checked = true;
-                            incumbent_bytes = plan_bytes(candidate.plan())?;
-                            incumbent = Some((candidate, state));
-                            selected_chunks = submission_chunks;
-                            selected_description = program.description;
-                            // A program without an origin keeps the coordinate frontier
-                            // where it was.
-                            incumbent_origin = program.origin.or(incumbent_origin);
-                            if program.submission_chunks.is_none() {
-                                refresh_submission_probes(
-                                    &mut pending_submissions,
-                                    selected_chunks,
-                                    options.max_submission_chunks,
-                                );
-                            }
-                            report.selected = index;
-                        }
-                        Ok(_) => {}
-                        Err(error) => {
-                            if incumbent.is_none() {
-                                return Err(format!(
-                                    "initial program failed qualification: {error}"
-                                ));
-                            }
-                            if let Some((ref mut baseline, ref state)) = incumbent {
-                                restore(baseline, state, &mut trial.state_copy_time)?;
-                            }
-                            log::warn!("program {index} qualification failed: {error}");
-                            trial.outcome.qualified = false;
-                            trial.outcome.selected = report.selected;
-                            trial.outcome.decision = TuneDecision::InvalidOutput;
-                            trial.outcome.failure = Some(error);
-                        }
-                    }
+                    report.selected = index;
                 }
-                (trial, program.origin)
+                Ok(_) => {}
+                Err(error) => {
+                    if incumbent.is_none() {
+                        return Err(format!("initial program failed qualification: {error}"));
+                    }
+                    if let Some((ref mut baseline, ref state)) = incumbent {
+                        restore(baseline, state, &mut trial.state_copy_time)?;
+                    }
+                    log::warn!("program {index} qualification failed: {error}");
+                    trial.outcome.qualified = false;
+                    trial.outcome.selected = report.selected;
+                    trial.outcome.decision = TuneDecision::InvalidOutput;
+                    trial.outcome.failure = Some(error);
+                }
             }
-        };
+        }
         trial.outcome.elapsed = trial_start.elapsed();
-        if record_comparison_cost
-            && trial.outcome.baseline_ms.len() == options.tuning.sample_pairs
+        if trial.outcome.baseline_ms.len() == options.tuning.sample_pairs
             && trial.outcome.candidate_ms.len() == options.tuning.sample_pairs
         {
             let probes = trial
@@ -983,7 +752,7 @@ pub(super) fn select<P: Frontier>(
             trial.outcome.baseline_median_ms,
             trial.outcome.candidate_median_ms
         );
-        if let Some(origin) = origin {
+        if let Some(origin) = program.origin {
             programs.observe(origin, trial.outcome.qualified);
             if trial.outcome.qualified
                 && trial.outcome.decision == TuneDecision::KeepBaseline
@@ -998,16 +767,11 @@ pub(super) fn select<P: Frontier>(
         }
         report.trials.push(trial);
     }
-    let unmeasured_submissions = incumbent.as_ref().is_some_and(|entry| {
-        pending_submissions
-            .iter()
-            .any(|&chunks| !plan_measured(&measured_plans, entry.0.plan(), chunks))
-    });
     // Do not lower one more program just to discover whether a bounded search
     // is truncated. Lazy producers can allocate and compile in `next()`.
     report.truncated |= start.elapsed() >= options.max_time
         || pending_tuned.is_some()
-        || unmeasured_submissions
+        || !pending_submissions.is_empty()
         || ((report.patience_exhausted || report.trials.len() == options.max_programs)
             && programs.may_remain());
     let (mut session, state) = incumbent.ok_or("no qualified program within the search bounds")?;
@@ -1373,6 +1137,131 @@ mod tests {
                 assert_eq!(selected.read_params(&["w"])[0], [2.5, 4.0]);
             }
         }
+    }
+
+    /// A submission probe steps the incumbent itself under another chunk
+    /// count, and a rejected probe leaves that session as it was.
+    #[test]
+    fn submission_probes_step_the_incumbent_in_place() {
+        use crate::compile::{Dispatch, Kernel, ShaderEntry};
+        use crate::schedule::{PointwiseDAG, Pw};
+        let gpu = crate::reference::gpu::shared_context();
+        let mut graph = crate::Graph::new();
+        let x = graph.input("x", &[2]);
+        let w1 = graph.parameter("w1", &[2]);
+        let w2 = graph.parameter("w2", &[2]);
+        let hidden = graph.mul(x, w1);
+        let y = graph.mul(hidden, w2);
+        let loss = graph.sum_all(y);
+        graph.set_outputs(vec![loss]);
+        let mut plan = crate::compile::compile(&crate::autodiff::differentiate(&graph));
+        // In-program updates, w -= 0.25 * grad: both parameters are state
+        // that every step changes and every comparison has to put back.
+        for (w, grad) in plan.param_grad_pairs.clone() {
+            plan.dispatches.push(Dispatch {
+                shader: ShaderEntry::Generated,
+                input_buffers: vec![w, grad],
+                output_buffer: w,
+                workgroups: [1, 1, 1],
+                params: vec![2, 0, 0, 0],
+                kernel: Kernel::Pointwise(PointwiseDAG {
+                    n_inputs: 2,
+                    ops: vec![
+                        Pw::LoadInput(0),
+                        Pw::LoadInput(1),
+                        Pw::Const(0.25f32.to_bits()),
+                        Pw::Mul(1, 2),
+                        Pw::Sub(0, 3),
+                    ],
+                    output: 4,
+                }),
+                ..Default::default()
+            });
+        }
+        let names = ["w1", "w2"];
+        let initialize = |session: &mut Session| {
+            session.set_input("x", &[2.0, 4.0]);
+            session.set_parameter("w1", &[3.0, 5.0]);
+            session.set_parameter("w2", &[0.5, 0.25]);
+        };
+        // One step of a session that is never probed.
+        let mut reference =
+            Session::with_context_opts(plan.clone(), gpu.clone(), SessionOptions::default());
+        initialize(&mut reference);
+        let initial = reference.read_params(&names);
+        reference.step();
+        reference.wait();
+        let stepped = (reference.read_loss(), reference.read_params(&names));
+        assert_ne!(stepped.1, initial);
+        // Enough dependent groups for four chunks to be four submissions.
+        assert!(reference.num_groups() >= 4);
+        let mut initialized = 0;
+        let mut qualified_chunks = Vec::new();
+        let (mut selected, report) = select(
+            [Program {
+                description: "ordinary".into(),
+                plan,
+                submission_chunks: None,
+                origin: None,
+            }],
+            gpu,
+            SessionOptions::default(),
+            BuildSearchOptions {
+                tuning: TuneOptions {
+                    max_time: Duration::ZERO,
+                    sample_pairs: 4,
+                    ..Default::default()
+                },
+                // No chunk count can win, so every probe is taken back out.
+                min_improvement: 0.99,
+                warmup_runs: 2,
+                warmup_time: Duration::from_millis(1),
+                max_time: Duration::from_secs(30),
+                max_submission_chunks: 4,
+                max_plan_bytes: 1 << 20,
+                ..Default::default()
+            },
+            |session, _| {
+                initialized += 1;
+                initialize(session);
+                Ok(())
+            },
+            |session| {
+                qualified_chunks.push(session.submission_chunks());
+                assert_eq!((session.read_loss(), session.read_params(&names)), stepped);
+                Ok(())
+            },
+        )
+        .unwrap();
+        // Only the fallback was built.
+        assert_eq!(
+            (initialized, report.selected, report.trials.len()),
+            (1, 0, 3)
+        );
+        for (probe, chunks) in report.trials[1..].iter().zip([2, 4]) {
+            assert!(
+                probe
+                    .description
+                    .ends_with(&format!("submission_chunks={chunks}"))
+            );
+            assert!(probe.outcome.qualified);
+            assert_eq!(probe.outcome.decision, TuneDecision::KeepBaseline);
+            assert_eq!(probe.outcome.baseline_ms.len(), 4);
+            assert_eq!(probe.outcome.candidate_ms.len(), 4);
+            assert!(probe.construction_time.is_zero() && probe.initialization_time.is_zero());
+            assert_eq!(probe.snapshot_bytes, 0);
+        }
+        // The fallback, each probe under its own count, and the incumbent
+        // once more after the probes ran on it.
+        assert_eq!(qualified_chunks, [1, 2, 4, 1]);
+        assert_eq!(selected.submission_chunks(), 1);
+        assert_eq!(selected.read_params(&names), initial);
+        selected.step();
+        selected.wait();
+        assert_eq!(
+            (selected.read_loss(), selected.read_params(&names)),
+            stepped
+        );
     }
 
     /// Challengers inherit both SwiGLU sources and the weight packed from
@@ -2152,236 +2041,5 @@ mod tests {
                     .contains("optimizers")
             );
         }
-    }
-
-    #[test]
-    fn submission_probes_run_in_place_and_skip_duplicate_measured_plans() {
-        let gpu = crate::reference::gpu::shared_context();
-        let mut graph = crate::Graph::new();
-        let x = graph.input("x", &[4]);
-        let y = graph.neg(x);
-        graph.set_outputs(vec![y]);
-        let base_plan = crate::compile::compile(&graph);
-        let mut alt_plan = base_plan.clone();
-        alt_plan.dispatches[0].label = "alt".into();
-        // Trial 0: fallback (submission_chunks=None -> queues 2 and 4).
-        // Trial 1: distinct losing challenger (`alt_plan`).
-        // Trial 2: duplicate of losing `alt_plan` -> skips paired timing.
-        // Plus in-place submission probes for chunks=2 and chunks=4.
-        let programs = [
-            Program {
-                description: "base".into(),
-                plan: base_plan,
-                submission_chunks: None,
-                origin: None,
-            },
-            Program {
-                description: "alt-1".into(),
-                plan: alt_plan.clone(),
-                submission_chunks: Some(1),
-                origin: None,
-            },
-            Program {
-                description: "alt-2".into(),
-                plan: alt_plan,
-                submission_chunks: Some(1),
-                origin: None,
-            },
-        ];
-        let initialized = std::cell::Cell::new(0usize);
-        let (mut session, report) = select(
-            programs,
-            gpu,
-            SessionOptions::default(),
-            BuildSearchOptions {
-                tuning: TuneOptions {
-                    max_time: Duration::ZERO,
-                    sample_pairs: 4,
-                    ..Default::default()
-                },
-                min_improvement: 0.99,
-                warmup_runs: 1,
-                warmup_time: Duration::ZERO,
-                max_time: Duration::from_secs(30),
-                max_programs: 8,
-                max_submission_chunks: 4,
-                max_plan_bytes: 1 << 20,
-                ..Default::default()
-            },
-            |s, _| {
-                initialized.set(initialized.get() + 1);
-                s.set_input("x", &[1.0, 2.0, 3.0, 4.0]);
-                Ok(())
-            },
-            |s| {
-                if s.read_output(4) == [-1.0, -2.0, -3.0, -4.0] {
-                    Ok(())
-                } else {
-                    Err("negation mismatch".into())
-                }
-            },
-        )
-        .unwrap();
-        // Only the 3 Program trials called `initialize`; in-place chunk probes did not.
-        assert_eq!(initialized.get(), 3);
-        assert_eq!(report.trials.len(), 5);
-        assert!(report.trials.iter().all(|t| t.outcome.qualified));
-        // The duplicate losing challenger skipped paired measurement.
-        let dup = report
-            .trials
-            .iter()
-            .find(|t| t.description.starts_with("alt-2"))
-            .unwrap();
-        assert_eq!(dup.outcome.decision, TuneDecision::KeepBaseline);
-        assert!(dup.outcome.baseline_ms.is_empty());
-        assert!(dup.outcome.candidate_ms.is_empty());
-        // Both submission probes ran in place with zero construction/init cost.
-        for chunks in [2, 4] {
-            let probe = report
-                .trials
-                .iter()
-                .find(|t| {
-                    t.description
-                        .ends_with(&format!("submission_chunks={chunks}"))
-                })
-                .unwrap();
-            assert!(probe.construction_time.is_zero());
-            assert!(probe.initialization_time.is_zero());
-            assert_eq!(probe.snapshot_bytes, 0);
-            assert_eq!(probe.outcome.baseline_ms.len(), 4);
-            assert_eq!(probe.outcome.candidate_ms.len(), 4);
-        }
-        session.step();
-        session.wait();
-        assert_eq!(session.read_output(4), [-1.0, -2.0, -3.0, -4.0]);
-    }
-
-    #[test]
-    fn warmed_incumbent_skips_redundant_baseline_warmup_on_later_trials() {
-        let gpu = crate::reference::gpu::shared_context();
-        let programs = identical_programs(3).map(|mut program| {
-            program.plan.dispatches[0].label = program.description.clone();
-            program
-        });
-        let mut baseline_refreshes = 0usize;
-        let mut cand1_refreshes = 0usize;
-        let mut cand2_refreshes = 0usize;
-        let options = BuildSearchOptions {
-            tuning: TuneOptions {
-                max_time: Duration::ZERO,
-                sample_pairs: 4,
-                ..Default::default()
-            },
-            max_programs: 3,
-            max_time: Duration::from_secs(30),
-            min_improvement: 0.99,
-            warmup_runs: 2,
-            warmup_time: Duration::ZERO,
-            ..Default::default()
-        };
-        let (_, report) = super::select(
-            programs.fuse(),
-            |_, _| {},
-            gpu,
-            SessionOptions::default(),
-            BuildSearchReport {
-                options,
-                ..Default::default()
-            },
-            Instant::now(),
-            (
-                |session: &mut Session, _: Option<&mut Session>| {
-                    session.set_input("x", &[99.0; 4]);
-                    Ok(())
-                },
-                |session: &mut Session| {
-                    match session.plan().dispatches[0].label.as_str() {
-                        "0" => baseline_refreshes += 1,
-                        "1" => cand1_refreshes += 1,
-                        "2" => cand2_refreshes += 1,
-                        other => panic!("unexpected label {other}"),
-                    }
-                    session.set_input("x", &[1.0, 2.0, 3.0, 4.0]);
-                    Ok(())
-                },
-                |session: &Session| {
-                    assert_eq!(session.read_output(4), [-1.0, -2.0, -3.0, -4.0]);
-                    Ok(())
-                },
-            ),
-        )
-        .unwrap();
-        assert_eq!(report.selected, 0);
-        assert_eq!(report.trials.len(), 3);
-        // Trial 1 warms both baseline and cand1 (2 runs each) + 4 pairs.
-        // Trial 2 skips baseline warmup (0 warmup runs) + 4 pairs, warming only cand2 (2 runs).
-        // Baseline also has 1 initial qualification + 1 final requalification.
-        assert_eq!(cand1_refreshes, 1 + 2 + 4);
-        assert_eq!(cand2_refreshes, 1 + 2 + 4);
-        assert_eq!(baseline_refreshes, 1 + (2 + 4) + 4 + 1);
-    }
-
-    #[test]
-    fn frontier_duplicate_lowered_plans_are_skipped_before_session_build() {
-        let gpu = crate::reference::gpu::shared_context();
-        let mut graph = crate::Graph::new();
-        let x = graph.input("x", &[4]);
-        let y = graph.neg(x);
-        graph.set_outputs(vec![y]);
-        let base_plan = crate::compile::compile(&graph);
-        let mut alt_plan = base_plan.clone();
-        alt_plan.dispatches[0].label = "alt".into();
-        // Frontier emits: base (form 0), duplicate base (form 1), alt (form 2), duplicate alt (form 3).
-        let programs = [
-            ("base-0", base_plan.clone(), 0),
-            ("base-dup", base_plan, 1),
-            ("alt-0", alt_plan.clone(), 2),
-            ("alt-dup", alt_plan, 3),
-        ]
-        .map(|(desc, plan, form)| Program {
-            description: desc.into(),
-            plan,
-            submission_chunks: None,
-            origin: Some(Origin { form, choice: 0 }),
-        });
-        let initialized = std::cell::Cell::new(0usize);
-        let (_, report) = select(
-            programs,
-            gpu,
-            SessionOptions::default(),
-            BuildSearchOptions {
-                tuning: TuneOptions {
-                    max_time: Duration::ZERO,
-                    sample_pairs: 4,
-                    ..Default::default()
-                },
-                min_improvement: 0.99,
-                warmup_runs: 1,
-                warmup_time: Duration::ZERO,
-                max_time: Duration::from_secs(30),
-                max_programs: 8,
-                max_submission_chunks: 1,
-                max_plan_bytes: 1 << 20,
-                ..Default::default()
-            },
-            |s, _| {
-                initialized.set(initialized.get() + 1);
-                s.set_input("x", &[1.0, 2.0, 3.0, 4.0]);
-                Ok(())
-            },
-            |s| {
-                if s.read_output(4) == [-1.0, -2.0, -3.0, -4.0] {
-                    Ok(())
-                } else {
-                    Err("negation mismatch".into())
-                }
-            },
-        )
-        .unwrap();
-        // Both duplicate lowered plans were skipped before building or initializing a session.
-        assert_eq!(initialized.get(), 2);
-        assert_eq!(report.trials.len(), 2);
-        assert!(report.trials[0].description.starts_with("base-0"));
-        assert!(report.trials[1].description.starts_with("alt-0"));
     }
 }
