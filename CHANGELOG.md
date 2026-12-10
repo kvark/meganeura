@@ -4,10 +4,8 @@
   session. A probe used to build, initialize, snapshot and tune a second
   session of the same program; now it steps the incumbent through a second
   command encoder, so it allocates no buffers and is not skipped at the plan
-  byte limit. Its trial reports a kernel tuning that visited nothing. A probe
-  is qualified and timed as before, and warms up by
-  `BuildSearchOptions::warmup_runs` alone: `warmup_time` is there for
-  programs that were just built.
+  byte limit. Its trial reports a kernel tuning that visited nothing. The
+  qualification, paired warmup and timing of a probe are unchanged.
 
 - A workgroup-scope cooperative matmul tile that loads a native F16 or BF16
   operand straight from its storage buffer compiles the product's dimensions
