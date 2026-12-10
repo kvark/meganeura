@@ -940,6 +940,7 @@ impl TuneClass {
             || !dispatch.extra_outputs.is_empty()
             || dispatch.pointwise().is_some()
             || dispatch.reduction().is_some()
+            || dispatch.is_small_batch_int_dot()
             || dispatch.input_buffers.len() != if addend { 3 } else { 2 }
             || dispatch.schedule_locked
         {

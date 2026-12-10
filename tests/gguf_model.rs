@@ -612,10 +612,11 @@ fn quantized_weights_take_the_packed_path() {
 }
 
 /// The test that says the quantized path is *correct* rather than merely
-/// taken: a Q4_0 model and an f32 model holding the identical numbers must
-/// agree. Any error in the repack, the packed upload or the quantized
-/// shader shows up here, where comparing against the unquantized weights
-/// would only show quantization noise.
+/// taken: a Q4_0 model and an f32 model holding the identical dequantized
+/// weights must agree within Q8_1 activation-quantization tolerance (both the
+/// M=4 prefill block and the M=1 decode step use integer-dot Q8_1 activations).
+/// Any error in the repack, the packed upload or the quantized shader shows up
+/// here.
 #[test]
 fn a_quantized_model_agrees_with_its_own_dequantization() {
     let quantized = tiny_llama_q4_0();
