@@ -1504,7 +1504,9 @@ impl TuneClass {
 
         let rate = measured(match unit {
             ComputeUnit::CoopF16 => profile.coop_f16_flops,
-            ComputeUnit::CoopF32 => profile.coop_f32_flops,
+            // No device at hand multiplies F32 matrices, so there is no
+            // rate to check an estimate against: these tiles are measured.
+            ComputeUnit::CoopF32 => None,
             ComputeUnit::IntDot => profile.int_dot_ops,
             ComputeUnit::ScalarF32 => profile.matmul_flops,
         })?;
@@ -2039,9 +2041,6 @@ pub struct MachineProfile {
     /// Achieved FLOP/s of F16 cooperative matrix multiplication, when supported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coop_f16_flops: Option<f64>,
-    /// Achieved FLOP/s of F32 cooperative matrix multiplication, when supported.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub coop_f32_flops: Option<f64>,
     /// Achieved ops/s of packed integer-dot (`dot4I8Packed`) GEMV, when supported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub int_dot_ops: Option<f64>,
@@ -2134,7 +2133,8 @@ pub struct TuneOptions {
     /// Leave unmeasured the challengers [`TuneClass::estimate_tile`] puts
     /// more than this factor behind the class's best candidate; see
     /// [`TuneClass::screen`]. They are neither compiled nor recorded as
-    /// decided. Calibration then also measures what the estimate reads,
+    /// decided, and are measured after all if none of the others replaces
+    /// the class's first tile. Calibration then also measures what the estimate reads,
     /// which can take as long again and needs 128 MiB of
     /// `max_scratch_bytes`; a tile without an estimate is measured. `None`,
     /// the default, measures every challenger.
@@ -2202,7 +2202,6 @@ impl TuneOptions {
                 profile.cache_bandwidth,
                 profile.matmul_flops,
                 profile.coop_f16_flops,
-                profile.coop_f32_flops,
                 profile.int_dot_ops,
             ]
             .into_iter()
@@ -2452,7 +2451,8 @@ pub struct TuneReport {
     /// Challengers [`TuneOptions::screen_margin`] left unmeasured in this call.
     #[serde(default)]
     pub screened_candidates: usize,
-    /// One record per raced class; challengers still report `outcomes`.
+    /// One record per race; challengers still report `outcomes`. A class
+    /// whose screen kept no winner is raced a second time.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub races: Vec<TuneRace>,
 }

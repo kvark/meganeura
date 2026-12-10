@@ -508,6 +508,39 @@ impl<'a> Bench<'a> {
         }
     }
 
+    /// Milliseconds of one `dispatch`, from passes that repeat it until they
+    /// last `target_ms`: a few microseconds are lost in a host round trip,
+    /// and are not much more than the overhead of a timed pass.
+    fn time_dispatch(
+        &mut self,
+        pipeline: &bg::ComputePipeline,
+        pieces: &[bg::BufferPiece],
+        dispatch: &Dispatch,
+    ) -> Option<f64> {
+        const MAX_REPEATS: u32 = 1024;
+        let target = self.target_ms();
+        let mut repeats = 1;
+        loop {
+            let samples = self.time(3, |encoder, _| {
+                let mut pass = encoder.compute("calibration_dispatch");
+                let mut pc = pass.with(pipeline);
+                Session::bind_dispatch(pieces, dispatch, &mut pc);
+                for _ in 0..repeats {
+                    pc.dispatch(dispatch.workgroups);
+                }
+            });
+            if samples.is_empty() {
+                return None;
+            }
+            let elapsed = median(&samples);
+            if elapsed >= target || repeats == MAX_REPEATS {
+                return (elapsed > 0.0).then(|| elapsed / f64::from(repeats));
+            }
+            let needed = f64::from(repeats) * 1.25 * target / elapsed.max(target / 16.0);
+            repeats = (needed.ceil() as u32).clamp(repeats + 1, MAX_REPEATS);
+        }
+    }
+
     fn record_stream(
         encoder: &mut bg::CommandEncoder,
         pipelines: &[bg::ComputePipeline],
@@ -788,84 +821,48 @@ impl<'a> Bench<'a> {
             .map(|&(bytes, _)| bytes);
     }
 
-    /// Throughput of native cooperative F16 and F32 matrix multiplication,
-    /// when supported by the device.
+    /// Throughput of cooperative F16 matrix multiplication, when supported.
     fn coop_matmul(&mut self, profile: &mut MachineProfile) {
-        let capabilities = self.gpu.capabilities();
-        let probes = [
-            (
-                crate::DType::F16,
-                1024usize,
-                profile.coop_f16_flops.is_none(),
-            ),
-            (
-                crate::DType::F32,
-                512usize,
-                profile.coop_f32_flops.is_none(),
-            ),
+        const SIZE: usize = 1024;
+        let dtype = crate::DType::F16;
+        let (ab_bytes, c_bytes) = (SIZE * SIZE * 2, SIZE * SIZE * 4);
+        if profile.coop_f16_flops.is_some()
+            || self.expired()
+            || !crate::runtime::typed_matrix_supported(self.gpu, dtype)
+            || !self.fits_memory(2 * ab_bytes + c_bytes)
+        {
+            return;
+        }
+        let (dispatch, knobs) = typed_matmul_dispatch(SIZE, dtype);
+        let key = Pipelines::key(&dispatch, &self.gpu.capabilities());
+        let Ok(pipeline) = Pipelines::compile(self.gpu, knobs, None, &dispatch, &key, None) else {
+            return;
+        };
+        let buffers = [
+            self.buffer("calibration_coop_a", ab_bytes),
+            self.buffer("calibration_coop_b", ab_bytes),
+            self.buffer("calibration_coop_c", c_bytes),
         ];
-        for (dtype, size, needed) in probes {
-            if !needed || self.expired() {
-                continue;
-            }
-            if !crate::runtime::typed_matrix_supported(self.gpu, dtype) {
-                continue;
-            }
-            let elem = crate::codegen::MatrixTypes::bytes(dtype);
-            let ab_bytes = size * size * elem;
-            let c_bytes = size * size * 4;
-            if !self.fits_memory(2 * ab_bytes + c_bytes) {
-                continue;
-            }
-            let (dispatch, knobs) = typed_matmul_dispatch(size, dtype);
-            let key = Pipelines::key(&dispatch, &capabilities);
-            let Ok(pipeline) = Pipelines::compile(self.gpu, knobs, None, &dispatch, &key, None)
-            else {
-                continue;
-            };
-            if self.expired() {
-                break;
-            }
-            let buffers = [
-                self.buffer("calibration_coop_a", ab_bytes),
-                self.buffer("calibration_coop_b", ab_bytes),
-                self.buffer("calibration_coop_c", c_bytes),
-            ];
-            let pieces: Vec<bg::BufferPiece> = buffers.iter().map(|&b| b.into()).collect();
-            let samples = self.time(3, |encoder, _| {
-                let mut pass = encoder.compute("calibration_coop");
-                let mut pc = pass.with(&pipeline.raw);
-                Session::bind_dispatch(&pieces, &dispatch, &mut pc);
-                pc.dispatch(dispatch.workgroups);
-            });
-            self.release(&buffers);
-            if !samples.is_empty() {
-                let elapsed = median(&samples);
-                if elapsed > 0.0 {
-                    let workgroups = dispatch.workgroups.iter().map(|&w| u64::from(w)).product();
-                    let flops = 2.0 * (size as f64).powi(3);
-                    let rate = flops / (elapsed / 1e3) / profile.wave_utilization(workgroups);
-                    if dtype == crate::DType::F16 {
-                        profile.coop_f16_flops = Some(rate);
-                    } else {
-                        profile.coop_f32_flops = Some(rate);
-                    }
-                }
-            }
+        let pieces: Vec<bg::BufferPiece> = buffers.iter().map(|&b| b.into()).collect();
+        let elapsed = self.time_dispatch(&pipeline.raw, &pieces, &dispatch);
+        self.release(&buffers);
+        if let Some(elapsed) = elapsed {
+            let workgroups = dispatch.workgroups.iter().map(|&w| u64::from(w)).product();
+            let flops = 2.0 * (SIZE as f64).powi(3);
+            profile.coop_f16_flops =
+                Some(flops / (elapsed / 1e3) / profile.wave_utilization(workgroups));
         }
     }
 
     /// Throughput of packed integer-dot (`dot4I8Packed`) Q8 GEMV, when supported.
     fn int_dot(&mut self, profile: &mut MachineProfile) {
         let capabilities = self.gpu.capabilities();
-        if !capabilities.shader_integer_dot_product || self.expired() {
-            return;
-        }
         let (k, n) = (2048usize, 4096usize);
-        let a_bytes = k * 4;
-        let b_bytes = n * (k / 32) * 36;
-        let c_bytes = n * 4;
-        if !self.fits_memory(a_bytes + b_bytes + c_bytes) {
+        let (a_bytes, b_bytes, c_bytes) = (k * 4, n * (k / 32) * 36, n * 4);
+        if !capabilities.shader_integer_dot_product
+            || self.expired()
+            || !self.fits_memory(a_bytes + b_bytes + c_bytes)
+        {
             return;
         }
         let (dispatch, knobs) = int_dot_gemv_dispatch(k, n);
@@ -873,30 +870,19 @@ impl<'a> Bench<'a> {
         let Ok(pipeline) = Pipelines::compile(self.gpu, knobs, None, &dispatch, &key, None) else {
             return;
         };
-        if self.expired() {
-            return;
-        }
         let buffers = [
             self.buffer("calibration_q8_a", a_bytes),
             self.buffer("calibration_q8_b", b_bytes),
             self.buffer("calibration_q8_c", c_bytes),
         ];
         let pieces: Vec<bg::BufferPiece> = buffers.iter().map(|&b| b.into()).collect();
-        let samples = self.time(3, |encoder, _| {
-            let mut pass = encoder.compute("calibration_int_dot");
-            let mut pc = pass.with(&pipeline.raw);
-            Session::bind_dispatch(&pieces, &dispatch, &mut pc);
-            pc.dispatch(dispatch.workgroups);
-        });
+        let elapsed = self.time_dispatch(&pipeline.raw, &pieces, &dispatch);
         self.release(&buffers);
-        if !samples.is_empty() {
-            let elapsed = median(&samples);
-            if elapsed > 0.0 {
-                let workgroups = dispatch.workgroups.iter().map(|&w| u64::from(w)).product();
-                let ops = 2.0 * (k as f64) * (n as f64);
-                profile.int_dot_ops =
-                    Some(ops / (elapsed / 1e3) / profile.wave_utilization(workgroups));
-            }
+        if let Some(elapsed) = elapsed {
+            let workgroups = dispatch.workgroups.iter().map(|&w| u64::from(w)).product();
+            let ops = 2.0 * (k as f64) * (n as f64);
+            profile.int_dot_ops =
+                Some(ops / (elapsed / 1e3) / profile.wave_utilization(workgroups));
         }
     }
 

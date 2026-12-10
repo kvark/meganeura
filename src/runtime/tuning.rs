@@ -327,12 +327,13 @@ fn memo_key(plan: &crate::compile::ExecutionPlan, class: &SearchClass) -> MemoKe
     )
 }
 
-/// Every challenger of `class` already has a recorded decision.
 /// `undecided` less what [`TuneOptions::screen_margin`] leaves unmeasured.
 /// The screen reads the class's whole candidate list, so the decisions
-/// recorded since an earlier call do not move it.
+/// recorded since an earlier call do not move it. `selected` is the class's
+/// tile so far.
 fn unscreened(
     class: &SearchClass,
+    selected: MatmulTile,
     undecided: Vec<MatmulTile>,
     options: &TuneOptions,
     profile: Option<&MachineProfile>,
@@ -349,6 +350,11 @@ fn unscreened(
         margin,
     );
     kept.retain(|tile| undecided.contains(tile));
+    // Everything the screen kept has lost to the class's first tile, or does
+    // not qualify on this device: the estimate is no guide here.
+    if kept.is_empty() && selected == class.initial {
+        return undecided;
+    }
     kept
 }
 
@@ -1011,13 +1017,14 @@ impl Session {
         let undecided: Vec<&SearchClass> = classes
             .iter()
             .filter(|class| {
-                let undecided = memo
+                let (selected, undecided) = memo
                     .and_then(|memo| memo.find_progress(&memo_key(&self.plan, class), class))
                     .map_or_else(
-                        || class.challengers.clone(),
-                        |progress| progress.undecided(class),
+                        || (class.initial, class.challengers.clone()),
+                        |progress| (progress.selected, progress.undecided(class)),
                     );
-                !unscreened(class, undecided, options, profile.as_ref(), max_smem_bytes).is_empty()
+                let profile = profile.as_ref();
+                !unscreened(class, selected, undecided, options, profile, max_smem_bytes).is_empty()
             })
             .collect();
         if undecided.is_empty() || options.max_classes == 0 || options.max_time.is_zero() {
@@ -1133,6 +1140,7 @@ impl Session {
             let left = undecided.len();
             entry.3 = unscreened(
                 &classes[entry.0],
+                entry.1,
                 undecided,
                 &options,
                 profile.as_ref(),
@@ -1229,9 +1237,7 @@ impl Session {
                         result.race.incumbent_ms,
                         result.race.elapsed.as_secs_f64(),
                     );
-                    if result.race.complete
-                        && let Some(ref mut memo) = memo
-                    {
+                    if result.race.complete {
                         // Every raced challenger is decided, failures included.
                         if result.selected != incumbent && incumbent != class.initial {
                             record_decided(&mut decided_tiles, incumbent);
@@ -1239,13 +1245,30 @@ impl Session {
                         for &tile in &undecided {
                             record_decided(&mut decided_tiles, tile);
                         }
-                        memo.record_progress(
-                            memo_key,
-                            KernelProgress {
-                                selected: result.selected,
-                                decided: decided_tiles,
-                            },
+                        let progress = KernelProgress {
+                            selected: result.selected,
+                            decided: decided_tiles,
+                        };
+                        // What the screen left out, if it now has to be measured.
+                        let left = unscreened(
+                            class,
+                            progress.selected,
+                            progress.undecided(class),
+                            &options,
+                            profile.as_ref(),
+                            capabilities.max_compute_shared_memory_size,
                         );
+                        if !left.is_empty() {
+                            // The same class, in the slot it already has.
+                            probed -= 1;
+                            report.visited_classes -= 1;
+                            report.screened_candidates -= left.len();
+                            let decided = progress.decided.clone();
+                            pending.push((index, progress.selected, decided, left));
+                        }
+                        if let Some(ref mut memo) = memo {
+                            memo.record_progress(memo_key, progress);
+                        }
                     }
                     let measured = result.race.incumbent_ms;
                     report.outcomes.extend(result.outcomes);
@@ -3386,12 +3409,19 @@ mod tests {
         let first = create()
             .tune_with_memo(screened.clone(), Some(&mut memo))
             .unwrap();
-        assert!(first.screened_candidates > 0 && !first.outcomes.is_empty());
-        assert!(first.races[0].complete);
+        // Either a kept challenger replaced the first tile and the rest stays
+        // unmeasured, or none did and the class was raced again with the rest.
+        let kept_a_winner = first.races.len() == 1;
+        assert_eq!(first.screened_candidates > 0, kept_a_winner);
+        let challengers = first.outcomes.len() + first.screened_candidates;
+        assert!(first.races.len() <= 2 && first.races.iter().all(|race| race.complete));
         assert!(first.outcomes.iter().all(|o| o.predicted_ms.is_some()));
-        assert_eq!(memo.len(), 1);
+        assert_eq!((memo.len(), first.visited_classes), (1, 1));
         assert!(!create().kernel_probes_pending(&screened, Some(&memo)));
-        assert!(create().kernel_probes_pending(&unscreened, Some(&memo)));
+        assert_eq!(
+            create().kernel_probes_pending(&unscreened, Some(&memo)),
+            kept_a_winner
+        );
 
         // The same screen again: the winner is installed, nothing is timed.
         let second = create()
@@ -3413,6 +3443,18 @@ mod tests {
                 .all(|early| early.candidate != late.candidate)
         }));
         assert!(!create().kernel_probes_pending(&unscreened, Some(&memo)));
+
+        // No challenger can replace the first tile: the screen is void.
+        let hopeless = TuneOptions {
+            min_improvement: 0.99,
+            ..screened
+        };
+        let all = create().tune_with_memo(hopeless, None).unwrap();
+        assert_eq!(
+            (all.races.len(), all.outcomes.len(), all.screened_candidates),
+            (2, challengers, 0)
+        );
+        assert_eq!(all.visited_classes, 1);
     }
 
     #[test]
