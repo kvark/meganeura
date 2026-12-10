@@ -376,3 +376,70 @@ fn q4_gemv_variants_qualify_across_k_reduction_orders() {
         "Q4 GEMV challengers failed qualification: {invalid:#?}"
     );
 }
+
+#[test]
+fn pre_compile_roofline_screens_candidates_and_records_predictions() {
+    let mut graph = Graph::new();
+    let a = graph.input("a", &[256, 256]);
+    let b = graph.parameter("b", &[256, 512]);
+    let y = graph.matmul(a, b);
+    graph.set_outputs(vec![y]);
+
+    let profile = MachineProfile {
+        bandwidth: Some(250e9),
+        l2_bandwidth: Some(1500e9),
+        l2_working_set_bytes: Some(8 << 20),
+        matmul_flops: Some(8e12),
+        coop_f16_flops: Some(40e12),
+        parallel_width: Some(64),
+        dispatch_overhead: Some(Duration::from_micros(5)),
+        ..Default::default()
+    };
+
+    let run = |screen_margin: Option<f64>| {
+        let mut config = crate::support::gpu::inference_config();
+        config.tune = false;
+        config.runtime.coop = CoopPolicy::Disabled;
+        let (mut session, _) = meganeura::build(&graph, config);
+        session.set_input("a", &[0.25; 256 * 256]);
+        session.set_parameter("b", &[0.5; 256 * 512]);
+        let report = session
+            .tune_with(TuneOptions {
+                calibration: TuneCalibration::Profile(profile.clone()),
+                screen_margin,
+                max_classes: 4,
+                ..race_options()
+            })
+            .unwrap();
+        session.step();
+        session.wait();
+        let out = session.read_output(256 * 512);
+        (report, out)
+    };
+
+    let (unscreened, ref_out) = run(None);
+    assert!(!unscreened.outcomes.is_empty());
+    assert!(
+        unscreened
+            .outcomes
+            .iter()
+            .all(|o| o.predicted_ms.is_some_and(|ms| ms > 0.0)),
+        "calibrated race must record predicted_ms on every challenger"
+    );
+
+    let (screened, screened_out) = run(Some(1.05));
+    assert!(
+        screened
+            .outcomes
+            .iter()
+            .all(|o| o.predicted_ms.is_some_and(|ms| ms > 0.0))
+    );
+    assert_eq!(screened_out, ref_out);
+    // Any challenger pruned pre-compile stays undecided (empty candidate_ms),
+    // so it remains eligible for future unscreened searches.
+    for o in &screened.outcomes {
+        if o.decision == TuneDecision::Eliminated && o.candidate_ms.is_empty() {
+            assert_eq!(o.compile_time, Duration::ZERO);
+        }
+    }
+}

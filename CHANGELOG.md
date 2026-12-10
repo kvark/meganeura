@@ -1,5 +1,13 @@
 # Unreleased
 
+- Extends `MachineProfile` calibration with a geometric streaming sweep
+  (`l2_bandwidth`, `l2_working_set_bytes`, and true DRAM `bandwidth`) and
+  per-unit compute ceilings (`coop_f16_flops`, `coop_f32_flops`, `int_dot_ops`),
+  adds a pre-compile, zero-GPU hierarchical cache-aware roofline estimator
+  (`TuneClass::estimate_tile` -> `RooflineEstimate`), records `predicted_ms` on
+  every `TuneOutcome`, and adds opt-in pre-compile candidate screening
+  (`TuneOptions::screen_margin`) that orders challengers by predicted time while
+  preserving the incumbent and one representative per `TileFamily`.
 - Kernel-tuning qualification now uses `reordered_outputs_agree` for K-split
   GEMV classes (`MatMulGemv*`), matching split-K matmuls. Different GEMV thread
   counts and Tree vs Subgroup reductions accumulate K in different orders, so

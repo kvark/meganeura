@@ -272,12 +272,20 @@ fn calibrate(
     bench.deadline = start + budget / 2;
     // Retry a cold pipeline after the first short slice.
     bench.overheads(profile);
-    if profile.bandwidth.is_none() {
-        profile.bandwidth = bench.bandwidth();
+    if profile.bandwidth.is_none() || profile.l2_bandwidth.is_none() {
+        bench.bandwidth_hierarchy(profile);
     }
-    bench.deadline = start + budget;
+    bench.deadline = start + budget * 2 / 3;
     if profile.matmul_flops.is_none() {
         bench.matmul(profile);
+    }
+    bench.deadline = start + budget * 5 / 6;
+    if profile.coop_f16_flops.is_none() || profile.coop_f32_flops.is_none() {
+        bench.coop_matmul(profile);
+    }
+    bench.deadline = start + budget;
+    if profile.int_dot_ops.is_none() {
+        bench.int_dot(profile);
     }
     // A round trip no slice could settle gets what is left of the allowance.
     bench.settle_round_trip();
@@ -609,13 +617,25 @@ impl<'a> Bench<'a> {
         result
     }
 
-    /// Streaming bandwidth at the first size worth timing.
-    fn bandwidth(&mut self) -> Option<f64> {
-        let stream = self.stream_pipeline()?;
-        let target = self.target_ms();
-        let mut bytes = 1 << 16;
-        let mut rate = None;
-        while bytes <= MAX_STREAM_BYTES && !self.expired() && self.fits_memory(2 * bytes) {
+    /// Geometric streaming bandwidth sweep (`256 KiB`..`128 MiB` total working
+    /// set) measuring cache-resident L2 bandwidth, DRAM streaming bandwidth,
+    /// and the working-set knee between them.
+    fn bandwidth_hierarchy(&mut self, profile: &mut MachineProfile) {
+        let Some(stream) = self.stream_pipeline() else {
+            return;
+        };
+        let mut points: Vec<(u64, f64)> = Vec::new();
+        for &bytes in &[
+            128usize << 10,
+            512 << 10,
+            2 << 20,
+            8 << 20,
+            24 << 20,
+            MAX_STREAM_BYTES,
+        ] {
+            if self.expired() || !self.fits_memory(2 * bytes) {
+                break;
+            }
             let (src, dst) = (
                 self.buffer("calibration_src", bytes),
                 self.buffer("calibration_dst", bytes),
@@ -633,43 +653,161 @@ impl<'a> Bench<'a> {
                     pad1: 0,
                 },
             };
-            let measure = |bench: &mut Self, repeats: u32| {
-                bench.time(3, |encoder, pipelines| {
-                    Self::record_stream(
-                        encoder,
-                        pipelines,
-                        stream,
-                        &data,
-                        [columns_groups, groups.div_ceil(columns_groups), 1],
-                        repeats,
-                    );
-                })
+            // Repeat small working sets inside one pass so L2-resident traffic
+            // stays hot and comfortably above timer granularity.
+            let repeats: u32 = if bytes <= (2 << 20) {
+                16
+            } else if bytes <= (8 << 20) {
+                4
+            } else {
+                1
             };
-            let samples = measure(self, 1);
-            if samples.is_empty() {
-                self.release(&[src, dst]);
-                return rate;
-            }
-            let mut elapsed = median(&samples);
-            if elapsed == 0.0 && !self.timestamps {
-                // Amortize a stale cold-submit estimate over enough useful work
-                // to avoid clipping every host sample to zero.
-                const REPEATS: u32 = 32;
-                let samples = measure(self, REPEATS);
-                if !samples.is_empty() {
-                    elapsed = median(&samples) / f64::from(REPEATS);
-                }
-            }
+            let samples = self.time(3, |encoder, pipelines| {
+                Self::record_stream(
+                    encoder,
+                    pipelines,
+                    stream,
+                    &data,
+                    [columns_groups, groups.div_ceil(columns_groups), 1],
+                    repeats,
+                );
+            });
             self.release(&[src, dst]);
-            if elapsed > 0.0 {
-                rate = Some(2.0 * bytes as f64 / (elapsed / 1e3));
-            }
-            if elapsed >= target {
+            if samples.is_empty() {
                 break;
             }
-            bytes *= 4;
+            let elapsed = median(&samples) / f64::from(repeats);
+            if elapsed > 0.0 {
+                let rate = 2.0 * bytes as f64 / (elapsed / 1e3);
+                points.push(((2 * bytes) as u64, rate));
+            }
         }
-        rate
+        let Some(&(_, dram_bw)) = points.last() else {
+            return;
+        };
+        let peak_bw = points.iter().map(|&(_, r)| r).fold(dram_bw, f64::max);
+        profile.bandwidth = Some(dram_bw);
+        profile.l2_bandwidth = Some(peak_bw);
+        if peak_bw > dram_bw * 1.15 {
+            let mid = (peak_bw + dram_bw) * 0.5;
+            profile.l2_working_set_bytes = points
+                .iter()
+                .rev()
+                .find(|&&(_, r)| r >= mid)
+                .map(|&(ws, _)| ws);
+        }
+    }
+
+    /// Throughput of native cooperative F16 and F32 matrix multiplication,
+    /// when supported by the device.
+    fn coop_matmul(&mut self, profile: &mut MachineProfile) {
+        let capabilities = self.gpu.capabilities();
+        let probes = [
+            (
+                crate::DType::F16,
+                1024usize,
+                profile.coop_f16_flops.is_none(),
+            ),
+            (
+                crate::DType::F32,
+                512usize,
+                profile.coop_f32_flops.is_none(),
+            ),
+        ];
+        for (dtype, size, needed) in probes {
+            if !needed || self.expired() {
+                continue;
+            }
+            if !crate::runtime::typed_matrix_supported(self.gpu, dtype) {
+                continue;
+            }
+            let elem = crate::codegen::MatrixTypes::bytes(dtype);
+            let ab_bytes = size * size * elem;
+            let c_bytes = size * size * 4;
+            if !self.fits_memory(2 * ab_bytes + c_bytes) {
+                continue;
+            }
+            let (dispatch, knobs) = typed_matmul_dispatch(size, dtype);
+            let key = Pipelines::key(&dispatch, &capabilities);
+            let Ok(pipeline) = Pipelines::compile(self.gpu, knobs, None, &dispatch, &key, None)
+            else {
+                continue;
+            };
+            if self.expired() {
+                break;
+            }
+            let buffers = [
+                self.buffer("calibration_coop_a", ab_bytes),
+                self.buffer("calibration_coop_b", ab_bytes),
+                self.buffer("calibration_coop_c", c_bytes),
+            ];
+            let pieces: Vec<bg::BufferPiece> = buffers.iter().map(|&b| b.into()).collect();
+            let samples = self.time(3, |encoder, _| {
+                let mut pass = encoder.compute("calibration_coop");
+                let mut pc = pass.with(&pipeline.raw);
+                Session::bind_dispatch(&pieces, &dispatch, &mut pc);
+                pc.dispatch(dispatch.workgroups);
+            });
+            self.release(&buffers);
+            if !samples.is_empty() {
+                let elapsed = median(&samples);
+                if elapsed > 0.0 {
+                    let workgroups = dispatch.workgroups.iter().map(|&w| u64::from(w)).product();
+                    let flops = 2.0 * (size as f64).powi(3);
+                    let rate = flops / (elapsed / 1e3) / profile.wave_utilization(workgroups);
+                    if dtype == crate::DType::F16 {
+                        profile.coop_f16_flops = Some(rate);
+                    } else {
+                        profile.coop_f32_flops = Some(rate);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Throughput of packed integer-dot (`dot4I8Packed`) Q8 GEMV, when supported.
+    fn int_dot(&mut self, profile: &mut MachineProfile) {
+        let capabilities = self.gpu.capabilities();
+        if !capabilities.shader_integer_dot_product || self.expired() {
+            return;
+        }
+        let (k, n) = (2048usize, 4096usize);
+        let a_bytes = k * 4;
+        let b_bytes = n * (k / 32) * 36;
+        let c_bytes = n * 4;
+        if !self.fits_memory(a_bytes + b_bytes + c_bytes) {
+            return;
+        }
+        let (dispatch, knobs) = int_dot_gemv_dispatch(k, n);
+        let key = Pipelines::key(&dispatch, &capabilities);
+        let Ok(pipeline) = Pipelines::compile(self.gpu, knobs, None, &dispatch, &key, None) else {
+            return;
+        };
+        if self.expired() {
+            return;
+        }
+        let buffers = [
+            self.buffer("calibration_q8_a", a_bytes),
+            self.buffer("calibration_q8_b", b_bytes),
+            self.buffer("calibration_q8_c", c_bytes),
+        ];
+        let pieces: Vec<bg::BufferPiece> = buffers.iter().map(|&b| b.into()).collect();
+        let samples = self.time(3, |encoder, _| {
+            let mut pass = encoder.compute("calibration_int_dot");
+            let mut pc = pass.with(&pipeline.raw);
+            Session::bind_dispatch(&pieces, &dispatch, &mut pc);
+            pc.dispatch(dispatch.workgroups);
+        });
+        self.release(&buffers);
+        if !samples.is_empty() {
+            let elapsed = median(&samples);
+            if elapsed > 0.0 {
+                let workgroups = dispatch.workgroups.iter().map(|&w| u64::from(w)).product();
+                let ops = 2.0 * (k as f64) * (n as f64);
+                profile.int_dot_ops =
+                    Some(ops / (elapsed / 1e3) / profile.wave_utilization(workgroups));
+            }
+        }
     }
 
     /// Throughput of the ordinary f32 matmul at the first size worth timing,
@@ -746,6 +884,71 @@ fn matmul_dispatch(size: usize) -> (Dispatch, crate::compile::TuningKnobs) {
         .into_iter()
         .find(|dispatch| dispatch.shader == ShaderEntry::MatMul)
         .expect("a square product compiles to MatMul");
+    dispatch.input_buffers = vec![BufferRef(0), BufferRef(1)];
+    dispatch.output_buffer = BufferRef(2);
+    (dispatch, plan.knobs)
+}
+
+fn typed_matmul_dispatch(
+    size: usize,
+    dtype: crate::DType,
+) -> (Dispatch, crate::compile::TuningKnobs) {
+    let mut graph = crate::Graph::new();
+    let (a, b) = match dtype {
+        crate::DType::F16 => (
+            graph.parameter_f16("a", &[size, size]),
+            graph.parameter_f16("b", &[size, size]),
+        ),
+        _ => (
+            graph.input("a", &[size, size]),
+            graph.input("b", &[size, size]),
+        ),
+    };
+    let y = graph.matmul(a, b);
+    graph.set_outputs(vec![y]);
+    let plan = crate::compile::compile(&graph);
+    let mut dispatch = plan
+        .dispatches
+        .into_iter()
+        .find(|dispatch| dispatch.shader == ShaderEntry::MatMul)
+        .expect("a square product compiles to MatMul");
+    let types = if dtype == crate::DType::F16 {
+        crate::codegen::MatrixTypes::reduced(crate::DType::F16)
+    } else {
+        crate::codegen::MatrixTypes::F32
+    };
+    dispatch.kernel = crate::compile::Kernel::CooperativeTyped {
+        types,
+        splits: 1,
+        specialize: false,
+    };
+    let n_tiles = (size as u32).div_ceil(32);
+    dispatch.workgroups = [n_tiles, n_tiles, 1];
+    dispatch.input_buffers = vec![BufferRef(0), BufferRef(1)];
+    dispatch.output_buffer = BufferRef(2);
+    (dispatch, plan.knobs)
+}
+
+fn int_dot_gemv_dispatch(k: usize, n: usize) -> (Dispatch, crate::compile::TuningKnobs) {
+    let mut graph = crate::Graph::new();
+    let a = graph.input("a", &[1, k]);
+    let b = graph.parameter_q8("b", &[k, n]);
+    let y = graph.matmul(a, b);
+    graph.set_outputs(vec![y]);
+    let plan = crate::compile::compile_with_caps(
+        &graph,
+        &crate::compile::CompileOptions {
+            quantized_activations: true,
+            ..Default::default()
+        },
+        crate::codegen::CoopCaps::default(),
+        0,
+    );
+    let mut dispatch = plan
+        .dispatches
+        .into_iter()
+        .find(|dispatch| dispatch.shader == ShaderEntry::MatMulGemv)
+        .expect("Q8 M=1 product compiles to MatMulGemv");
     dispatch.input_buffers = vec![BufferRef(0), BufferRef(1)];
     dispatch.output_buffer = BufferRef(2);
     (dispatch, plan.knobs)

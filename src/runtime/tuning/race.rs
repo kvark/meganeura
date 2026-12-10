@@ -94,20 +94,81 @@ impl Session {
         predicted_ms: Option<f64>,
     ) -> RaceResult {
         let capabilities = self.gpu.capabilities();
+        let max_smem = capabilities.max_compute_shared_memory_size;
         let race_start = Instant::now();
-        let mut tiles = vec![incumbent];
+        let estimate = |tile: MatmulTile| {
+            profile
+                .and_then(|p| class.key.estimate_tile(p, tile, max_smem, 1.0))
+                .map(|e| e.total_ms)
+        };
+        let incumbent_est = estimate(incumbent);
+
+        // Deduplicate challengers while computing pre-compile roofline estimates.
+        let mut unique_challengers: Vec<(MatmulTile, Option<f64>)> = Vec::new();
         for &tile in challengers {
-            if !tiles.contains(&tile) {
-                tiles.push(tile);
+            if tile != incumbent && !unique_challengers.iter().any(|&(t, _)| t == tile) {
+                unique_challengers.push((tile, estimate(tile)));
             }
         }
-        let mut outcomes: Vec<TuneOutcome> = tiles[1..]
+
+        // Optional pre-compile ordering and margin+diversity screening:
+        // keep challengers within `margin * best_pred`, plus the best-predicted
+        // challenger of each distinct TileFamily (and any unestimated candidate).
+        let mut screened_outcomes: Vec<TuneOutcome> = Vec::new();
+        if let Some(margin) = options.screen_margin
+            && profile.is_some()
+        {
+            unique_challengers.sort_by(|a, b| match (a.1, b.1) {
+                (Some(x), Some(y)) => x.total_cmp(&y),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            });
+            let mut best_pred = incumbent_est.unwrap_or(f64::INFINITY);
+            let mut family_best: HashMap<crate::tune::TileFamily, MatmulTile> = HashMap::new();
+            for &(tile, est) in &unique_challengers {
+                if let Some(ms) = est {
+                    best_pred = best_pred.min(ms);
+                }
+                family_best.entry(tile.family()).or_insert(tile);
+            }
+            if best_pred.is_finite() {
+                let cutoff = best_pred * margin;
+                let mut kept = Vec::with_capacity(unique_challengers.len());
+                for (tile, est) in unique_challengers {
+                    let is_family_rep = family_best.get(&tile.family()) == Some(&tile);
+                    if is_family_rep || est.is_none_or(|ms| ms <= cutoff) {
+                        kept.push((tile, est));
+                    } else {
+                        let mut outcome = TuneOutcome::new(
+                            class.key.clone(),
+                            class.members.len(),
+                            incumbent,
+                            tile,
+                        );
+                        outcome.phase_times = None;
+                        outcome.predicted_ms = est;
+                        outcome.decision = TuneDecision::Eliminated;
+                        screened_outcomes.push(outcome);
+                    }
+                }
+                unique_challengers = kept;
+            }
+        }
+
+        let mut tiles = Vec::with_capacity(1 + unique_challengers.len());
+        tiles.push(incumbent);
+        for &(tile, _) in &unique_challengers {
+            tiles.push(tile);
+        }
+        let mut outcomes: Vec<TuneOutcome> = unique_challengers
             .iter()
-            .map(|&tile| {
+            .map(|&(tile, est)| {
                 let mut outcome =
                     TuneOutcome::new(class.key.clone(), class.members.len(), incumbent, tile);
                 // Phases are shared by the whole race; see `TuneRace`.
                 outcome.phase_times = None;
+                outcome.predicted_ms = est;
                 outcome
             })
             .collect();
@@ -119,7 +180,7 @@ impl Session {
             candidates: 0,
             rounds: 0,
             gpu_timestamps: false,
-            predicted_ms,
+            predicted_ms: incumbent_est.or(predicted_ms),
             incumbent_ms: None,
             complete: true,
             compile_time: Duration::ZERO,
@@ -128,7 +189,8 @@ impl Session {
             qualification: Duration::ZERO,
             elapsed: Duration::ZERO,
         };
-        let conclude = |mut race: TuneRace, outcomes: Vec<TuneOutcome>| {
+        let conclude = |mut race: TuneRace, mut outcomes: Vec<TuneOutcome>| {
+            outcomes.extend(screened_outcomes.iter().cloned());
             race.complete &= outcomes.iter().all(decided_outcome);
             race.elapsed = race_start.elapsed();
             RaceResult {

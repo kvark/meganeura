@@ -1131,6 +1131,428 @@ impl TuneClass {
             .map(|ms| ms * correction)
     }
 
+    /// Pre-compile, zero-GPU hierarchical cache-aware roofline estimate for a
+    /// specific `(class, tile)` candidate.
+    ///
+    /// Unlike [`Self::predict_ms`] (which uses logical binding bytes and one
+    /// F32 FLOP/s ceiling), this distinguishes candidates within a class via:
+    /// - per-operand tile re-reads vs calibrated `l2_working_set_bytes`,
+    /// - calibrated per-unit compute ceilings (scalar F32, coop F16/F32, DP4A),
+    /// - split-K partial write + `SumRows` reduction sequence cost, and
+    /// - static shared-memory residency + grid tail-wave utilization with
+    ///   saturating latency hiding (Little's Law, not linear occupancy).
+    pub fn estimate_tile(
+        &self,
+        profile: &MachineProfile,
+        tile: MatmulTile,
+        max_smem_bytes: u32,
+        correction: f64,
+    ) -> Option<RooflineEstimate> {
+        let dram_bw = profile
+            .bandwidth
+            .filter(|&rate| rate.is_finite() && rate > 0.0)?;
+        let l2_bw = profile
+            .l2_bandwidth
+            .filter(|&rate| rate.is_finite() && rate > dram_bw)
+            .unwrap_or(dram_bw * 2.5);
+        let l2_cap = profile.l2_working_set_bytes.unwrap_or(8 << 20) as f64;
+        let overhead_s = profile.dispatch_overhead.unwrap_or_default().as_secs_f64();
+
+        let batch = f64::from(self.batch_dispatches());
+        let m = f64::from(self.m);
+        let n = f64::from(self.n);
+        let k = f64::from(self.k);
+        let flops = 2.0 * m * n * k * batch;
+
+        // Logical operand byte sizes (A, B, C, optional addend).
+        let (a_bytes, b_bytes, c_bytes, addend_bytes) = if let Some(sizes) = self.buffer_sizes() {
+            let a = sizes.first().copied().unwrap_or(0) as f64;
+            let b = sizes.get(1).copied().unwrap_or(0) as f64;
+            let (add, c) = if self.has_addend() && sizes.len() >= 4 {
+                (sizes[2] as f64, sizes[3] as f64)
+            } else {
+                (0.0, sizes.last().copied().unwrap_or(0) as f64)
+            };
+            (a, b, c, add)
+        } else if !self.binding_bytes.is_empty() {
+            let a = self.binding_bytes.first().copied().unwrap_or(0) as f64;
+            let b = self.binding_bytes.get(1).copied().unwrap_or(0) as f64;
+            let (add, c) = if self.has_addend() && self.binding_bytes.len() >= 4 {
+                (self.binding_bytes[2] as f64, self.binding_bytes[3] as f64)
+            } else {
+                (0.0, self.binding_bytes.last().copied().unwrap_or(0) as f64)
+            };
+            (a, b, c, add)
+        } else {
+            let a_elem = self
+                .matrix_types
+                .map_or(4.0, |t| crate::codegen::MatrixTypes::bytes(t.a) as f64);
+            let b_elem = if let Some(t) = self.matrix_types {
+                crate::codegen::MatrixTypes::bytes(t.b) as f64
+            } else {
+                match self.weight_format {
+                    crate::compile::WeightFormat::F32 => 4.0,
+                    crate::compile::WeightFormat::F16 => 2.0,
+                    crate::compile::WeightFormat::Q40 => 18.0 / 32.0,
+                    crate::compile::WeightFormat::Q8 => 36.0 / 32.0,
+                    crate::compile::WeightFormat::Q4 => 18.0 / 32.0,
+                    crate::compile::WeightFormat::Q4K => 144.0 / 256.0,
+                    crate::compile::WeightFormat::Q5K => 176.0 / 256.0,
+                    crate::compile::WeightFormat::Q6K => 210.0 / 256.0,
+                    crate::compile::WeightFormat::Q3K => 110.0 / 256.0,
+                }
+            };
+            let c_elem = self
+                .matrix_types
+                .map_or(4.0, |t| crate::codegen::MatrixTypes::bytes(t.output) as f64);
+            let out_n = f64::from(self.output_n());
+            let add = if self.has_addend() {
+                m * out_n * 4.0 * batch
+            } else {
+                0.0
+            };
+            (
+                m * k * a_elem * batch,
+                k * n * b_elem,
+                m * out_n * c_elem * batch,
+                add,
+            )
+        };
+
+        #[derive(Clone, Copy)]
+        enum ComputeUnit {
+            ScalarF32,
+            CoopF16,
+            CoopF32,
+            IntDot,
+        }
+
+        let wg = tile.workgroups(self);
+        let total_wgs: u64 = wg.iter().map(|&c| u64::from(c)).product();
+
+        let (bm, bn, bk, splits, smem_bytes, threads, est_regs, unit) = match tile {
+            MatmulTile::Tile64 => (
+                64u32,
+                64u32,
+                16u32,
+                1u32,
+                8512u32,
+                256u32,
+                32.0f64,
+                ComputeUnit::ScalarF32,
+            ),
+            MatmulTile::Tile32 => (32, 32, 16, 1, 4288, 256, 16.0, ComputeUnit::ScalarF32),
+            MatmulTile::Tile16 => (16, 16, 16, 1, 2176, 64, 16.0, ComputeUnit::ScalarF32),
+            MatmulTile::Scalar(s) => {
+                let acc = f64::from(s.rows() * s.cols()) / 256.0;
+                (
+                    s.rows(),
+                    s.cols(),
+                    s.k_stage,
+                    1,
+                    s.shared_bytes(),
+                    256,
+                    acc + 16.0,
+                    ComputeUnit::ScalarF32,
+                )
+            }
+            MatmulTile::SpecializedConv {
+                tile_size, k_tile, ..
+            } => (
+                tile_size,
+                tile_size,
+                k_tile,
+                1,
+                4 * (tile_size * (k_tile + 1) + k_tile * (tile_size + 1)),
+                256,
+                f64::from(tile_size * tile_size) / 256.0 + 16.0,
+                ComputeUnit::ScalarF32,
+            ),
+            MatmulTile::CooperativeF16 { .. } => {
+                (32, 32, 16, 1, 8192, 128, 24.0, ComputeUnit::CoopF16)
+            }
+            MatmulTile::CooperativeF32 { .. } => {
+                (32, 32, 32, 1, 8192, 128, 24.0, ComputeUnit::CoopF32)
+            }
+            MatmulTile::CooperativeWorkgroup { shape, splits } => {
+                let types = self
+                    .matrix_types
+                    .unwrap_or(crate::codegen::MatrixTypes::F32_AS_F16);
+                let unit = if types.multiply == crate::DType::F32 {
+                    ComputeUnit::CoopF32
+                } else {
+                    ComputeUnit::CoopF16
+                };
+                let smem = shape
+                    .shared_bytes(types, !self.m.is_multiple_of(shape.rows))
+                    .unwrap_or(16384);
+                // Analytical per-thread register pressure proxy: accumulator
+                // fragments plus operand staging/prefetch live ranges.
+                let t = f64::from(shape.threads.max(32));
+                let elem_b = crate::codegen::MatrixTypes::bytes(types.multiply) as f64;
+                let acc_regs = f64::from(shape.rows * shape.columns) / t;
+                let stage_mult = if shape.prefetch { 2.0 } else { 1.0 };
+                let stage_regs = f64::from((shape.rows + shape.columns) * shape.k_stage) * elem_b
+                    / (4.0 * t)
+                    * stage_mult;
+                (
+                    shape.rows,
+                    shape.columns,
+                    shape.k_stage,
+                    splits,
+                    smem,
+                    shape.threads.max(32),
+                    acc_regs + stage_regs,
+                    unit,
+                )
+            }
+            MatmulTile::CooperativeTiled { shape, splits } => {
+                let stages = if shape.prefetch { 2 } else { 1 };
+                let smem = stages
+                    * 4
+                    * (crate::codegen::CooperativeMatmulShape::ROWS * (shape.k_stage + 4)
+                        + shape.k_stage * (shape.columns + 4));
+                let acc_regs =
+                    f64::from(crate::codegen::CooperativeMatmulShape::ROWS * shape.columns) / 256.0;
+                let stage_regs = f64::from(
+                    (crate::codegen::CooperativeMatmulShape::ROWS + shape.columns) * shape.k_stage,
+                ) / 256.0
+                    * f64::from(stages);
+                (
+                    crate::codegen::CooperativeMatmulShape::ROWS,
+                    shape.columns,
+                    shape.k_stage,
+                    splits,
+                    smem,
+                    crate::codegen::CooperativeMatmulShape::THREADS,
+                    acc_regs + stage_regs,
+                    ComputeUnit::CoopF32,
+                )
+            }
+            MatmulTile::CooperativeChecked { splits, .. } => {
+                let unit = if self
+                    .matrix_types
+                    .is_some_and(|t| t.multiply == crate::DType::F32)
+                {
+                    ComputeUnit::CoopF32
+                } else {
+                    ComputeUnit::CoopF16
+                };
+                (32, 32, 32, splits, 8192, 128, 24.0, unit)
+            }
+            MatmulTile::Register(t) => (
+                t.rows,
+                t.threads * 4,
+                16,
+                1,
+                0,
+                t.threads.max(32),
+                24.0,
+                ComputeUnit::ScalarF32,
+            ),
+            MatmulTile::RegisterConv(b) => (
+                b.channels,
+                b.pixels * 4,
+                16,
+                1,
+                0,
+                b.threads.max(32),
+                24.0,
+                ComputeUnit::ScalarF32,
+            ),
+            MatmulTile::Gemv(shape) => {
+                let unit = if self.gemv_int_dot {
+                    ComputeUnit::IntDot
+                } else {
+                    ComputeUnit::ScalarF32
+                };
+                let smem = shape.threads * shape.column_groups * 16;
+                (
+                    1,
+                    4 * shape.column_groups,
+                    self.k.max(1),
+                    1,
+                    smem,
+                    shape.threads * shape.column_groups,
+                    24.0,
+                    unit,
+                )
+            }
+        };
+
+        // Static shared-memory residency relative to the 16 KiB calibration probe.
+        let smem_limit = if max_smem_bytes > 0 {
+            max_smem_bytes
+        } else {
+            49152
+        };
+        let baseline_wg_per_cu = (smem_limit / 16384).max(1) as f64;
+        let cand_wg_per_cu = smem_limit
+            .checked_div(smem_bytes)
+            .map_or(baseline_wg_per_cu * 2.0, |q| q.max(1) as f64);
+        let residency_ratio = (cand_wg_per_cu / baseline_wg_per_cu).min(1.0);
+
+        // Effective grid wave utilization (tail-wave idle slots).
+        let eff_width = profile
+            .parallel_width
+            .filter(|&w| w > 0)
+            .map(|w| ((f64::from(w) * residency_ratio).round() as u64).max(1));
+        let wave_util = match eff_width {
+            Some(width) if total_wgs > 0 => {
+                total_wgs as f64 / (total_wgs.div_ceil(width) as f64 * width as f64)
+            }
+            _ => 1.0,
+        };
+        // Saturating latency hiding (Little's Law) measured in resident
+        // subgroups per CU rather than raw workgroup count, so a 128-256 thread
+        // workgroup with high ILP isn't penalized for using >24 KiB smem, while
+        // a 64-thread workgroup with high register pressure is penalized.
+        let subgroups_per_wg = (f64::from(threads) / 32.0).max(1.0);
+        let resident_subgroups = cand_wg_per_cu * subgroups_per_wg;
+        let hide_comp = (resident_subgroups / 4.0).clamp(0.40, 1.0);
+        let hide_mem = (resident_subgroups / 6.0).clamp(0.45, 1.0);
+
+        // Analytical register-pressure penalty (pre-compile): beyond ~64
+        // estimated live f32 registers/thread, register allocation drops
+        // occupancy and risks spilling on tighter register files (e.g. Xe2).
+        let reg_penalty = if est_regs > 64.0 {
+            1.0 + ((est_regs - 64.0) / 64.0).powf(1.25)
+        } else {
+            1.0
+        };
+
+        // Per-operand hierarchical memory traffic (DRAM vs L2).
+        let mut dram_bytes = 0.0f64;
+        let mut l2_bytes = 0.0f64;
+
+        let mut gemv_lane_util = 1.0f64;
+        let mut gemv_barrier_s = 0.0f64;
+        if let MatmulTile::Gemv(shape) = tile {
+            // Weights stream once; activation vector is re-read per workgroup.
+            if b_bytes <= l2_cap {
+                l2_bytes += b_bytes;
+            } else {
+                dram_bytes += b_bytes;
+            }
+            let wg_x = f64::from(wg[0].max(1));
+            let act_reads = wg_x * if self.gemv_rmsnorm { 2.0 } else { 1.0 };
+            dram_bytes += a_bytes;
+            l2_bytes += (act_reads - 1.0).max(0.0) * a_bytes;
+            dram_bytes += c_bytes + addend_bytes;
+
+            // K-split GEMV lane utilization: quantized int-dot GEMVs assign
+            // whole 32-element blocks per lane (plain F32 GEMVs assign vec4s).
+            // Lanes beyond `blocks` sit idle through every reduction barrier.
+            let units_along_k = if self.gemv_int_dot {
+                (self.k / 32).max(1)
+            } else {
+                (self.k / 4).max(1)
+            };
+            let t_lanes = shape.threads.max(1);
+            let active = units_along_k.min(t_lanes) as f64;
+            let rounds = units_along_k.div_ceil(t_lanes) as f64;
+            let avg_active = f64::from(units_along_k) / (rounds * f64::from(t_lanes));
+            gemv_lane_util = (avg_active.min(active / f64::from(t_lanes))).clamp(0.10, 1.0);
+            let log2_t = f64::from(t_lanes.trailing_zeros());
+            let red_steps = match shape.reduction {
+                crate::codegen::GemvReduction::Tree => log2_t,
+                crate::codegen::GemvReduction::Subgroup => (log2_t - 4.0).max(1.0),
+            };
+            // Reduction barriers serialize every workgroup's completion.
+            gemv_barrier_s = red_steps
+                * 1.5e-7
+                * (wg_x / f64::from(profile.parallel_width.unwrap_or(64).max(1))).max(1.0);
+        } else {
+            let mut reuse_a = f64::from(self.n.div_ceil(bn.max(1)).max(1));
+            let reuse_b = f64::from(self.m.div_ceil(bm.max(1)).max(1));
+            // Blocked typed grid (#449): `wg[2] > 1` with `splits == 1` visits
+            // column strips of width `wg[1] * 32`, cutting A re-reads to the
+            // number of strips instead of every tile column.
+            if matches!(tile, MatmulTile::CooperativeChecked { splits: 1, .. }) && wg[2] > 1 {
+                let strip_n = wg[1].saturating_mul(32).max(1);
+                reuse_a = f64::from(self.n.div_ceil(strip_n).max(1));
+            }
+            for (op_bytes, reuse) in [(a_bytes, reuse_a), (b_bytes, reuse_b)] {
+                if op_bytes <= l2_cap {
+                    dram_bytes += op_bytes;
+                    l2_bytes += (reuse - 1.0).max(0.0) * op_bytes;
+                } else {
+                    // Operand spills L2: each tile-strip re-read hits DRAM.
+                    dram_bytes += reuse * op_bytes;
+                }
+            }
+            if splits == 1 {
+                dram_bytes += c_bytes + addend_bytes;
+            }
+        }
+
+        // Split-K multi-dispatch sequence: partial writes + SumRows reduction.
+        let mut split_reduce_s = 0.0f64;
+        let mut extra_dispatches = 0u32;
+        if splits > 1 {
+            let partial_bytes = f64::from(splits) * m * n * 4.0 * batch;
+            if partial_bytes <= l2_cap {
+                l2_bytes += partial_bytes;
+                split_reduce_s = partial_bytes / l2_bw + (c_bytes + addend_bytes) / dram_bw;
+            } else {
+                dram_bytes += partial_bytes;
+                split_reduce_s = (partial_bytes + c_bytes + addend_bytes) / dram_bw;
+            }
+            extra_dispatches = 1;
+        }
+
+        let rate = match unit {
+            ComputeUnit::CoopF16 => profile.coop_f16_flops.or(profile.matmul_flops),
+            ComputeUnit::CoopF32 => profile.coop_f32_flops.or(profile.matmul_flops),
+            ComputeUnit::IntDot => profile.int_dot_ops.or(profile.matmul_flops),
+            ComputeUnit::ScalarF32 => profile.matmul_flops,
+        };
+        let compute_s = match rate {
+            Some(r) if r.is_finite() && r > 0.0 && flops > 0.0 => {
+                flops / (r * wave_util * hide_comp * gemv_lane_util)
+            }
+            _ => 0.0,
+        };
+        // Small barrier cost per K-stage iteration for tiled kernels.
+        let k_steps = f64::from(self.k.div_ceil(bk.max(1)));
+        let barrier_s = if smem_bytes > 0 && !matches!(tile, MatmulTile::Gemv(_)) {
+            k_steps * 2.5e-8 / hide_comp
+        } else {
+            gemv_barrier_s
+        };
+
+        let dram_s = (dram_bytes / dram_bw) / (wave_util * hide_mem);
+        let l2_s = (l2_bytes / l2_bw) / (wave_util * hide_mem);
+        let mem_s = (dram_s.max(l2_s) + 0.25 * dram_s.min(l2_s)) * reg_penalty;
+        let alu_s = (compute_s + barrier_s) * reg_penalty;
+
+        // Smooth roofline composition avoids under-predicting near the ridge.
+        let exec_s = alu_s.max(mem_s) + 0.15 * alu_s.min(mem_s);
+        let total_overhead_s = overhead_s * f64::from(1 + extra_dispatches);
+        let total_s = (exec_s + split_reduce_s + total_overhead_s) * correction;
+
+        let bottleneck = if total_overhead_s >= exec_s {
+            RooflineBottleneck::Overhead
+        } else if alu_s >= mem_s {
+            RooflineBottleneck::Compute
+        } else if dram_s >= l2_s {
+            RooflineBottleneck::Dram
+        } else {
+            RooflineBottleneck::L2
+        };
+
+        (total_s.is_finite() && total_s > 0.0).then_some(RooflineEstimate {
+            compute_ms: alu_s * 1e3 * correction,
+            dram_ms: dram_s * 1e3 * correction,
+            l2_ms: l2_s * 1e3 * correction,
+            split_reduce_ms: split_reduce_s * 1e3 * correction,
+            overhead_ms: total_overhead_s * 1e3 * correction,
+            total_ms: total_s * 1e3,
+            wave_utilization: wave_util,
+            bottleneck,
+        })
+    }
+
     /// A, B, optional addend, output sizes. Reject u32 shader-index overflow,
     /// not just host allocation overflow.
     pub(crate) fn buffer_sizes(&self) -> Option<Vec<usize>> {
@@ -1530,6 +1952,28 @@ pub enum TuneCalibration {
     Profile(MachineProfile),
 }
 
+/// Dominant resource wall identified by [`TuneClass::estimate_tile`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RooflineBottleneck {
+    Compute,
+    Dram,
+    L2,
+    Overhead,
+}
+
+/// Decomposable pre-compile roofline estimate of one candidate tile.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RooflineEstimate {
+    pub compute_ms: f64,
+    pub dram_ms: f64,
+    pub l2_ms: f64,
+    pub split_reduce_ms: f64,
+    pub overhead_ms: f64,
+    pub total_ms: f64,
+    pub wave_utilization: f64,
+    pub bottleneck: RooflineBottleneck,
+}
+
 /// General properties of the machine that shape a search: how to time it and
 /// roughly how long work takes there. Measured with Meganeura's own kernels,
 /// never looked up by device. Predictions from it only order and bound work;
@@ -1545,11 +1989,28 @@ pub struct MachineProfile {
     pub pass_overhead: Option<Duration>,
     /// Time one more trivial dispatch adds inside a pass.
     pub dispatch_overhead: Option<Duration>,
-    /// Achieved streaming bandwidth, in bytes per second.
+    /// Achieved DRAM streaming bandwidth, in bytes per second.
     pub bandwidth: Option<f64>,
+    /// Achieved cache-resident (L2 / infinity cache) streaming bandwidth, in
+    /// bytes per second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l2_bandwidth: Option<f64>,
+    /// Approximate working-set knee (in bytes) where streaming bandwidth falls
+    /// from cache-resident toward DRAM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l2_working_set_bytes: Option<u64>,
     /// Achieved FLOP/s of the ordinary f32 matmul kernel, scaled to a fully
     /// occupied machine.
     pub matmul_flops: Option<f64>,
+    /// Achieved FLOP/s of F16 cooperative matrix multiplication, when supported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coop_f16_flops: Option<f64>,
+    /// Achieved FLOP/s of F32 cooperative matrix multiplication, when supported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coop_f32_flops: Option<f64>,
+    /// Achieved ops/s of packed integer-dot (`dot4I8Packed`) GEMV, when supported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub int_dot_ops: Option<f64>,
     /// Concurrent 256-invocation workgroups, each with 16 KiB of workgroup
     /// memory, before a fixed-work kernel slows down.
     pub parallel_width: Option<u32>,
@@ -1636,6 +2097,13 @@ pub struct TuneOptions {
     /// predicted time, and visiting stops once the classes left are predicted
     /// to total less than 0.1% of the plan.
     pub calibration: TuneCalibration,
+    /// Optional pre-compile roofline screening margin (`> 1.0`): when set, a
+    /// class race orders challengers by predicted time and skips compiling
+    /// challengers predicted slower than `margin * best_predicted_ms` (always
+    /// keeping the incumbent and the best-predicted candidate per tile family).
+    /// `None` (default) compiles and races every challenger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_margin: Option<f64>,
 }
 
 impl Default for TuneOptions {
@@ -1652,6 +2120,7 @@ impl Default for TuneOptions {
             min_improvement: 0.05,
             strategy: TuneStrategy::Race,
             calibration: TuneCalibration::Measure,
+            screen_margin: None,
         }
     }
 }
@@ -1685,11 +2154,23 @@ impl TuneOptions {
         if !self.min_improvement.is_finite() || !(0.0..1.0).contains(&self.min_improvement) {
             return Err(TuneError("min_improvement must be finite and in [0, 1)"));
         }
+        if let Some(margin) = self.screen_margin
+            && (!margin.is_finite() || margin <= 1.0)
+        {
+            return Err(TuneError("screen_margin must be finite and > 1.0"));
+        }
         if let TuneCalibration::Profile(ref profile) = self.calibration {
-            if [profile.bandwidth, profile.matmul_flops]
-                .into_iter()
-                .flatten()
-                .any(|rate| !rate.is_finite() || rate <= 0.0)
+            if [
+                profile.bandwidth,
+                profile.l2_bandwidth,
+                profile.matmul_flops,
+                profile.coop_f16_flops,
+                profile.coop_f32_flops,
+                profile.int_dot_ops,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|rate| !rate.is_finite() || rate <= 0.0)
                 || profile.parallel_width == Some(0)
             {
                 return Err(TuneError(
@@ -1831,6 +2312,10 @@ pub struct TuneOutcome<Class = TuneClass, Choice = MatmulTile> {
     pub sample_repetitions: Option<u32>,
     pub baseline_median_ms: Option<f64>,
     pub candidate_median_ms: Option<f64>,
+    /// Pre-compile roofline prediction for `candidate`, recorded before
+    /// compilation/racing for offline replay and accuracy auditing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicted_ms: Option<f64>,
     /// Twice the median absolute deviation of paired time differences.
     /// A conservative selection guard, not a statistical confidence interval.
     pub noise_margin_ms: Option<f64>,
@@ -1856,6 +2341,7 @@ impl<Class, Choice: Copy> TuneOutcome<Class, Choice> {
             sample_repetitions: None,
             baseline_median_ms: None,
             candidate_median_ms: None,
+            predicted_ms: None,
             noise_margin_ms: None,
         }
     }
@@ -3045,6 +3531,174 @@ mod tests {
         assert!(large > small, "{large} vs {small}");
         let corrected = class.predict_ms(&profile, MatmulTile::Tile64, 2.0).unwrap();
         assert!((corrected - 2.0 * large).abs() < 1e-12);
+    }
+
+    #[test]
+    fn estimate_tile_distinguishes_compute_memory_l2_cliff_and_split_k() {
+        let profile = MachineProfile {
+            bandwidth: Some(250e9),
+            l2_bandwidth: Some(1500e9),
+            l2_working_set_bytes: Some(8 << 20),
+            matmul_flops: Some(8e12),
+            coop_f16_flops: Some(40e12),
+            coop_f32_flops: Some(12e12),
+            int_dot_ops: Some(20e12),
+            parallel_width: Some(160),
+            dispatch_overhead: Some(Duration::from_micros(5)),
+            ..Default::default()
+        };
+
+        // 1. Cooperative F16 vs Scalar F32 on a compute-heavy 1024^3 product.
+        let mut c_f16 = class(1024, 1024, 1024);
+        c_f16.matrix_types = Some(crate::codegen::MatrixTypes::reduced(crate::DType::F16));
+        c_f16.binding_bytes = c_f16.buffer_sizes().unwrap();
+        let est_scalar = c_f16
+            .estimate_tile(&profile, MatmulTile::Tile64, 49152, 1.0)
+            .unwrap();
+        let est_coop = c_f16
+            .estimate_tile(
+                &profile,
+                MatmulTile::CooperativeChecked {
+                    splits: 1,
+                    specialize: false,
+                },
+                49152,
+                1.0,
+            )
+            .unwrap();
+        assert!(
+            est_coop.total_ms < est_scalar.total_ms,
+            "coop F16 ({:.3} ms) should beat scalar F32 ({:.3} ms)",
+            est_coop.total_ms,
+            est_scalar.total_ms
+        );
+
+        // 2. Large-A L2 spill: 4096^3 F16 (A = 32 MiB > 8 MiB L2).
+        // Larger tile (128x64) or blocked grid cuts A re-reads dramatically vs 32x32 unblocked.
+        let mut c_big = class(4096, 4096, 4096);
+        c_big.matrix_types = Some(crate::codegen::MatrixTypes::reduced(crate::DType::F16));
+        c_big.binding_bytes = c_big.buffer_sizes().unwrap();
+        let est_unblocked = c_big
+            .estimate_tile(
+                &profile,
+                MatmulTile::CooperativeChecked {
+                    splits: 1,
+                    specialize: false,
+                },
+                49152,
+                1.0,
+            )
+            .unwrap();
+        let est_wide = c_big
+            .estimate_tile(
+                &profile,
+                MatmulTile::CooperativeWorkgroup {
+                    shape: crate::codegen::WorkgroupMatmulShape {
+                        rows: 64,
+                        columns: 128,
+                        k_stage: 32,
+                        threads: 256,
+                        stage_operands: true,
+                        subgroup_rows: 2,
+                        prefetch: false,
+                    },
+                    splits: 1,
+                },
+                49152,
+                1.0,
+            )
+            .unwrap();
+        assert_eq!(est_unblocked.bottleneck, RooflineBottleneck::Dram);
+        assert!(
+            est_wide.dram_ms < est_unblocked.dram_ms,
+            "wider tile should reduce DRAM re-reads on L2-spilling A: {:.3} vs {:.3}",
+            est_wide.dram_ms,
+            est_unblocked.dram_ms
+        );
+
+        // 3. Split-K accounts for partial write + SumRows reduction + extra dispatch overhead.
+        let est_split1 = c_f16
+            .estimate_tile(
+                &profile,
+                MatmulTile::CooperativeChecked {
+                    splits: 1,
+                    specialize: false,
+                },
+                49152,
+                1.0,
+            )
+            .unwrap();
+        let est_split4 = c_f16
+            .estimate_tile(
+                &profile,
+                MatmulTile::CooperativeChecked {
+                    splits: 4,
+                    specialize: false,
+                },
+                49152,
+                1.0,
+            )
+            .unwrap();
+        assert_eq!(est_split1.split_reduce_ms, 0.0);
+        assert!(est_split4.split_reduce_ms > 0.0);
+        assert!(est_split4.overhead_ms > est_split1.overhead_ms);
+
+        // 4. K-split GEMV active-lane utilization ranks 32 lanes ahead of 256
+        // when K=576 has only 18 quantized blocks.
+        let mut c_gemv = class(1, 49152, 576);
+        c_gemv.shader = ShaderEntry::MatMulGemv;
+        c_gemv.weight_format = crate::compile::WeightFormat::Q40;
+        c_gemv.gemv_int_dot = true;
+        c_gemv.binding_bytes = Vec::new();
+        let est_t32 = c_gemv
+            .estimate_tile(
+                &profile,
+                MatmulTile::Gemv(crate::codegen::GemvShape {
+                    threads: 32,
+                    reduction: crate::codegen::GemvReduction::Tree,
+                    bt_rows: 1,
+                    column_groups: 1,
+                }),
+                49152,
+                1.0,
+            )
+            .unwrap();
+        let est_t256 = c_gemv
+            .estimate_tile(
+                &profile,
+                MatmulTile::Gemv(crate::codegen::GemvShape {
+                    threads: 256,
+                    reduction: crate::codegen::GemvReduction::Tree,
+                    bt_rows: 1,
+                    column_groups: 1,
+                }),
+                49152,
+                1.0,
+            )
+            .unwrap();
+        assert!(
+            est_t32.total_ms < est_t256.total_ms,
+            "GEMV t32 ({:.4} ms) should beat t256 ({:.4} ms) at K=576 (18 blocks)",
+            est_t32.total_ms,
+            est_t256.total_ms
+        );
+
+        // 5. Screen margin validation rejects non-finite or <= 1.0 values.
+        for bad in [0.0, 0.5, 1.0, f64::NAN, f64::INFINITY] {
+            let bad_opts = TuneOptions {
+                screen_margin: Some(bad),
+                ..TuneOptions::default()
+            };
+            assert!(bad_opts.validate().is_err(), "expected error for {bad}");
+        }
+        assert!(
+            (TuneOptions {
+                screen_margin: Some(1.6),
+                ..TuneOptions::default()
+            })
+            .validate()
+            .is_ok()
+        );
     }
 
     #[test]
