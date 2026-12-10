@@ -1,5 +1,17 @@
 # Unreleased
 
+- Whole-program measured search (`build_measured`) now probes submission chunk
+  counts in place on the incumbent session (swapping a dedicated command
+  encoder instead of constructing, initializing, snapshotting, and re-tuning a
+  duplicate session), skips duplicate lowered plans before session construction
+  and across all previously measured plans after tuning, and keeps one warmed
+  incumbent across trials (warming only the challenger for its half-share of
+  `warmup_time` while GPU clocks stay warm). Across Whisper-tiny, SmolLM2
+  4-layer, and ResNet-50 15 s training searches (`max_submission_chunks=16`),
+  per-trial comparison and warmup time drops 21–33% on RTX 5070 and Arc B570,
+  improving 15 s SmolLM2 4-layer training step time from 2.455 to 2.210 ms on
+  RTX 5070 and from 5.912 to 4.127 ms on Arc B570.
+
 - A workgroup-scope cooperative matmul tile that loads a native F16 or BF16
   operand straight from its storage buffer compiles the product's dimensions
   in as constants. NVIDIA's compiler reads a cooperative matrix one element

@@ -5156,6 +5156,22 @@ impl Session {
         log::info!("submission chunks: {chunks}");
     }
 
+    /// Swap this session's command encoder and submission chunk count with an
+    /// external encoder/count pair after waiting for in-flight work.
+    ///
+    /// Used by whole-program search to probe alternative submission chunk
+    /// counts directly on the incumbent session without allocating or
+    /// initializing a duplicate session.
+    pub(crate) fn swap_submission_probe(
+        &mut self,
+        encoder: &mut blade_graphics::CommandEncoder,
+        chunks: &mut usize,
+    ) {
+        self.wait();
+        std::mem::swap(&mut self.encoder, encoder);
+        std::mem::swap(&mut self.submission_chunks, chunks);
+    }
+
     /// Enable or disable per-dispatch GPU profiling.
     ///
     /// When enabled, `step()` runs one compute pass per dispatch with
