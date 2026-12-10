@@ -1284,6 +1284,12 @@ pub struct Dispatch {
     /// RmsNorm folded into this GEMV's A operand. See [`GemvRmsNorm`].
     #[serde(default)]
     pub gemv_rmsnorm: Option<GemvRmsNorm>,
+    /// SwiGLUConcat folded into this M=1 integer-dot GEMV: the concatenated
+    /// `[K, 2*half_n]` weight holds `gate` in `0..half_n` and `up` in
+    /// `half_n..2*half_n`, and the kernel writes `silu(gate) * up` directly
+    /// to `[1, half_n]`.
+    #[serde(default)]
+    pub gemv_swiglu: bool,
     /// Multiplicative prologue applied during matmul A-tile staging.
     /// When present, the coop matmul fills `$A_TRANSFORM` and
     /// `$PROLOGUE_DECL` template variables from the prologue's factors.
@@ -1633,7 +1639,7 @@ impl ExecutionPlan {
                     e.inputs.iter().map(|i| i.1.clone()).collect::<Vec<_>>()
                 };
                 format!(
-                    "{:?} {:?} {:?} {:?} in={} extra={} epilogue={:?} prologue={:?} norm={:?} weights={:?} batch={} precision={:?}",
+                    "{:?} {:?} {:?} {:?} in={} extra={} epilogue={:?} prologue={:?} norm={:?} swiglu={} weights={:?} batch={} precision={:?}",
                     d.shader,
                     d.kernel,
                     d.params,
@@ -1645,6 +1651,7 @@ impl ExecutionPlan {
                         .as_ref()
                         .map(|p| p.factors.iter().map(|f| f.1.clone()).collect::<Vec<_>>()),
                     d.gemv_rmsnorm.as_ref().map(|n| n.eps_bits),
+                    d.gemv_swiglu,
                     d.weight_format,
                     d.horizontal_batch,
                     (d.requires_full_precision, d.is_derivative),
@@ -1730,7 +1737,7 @@ impl ExecutionPlan {
             let produced = hash((
                 (structural_key(&d.shader), structural_key(&d.kernel)),
                 (&d.params, d.workgroups, reads),
-                (epilogue, prologue, norm),
+                (epilogue, prologue, norm, d.gemv_swiglu),
                 structural_key(&d.weight_format),
                 (
                     d.horizontal_batch,
@@ -2994,6 +3001,132 @@ pub fn fuse_rmsnorm_into_gemv(plan: &mut ExecutionPlan) {
         plan.dispatches.remove(ni);
     }
     log::info!("fuse_rmsnorm_into_gemv: folded {dropped} RmsNorm dispatches into their GEMVs");
+}
+
+/// Fold a single-row `SwiGLUConcat` consumer into its integer-dot `MatMulGemv`
+/// producer when the concatenated `[1, 2*half_n]` intermediate is not needed
+/// elsewhere. Eliminates the intermediate write/read and the `SwiGLUConcat`
+/// dispatch while reusing each quantized activation block across paired gate
+/// and up columns.
+pub fn fuse_swiglu_into_gemv(plan: &mut ExecutionPlan) {
+    use std::collections::{HashMap, HashSet};
+
+    let mut producer: HashMap<BufferRef, Vec<usize>> = HashMap::new();
+    let mut readers: HashMap<BufferRef, HashSet<usize>> = HashMap::new();
+    for (i, d) in plan.dispatches.iter().enumerate() {
+        producer.entry(d.output_buffer).or_default().push(i);
+        for &eo in &d.extra_outputs {
+            producer.entry(eo).or_default().push(i);
+        }
+        for &buf in &d.input_buffers {
+            readers.entry(buf).or_default().insert(i);
+        }
+        if let Some(ref rn) = d.gemv_rmsnorm {
+            readers.entry(rn.weight).or_default().insert(i);
+        }
+        if let Some(ref p) = d.matmul_prologue {
+            for &(buf, _) in &p.factors {
+                readers.entry(buf).or_default().insert(i);
+            }
+        }
+        if let Some(ref e) = d.matmul_epilogue {
+            for &(buf, _) in &e.inputs {
+                readers.entry(buf).or_default().insert(i);
+            }
+        }
+    }
+    let external = plan.externally_visible_buffers();
+
+    let mut drop_swiglu: Vec<usize> = Vec::new();
+    let mut rewrites: Vec<(usize, BufferRef, u32, bool, bool, Vec<NodeId>)> = Vec::new();
+    for (si, swiglu) in plan.dispatches.iter().enumerate() {
+        if swiglu.shader != ShaderEntry::SwiGLUConcat
+            || swiglu.fusion_barrier
+            || swiglu.pointwise_storage != crate::schedule::PointwiseStorage::default()
+        {
+            continue;
+        }
+        let out_len = swiglu.params.first().copied().unwrap_or(0);
+        let half_n = swiglu.params.get(1).copied().unwrap_or(0);
+        // Only fuse M=1 (`out_len == half_n`) with vec4-aligned output width.
+        if half_n == 0 || out_len != half_n || !half_n.is_multiple_of(4) {
+            continue;
+        }
+        let concat_buf = swiglu.input_buffers[0];
+        if external.contains(&concat_buf) {
+            continue;
+        }
+        let Some(conc_readers) = readers.get(&concat_buf) else {
+            continue;
+        };
+        if conc_readers.len() != 1 || !conc_readers.contains(&si) {
+            continue;
+        }
+        let Some(conc_producers) = producer.get(&concat_buf) else {
+            continue;
+        };
+        if conc_producers.len() != 1 {
+            continue;
+        }
+        let gi = conc_producers[0];
+        if gi >= si {
+            continue;
+        }
+        let prod = &plan.dispatches[gi];
+        let Some(shape) = prod.gemv_shape() else {
+            continue;
+        };
+        if prod.shader != ShaderEntry::MatMulGemv
+            || !prod.gemv_int_dot()
+            || prod.weight_format != WeightFormat::Q40
+            || shape.column_groups != 1
+            || prod.params.get(2).copied() != Some(half_n * 2)
+            || prod.gemv_swiglu
+            || prod.fusion_barrier
+            || !prod.extra_outputs.is_empty()
+        {
+            continue;
+        }
+        // Keep dataflow sound if anything between `gi` and `si` touches the
+        // target output buffer.
+        let dst = swiglu.output_buffer;
+        if written_between(&plan.dispatches, dst, gi, si)
+            || readers
+                .get(&dst)
+                .is_some_and(|rs| rs.iter().any(|&r| r > gi && r < si))
+        {
+            continue;
+        }
+        rewrites.push((
+            gi,
+            dst,
+            half_n,
+            swiglu.requires_full_precision,
+            swiglu.is_derivative,
+            swiglu.origin.clone(),
+        ));
+        drop_swiglu.push(si);
+    }
+    if drop_swiglu.is_empty() {
+        return;
+    }
+
+    for (gi, dst, half_n, full_prec, is_deriv, origin) in rewrites {
+        let d = &mut plan.dispatches[gi];
+        let shape = d.gemv_shape().expect("checked GEMV shape");
+        d.gemv_swiglu = true;
+        d.output_buffer = dst;
+        d.requires_full_precision |= full_prec;
+        d.is_derivative |= is_deriv;
+        d.origin.extend(origin);
+        d.workgroups = gemv_workgroups(half_n, shape);
+    }
+    let dropped = drop_swiglu.len();
+    drop_swiglu.sort_unstable();
+    for si in drop_swiglu.into_iter().rev() {
+        plan.dispatches.remove(si);
+    }
+    log::info!("fuse_swiglu_into_gemv: folded {dropped} SwiGLUConcat dispatches into their GEMVs");
 }
 
 /// Whether a dispatch between positions `from` and `to` writes `buffer`.

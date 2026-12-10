@@ -518,6 +518,7 @@ pub(super) fn tile_module(
                 shape,
                 knobs.integer_dot,
                 dispatch.gemv_rmsnorm.is_some(),
+                dispatch.gemv_swiglu,
             );
         }
         if dispatch.gemv_rmsnorm.is_some() {
@@ -2493,7 +2494,7 @@ fn qualify_output(class: &TuneClass, inputs: &[Vec<f32>], output: &[f32], scale:
     if class.weight_format.uses_reduced_storage() {
         return true;
     }
-    let (m, n) = (class.m as usize, class.n as usize);
+    let (m, n) = (class.m as usize, class.output_n() as usize);
     // Explicit tile boundaries and last row/column, then scattered dots.
     let edges = [0, 1, 7, 8, 15, 16, 31, 32, 63, 64, usize::MAX];
     let samples = (0..32).map(|i| {
@@ -3692,7 +3693,7 @@ mod tests {
         ));
         assert!(matches!(
             tile_variant(&dispatch, MatmulTile::Gemv(shape), &bg::Capabilities::default()),
-            Variant::GemvIntDot(_, format, selected) if format == crate::compile::WeightFormat::Q40 && selected == shape
+            Variant::GemvIntDot(_, format, selected, false) if format == crate::compile::WeightFormat::Q40 && selected == shape
         ));
         assert!(
             tile_module(

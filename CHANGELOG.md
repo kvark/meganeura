@@ -1,5 +1,12 @@
 # Unreleased
 
+- Fuses `M=1` `SwiGLUConcat` into `Q4_0` integer-dot `MatMulGemv` dispatches
+  (`fuse_swiglu_into_gemv`), reusing the horizontally concatenated gate+up
+  weight buffer so each workgroup computes gate and up columns side by side
+  and emits `silu(gate) * up` directly. Composes with `RmsNorm` GEMV folding,
+  both tree and subgroup reductions, and GEMV tuning, while leaving `Q8`
+  eligible for grouped (`column_groups > 1`) GEMV tuning.
+
 - Once its first graph forms have run, the measured search tries queued
   precision alternatives (F16 or BF16 matrix inputs, reduced-precision
   gradients, Winograd and attention precision) ahead of its submission-chunk

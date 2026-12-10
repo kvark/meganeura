@@ -865,3 +865,218 @@ fn grouped_q8_sharing_preserves_tails_norm_and_residual() {
         }
     }
 }
+
+#[test]
+fn swiglu_fused_int_dot_gemv_matches_unfused_and_composes_with_rmsnorm() {
+    let format = Format::Q40;
+    {
+        for &(k, half_n, with_norm) in &[(64usize, 16usize, false), (576, 64, true)] {
+            let wide = half_n * 2;
+            let (packed, _) = weight(format, k, wide, 503 + half_n as u32);
+            let x = activation(k);
+            let norm_w: Vec<f32> = (0..k).map(|i| 0.5 + (i % 11) as f32 * 0.1).collect();
+
+            let mut g = Graph::new();
+            let input = g.input("x", &[1, k]);
+            let act = if with_norm {
+                let nw = g.parameter("norm", &[k]);
+                g.rms_norm(input, nw, 1e-6)
+            } else {
+                input
+            };
+            let w = match format {
+                Format::Q40 => g.parameter_q40("w", &[k, wide]),
+                Format::Q8 => g.parameter_q8("w", &[k, wide]),
+                _ => unreachable!(),
+            };
+            let mm = g.matmul(act, w);
+            let out = g.swiglu_concat(mm);
+            g.set_outputs(vec![out]);
+
+            let mut g_ref = Graph::new();
+            let r_in = g_ref.input("x", &[1, k]);
+            let r_act = if with_norm {
+                let nw = g_ref.parameter("norm", &[k]);
+                g_ref.rms_norm(r_in, nw, 1e-6)
+            } else {
+                r_in
+            };
+            let r_w = match format {
+                Format::Q40 => g_ref.parameter_q40("w", &[k, wide]),
+                Format::Q8 => g_ref.parameter_q8("w", &[k, wide]),
+                _ => unreachable!(),
+            };
+            let r_mm = g_ref.matmul(r_act, r_w);
+            let r_out = g_ref.swiglu_concat(r_mm);
+            // Exposing `r_mm` keeps `SwiGLUConcat` separate while preserving
+            // the identical RmsNorm prologue reduction order for the same shape.
+            g_ref.set_outputs(vec![r_out, r_mm]);
+
+            let mut shapes = vec![
+                meganeura::GemvShape {
+                    threads: 32,
+                    reduction: meganeura::GemvReduction::Tree,
+                    bt_rows: 1,
+                    column_groups: 1,
+                },
+                meganeura::GemvShape {
+                    threads: 256,
+                    reduction: meganeura::GemvReduction::Tree,
+                    bt_rows: 1,
+                    column_groups: 1,
+                },
+            ];
+            if meganeura::init_gpu_context()
+                .unwrap()
+                .capabilities()
+                .subgroup_size
+                > 0
+            {
+                // 64 threads exercises wave_count > 1 across both sequential
+                // reductions over the single shared `reduce_buf`.
+                shapes.push(meganeura::GemvShape {
+                    threads: 64,
+                    reduction: meganeura::GemvReduction::Subgroup,
+                    bt_rows: 1,
+                    column_groups: 1,
+                });
+            }
+
+            for shape in shapes {
+                let mut ref_cfg = crate::support::gpu::inference_config();
+                ref_cfg.options.quantized_activations = true;
+                ref_cfg.options.gemv_shape = Some(shape);
+                let (mut ref_session, _) = meganeura::build(&g_ref, ref_cfg);
+                assert!(
+                    ref_session
+                        .plan()
+                        .dispatches
+                        .iter()
+                        .any(|d| d.shader == ShaderEntry::SwiGLUConcat),
+                    "reference session should keep SwiGLUConcat separate"
+                );
+                ref_session.set_input("x", &x);
+                if with_norm {
+                    ref_session.set_parameter("norm", &norm_w);
+                }
+                ref_session.set_parameter_packed("w", &packed);
+                ref_session.step();
+                ref_session.wait();
+                let unfused = ref_session.read_output(half_n);
+
+                let mut cfg = crate::support::gpu::inference_config();
+                cfg.options.quantized_activations = true;
+                cfg.options.gemv_shape = Some(shape);
+                let (mut session, _) = meganeura::build(&g, cfg);
+                assert!(
+                    !session
+                        .plan()
+                        .dispatches
+                        .iter()
+                        .any(|d| d.shader == ShaderEntry::SwiGLUConcat),
+                    "{format:?} norm={with_norm}: SwiGLUConcat should be folded into GEMV"
+                );
+                let gemv = session
+                    .plan()
+                    .dispatches
+                    .iter()
+                    .find(|d| d.shader == ShaderEntry::MatMulGemv)
+                    .expect("fused MatMulGemv");
+                assert!(gemv.gemv_swiglu);
+                assert_eq!(gemv.gemv_rmsnorm.is_some(), with_norm);
+                assert_eq!(gemv.workgroups, [half_n as u32 / 4, 1, 1]);
+
+                session.set_input("x", &x);
+                if with_norm {
+                    session.set_parameter("norm", &norm_w);
+                }
+                session.set_parameter_packed("w", &packed);
+                session.step();
+                session.wait();
+                let fused = session.read_output(half_n);
+                assert!(fused.iter().all(|v| v.is_finite()));
+                let scale = unfused.iter().fold(1e-6f32, |m, v| m.max(v.abs()));
+                let max_diff = fused
+                    .iter()
+                    .zip(&unfused)
+                    .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+                assert!(
+                    max_diff <= scale * 1e-5,
+                    "{format:?} k={k} half_n={half_n} norm={with_norm} shape={shape:?}: max_diff={max_diff} (scale={scale})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn swiglu_fused_gemv_tunes_cleanly() {
+    let (k, half_n) = (128usize, 32usize);
+    let mut g = Graph::new();
+    let x = g.input("x", &[1, k]);
+    let w = g.parameter_q40("w", &[k, half_n * 2]);
+    let mm = g.matmul(x, w);
+    let out = g.swiglu_concat(mm);
+    g.set_outputs(vec![out]);
+
+    let mut cfg = crate::support::gpu::inference_config();
+    cfg.options.quantized_activations = true;
+    let (mut session, _) = meganeura::build(&g, cfg);
+    let report = session
+        .tune_with(meganeura::TuneOptions::default())
+        .expect("fused SwiGLU GEMV tuning should succeed");
+    assert!(
+        report.eligible_classes > 0,
+        "fused SwiGLU GEMV should enter tuning"
+    );
+    let gemv = session
+        .plan()
+        .dispatches
+        .iter()
+        .find(|d| d.shader == ShaderEntry::MatMulGemv)
+        .expect("fused MatMulGemv");
+    assert!(gemv.gemv_swiglu);
+    assert_eq!(gemv.workgroups, [half_n as u32 / 4, 1, 1]);
+}
+
+#[test]
+fn swiglu_fusion_skips_externally_visible_intermediate() {
+    let (k, half_n) = (64usize, 16usize);
+    let mut g = Graph::new();
+    let x = g.input("x", &[1, k]);
+    let w = g.parameter_q40("w", &[k, half_n * 2]);
+    let mm = g.matmul(x, w);
+    let out = g.swiglu_concat(mm);
+    g.set_outputs(vec![mm, out]);
+
+    let mut cfg = crate::support::gpu::inference_config();
+    cfg.options.quantized_activations = true;
+    let (session, _) = meganeura::build(&g, cfg);
+    assert!(
+        session
+            .plan()
+            .dispatches
+            .iter()
+            .any(|d| d.shader == ShaderEntry::SwiGLUConcat),
+        "must not drop SwiGLUConcat when concat intermediate is a graph output"
+    );
+
+    // Q8 stays unfused so grouped Q8 (`column_groups > 1`) remains available to tuning.
+    let mut g_q8 = Graph::new();
+    let x8 = g_q8.input("x", &[1, k]);
+    let w8 = g_q8.parameter_q8("w", &[k, half_n * 2]);
+    let mm8 = g_q8.matmul(x8, w8);
+    let out8 = g_q8.swiglu_concat(mm8);
+    g_q8.set_outputs(vec![out8]);
+    let mut cfg8 = crate::support::gpu::inference_config();
+    cfg8.options.quantized_activations = true;
+    let (session8, _) = meganeura::build(&g_q8, cfg8);
+    assert!(
+        session8
+            .plan()
+            .dispatches
+            .iter()
+            .any(|d| d.shader == ShaderEntry::SwiGLUConcat),
+        "Q8 SwiGLUConcat must stay separate to preserve grouped Q8 GEMV tuning"
+    );
+}

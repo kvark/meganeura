@@ -50,6 +50,9 @@ pub struct TuneClass {
     /// [`Self::gemv_rmsnorm`].
     #[serde(default)]
     pub gemv_rmsnorm_eps_bits: u32,
+    /// `SwiGLUConcat` folded into this integer-dot GEMV (`output_n == n / 2`).
+    #[serde(default)]
+    pub gemv_swiglu: bool,
     /// The output holds K partitions that a following SumRows adds. Such a
     /// product keeps its reduction: candidates write two or more partitions
     /// into the partial buffer, whose size is the output binding's.
@@ -741,14 +744,16 @@ impl MatmulTile {
                 || !matches!(shape.bt_rows, 1 | 2 | 4)
                 || !shape.valid_columns()
                 || (shape.column_groups > 1
-                    && (!matches!(
-                        class.shader,
-                        ShaderEntry::MatMulGemv | ShaderEntry::MatMulGemvAdd
-                    ) || !(matches!(
-                        class.weight_format,
-                        crate::compile::WeightFormat::F32 | crate::compile::WeightFormat::F16
-                    ) || (class.weight_format == crate::compile::WeightFormat::Q8
-                        && class.gemv_int_dot))))
+                    && (class.gemv_swiglu
+                        || !matches!(
+                            class.shader,
+                            ShaderEntry::MatMulGemv | ShaderEntry::MatMulGemvAdd
+                        )
+                        || !(matches!(
+                            class.weight_format,
+                            crate::compile::WeightFormat::F32 | crate::compile::WeightFormat::F16
+                        ) || (class.weight_format == crate::compile::WeightFormat::Q8
+                            && class.gemv_int_dot))))
             {
                 return None;
             }
@@ -1038,6 +1043,7 @@ impl TuneClass {
                 .as_ref()
                 .map(|rn| rn.eps_bits)
                 .unwrap_or(0),
+            gemv_swiglu: dispatch.gemv_swiglu,
             split_k: partitions > 1,
             matrix_types,
             cooperative_f16: matches!(
@@ -1092,8 +1098,12 @@ impl TuneClass {
         }
     }
 
+    pub(crate) fn output_n(&self) -> u32 {
+        if self.gemv_swiglu { self.n / 2 } else { self.n }
+    }
+
     pub(crate) fn output_elements(&self) -> usize {
-        self.m as usize * self.n as usize * self.batch_dispatches() as usize
+        self.m as usize * self.output_n() as usize * self.batch_dispatches() as usize
     }
 
     /// Predicted milliseconds of one member dispatch running `tile`, scaled by
@@ -1172,7 +1182,7 @@ impl TuneClass {
         if self.has_addend() {
             sizes.push(bytes(self.m, self.n)?);
         }
-        sizes.push(bytes(self.m, self.n)?);
+        sizes.push(bytes(self.m, self.output_n())?);
         Some(sizes)
     }
 
@@ -1184,7 +1194,7 @@ impl TuneClass {
         ) {
             crate::compile::row_gemv_workgroups(self.n.div_ceil(shape.bt_rows))
         } else {
-            crate::compile::gemv_workgroups(self.n, shape)
+            crate::compile::gemv_workgroups(self.output_n(), shape)
         }
     }
 
