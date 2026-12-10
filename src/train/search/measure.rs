@@ -235,13 +235,14 @@ fn comparison_reserve(
 /// at the deadline, and too few samples cannot select the challenger.
 fn time_pairs(
     options: &super::BuildSearchOptions,
+    warmup_time: Duration,
     expired: impl Fn() -> bool,
     trial: &mut BuildSearchTrial,
     mut step: impl FnMut(bool, &mut BuildSearchTrial) -> Result<f64, String>,
 ) -> Result<(), String> {
     let warmup_start = Instant::now();
     let mut warmed = 0;
-    while warmed < options.warmup_runs || warmup_start.elapsed() < options.warmup_time {
+    while warmed < options.warmup_runs || warmup_start.elapsed() < warmup_time {
         if expired() {
             break;
         }
@@ -447,8 +448,12 @@ pub(super) fn select<P: Frontier>(
                 session.swap_submission_probe(&mut encoder, &mut chunks);
                 let step = qualified?;
                 trial.outcome.qualified = true;
+                // Nothing here is newly built: the session, its pipelines and
+                // its buffers ran in the comparison before. The warmup runs
+                // are enough without the time floor.
                 let sampled = time_pairs(
                     &options,
+                    Duration::ZERO,
                     || start.elapsed() >= search_time,
                     &mut trial,
                     |alternative, trial| {
@@ -646,6 +651,7 @@ pub(super) fn select<P: Frontier>(
                     }
                     let sampled = time_pairs(
                         &options,
+                        options.warmup_time,
                         || start.elapsed() >= search_time,
                         &mut trial,
                         |alternative, trial| {
@@ -1215,7 +1221,8 @@ mod tests {
                 // No chunk count can win, so every probe is taken back out.
                 min_improvement: 0.99,
                 warmup_runs: 2,
-                warmup_time: Duration::from_millis(1),
+                // A probe does not wait for this.
+                warmup_time: Duration::from_secs(5),
                 max_time: Duration::from_secs(30),
                 max_submission_chunks: 4,
                 max_plan_bytes: 1 << 20,
@@ -1250,6 +1257,7 @@ mod tests {
             assert_eq!(probe.outcome.candidate_ms.len(), 4);
             assert!(probe.construction_time.is_zero() && probe.initialization_time.is_zero());
             assert_eq!(probe.snapshot_bytes, 0);
+            assert!(probe.outcome.elapsed < Duration::from_secs(5));
         }
         // The fallback, each probe under its own count, and the incumbent
         // once more after the probes ran on it.

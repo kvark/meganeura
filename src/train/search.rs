@@ -45,6 +45,8 @@ pub struct BuildSearchOptions {
     pub warmup_runs: u32,
     /// Minimum paired warmup duration. A fixed step count alone can leave
     /// short workloads in a different operating state from sustained execution.
+    /// A submission probe is exempt: it steps the session that was just
+    /// timed, and warms up by `warmup_runs` alone.
     pub warmup_time: Duration,
     /// Soft total deadline, including construction, initialization and validation.
     /// In-flight driver work and caller validation cannot be preempted. An
