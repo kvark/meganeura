@@ -108,12 +108,10 @@ impl Session {
                     TuneOutcome::new(class.key.clone(), class.members.len(), incumbent, tile);
                 // Phases are shared by the whole race; see `TuneRace`.
                 outcome.phase_times = None;
-                outcome.predicted_ms = profile
-                    .and_then(|profile| {
-                        let shared = capabilities.max_compute_shared_memory_size;
-                        class.key.estimate_tile(profile, tile, shared)
-                    })
-                    .map(|estimate| estimate.total_ms);
+                outcome.predicted_ms = options
+                    .kernel_costs
+                    .as_deref()
+                    .and_then(|costs| class.key.estimate_tile(costs, tile));
                 outcome
             })
             .collect();

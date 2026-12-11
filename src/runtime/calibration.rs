@@ -105,15 +105,11 @@ const MAX_STREAM_BYTES: usize = 64 << 20;
 struct Resources {
     budget: Duration,
     scratch_bytes: usize,
-    /// Also the measurements only a per-candidate estimate reads.
-    candidates: bool,
 }
 
 impl Resources {
     fn covers(self, other: Self) -> bool {
-        self.budget >= other.budget
-            && self.scratch_bytes >= other.scratch_bytes
-            && self.candidates >= other.candidates
+        self.budget >= other.budget && self.scratch_bytes >= other.scratch_bytes
     }
 }
 
@@ -148,7 +144,7 @@ impl ProfileCache {
         };
         let mut state = self.state.lock().unwrap();
         let mut profile = state.profile.get_or_insert_default().clone();
-        if (complete(&profile) && !resources.candidates)
+        if complete(&profile)
             || resources.budget.is_zero()
             || resources.scratch_bytes <= super::tuning::ENCODER_SCRATCH_BYTES
             || state.attempted.iter().any(|&old| old.covers(resources))
@@ -204,16 +200,11 @@ pub(super) fn cached_profile(gpu: &Arc<Gpu>, timestamps: bool) -> Option<Machine
 /// profile can fill missing measurements with a larger resource allowance;
 /// repeated short searches do not keep paying for the same unfinished work.
 /// Neither the global lock nor the profile-state lock is held during GPU work.
-///
-/// `candidates` adds what [`crate::TuneClass::estimate_tile`] reads: the
-/// streaming sweep and the cooperative and integer-dot rates. They get as
-/// long again as `budget`, after the ordinary measurements.
 pub(crate) fn machine_profile(
     gpu: &Arc<Gpu>,
     timestamps: bool,
     budget: Duration,
     max_scratch_bytes: usize,
-    candidates: bool,
 ) -> (MachineProfile, Duration) {
     // A listed `Weak` keeps its context address from being reused.
     let slot = {
@@ -235,18 +226,10 @@ pub(crate) fn machine_profile(
         Resources {
             budget,
             scratch_bytes: max_scratch_bytes,
-            candidates,
         },
         |profile| {
             let start = Instant::now();
-            calibrate(
-                gpu,
-                timestamps,
-                budget,
-                max_scratch_bytes,
-                candidates,
-                profile,
-            );
+            calibrate(gpu, timestamps, budget, max_scratch_bytes, profile);
             elapsed = start.elapsed();
             log::info!("machine profile: {profile:?}");
         },
@@ -259,7 +242,6 @@ fn calibrate(
     timestamps: bool,
     budget: Duration,
     max_scratch_bytes: usize,
-    candidates: bool,
     profile: &mut MachineProfile,
 ) {
     let Some(buffer_budget) = max_scratch_bytes.checked_sub(super::tuning::ENCODER_SCRATCH_BYTES)
@@ -296,17 +278,6 @@ fn calibrate(
     bench.deadline = start + budget;
     if profile.matmul_flops.is_none() {
         bench.matmul(profile);
-    }
-    if candidates {
-        // After the ordinary measurements, which keep their own slices.
-        bench.deadline = start + budget * 2;
-        if profile.dram_bandwidth.is_none() {
-            bench.stream_sweep(profile);
-        }
-        bench.coop_matmul(profile);
-        if profile.int_dot_ops.is_none() {
-            bench.int_dot(profile);
-        }
     }
     // A round trip no slice could settle gets what is left of the allowance.
     bench.settle_round_trip();
@@ -508,39 +479,6 @@ impl<'a> Bench<'a> {
         }
     }
 
-    /// Milliseconds of one `dispatch`, from passes that repeat it until they
-    /// last `target_ms`: a few microseconds are lost in a host round trip,
-    /// and are not much more than the overhead of a timed pass.
-    fn time_dispatch(
-        &mut self,
-        pipeline: &bg::ComputePipeline,
-        pieces: &[bg::BufferPiece],
-        dispatch: &Dispatch,
-    ) -> Option<f64> {
-        const MAX_REPEATS: u32 = 1024;
-        let target = self.target_ms();
-        let mut repeats = 1;
-        loop {
-            let samples = self.time(3, |encoder, _| {
-                let mut pass = encoder.compute("calibration_dispatch");
-                let mut pc = pass.with(pipeline);
-                Session::bind_dispatch(pieces, dispatch, &mut pc);
-                for _ in 0..repeats {
-                    pc.dispatch(dispatch.workgroups);
-                }
-            });
-            if samples.is_empty() {
-                return None;
-            }
-            let elapsed = median(&samples);
-            if elapsed >= target || repeats == MAX_REPEATS {
-                return (elapsed > 0.0).then(|| elapsed / f64::from(repeats));
-            }
-            let needed = f64::from(repeats) * 1.25 * target / elapsed.max(target / 16.0);
-            repeats = (needed.ceil() as u32).clamp(repeats + 1, MAX_REPEATS);
-        }
-    }
-
     fn record_stream(
         encoder: &mut bg::CommandEncoder,
         pipelines: &[bg::ComputePipeline],
@@ -734,158 +672,6 @@ impl<'a> Bench<'a> {
         rate
     }
 
-    /// Streaming rates over working sets of 256 KiB to 128 MiB: the rate
-    /// while the data stays in cache, the working set that still gets it, and
-    /// the rate once it does not. Nothing is recorded unless the sweep ran
-    /// its largest size: one cut short by the deadline or the scratch limit
-    /// has no sample past the cache, and a later call with more time or
-    /// scratch can finish it.
-    fn stream_sweep(&mut self, profile: &mut MachineProfile) {
-        const SIZES: [usize; 6] = [
-            128 << 10,
-            512 << 10,
-            2 << 20,
-            8 << 20,
-            24 << 20,
-            MAX_STREAM_BYTES,
-        ];
-        let Some(stream) = self.stream_pipeline() else {
-            return;
-        };
-        let mut points: Vec<(u64, f64)> = Vec::new();
-        for bytes in SIZES {
-            if self.expired() || !self.fits_memory(2 * bytes) {
-                return;
-            }
-            let (src, dst) = (
-                self.buffer("calibration_src", bytes),
-                self.buffer("calibration_dst", bytes),
-            );
-            let count = (bytes / 16) as u32;
-            let groups = count.div_ceil(256);
-            let columns_groups = groups.min(32768);
-            let data = StreamData {
-                src: src.into(),
-                dst: dst.into(),
-                params: StreamParams {
-                    count,
-                    columns: columns_groups * 256,
-                    pad0: 0,
-                    pad1: 0,
-                },
-            };
-            // Repeat a small working set inside one pass, so that it stays
-            // in cache and the pass is long enough to time.
-            let repeats: u32 = if bytes <= (2 << 20) {
-                16
-            } else if bytes <= (8 << 20) {
-                4
-            } else {
-                1
-            };
-            let samples = self.time(3, |encoder, pipelines| {
-                Self::record_stream(
-                    encoder,
-                    pipelines,
-                    stream,
-                    &data,
-                    [columns_groups, groups.div_ceil(columns_groups), 1],
-                    repeats,
-                );
-            });
-            self.release(&[src, dst]);
-            if samples.is_empty() {
-                return;
-            }
-            // A host clock can clip a small working set to zero.
-            let elapsed = median(&samples) / f64::from(repeats);
-            if elapsed > 0.0 {
-                points.push(((2 * bytes) as u64, 2.0 * bytes as f64 / (elapsed / 1e3)));
-            }
-        }
-        let Some(&(_, dram)) = points
-            .last()
-            .filter(|point| point.0 == 2 * MAX_STREAM_BYTES as u64)
-        else {
-            return;
-        };
-        let cache = points.iter().map(|&(_, rate)| rate).fold(dram, f64::max);
-        profile.dram_bandwidth = Some(dram);
-        profile.cache_bandwidth = Some(cache);
-        // The largest working set still nearer the cache rate than the other.
-        let middle = (cache + dram) * 0.5;
-        profile.cache_working_set = points
-            .iter()
-            .rev()
-            .find(|&&(_, rate)| rate >= middle)
-            .map(|&(bytes, _)| bytes);
-    }
-
-    /// Throughput of cooperative F16 matrix multiplication, when supported.
-    fn coop_matmul(&mut self, profile: &mut MachineProfile) {
-        const SIZE: usize = 1024;
-        let dtype = crate::DType::F16;
-        let (ab_bytes, c_bytes) = (SIZE * SIZE * 2, SIZE * SIZE * 4);
-        if profile.coop_f16_flops.is_some()
-            || self.expired()
-            || !crate::runtime::typed_matrix_supported(self.gpu, dtype)
-            || !self.fits_memory(2 * ab_bytes + c_bytes)
-        {
-            return;
-        }
-        let (dispatch, knobs) = typed_matmul_dispatch(SIZE, dtype);
-        let key = Pipelines::key(&dispatch, &self.gpu.capabilities());
-        let Ok(pipeline) = Pipelines::compile(self.gpu, knobs, None, &dispatch, &key, None) else {
-            return;
-        };
-        let buffers = [
-            self.buffer("calibration_coop_a", ab_bytes),
-            self.buffer("calibration_coop_b", ab_bytes),
-            self.buffer("calibration_coop_c", c_bytes),
-        ];
-        let pieces: Vec<bg::BufferPiece> = buffers.iter().map(|&b| b.into()).collect();
-        let elapsed = self.time_dispatch(&pipeline.raw, &pieces, &dispatch);
-        self.release(&buffers);
-        if let Some(elapsed) = elapsed {
-            let workgroups = dispatch.workgroups.iter().map(|&w| u64::from(w)).product();
-            let flops = 2.0 * (SIZE as f64).powi(3);
-            profile.coop_f16_flops =
-                Some(flops / (elapsed / 1e3) / profile.wave_utilization(workgroups));
-        }
-    }
-
-    /// Throughput of packed integer-dot (`dot4I8Packed`) Q8 GEMV, when supported.
-    fn int_dot(&mut self, profile: &mut MachineProfile) {
-        let capabilities = self.gpu.capabilities();
-        let (k, n) = (2048usize, 4096usize);
-        let (a_bytes, b_bytes, c_bytes) = (k * 4, n * (k / 32) * 36, n * 4);
-        if !capabilities.shader_integer_dot_product
-            || self.expired()
-            || !self.fits_memory(a_bytes + b_bytes + c_bytes)
-        {
-            return;
-        }
-        let (dispatch, knobs) = int_dot_gemv_dispatch(k, n);
-        let key = Pipelines::key(&dispatch, &capabilities);
-        let Ok(pipeline) = Pipelines::compile(self.gpu, knobs, None, &dispatch, &key, None) else {
-            return;
-        };
-        let buffers = [
-            self.buffer("calibration_q8_a", a_bytes),
-            self.buffer("calibration_q8_b", b_bytes),
-            self.buffer("calibration_q8_c", c_bytes),
-        ];
-        let pieces: Vec<bg::BufferPiece> = buffers.iter().map(|&b| b.into()).collect();
-        let elapsed = self.time_dispatch(&pipeline.raw, &pieces, &dispatch);
-        self.release(&buffers);
-        if let Some(elapsed) = elapsed {
-            let workgroups = dispatch.workgroups.iter().map(|&w| u64::from(w)).product();
-            let ops = 2.0 * (k as f64) * (n as f64);
-            profile.int_dot_ops =
-                Some(ops / (elapsed / 1e3) / profile.wave_utilization(workgroups));
-        }
-    }
-
     /// Throughput of the ordinary f32 matmul at the first size worth timing,
     /// scaled to a fully occupied machine.
     fn matmul(&mut self, profile: &mut MachineProfile) {
@@ -965,71 +751,6 @@ fn matmul_dispatch(size: usize) -> (Dispatch, crate::compile::TuningKnobs) {
     (dispatch, plan.knobs)
 }
 
-fn typed_matmul_dispatch(
-    size: usize,
-    dtype: crate::DType,
-) -> (Dispatch, crate::compile::TuningKnobs) {
-    let mut graph = crate::Graph::new();
-    let (a, b) = match dtype {
-        crate::DType::F16 => (
-            graph.parameter_f16("a", &[size, size]),
-            graph.parameter_f16("b", &[size, size]),
-        ),
-        _ => (
-            graph.input("a", &[size, size]),
-            graph.input("b", &[size, size]),
-        ),
-    };
-    let y = graph.matmul(a, b);
-    graph.set_outputs(vec![y]);
-    let plan = crate::compile::compile(&graph);
-    let mut dispatch = plan
-        .dispatches
-        .into_iter()
-        .find(|dispatch| dispatch.shader == ShaderEntry::MatMul)
-        .expect("a square product compiles to MatMul");
-    let types = if dtype == crate::DType::F16 {
-        crate::codegen::MatrixTypes::reduced(crate::DType::F16)
-    } else {
-        crate::codegen::MatrixTypes::F32
-    };
-    dispatch.kernel = crate::compile::Kernel::CooperativeTyped {
-        types,
-        splits: 1,
-        specialize: false,
-    };
-    let n_tiles = (size as u32).div_ceil(32);
-    dispatch.workgroups = [n_tiles, n_tiles, 1];
-    dispatch.input_buffers = vec![BufferRef(0), BufferRef(1)];
-    dispatch.output_buffer = BufferRef(2);
-    (dispatch, plan.knobs)
-}
-
-fn int_dot_gemv_dispatch(k: usize, n: usize) -> (Dispatch, crate::compile::TuningKnobs) {
-    let mut graph = crate::Graph::new();
-    let a = graph.input("a", &[1, k]);
-    let b = graph.parameter_q8("b", &[k, n]);
-    let y = graph.matmul(a, b);
-    graph.set_outputs(vec![y]);
-    let plan = crate::compile::compile_with_caps(
-        &graph,
-        &crate::compile::CompileOptions {
-            quantized_activations: true,
-            ..Default::default()
-        },
-        crate::codegen::CoopCaps::default(),
-        0,
-    );
-    let mut dispatch = plan
-        .dispatches
-        .into_iter()
-        .find(|dispatch| dispatch.shader == ShaderEntry::MatMulGemv)
-        .expect("Q8 M=1 product compiles to MatMulGemv");
-    dispatch.input_buffers = vec![BufferRef(0), BufferRef(1)];
-    dispatch.output_buffer = BufferRef(2);
-    (dispatch, plan.knobs)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1040,7 +761,6 @@ mod tests {
         let resources = |ms, mib: usize| Resources {
             budget: Duration::from_millis(ms),
             scratch_bytes: mib << 20,
-            candidates: false,
         };
         let unused = |_: &mut MachineProfile| panic!("calibration must be reused");
         assert!(cache.get().is_none());
@@ -1124,27 +844,13 @@ mod tests {
 
         let mut profile = MachineProfile::default();
         let resources = super::super::tuning::ENCODER_SCRATCH_BYTES + (64 << 10);
-        calibrate(
-            &gpu,
-            false,
-            Duration::from_secs(1),
-            resources,
-            false,
-            &mut profile,
-        );
+        calibrate(&gpu, false, Duration::from_secs(1), resources, &mut profile);
         let _ = super::super::wait_for_timed_encoder(&gpu, &sync, &mut busy.encoder, false);
         busy.release(&[src, dst]);
         busy.finish();
         // A round trip kept from behind the queued work would clip every
         // host sample of this calibration to zero, leaving it incomplete.
-        calibrate(
-            &gpu,
-            false,
-            Duration::from_secs(60),
-            64 << 20,
-            false,
-            &mut profile,
-        );
+        calibrate(&gpu, false, Duration::from_secs(60), 64 << 20, &mut profile);
         assert!(complete(&profile), "{profile:?}");
     }
 
@@ -1155,39 +861,18 @@ mod tests {
         let gpu = crate::reference::gpu::shared_context();
         // An expired first slice must not record an unmeasured zero round trip.
         let mut profile = MachineProfile::default();
-        calibrate(
-            &gpu,
-            false,
-            Duration::from_nanos(1),
-            64 << 20,
-            false,
-            &mut profile,
-        );
+        calibrate(&gpu, false, Duration::from_nanos(1), 64 << 20, &mut profile);
         assert!(profile.submit_round_trip.is_none(), "{profile:?}");
         // Enough for overhead/width and the smallest matmul, but not even the
         // smallest bandwidth probe after reserving the encoder's scratch.
         let resources = super::super::tuning::ENCODER_SCRATCH_BYTES + (64 << 10);
-        calibrate(
-            &gpu,
-            false,
-            Duration::from_secs(1),
-            resources,
-            false,
-            &mut profile,
-        );
+        calibrate(&gpu, false, Duration::from_secs(1), resources, &mut profile);
         assert!(profile.bandwidth.is_none(), "{profile:?}");
         let first = profile.clone();
         // Each probe stops at its own target, so a long allowance costs
         // nothing here. A short one fails on a loaded runner, which then
         // misses the slice reserved for bandwidth.
-        calibrate(
-            &gpu,
-            false,
-            Duration::from_secs(60),
-            64 << 20,
-            false,
-            &mut profile,
-        );
+        calibrate(&gpu, false, Duration::from_secs(60), 64 << 20, &mut profile);
         let second = profile;
         assert!(complete(&second), "{second:?}");
         assert!(second.elapsed >= first.elapsed);
@@ -1210,19 +895,18 @@ mod tests {
         let gpu = crate::reference::gpu::shared_context();
         let budget = Duration::from_millis(500);
         let mut profile = MachineProfile::default();
-        let timing = crate::GpuOptions::from_env().timing;
-        calibrate(&gpu, timing, budget, 64 << 20, false, &mut profile);
+        calibrate(
+            &gpu,
+            crate::GpuOptions::from_env().timing,
+            budget,
+            64 << 20,
+            &mut profile,
+        );
         eprintln!("{profile:#?}");
         // Calibration is soft-bounded: one in-flight measurement may overrun.
         assert!(profile.elapsed < budget * 4, "{profile:?}");
         assert!(profile.bandwidth.is_some_and(|rate| rate > 0.0));
         assert!(profile.matmul_flops.is_some_and(|rate| rate > 0.0));
         assert!(profile.parallel_width.is_some_and(|width| width >= 1));
-        assert!(profile.dram_bandwidth.is_none() && profile.int_dot_ops.is_none());
-        // What a screened search adds, in as long again.
-        let ordinary = profile.elapsed;
-        calibrate(&gpu, timing, budget, 64 << 20, true, &mut profile);
-        eprintln!("with candidate measurements: {profile:#?}");
-        assert!(profile.elapsed - ordinary < budget * 8, "{profile:?}");
     }
 }

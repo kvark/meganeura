@@ -445,6 +445,19 @@ impl MatmulTile {
         }
     }
 
+    /// `self` as [`KernelCosts`] holds it. A split tile costs the same per K
+    /// step and workgroup whatever its partition count, so every count is
+    /// held under two.
+    pub(crate) fn costed(mut self) -> Self {
+        if let Self::CooperativeTiled { ref mut splits, .. }
+        | Self::CooperativeWorkgroup { ref mut splits, .. }
+        | Self::CooperativeChecked { ref mut splits, .. } = self
+        {
+            *splits = (*splits).min(2);
+        }
+        self
+    }
+
     /// Kernels whose measured-to-predicted ratio is shared across classes.
     pub(crate) fn family(self) -> TileFamily {
         match self {
@@ -1131,459 +1144,75 @@ impl TuneClass {
             .map(|ms| ms * correction)
     }
 
-    /// Estimated time of one dispatch of this class with `tile`, from the
-    /// class and tile alone: nothing is compiled or run.
+    /// Estimated milliseconds of one dispatch of this class with `tile`, from
+    /// the class, the tile and `costs` alone: nothing is compiled or run.
+    /// `None` for a kernel `costs` has no constants for.
     ///
-    /// The class prediction that orders classes gives every tile nearly the
-    /// same time, since it reads the class's binding sizes and one F32 rate.
-    /// This one tells the candidates of a class apart by
-    /// - how often each operand is read again, and whether it stays in cache
-    ///   meanwhile ([`MachineProfile::cache_working_set`]),
-    /// - the rate of the arithmetic the tile uses (scalar F32, cooperative
-    ///   F16 or F32, packed integer dot),
-    /// - split-K's partial writes and the `SumRows` dispatch that follows, and
-    /// - workgroup-memory residency and the idle tail of the last wave.
-    ///
-    /// The shape of the model is general; its constants were set on RTX 5070
-    /// and Arc B570 races. `None` when `profile` lacks a measurement the
-    /// estimate would read, rather than a guess in its place.
-    pub fn estimate_tile(
-        &self,
-        profile: &MachineProfile,
-        tile: MatmulTile,
-        max_smem_bytes: u32,
-    ) -> Option<RooflineEstimate> {
-        let measured = |rate: Option<f64>| rate.filter(|&rate| rate.is_finite() && rate > 0.0);
-        let dram_bw = measured(profile.dram_bandwidth)?;
-        let cache_bw = measured(profile.cache_bandwidth)?.max(dram_bw);
-        let cache_cap = profile.cache_working_set? as f64;
-        let overhead_s = profile.dispatch_overhead.unwrap_or_default().as_secs_f64();
+    /// A dispatch takes one workgroup's own run time, its K steps and a fixed
+    /// part, for as long as the device runs every workgroup side by side.
+    /// Past [`KernelCost::knee_workgroups`] it grows with their count.
+    pub fn estimate_tile(&self, costs: &KernelCosts, tile: MatmulTile) -> Option<f64> {
+        Some(self.estimate(costs, tile)?.0)
+    }
 
-        let batch = f64::from(self.batch_dispatches());
-        let m = f64::from(self.m);
-        let n = f64::from(self.n);
-        let k = f64::from(self.k);
-        let flops = 2.0 * m * n * k * batch;
-
-        // Logical operand byte sizes (A, B, C, optional addend).
-        let (a_bytes, b_bytes, c_bytes, addend_bytes) = if let Some(sizes) = self.buffer_sizes() {
-            let a = sizes.first().copied().unwrap_or(0) as f64;
-            let b = sizes.get(1).copied().unwrap_or(0) as f64;
-            let (add, c) = if self.has_addend() && sizes.len() >= 4 {
-                (sizes[2] as f64, sizes[3] as f64)
-            } else {
-                (0.0, sizes.last().copied().unwrap_or(0) as f64)
-            };
-            (a, b, c, add)
-        } else if !self.binding_bytes.is_empty() {
-            let a = self.binding_bytes.first().copied().unwrap_or(0) as f64;
-            let b = self.binding_bytes.get(1).copied().unwrap_or(0) as f64;
-            let (add, c) = if self.has_addend() && self.binding_bytes.len() >= 4 {
-                (self.binding_bytes[2] as f64, self.binding_bytes[3] as f64)
-            } else {
-                (0.0, self.binding_bytes.last().copied().unwrap_or(0) as f64)
-            };
-            (a, b, c, add)
-        } else {
-            let a_elem = self
-                .matrix_types
-                .map_or(4.0, |t| crate::codegen::MatrixTypes::bytes(t.a) as f64);
-            let b_elem = if let Some(t) = self.matrix_types {
-                crate::codegen::MatrixTypes::bytes(t.b) as f64
-            } else {
-                match self.weight_format {
-                    crate::compile::WeightFormat::F32 => 4.0,
-                    crate::compile::WeightFormat::F16 => 2.0,
-                    crate::compile::WeightFormat::Q40 => 18.0 / 32.0,
-                    crate::compile::WeightFormat::Q8 => 36.0 / 32.0,
-                    crate::compile::WeightFormat::Q4 => 18.0 / 32.0,
-                    crate::compile::WeightFormat::Q4K => 144.0 / 256.0,
-                    crate::compile::WeightFormat::Q5K => 176.0 / 256.0,
-                    crate::compile::WeightFormat::Q6K => 210.0 / 256.0,
-                    crate::compile::WeightFormat::Q3K => 110.0 / 256.0,
-                }
-            };
-            let c_elem = self
-                .matrix_types
-                .map_or(4.0, |t| crate::codegen::MatrixTypes::bytes(t.output) as f64);
-            let out_n = f64::from(self.output_n());
-            let add = if self.has_addend() {
-                m * out_n * 4.0 * batch
-            } else {
-                0.0
-            };
-            (
-                m * k * a_elem * batch,
-                k * n * b_elem,
-                m * out_n * c_elem * batch,
-                add,
-            )
-        };
-
-        #[derive(Clone, Copy)]
-        enum ComputeUnit {
-            ScalarF32,
-            CoopF16,
-            CoopF32,
-            IntDot,
-        }
-
-        let wg = tile.try_workgroups(self)?;
-        let total_wgs: u64 = wg.iter().map(|&c| u64::from(c)).product();
-
-        let (bm, bn, bk, splits, smem_bytes, threads, est_regs, unit) = match tile {
-            MatmulTile::Tile64 => (
-                64u32,
-                64u32,
-                16u32,
-                1u32,
-                8512u32,
-                256u32,
-                32.0f64,
-                ComputeUnit::ScalarF32,
-            ),
-            MatmulTile::Tile32 => (32, 32, 16, 1, 4288, 256, 16.0, ComputeUnit::ScalarF32),
-            MatmulTile::Tile16 => (16, 16, 16, 1, 2176, 64, 16.0, ComputeUnit::ScalarF32),
-            MatmulTile::Scalar(s) => {
-                let acc = f64::from(s.rows() * s.cols()) / 256.0;
-                (
-                    s.rows(),
-                    s.cols(),
-                    s.k_stage,
-                    1,
-                    s.shared_bytes(),
-                    256,
-                    acc + 16.0,
-                    ComputeUnit::ScalarF32,
-                )
-            }
-            MatmulTile::SpecializedConv {
-                tile_size, k_tile, ..
-            } => (
-                tile_size,
-                tile_size,
-                k_tile,
-                1,
-                4 * (tile_size * (k_tile + 1) + k_tile * (tile_size + 1)),
-                256,
-                f64::from(tile_size * tile_size) / 256.0 + 16.0,
-                ComputeUnit::ScalarF32,
-            ),
-            MatmulTile::CooperativeF16 { .. } => {
-                (32, 32, 16, 1, 8192, 128, 24.0, ComputeUnit::CoopF16)
-            }
-            MatmulTile::CooperativeF32 { .. } => {
-                (32, 32, 32, 1, 8192, 128, 24.0, ComputeUnit::CoopF32)
-            }
-            MatmulTile::CooperativeWorkgroup { shape, splits } => {
-                let types = self
-                    .matrix_types
-                    .unwrap_or(crate::codegen::MatrixTypes::F32_AS_F16);
-                let unit = if types.multiply == crate::DType::F32 {
-                    ComputeUnit::CoopF32
-                } else {
-                    ComputeUnit::CoopF16
-                };
-                let smem = shape
-                    .shared_bytes(types, !self.m.is_multiple_of(shape.rows))
-                    .unwrap_or(16384);
-                // Analytical per-thread register pressure proxy: accumulator
-                // fragments plus operand staging/prefetch live ranges.
-                let t = f64::from(shape.threads.max(32));
-                let elem_b = crate::codegen::MatrixTypes::bytes(types.multiply) as f64;
-                let acc_regs = f64::from(shape.rows * shape.columns) / t;
-                let stage_mult = if shape.prefetch { 2.0 } else { 1.0 };
-                let stage_regs = f64::from((shape.rows + shape.columns) * shape.k_stage) * elem_b
-                    / (4.0 * t)
-                    * stage_mult;
-                (
-                    shape.rows,
-                    shape.columns,
-                    shape.k_stage,
-                    splits,
-                    smem,
-                    shape.threads.max(32),
-                    acc_regs + stage_regs,
-                    unit,
-                )
-            }
-            MatmulTile::CooperativeTiled { shape, splits } => {
-                let stages = if shape.prefetch { 2 } else { 1 };
-                let smem = stages
-                    * 4
-                    * (crate::codegen::CooperativeMatmulShape::ROWS * (shape.k_stage + 4)
-                        + shape.k_stage * (shape.columns + 4));
-                let acc_regs =
-                    f64::from(crate::codegen::CooperativeMatmulShape::ROWS * shape.columns) / 256.0;
-                let stage_regs = f64::from(
-                    (crate::codegen::CooperativeMatmulShape::ROWS + shape.columns) * shape.k_stage,
-                ) / 256.0
-                    * f64::from(stages);
-                (
-                    crate::codegen::CooperativeMatmulShape::ROWS,
-                    shape.columns,
-                    shape.k_stage,
-                    splits,
-                    smem,
-                    crate::codegen::CooperativeMatmulShape::THREADS,
-                    acc_regs + stage_regs,
-                    ComputeUnit::CoopF32,
-                )
-            }
-            MatmulTile::CooperativeChecked { splits, .. } => {
-                let unit = if self
-                    .matrix_types
-                    .is_some_and(|t| t.multiply == crate::DType::F32)
-                {
-                    ComputeUnit::CoopF32
-                } else {
-                    ComputeUnit::CoopF16
-                };
-                (32, 32, 32, splits, 8192, 128, 24.0, unit)
-            }
-            MatmulTile::Register(t) => (
-                t.rows,
-                t.threads * 4,
-                16,
-                1,
-                0,
-                t.threads.max(32),
-                24.0,
-                ComputeUnit::ScalarF32,
-            ),
-            MatmulTile::RegisterConv(b) => (
-                b.channels,
-                b.pixels * 4,
-                16,
-                1,
-                0,
-                b.threads.max(32),
-                24.0,
-                ComputeUnit::ScalarF32,
-            ),
-            MatmulTile::Gemv(shape) => {
-                let unit = if self.gemv_int_dot {
-                    ComputeUnit::IntDot
-                } else {
-                    ComputeUnit::ScalarF32
-                };
-                let smem = shape.threads * shape.column_groups * 16;
-                (
-                    1,
-                    4 * shape.column_groups,
-                    self.k.max(1),
-                    1,
-                    smem,
-                    shape.threads * shape.column_groups,
-                    24.0,
-                    unit,
-                )
-            }
-        };
-
-        // Static shared-memory residency relative to the 16 KiB calibration probe.
-        let smem_limit = if max_smem_bytes > 0 {
-            max_smem_bytes
-        } else {
-            49152
-        };
-        let baseline_wg_per_cu = (smem_limit / 16384).max(1) as f64;
-        let cand_wg_per_cu = smem_limit
-            .checked_div(smem_bytes)
-            .map_or(baseline_wg_per_cu * 2.0, |q| q.max(1) as f64);
-        let residency_ratio = (cand_wg_per_cu / baseline_wg_per_cu).min(1.0);
-
-        // Effective grid wave utilization (tail-wave idle slots).
-        let eff_width = profile
-            .parallel_width
-            .filter(|&w| w > 0)
-            .map(|w| ((f64::from(w) * residency_ratio).round() as u64).max(1));
-        let wave_util = match eff_width {
-            Some(width) if total_wgs > 0 => {
-                total_wgs as f64 / (total_wgs.div_ceil(width) as f64 * width as f64)
-            }
-            _ => 1.0,
-        };
-        // Saturating latency hiding (Little's Law) measured in resident
-        // subgroups per CU rather than raw workgroup count, so a 128-256 thread
-        // workgroup with high ILP isn't penalized for using >24 KiB smem, while
-        // a 64-thread workgroup with high register pressure is penalized.
-        let subgroups_per_wg = (f64::from(threads) / 32.0).max(1.0);
-        let resident_subgroups = cand_wg_per_cu * subgroups_per_wg;
-        let hide_comp = (resident_subgroups / 4.0).clamp(0.40, 1.0);
-        let hide_mem = (resident_subgroups / 6.0).clamp(0.45, 1.0);
-
-        // Analytical register-pressure penalty (pre-compile): beyond ~64
-        // estimated live f32 registers/thread, register allocation drops
-        // occupancy and risks spilling on tighter register files (e.g. Xe2).
-        let reg_penalty = if est_regs > 64.0 {
-            1.0 + ((est_regs - 64.0) / 64.0).powf(1.25)
-        } else {
-            1.0
-        };
-
-        // Per-operand hierarchical memory traffic (DRAM or cache).
-        let mut dram_bytes = 0.0f64;
-        let mut cache_bytes = 0.0f64;
-
-        let mut gemv_lane_util = 1.0f64;
-        let mut gemv_barrier_s = 0.0f64;
-        if let MatmulTile::Gemv(shape) = tile {
-            // Weights stream once; activation vector is re-read per workgroup.
-            if b_bytes <= cache_cap {
-                cache_bytes += b_bytes;
-            } else {
-                dram_bytes += b_bytes;
-            }
-            let wg_x = f64::from(wg[0].max(1));
-            let act_reads = wg_x * if self.gemv_rmsnorm { 2.0 } else { 1.0 };
-            dram_bytes += a_bytes;
-            cache_bytes += (act_reads - 1.0).max(0.0) * a_bytes;
-            dram_bytes += c_bytes + addend_bytes;
-
-            // K-split GEMV lane utilization: quantized int-dot GEMVs assign
-            // whole 32-element blocks per lane (plain F32 GEMVs assign vec4s).
-            // Lanes beyond `blocks` sit idle through every reduction barrier.
-            let units_along_k = if self.gemv_int_dot {
-                (self.k / 32).max(1)
-            } else {
-                (self.k / 4).max(1)
-            };
-            let t_lanes = shape.threads.max(1);
-            let active = units_along_k.min(t_lanes) as f64;
-            let rounds = units_along_k.div_ceil(t_lanes) as f64;
-            let avg_active = f64::from(units_along_k) / (rounds * f64::from(t_lanes));
-            gemv_lane_util = (avg_active.min(active / f64::from(t_lanes))).clamp(0.10, 1.0);
-            let log2_t = f64::from(t_lanes.trailing_zeros());
-            let red_steps = match shape.reduction {
-                crate::codegen::GemvReduction::Tree => log2_t,
-                crate::codegen::GemvReduction::Subgroup => (log2_t - 4.0).max(1.0),
-            };
-            // Reduction barriers serialize every workgroup's completion.
-            gemv_barrier_s = red_steps
-                * 1.5e-7
-                * (wg_x / f64::from(profile.parallel_width.unwrap_or(64).max(1))).max(1.0);
-        } else {
-            let mut reuse_a = f64::from(self.n.div_ceil(bn.max(1)).max(1));
-            let reuse_b = f64::from(self.m.div_ceil(bm.max(1)).max(1));
-            // Blocked typed grid (#449): `wg[2] > 1` with `splits == 1` visits
-            // column strips of width `wg[1] * 32`, cutting A re-reads to the
-            // number of strips instead of every tile column.
-            if matches!(tile, MatmulTile::CooperativeChecked { splits: 1, .. }) && wg[2] > 1 {
-                let strip_n = wg[1].saturating_mul(32).max(1);
-                reuse_a = f64::from(self.n.div_ceil(strip_n).max(1));
-            }
-            for (op_bytes, reuse) in [(a_bytes, reuse_a), (b_bytes, reuse_b)] {
-                if op_bytes <= cache_cap {
-                    dram_bytes += op_bytes;
-                    cache_bytes += (reuse - 1.0).max(0.0) * op_bytes;
-                } else {
-                    // The operand does not stay in cache: each re-read comes from DRAM.
-                    dram_bytes += reuse * op_bytes;
-                }
-            }
-            if splits == 1 {
-                dram_bytes += c_bytes + addend_bytes;
-            }
-        }
-
-        // Split-K multi-dispatch sequence: partial writes + SumRows reduction.
-        let mut split_reduce_s = 0.0f64;
-        let mut extra_dispatches = 0u32;
-        if splits > 1 {
-            let partial_bytes = f64::from(splits) * m * n * 4.0 * batch;
-            if partial_bytes <= cache_cap {
-                cache_bytes += partial_bytes;
-                split_reduce_s = partial_bytes / cache_bw + (c_bytes + addend_bytes) / dram_bw;
-            } else {
-                dram_bytes += partial_bytes;
-                split_reduce_s = (partial_bytes + c_bytes + addend_bytes) / dram_bw;
-            }
-            extra_dispatches = 1;
-        }
-
-        let rate = measured(match unit {
-            ComputeUnit::CoopF16 => profile.coop_f16_flops,
-            // No device at hand multiplies F32 matrices, so there is no
-            // rate to check an estimate against: these tiles are measured.
-            ComputeUnit::CoopF32 => None,
-            ComputeUnit::IntDot => profile.int_dot_ops,
-            ComputeUnit::ScalarF32 => profile.matmul_flops,
-        })?;
-        let compute_s = flops / (rate * wave_util * hide_comp * gemv_lane_util);
-        // Small barrier cost per K-stage iteration for tiled kernels.
-        let k_steps = f64::from(self.k.div_ceil(bk.max(1)));
-        let barrier_s = if smem_bytes > 0 && !matches!(tile, MatmulTile::Gemv(_)) {
-            k_steps * 2.5e-8 / hide_comp
-        } else {
-            gemv_barrier_s
-        };
-
-        let dram_s = (dram_bytes / dram_bw) / (wave_util * hide_mem);
-        let cache_s = (cache_bytes / cache_bw) / (wave_util * hide_mem);
-        let mem_s = (dram_s.max(cache_s) + 0.25 * dram_s.min(cache_s)) * reg_penalty;
-        let alu_s = (compute_s + barrier_s) * reg_penalty;
-
-        // Smooth roofline composition avoids under-predicting near the ridge.
-        let exec_s = alu_s.max(mem_s) + 0.15 * alu_s.min(mem_s);
-        let total_overhead_s = overhead_s * f64::from(1 + extra_dispatches);
-        let total_s = exec_s + split_reduce_s + total_overhead_s;
-
-        (total_s.is_finite() && total_s > 0.0).then_some(RooflineEstimate {
-            compute_ms: alu_s * 1e3,
-            dram_ms: dram_s * 1e3,
-            cache_ms: cache_s * 1e3,
-            split_reduce_ms: split_reduce_s * 1e3,
-            overhead_ms: total_overhead_s * 1e3,
-            total_ms: total_s * 1e3,
-            wave_utilization: wave_util,
-        })
+    /// [`Self::estimate_tile`] with the kernel's [`KernelCost::spread`].
+    fn estimate(&self, costs: &KernelCosts, tile: MatmulTile) -> Option<(f64, f64)> {
+        let multiply = self.matrix_types.map(|types| types.multiply);
+        let cost = costs
+            .kernels
+            .iter()
+            .find(|cost| cost.tile == tile.costed() && cost.multiply == multiply)?;
+        let workgroups: u64 = tile
+            .try_workgroups(self)?
+            .iter()
+            .map(|&count| u64::from(count))
+            .product();
+        let steps = f64::from(self.k) / f64::from(tile.partitions().unwrap_or(1).max(1));
+        let ms = cost.time(costs.dispatch_ms, steps, workgroups as f64);
+        (ms.is_finite() && ms > 0.0).then_some((ms, cost.spread))
     }
 
     /// The challengers a search with [`TuneOptions::screen_margin`] still
     /// measures, best estimate first: those estimated within `margin` of the
-    /// best candidate, the best-estimated one of each tile family, and any
-    /// the profile cannot estimate. The others are left unmeasured, not
-    /// decided, and a later search without the margin takes them up.
+    /// best candidate once their own [`KernelCost::spread`] is allowed for,
+    /// and any that `costs` cannot estimate. A challenger has to beat the
+    /// class's first tile by `min_improvement`, so the first tile counts as
+    /// a candidate that much faster than its estimate. The others are left
+    /// unmeasured, not decided, and a later search without the margin takes
+    /// them up.
     ///
     /// Pass the class's whole candidate list. The result then does not move
     /// as decisions are recorded, and a search that comes back to the class
     /// finds nothing new to measure.
     pub fn screen(
         &self,
-        profile: &MachineProfile,
+        costs: &KernelCosts,
         initial: MatmulTile,
         challengers: &[MatmulTile],
-        max_smem_bytes: u32,
         margin: f64,
+        min_improvement: f64,
     ) -> Vec<MatmulTile> {
-        let estimate = |tile| {
-            self.estimate_tile(profile, tile, max_smem_bytes)
-                .map(|estimate| estimate.total_ms)
-        };
-        let mut ranked: Vec<(MatmulTile, Option<f64>)> = Vec::new();
+        let mut ranked: Vec<(MatmulTile, Option<(f64, f64)>)> = Vec::new();
         for &tile in challengers {
             if tile != initial && !ranked.iter().any(|&(seen, _)| seen == tile) {
-                ranked.push((tile, estimate(tile)));
+                ranked.push((tile, self.estimate(costs, tile)));
             }
         }
         // Stable, so equal estimates and tiles without one keep their order.
         ranked.sort_by(|a, b| match (a.1, b.1) {
-            (Some(a), Some(b)) => a.total_cmp(&b),
+            (Some(a), Some(b)) => a.0.total_cmp(&b.0),
             (a, b) => b.is_some().cmp(&a.is_some()),
         });
+        let first = self
+            .estimate_tile(costs, initial)
+            .map(|ms| ms * (1.0 - min_improvement));
         let best = ranked
             .iter()
-            .filter_map(|&(_, ms)| ms)
-            .chain(estimate(initial))
+            .filter_map(|&(_, cost)| Some(cost?.0))
+            .chain(first)
             .fold(f64::INFINITY, f64::min);
-        let mut families = Vec::new();
-        ranked.retain(|&(tile, ms)| {
-            let leads_family = !families.contains(&tile.family());
-            if leads_family {
-                families.push(tile.family());
-            }
-            leads_family || ms.is_none_or(|ms| ms <= best * margin)
+        ranked.retain(|&(_, cost)| {
+            cost.is_none_or(|(ms, spread)| ms <= best * margin * spread.exp())
         });
         ranked.into_iter().map(|(tile, _)| tile).collect()
     }
@@ -1987,22 +1616,46 @@ pub enum TuneCalibration {
     Profile(MachineProfile),
 }
 
-/// [`TuneClass::estimate_tile`]'s estimate of one candidate, and its parts.
-/// The total is the larger of arithmetic and memory time plus a share of the
-/// smaller, then the reduction and the dispatch overhead.
+/// What one kernel costs on one device, as measured there; see
+/// [`TuneClass::estimate_tile`].
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RooflineEstimate {
-    /// Arithmetic and workgroup barriers.
-    pub compute_ms: f64,
-    /// Traffic that leaves the cache.
-    pub dram_ms: f64,
-    /// Traffic served from cache.
-    pub cache_ms: f64,
-    /// Split-K only: the `SumRows` dispatch over the partial products.
-    pub split_reduce_ms: f64,
-    pub overhead_ms: f64,
-    pub total_ms: f64,
-    pub wave_utilization: f64,
+pub struct KernelCost {
+    /// A tile that splits K stands for every partition count, and is held
+    /// with two partitions.
+    pub tile: MatmulTile,
+    /// What a typed class multiplies in, `None` for an untyped class: the
+    /// same kernel costs differently by operand type.
+    pub multiply: Option<crate::DType>,
+    /// Milliseconds one workgroup takes per K step.
+    pub step_ms: f64,
+    /// The fixed part of a workgroup's run, in K steps.
+    pub fixed_steps: f64,
+    /// Workgroups the device runs side by side before a dispatch slows down.
+    pub knee_workgroups: f64,
+    /// How far the kernel's times stray from these constants: the root mean
+    /// square of the logarithm of measured over estimated time. The screen
+    /// allows a kernel that much on top of its margin.
+    pub spread: f64,
+}
+
+impl KernelCost {
+    /// Milliseconds of a dispatch of `workgroups`, each walking `steps` K
+    /// steps.
+    pub(crate) fn time(&self, dispatch_ms: f64, steps: f64, workgroups: f64) -> f64 {
+        // One smooth corner between the device not full and full.
+        let load = (1.0 + (workgroups / self.knee_workgroups).powi(4)).powf(0.25);
+        dispatch_ms + self.step_ms * (steps + self.fixed_steps) * load
+    }
+}
+
+/// Cost constants of one device's kernels, for
+/// [`TuneOptions::kernel_costs`]. Like a kernel memo they hold for one device
+/// and driver.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct KernelCosts {
+    /// Milliseconds a dispatch takes whatever its kernel.
+    pub dispatch_ms: f64,
+    pub kernels: Vec<KernelCost>,
 }
 
 /// General properties of the machine that shape a search: how to time it and
@@ -2022,28 +1675,9 @@ pub struct MachineProfile {
     pub dispatch_overhead: Option<Duration>,
     /// Achieved streaming bandwidth, in bytes per second.
     pub bandwidth: Option<f64>,
-    /// Streaming bandwidth of a working set too large for the cache, in
-    /// bytes per second. This and the fields below it through `int_dot_ops`
-    /// are read only by [`TuneClass::estimate_tile`], and measured only for
-    /// a search that sets [`TuneOptions::screen_margin`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dram_bandwidth: Option<f64>,
-    /// Streaming bandwidth of a working set that stays in cache.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_bandwidth: Option<f64>,
-    /// Largest working set, in bytes, that streamed nearer the cache rate
-    /// than the DRAM rate. The sweep quadruples sizes, so this is coarse.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_working_set: Option<u64>,
     /// Achieved FLOP/s of the ordinary f32 matmul kernel, scaled to a fully
     /// occupied machine.
     pub matmul_flops: Option<f64>,
-    /// Achieved FLOP/s of F16 cooperative matrix multiplication, when supported.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub coop_f16_flops: Option<f64>,
-    /// Achieved ops/s of packed integer-dot (`dot4I8Packed`) GEMV, when supported.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub int_dot_ops: Option<f64>,
     /// Concurrent 256-invocation workgroups, each with 16 KiB of workgroup
     /// memory, before a fixed-work kernel slows down.
     pub parallel_width: Option<u32>,
@@ -2130,14 +1764,18 @@ pub struct TuneOptions {
     /// predicted time, and visiting stops once the classes left are predicted
     /// to total less than 0.1% of the plan.
     pub calibration: TuneCalibration,
+    /// Cost constants of this device's kernels. With them every measured
+    /// challenger reports [`TuneOutcome::predicted_ms`], and
+    /// `screen_margin` can leave challengers unmeasured. `None`, the
+    /// default, estimates nothing.
+    #[serde(skip)]
+    pub kernel_costs: Option<std::sync::Arc<KernelCosts>>,
     /// Leave unmeasured the challengers [`TuneClass::estimate_tile`] puts
     /// more than this factor behind the class's best candidate; see
     /// [`TuneClass::screen`]. They are neither compiled nor recorded as
-    /// decided, and are measured after all if none of the others replaces
-    /// the class's first tile. Calibration then also measures what the estimate reads,
-    /// which can take as long again and needs 128 MiB of
-    /// `max_scratch_bytes`; a tile without an estimate is measured. `None`,
-    /// the default, measures every challenger.
+    /// decided. A tile `kernel_costs` has no constants for is measured, so
+    /// without `kernel_costs` this does nothing. `None`, the default,
+    /// measures every challenger.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen_margin: Option<f64>,
 }
@@ -2156,6 +1794,7 @@ impl Default for TuneOptions {
             min_improvement: 0.05,
             strategy: TuneStrategy::Race,
             calibration: TuneCalibration::Measure,
+            kernel_costs: None,
             screen_margin: None,
         }
     }
@@ -2196,17 +1835,10 @@ impl TuneOptions {
             return Err(TuneError("screen_margin must be finite and > 1.0"));
         }
         if let TuneCalibration::Profile(ref profile) = self.calibration {
-            if [
-                profile.bandwidth,
-                profile.dram_bandwidth,
-                profile.cache_bandwidth,
-                profile.matmul_flops,
-                profile.coop_f16_flops,
-                profile.int_dot_ops,
-            ]
-            .into_iter()
-            .flatten()
-            .any(|rate| !rate.is_finite() || rate <= 0.0)
+            if [profile.bandwidth, profile.matmul_flops]
+                .into_iter()
+                .flatten()
+                .any(|rate| !rate.is_finite() || rate <= 0.0)
                 || profile.parallel_width == Some(0)
             {
                 return Err(TuneError(
@@ -2348,9 +1980,9 @@ pub struct TuneOutcome<Class = TuneClass, Choice = MatmulTile> {
     pub sample_repetitions: Option<u32>,
     pub baseline_median_ms: Option<f64>,
     pub candidate_median_ms: Option<f64>,
-    /// [`TuneClass::estimate_tile`] for `candidate`, when the machine
-    /// profile supports one. Recorded for checking the estimate against the
-    /// samples; it takes no part in the decision.
+    /// [`TuneClass::estimate_tile`] for `candidate`, when
+    /// [`TuneOptions::kernel_costs`] has its constants. Recorded for checking
+    /// the estimate against the samples; it takes no part in the decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predicted_ms: Option<f64>,
     /// Twice the median absolute deviation of paired time differences.
@@ -2451,8 +2083,7 @@ pub struct TuneReport {
     /// Challengers [`TuneOptions::screen_margin`] left unmeasured in this call.
     #[serde(default)]
     pub screened_candidates: usize,
-    /// One record per race; challengers still report `outcomes`. A class
-    /// whose screen kept no winner is raced a second time.
+    /// One record per raced class; challengers still report `outcomes`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub races: Vec<TuneRace>,
 }
@@ -3575,115 +3206,103 @@ mod tests {
     }
 
     #[test]
-    fn estimates_tell_candidates_apart_and_the_screen_keeps_the_near_ones() {
-        let profile = MachineProfile {
-            dram_bandwidth: Some(250e9),
-            cache_bandwidth: Some(1500e9),
-            cache_working_set: Some(8 << 20),
-            matmul_flops: Some(8e12),
-            coop_f16_flops: Some(40e12),
-            int_dot_ops: Some(20e12),
-            parallel_width: Some(160),
-            dispatch_overhead: Some(Duration::from_micros(5)),
-            ..Default::default()
+    fn kernel_costs_estimate_tiles_and_the_screen_keeps_the_near_ones() {
+        let cost = |tile, multiply, step_ms| KernelCost {
+            tile,
+            multiply,
+            step_ms,
+            fixed_steps: 24.0,
+            knee_workgroups: 64.0,
+            spread: 0.0,
         };
+        let checked = |splits| MatmulTile::CooperativeChecked {
+            splits,
+            specialize: false,
+        };
+        let scalar = |k_stage| {
+            MatmulTile::Scalar(crate::codegen::ScalarMatmulShape {
+                tile_size: 64,
+                tile_n: 0,
+                k_stage,
+                interleave_columns: false,
+                unroll_k: false,
+                vector_fragments: false,
+            })
+        };
+        let f16 = Some(crate::DType::F16);
+        let costs = KernelCosts {
+            dispatch_ms: 0.002,
+            kernels: vec![
+                cost(MatmulTile::Tile64, None, 4e-5),
+                cost(MatmulTile::Tile32, None, 3e-5),
+                cost(scalar(8), None, 3.8e-5),
+                cost(checked(1), f16, 1e-5),
+                cost(checked(2), f16, 1e-5),
+            ],
+        };
+        let ms = |class: &TuneClass, tile| class.estimate_tile(&costs, tile).unwrap();
+
+        // Sixteen 64-wide workgroups are under the knee: one workgroup's run.
+        let small = class(256, 256, 512);
+        let run = 0.002 + 4e-5 * (512.0 + 24.0);
+        assert!((ms(&small, MatmulTile::Tile64) / run - 1.0).abs() < 0.002);
+        // Far past the knee the time follows the workgroup count: 4x the
+        // output takes 4x as long, and a 32-wide tile launches 4x as many.
+        let (large, larger) = (class(2048, 2048, 512), class(4096, 4096, 512));
+        let ratio = ms(&larger, MatmulTile::Tile64) / ms(&large, MatmulTile::Tile64);
+        assert!((ratio - 4.0).abs() < 0.02, "{ratio}");
+        assert!(ms(&large, MatmulTile::Tile32) > 2.5 * ms(&large, MatmulTile::Tile64));
+        // Constants hold for one operand type, and a tile of another kernel
+        // family has no time here.
         let typed = |m, n, k| {
             let mut class = class(m, n, k);
             class.matrix_types = Some(crate::codegen::MatrixTypes::reduced(crate::DType::F16));
             class.binding_bytes = class.buffer_sizes().unwrap();
             class
         };
-        let checked = |splits| MatmulTile::CooperativeChecked {
-            splits,
-            specialize: false,
-        };
         let square = typed(1024, 1024, 1024);
-        let estimate = |class: &TuneClass, tile| class.estimate_tile(&profile, tile, 49152);
-        let ms = |class: &TuneClass, tile| estimate(class, tile).unwrap().total_ms;
+        assert!(square.estimate_tile(&costs, MatmulTile::Tile64).is_none());
+        assert!(small.estimate_tile(&costs, checked(1)).is_none());
+        assert!(small.estimate_tile(&costs, MatmulTile::Tile16).is_none());
+        // K partitions divide a workgroup's steps and multiply the
+        // workgroups: a gain only while the device has room for them. One
+        // set of constants serves every partition count.
+        let split = |class: &TuneClass| ms(class, checked(4)) / ms(class, checked(1));
+        assert!(split(&typed(128, 128, 1024)) < 0.5 && split(&square) > 1.0);
 
-        // No estimate without the measurements it reads: the rate of the
-        // tile's own arithmetic, and for any tile the DRAM rate.
-        let (unrated, unswept) = (
-            MachineProfile {
-                coop_f16_flops: None,
-                ..profile.clone()
-            },
-            MachineProfile {
-                dram_bandwidth: None,
-                ..profile.clone()
-            },
-        );
-        assert!(square.estimate_tile(&unrated, checked(1), 49152).is_none());
-        assert!(
-            square
-                .estimate_tile(&unrated, MatmulTile::Tile64, 49152)
-                .is_some()
-        );
-        assert!(
-            square
-                .estimate_tile(&unswept, MatmulTile::Tile64, 49152)
-                .is_none()
-        );
-
-        // The tile's own arithmetic rate.
-        assert!(ms(&square, checked(1)) < ms(&square, MatmulTile::Tile64));
-        // Split-K pays for its partial products and one more dispatch.
-        let (whole, split) = (
-            estimate(&square, checked(1)).unwrap(),
-            estimate(&square, checked(4)).unwrap(),
-        );
-        assert_eq!(whole.split_reduce_ms, 0.0);
-        assert!(split.split_reduce_ms > 0.0 && split.overhead_ms > whole.overhead_ms);
-        // A 32 MiB operand does not stay in an 8 MiB cache: a wider tile
-        // reads it again fewer times.
-        let large = typed(4096, 4096, 4096);
-        let wide = MatmulTile::CooperativeWorkgroup {
-            shape: crate::codegen::WorkgroupMatmulShape {
-                rows: 64,
-                columns: 128,
-                k_stage: 32,
-                threads: 256,
-                stage_operands: true,
-                subgroup_rows: 2,
-                prefetch: false,
-            },
-            splits: 1,
+        // The screen keeps what is estimated within the margin of the best
+        // candidate, best first, and whatever has no estimate.
+        let challengers = [MatmulTile::Tile32, scalar(32), scalar(8)];
+        let screen = |class: &TuneClass, margin, min_improvement| {
+            class.screen(
+                &costs,
+                MatmulTile::Tile64,
+                &challengers,
+                margin,
+                min_improvement,
+            )
         };
-        let narrow = estimate(&large, checked(1)).unwrap();
-        assert!(narrow.dram_ms > narrow.compute_ms.max(narrow.cache_ms));
-        assert!(estimate(&large, wide).unwrap().dram_ms < narrow.dram_ms);
-        // K = 576 is 18 quantized blocks: 256 lanes leave most of them idle.
-        let mut gemv = class(1, 49152, 576);
-        gemv.shader = ShaderEntry::MatMulGemv;
-        gemv.weight_format = crate::compile::WeightFormat::Q40;
-        gemv.gemv_int_dot = true;
-        gemv.binding_bytes = Vec::new();
-        let lanes = |threads| {
-            MatmulTile::Gemv(crate::codegen::GemvShape {
-                threads,
-                reduction: crate::codegen::GemvReduction::Tree,
-                bt_rows: 1,
-                column_groups: 1,
-            })
-        };
-        assert!(ms(&gemv, lanes(32)) < ms(&gemv, lanes(256)));
-
-        // The screen keeps what is estimated within the margin and the best
-        // of each family, best first, and whatever has no estimate.
-        let challengers = [MatmulTile::Tile64, checked(4), checked(2), checked(1)];
-        let screen = |profile, margin| {
-            square.screen(profile, MatmulTile::Tile32, &challengers, 49152, margin)
-        };
-        assert_eq!(screen(&profile, 1.05), [checked(1), MatmulTile::Tile64]);
+        assert_eq!(screen(&large, 1.05, 0.05), [scalar(8), scalar(32)]);
         assert_eq!(
-            screen(&profile, 1e3),
-            [checked(1), checked(2), checked(4), MatmulTile::Tile64]
+            screen(&large, 1e3, 0.05),
+            [scalar(8), MatmulTile::Tile32, scalar(32)]
         );
+        // Under the knee the cheaper step wins.
+        assert_eq!(screen(&small, 1.05, 0.05), [MatmulTile::Tile32, scalar(32)]);
         assert_eq!(
-            screen(&unrated, 1.05),
-            [MatmulTile::Tile64, checked(4), checked(2), checked(1)]
+            screen(&small, 1.1, 0.05),
+            [MatmulTile::Tile32, scalar(8), scalar(32)]
         );
-        assert_eq!(screen(&unswept, 1.05), challengers);
+        // Nothing estimated comes near a first tile that has to be beaten
+        // by half.
+        assert_eq!(screen(&small, 1.05, 0.5), [scalar(32)]);
+        // A kernel whose times stray from its constants is allowed that much.
+        let mut loose = costs.clone();
+        loose.kernels[2].spread = 0.1;
+        assert_eq!(
+            small.screen(&loose, MatmulTile::Tile64, &challengers, 1.05, 0.05),
+            [MatmulTile::Tile32, scalar(8), scalar(32)]
+        );
 
         for margin in [0.0, 0.5, 1.0, f64::NAN, f64::INFINITY] {
             let options = TuneOptions {

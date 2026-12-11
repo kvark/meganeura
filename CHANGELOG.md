@@ -1,20 +1,21 @@
 # Unreleased
 
-- `TuneOptions::screen_margin` (off by default) leaves unmeasured the matmul
-  challengers that `TuneClass::estimate_tile` puts more than the given factor
-  behind the best candidate of their class. The best-estimated challenger of
-  each tile family and any tile without an estimate are always measured.
+- `TuneOptions::kernel_costs` takes cost constants of a device's kernels
+  (`KernelCosts`: per kernel and operand type, the time of a K step, a
+  workgroup's fixed part, the workgroup count the device runs side by side and
+  how far the kernel's times stray from those three).
+  `TuneClass::estimate_tile` turns them into the time of one dispatch without
+  compiling anything, and every measured challenger reports it as
+  `TuneOutcome::predicted_ms`. With `TuneOptions::screen_margin` (off by
+  default) a search leaves unmeasured the matmul challengers estimated more
+  than that factor behind the best candidate of their class, where the class's
+  first tile counts `min_improvement` faster than its estimate and each kernel
+  is allowed its own spread. A kernel without constants is always measured.
   Screened challengers are not compiled and not recorded as decided, so a
-  later search without the margin measures them, and the same search does
-  when none of the measured ones replaces the class's first tile.
-  `TuneClass::screen` is the selection as a function, and
-  `TuneReport::screened_candidates` counts what it left out. With a margin
-  set, calibration also measures a streaming sweep
-  (`MachineProfile::dram_bandwidth`, `cache_bandwidth`, `cache_working_set`)
-  and the cooperative F16 and integer-dot rates (`coop_f16_flops`,
-  `int_dot_ops`). The sweep needs 128 MiB of `max_scratch_bytes`; without it
-  nothing is screened. Every measured challenger reports
-  `TuneOutcome::predicted_ms`.
+  later search without the margin measures them. `TuneClass::screen` is the
+  selection as a function, and `TuneReport::screened_candidates` counts what
+  it left out. Nothing fills the constants yet: they come from measurements of
+  the device.
 - Kernel-tuning qualification now uses `reordered_outputs_agree` for K-split
   GEMV classes (`MatMulGemv*`), matching split-K matmuls. Different GEMV thread
   counts and Tree vs Subgroup reductions accumulate K in different orders, so
