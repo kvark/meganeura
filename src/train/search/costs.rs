@@ -235,8 +235,8 @@ fn fit_timed(samples: &Samples) -> KernelCosts {
         .map_or_else(KernelCosts::default, |(_, costs)| costs)
 }
 
-/// [`fit_timed`], then again without the times that other work on the
-/// machine held up: those over three times what the first constants give.
+/// [`fit_timed`], then again without the times that something held up:
+/// those over three times what the first constants give.
 fn fit_all(samples: &Samples) -> KernelCosts {
     let first = fit_timed(samples);
     let kept = samples
