@@ -804,6 +804,42 @@ struct PrefixLastData {
     params: MatMulParams, // cols, rows, _pad0, _pad1
 }
 
+#[derive(blade_macros::ShaderData)]
+struct Q8BitplanePackNormData {
+    source: blade_graphics::BufferPiece,
+    packed_a: blade_graphics::BufferPiece,
+    g_state: blade_graphics::BufferPiece,
+    params: MatMulParams,
+}
+
+#[derive(blade_macros::ShaderData)]
+struct Q8BitplaneStage1Data {
+    packed_a: blade_graphics::BufferPiece,
+    hi_plane: blade_graphics::BufferPiece,
+    rho: blade_graphics::BufferPiece,
+    tile_hi: blade_graphics::BufferPiece,
+    g_state: blade_graphics::BufferPiece,
+    params: MatMulParams,
+}
+
+#[derive(blade_macros::ShaderData)]
+struct Q8BitplaneStage2Data {
+    packed_a: blade_graphics::BufferPiece,
+    hi_plane: blade_graphics::BufferPiece,
+    lo_plane: blade_graphics::BufferPiece,
+    tile_hi: blade_graphics::BufferPiece,
+    g_state: blade_graphics::BufferPiece,
+    surv_out: blade_graphics::BufferPiece,
+    params: MatMulParams,
+}
+
+#[derive(blade_macros::ShaderData)]
+struct Q8BitplaneReduceData {
+    g_state: blade_graphics::BufferPiece,
+    surv_out: blade_graphics::BufferPiece,
+    out_best: blade_graphics::BufferPiece,
+}
+
 // layer_norm: var src, src_b (weight), bias, dst, params
 #[derive(blade_macros::ShaderData)]
 struct LayerNormData {
@@ -3162,6 +3198,10 @@ pub fn shader_data_layout(entry: &ShaderEntry) -> blade_graphics::ShaderDataLayo
         ShaderEntry::CachedBlockAttentionCombine => CachedBlockAttentionCombineData::layout(),
         ShaderEntry::ChunkedRelativeAttention => ChunkedRelativeAttentionData::layout(),
         ShaderEntry::PrefixLast => PrefixLastData::layout(),
+        ShaderEntry::Q8BitplanePackNorm => Q8BitplanePackNormData::layout(),
+        ShaderEntry::Q8BitplaneStage1 => Q8BitplaneStage1Data::layout(),
+        ShaderEntry::Q8BitplaneStage2 => Q8BitplaneStage2Data::layout(),
+        ShaderEntry::Q8BitplaneReduce => Q8BitplaneReduceData::layout(),
         ShaderEntry::MaxPool2d => MaxPool2dData::layout(),
         ShaderEntry::MaxPool2dGrad => MaxPool2dGradData::layout(),
         ShaderEntry::GlobalAvgPool => GlobalAvgPoolData::layout(),

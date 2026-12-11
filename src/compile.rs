@@ -451,6 +451,14 @@ pub enum ShaderEntry {
     CachedBlockAttentionCombine,
     ChunkedRelativeAttention,
     PrefixLast,
+    /// Stage 0 of exact 2-stage bit-plane Q8 vocab head: Q8_1 pack + ||x||_2 + state reset.
+    Q8BitplanePackNorm,
+    /// Stage 1 of exact 2-stage bit-plane Q8 vocab head: stream hi4 plane + Cauchy-Schwarz bounds.
+    Q8BitplaneStage1,
+    /// Stage 2 of exact 2-stage bit-plane Q8 vocab head: exact Q8_0 dot on surviving tiles.
+    Q8BitplaneStage2,
+    /// Stage 3 of exact 2-stage bit-plane Q8 vocab head: final argmax over surviving tiles.
+    Q8BitplaneReduce,
     RoPEDynamic,
     RoPEDynamicFactors,
     RoPEPositions,
@@ -594,6 +602,10 @@ impl ShaderEntry {
             | ShaderEntry::CacheWrite
             | ShaderEntry::CacheWritePrefix
             | ShaderEntry::PrefixLast => "data_movement",
+            ShaderEntry::Q8BitplanePackNorm
+            | ShaderEntry::Q8BitplaneStage1
+            | ShaderEntry::Q8BitplaneStage2
+            | ShaderEntry::Q8BitplaneReduce => "matmul",
 
             ShaderEntry::RoPE
             | ShaderEntry::RoPEGrad
@@ -754,6 +766,10 @@ impl ShaderEntry {
             ShaderEntry::CachedBlockAttentionCombine => ShaderGroup::CachedBlockAttentionCombine,
             ShaderEntry::ChunkedRelativeAttention => ShaderGroup::ChunkedRelativeAttention,
             ShaderEntry::PrefixLast => ShaderGroup::PrefixLast,
+            ShaderEntry::Q8BitplanePackNorm => ShaderGroup::Q8BitplanePackNorm,
+            ShaderEntry::Q8BitplaneStage1 => ShaderGroup::Q8BitplaneStage1,
+            ShaderEntry::Q8BitplaneStage2 => ShaderGroup::Q8BitplaneStage2,
+            ShaderEntry::Q8BitplaneReduce => ShaderGroup::Q8BitplaneReduce,
             ShaderEntry::RoPEDynamic | ShaderEntry::RoPEDynamicFactors => ShaderGroup::RoPEDynamic,
             ShaderEntry::RoPEPositions | ShaderEntry::AxialRoPE => ShaderGroup::RoPEDynamic,
             ShaderEntry::MaxPool2d => ShaderGroup::MaxPool2d,
@@ -869,6 +885,10 @@ impl ShaderEntry {
             ShaderEntry::CachedBlockAttentionCombine => "main",
             ShaderEntry::ChunkedRelativeAttention => "main",
             ShaderEntry::PrefixLast => "main",
+            ShaderEntry::Q8BitplanePackNorm
+            | ShaderEntry::Q8BitplaneStage1
+            | ShaderEntry::Q8BitplaneStage2
+            | ShaderEntry::Q8BitplaneReduce => "main",
             ShaderEntry::RoPEDynamic => "main",
             ShaderEntry::RoPEDynamicFactors => "with_factors",
             ShaderEntry::RoPEPositions => "with_positions",
@@ -3141,6 +3161,325 @@ pub fn fuse_swiglu_into_gemv(plan: &mut ExecutionPlan) {
     log::info!("fuse_swiglu_into_gemv: folded {dropped} SwiGLUConcat dispatches into their GEMVs");
 }
 
+/// Minimum output width (`N`) for automatically fusing `ArgMaxInner(MatMulGemv_Q8)`
+/// into the 2-stage bit-plane vocab head. Below this width, four smaller
+/// dispatches add launch overhead without enough bandwidth savings.
+const Q8_BITPLANE_ARGMAX_MIN_COLS: u32 = 4096;
+
+/// Fuse single-row (`M = 1`) integer-dot Q8 `MatMulGemv` feeding a pure
+/// `ArgMaxInner` whose logits do not escape into the exact 2-stage bit-plane
+/// vocab head (`Q8BitplanePackNorm` → `Stage1` → `Stage2` → `Reduce`),
+/// populating the split weight planes via `ExecutionPlan::derived_params`.
+pub fn fuse_q8_gemv_argmax(plan: &mut ExecutionPlan) {
+    fuse_q8_gemv_argmax_min_cols(plan, Q8_BITPLANE_ARGMAX_MIN_COLS);
+}
+
+fn fuse_q8_gemv_argmax_min_cols(plan: &mut ExecutionPlan, min_cols: u32) {
+    use crate::graph::{DType, ParamTransform, TensorType};
+    use crate::schedule::{Pw, ReduceOp};
+    use std::collections::{HashMap, HashSet};
+
+    let mut producer: HashMap<BufferRef, Vec<usize>> = HashMap::new();
+    let mut readers: HashMap<BufferRef, HashSet<usize>> = HashMap::new();
+    for (i, d) in plan.dispatches.iter().enumerate() {
+        producer.entry(d.output_buffer).or_default().push(i);
+        for &eo in &d.extra_outputs {
+            producer.entry(eo).or_default().push(i);
+        }
+        for &buf in &d.input_buffers {
+            readers.entry(buf).or_default().insert(i);
+        }
+        if let Some(ref rn) = d.gemv_rmsnorm {
+            readers.entry(rn.weight).or_default().insert(i);
+        }
+        if let Some(ref p) = d.matmul_prologue {
+            for &(buf, _) in &p.factors {
+                readers.entry(buf).or_default().insert(i);
+            }
+        }
+        if let Some(ref e) = d.matmul_epilogue {
+            for &(buf, _) in &e.inputs {
+                readers.entry(buf).or_default().insert(i);
+            }
+        }
+    }
+    let external = plan.externally_visible_buffers();
+
+    struct Fusion {
+        gi: usize,
+        ai: usize,
+        a_buf: BufferRef,
+        param_name: String,
+        out_buf: BufferRef,
+        k: u32,
+        n: u32,
+        full_prec: bool,
+        is_deriv: bool,
+        origin: Vec<NodeId>,
+    }
+
+    let mut fusions = Vec::new();
+    let mut used_gemvs = HashSet::new();
+    for (ai, argmax) in plan.dispatches.iter().enumerate() {
+        let Kernel::Reduction(ref red) = argmax.kernel else {
+            continue;
+        };
+        if argmax.shader != ShaderEntry::Generated
+            || argmax.fusion_barrier
+            || !argmax.extra_outputs.is_empty()
+            || red.op != ReduceOp::ArgMax
+            || red.prologue.n_inputs != 1
+            || red.prologue.ops != [Pw::LoadInput(0)]
+            || red.prologue.output != 0
+            || !red.extra_prologues.is_empty()
+            || red.epilogue.is_some()
+            || red.n_per_elem != 1
+            || red.n_per_row != 0
+            || !red.gather_elem.is_empty()
+            || !red.input_row_repeats.is_empty()
+        {
+            continue;
+        }
+        let rows = argmax.params.first().copied().unwrap_or(0);
+        let n = argmax.params.get(1).copied().unwrap_or(0);
+        if rows != 1
+            || n < min_cols.max(4)
+            || !n.is_multiple_of(4)
+            || n > (1 << 24)
+            || n.div_ceil(16) > 65_535
+        {
+            continue;
+        }
+        let logits_buf = argmax.input_buffers[0];
+        if external.contains(&logits_buf) {
+            continue;
+        }
+        let Some(logit_readers) = readers.get(&logits_buf) else {
+            continue;
+        };
+        if logit_readers.len() != 1 || !logit_readers.contains(&ai) {
+            continue;
+        }
+        let Some(logit_producers) = producer.get(&logits_buf) else {
+            continue;
+        };
+        if logit_producers.len() != 1 {
+            continue;
+        }
+        let gi = logit_producers[0];
+        if gi >= ai || !used_gemvs.insert(gi) {
+            continue;
+        }
+        let prod = &plan.dispatches[gi];
+        if prod.shader != ShaderEntry::MatMulGemv
+            || !prod.gemv_int_dot()
+            || prod.weight_format != WeightFormat::Q8
+            || prod.input_buffers.len() != 2
+            || prod.gemv_rmsnorm.is_some()
+            || prod.gemv_swiglu
+            || prod.matmul_prologue.is_some()
+            || prod.matmul_epilogue.is_some()
+            || prod.fusion_barrier
+            || prod.schedule_locked
+            || !prod.extra_outputs.is_empty()
+        {
+            continue;
+        }
+        let Some((1, prod_n, k)) = prod.mnk() else {
+            continue;
+        };
+        if prod_n != n || k == 0 || !k.is_multiple_of(32) {
+            continue;
+        }
+        let a_buf = prod.input_buffers[0];
+        let w_buf = prod.input_buffers[1];
+        if producer.contains_key(&w_buf) {
+            continue;
+        }
+        if plan.weight_buffers.get(&w_buf) != Some(&(WeightFormat::Q8, k as usize, n as usize)) {
+            continue;
+        }
+        let Some(param_name) = plan
+            .param_buffers
+            .iter()
+            .find(|entry| entry.1 == w_buf)
+            .map(|entry| entry.0.clone())
+        else {
+            continue;
+        };
+        let out_buf = argmax.output_buffer;
+        if written_between(&plan.dispatches, out_buf, gi, ai)
+            || readers
+                .get(&out_buf)
+                .is_some_and(|rs| rs.iter().any(|&r| r > gi && r < ai))
+        {
+            continue;
+        }
+        let mut origin = prod.origin.clone();
+        origin.extend(argmax.origin.iter().copied());
+        fusions.push(Fusion {
+            gi,
+            ai,
+            a_buf,
+            param_name,
+            out_buf,
+            k,
+            n,
+            full_prec: prod.requires_full_precision | argmax.requires_full_precision,
+            is_deriv: prod.is_derivative | argmax.is_derivative,
+            origin,
+        });
+    }
+    if fusions.is_empty() {
+        return;
+    }
+
+    let alloc_buf = |plan: &mut ExecutionPlan, bytes: usize| -> BufferRef {
+        let idx = plan.buffers.len() as u32;
+        plan.buffers.push(bytes.max(4));
+        BufferRef(idx)
+    };
+    let ensure_derived = |plan: &mut ExecutionPlan,
+                          param_name: &str,
+                          elements: usize,
+                          suffix: &str,
+                          ty: TensorType,
+                          transform: ParamTransform|
+     -> BufferRef {
+        if let Some(existing) = plan.derived_params.iter().find(|entry| {
+            entry.2 == transform
+                && entry.1.len() == 1
+                && entry.1[0].0 == param_name
+                && entry.1[0].1 == elements
+        }) {
+            return existing.0;
+        }
+        let bytes = ty.size_bytes().max(4);
+        let idx = plan.buffers.len() as u32;
+        plan.buffers.push(bytes);
+        let buf = BufferRef(idx);
+        plan.param_buffers
+            .push((format!("{param_name}#{suffix}"), buf));
+        plan.param_types.insert(buf, ty);
+        plan.derived_params
+            .push((buf, vec![(param_name.to_string(), elements)], transform));
+        buf
+    };
+
+    let mut replacements: HashMap<usize, Vec<Dispatch>> = HashMap::new();
+    let mut drop_indices: HashSet<usize> = HashSet::new();
+    for f in fusions {
+        let blocks = (f.k / 32) as usize;
+        let n_usize = f.n as usize;
+        let elements = (f.k as usize) * n_usize;
+        let hi_buf = ensure_derived(
+            plan,
+            &f.param_name,
+            elements,
+            "q8_bitplane_hi",
+            TensorType::new(vec![n_usize * blocks * 5], DType::U32),
+            ParamTransform::Q8BitplaneHi,
+        );
+        let lo_buf = ensure_derived(
+            plan,
+            &f.param_name,
+            elements,
+            "q8_bitplane_lo",
+            TensorType::new(vec![n_usize * blocks * 4], DType::U32),
+            ParamTransform::Q8BitplaneLo,
+        );
+        let rho_buf = ensure_derived(
+            plan,
+            &f.param_name,
+            elements,
+            "q8_bitplane_rho",
+            TensorType::f32(vec![n_usize]),
+            ParamTransform::Q8BitplaneRho,
+        );
+        let n_tiles = f.n.div_ceil(16);
+        let packed_a = alloc_buf(plan, blocks * 10 * 4);
+        let g_state = alloc_buf(plan, 3 * 4);
+        let tile_hi = alloc_buf(plan, n_tiles as usize * 4);
+        let surv_out = alloc_buf(plan, n_tiles as usize * 8);
+        let params = vec![1, f.n, f.k, 0];
+        replacements.insert(
+            f.gi,
+            vec![
+                Dispatch {
+                    shader: ShaderEntry::Q8BitplanePackNorm,
+                    workgroups: [1, 1, 1],
+                    input_buffers: vec![f.a_buf],
+                    output_buffer: packed_a,
+                    extra_outputs: vec![g_state],
+                    params: params.clone(),
+                    label: format!("Q8BitplanePackNorm k={}", f.k),
+                    requires_full_precision: f.full_prec,
+                    is_derivative: f.is_deriv,
+                    origin: f.origin.clone(),
+                    ..Default::default()
+                },
+                Dispatch {
+                    shader: ShaderEntry::Q8BitplaneStage1,
+                    workgroups: [n_tiles, 1, 1],
+                    input_buffers: vec![packed_a, hi_buf, rho_buf, g_state],
+                    output_buffer: tile_hi,
+                    extra_outputs: vec![g_state],
+                    params: params.clone(),
+                    label: format!("Q8BitplaneStage1 {}x{}", f.k, f.n),
+                    requires_full_precision: f.full_prec,
+                    is_derivative: f.is_deriv,
+                    origin: f.origin.clone(),
+                    ..Default::default()
+                },
+                Dispatch {
+                    shader: ShaderEntry::Q8BitplaneStage2,
+                    workgroups: [n_tiles, 1, 1],
+                    input_buffers: vec![packed_a, hi_buf, lo_buf, tile_hi, g_state],
+                    output_buffer: surv_out,
+                    extra_outputs: vec![g_state],
+                    params,
+                    label: format!("Q8BitplaneStage2 {}x{}", f.k, f.n),
+                    requires_full_precision: f.full_prec,
+                    is_derivative: f.is_deriv,
+                    origin: f.origin.clone(),
+                    ..Default::default()
+                },
+                Dispatch {
+                    shader: ShaderEntry::Q8BitplaneReduce,
+                    workgroups: [1, 1, 1],
+                    input_buffers: vec![g_state, surv_out],
+                    output_buffer: f.out_buf,
+                    extra_outputs: vec![],
+                    params: vec![n_tiles, 0, 0, 0],
+                    label: format!("Q8BitplaneReduce tiles={n_tiles}"),
+                    requires_full_precision: f.full_prec,
+                    is_derivative: f.is_deriv,
+                    origin: f.origin,
+                    ..Default::default()
+                },
+            ],
+        );
+        drop_indices.insert(f.ai);
+    }
+
+    let fused = drop_indices.len();
+    let old = std::mem::take(&mut plan.dispatches);
+    plan.dispatches.reserve(old.len() + fused * 2);
+    for (idx, dispatch) in old.into_iter().enumerate() {
+        if drop_indices.contains(&idx) {
+            continue;
+        }
+        if let Some(seq) = replacements.remove(&idx) {
+            plan.dispatches.extend(seq);
+        } else {
+            plan.dispatches.push(dispatch);
+        }
+    }
+    log::info!(
+        "fuse_q8_gemv_argmax: fused {fused} Q8 MatMulGemv+ArgMaxInner pairs into 2-stage bit-plane vocab heads"
+    );
+}
+
 /// Whether a dispatch between positions `from` and `to` writes `buffer`.
 /// A read of the buffer moved from one position to the other would then see
 /// different contents: an in-place cache write lies between the two.
@@ -4881,6 +5220,58 @@ mod tests {
                 }
                 assert!(plan.dispatches.contains(&normalized));
             }
+        }
+    }
+
+    #[test]
+    fn fuse_q8_gemv_argmax_respects_threshold_escape_and_weight_format() {
+        let build = |n: usize, q4: bool, expose_logits: bool| {
+            let mut g = Graph::new();
+            let x = g.input("x", &[1, 64]);
+            let w = if q4 {
+                g.parameter_q4("w", &[64, n])
+            } else {
+                g.parameter_q8("w", &[64, n])
+            };
+            let logits = g.matmul(x, w);
+            let best = g.argmax_inner(logits);
+            if expose_logits {
+                g.set_outputs(vec![best, logits]);
+            } else {
+                g.set_outputs(vec![best]);
+            }
+            let mut plan = compile(&g);
+            fuse_q8_gemv_argmax(&mut plan);
+            plan
+        };
+
+        // Vocab-sized Q8 ArgMaxInner(MatMul) fuses into the 4 bit-plane dispatches.
+        let fused = build(4096, false, false);
+        let shaders: Vec<_> = fused.dispatches.iter().map(|d| d.shader.clone()).collect();
+        assert_eq!(
+            shaders,
+            vec![
+                ShaderEntry::Q8BitplanePackNorm,
+                ShaderEntry::Q8BitplaneStage1,
+                ShaderEntry::Q8BitplaneStage2,
+                ShaderEntry::Q8BitplaneReduce,
+            ]
+        );
+        assert_eq!(fused.derived_params.len(), 3);
+
+        // Below threshold, escaping logits, or Q4 weights stay unfused.
+        for plan in [
+            build(1024, false, false),
+            build(4096, false, true),
+            build(4096, true, false),
+        ] {
+            assert!(
+                !plan
+                    .dispatches
+                    .iter()
+                    .any(|d| d.shader == ShaderEntry::Q8BitplaneStage1)
+            );
+            assert!(plan.derived_params.is_empty());
         }
     }
 

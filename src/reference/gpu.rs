@@ -340,6 +340,10 @@ fn packed_gradient(session: &crate::Session, name: &str) -> Option<Vec<f32>> {
         ParamTransform::VerticalConcat => {
             Some(grad[offset * width..(offset + extent) * width].to_vec())
         }
+        // Inference-only bit-plane projections have no gradient.
+        ParamTransform::Q8BitplaneHi
+        | ParamTransform::Q8BitplaneLo
+        | ParamTransform::Q8BitplaneRho => None,
     }
 }
 

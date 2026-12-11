@@ -9,8 +9,8 @@
 
 use super::{
     AttentionParams, BufferRef, Dispatch, DispatchParams, ExecutionPlan, Kernel, ShaderEntry,
-    WeightFormat, fuse_rmsnorm_into_add, fuse_rmsnorm_into_gemv, fuse_rmsnorm_prologues,
-    fuse_swiglu_into_gemv, schedule_dispatches, stages,
+    WeightFormat, fuse_q8_gemv_argmax, fuse_rmsnorm_into_add, fuse_rmsnorm_into_gemv,
+    fuse_rmsnorm_prologues, fuse_swiglu_into_gemv, schedule_dispatches, stages,
 };
 use crate::codegen::{
     CoopCaps, CoopConfig, CooperativeMatmulShape, MatrixTypes, WorkgroupMatmulShape,
@@ -311,6 +311,7 @@ fn select_target_variants(plan: &mut ExecutionPlan, target: &matmul::Target, fus
         fuse_rmsnorm_into_add(plan);
         fuse_rmsnorm_into_gemv(plan);
         fuse_swiglu_into_gemv(plan);
+        fuse_q8_gemv_argmax(plan);
     }
     // Aligned native-f32 products share 64-row tiles between four subgroups.
     // Up to 16 K partitions of at least 128 each raise small outputs toward

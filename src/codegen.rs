@@ -814,6 +814,10 @@ pub enum ShaderGroup {
     CachedBlockAttention,
     ChunkedRelativeAttention,
     PrefixLast,
+    Q8BitplanePackNorm,
+    Q8BitplaneStage1,
+    Q8BitplaneStage2,
+    Q8BitplaneReduce,
     RoPEDynamic,
     MaxPool2d,
     MaxPool2dGrad,
@@ -1040,6 +1044,40 @@ pub fn generate_module(group: ShaderGroup, knobs: MatmulKnobs) -> ShaderModule {
             ShaderModule::new(include_str!("shaders/chunked_relative_attention.wgsl"))
         }
         ShaderGroup::PrefixLast => ShaderModule::new(include_str!("shaders/prefix_last.wgsl")),
+        ShaderGroup::Q8BitplanePackNorm => {
+            ShaderModule::new(include_str!("shaders/q8_bitplane_pack_norm.wgsl"))
+        }
+        ShaderGroup::Q8BitplaneStage1 | ShaderGroup::Q8BitplaneStage2 => {
+            const NIBBLE4_DOT_HELPER: &str = r#"
+fn dot_nibble4_block(p0: u32, p1: u32, p2: u32, p3: u32, u: array<u32, 8>) -> i32 {
+    var sumi = dot_q4_q8_packed(p0 & 0x0F0F0F0Fu, u[0]) + dot_q4_q8_packed((p0 >> 4u) & 0x0F0F0F0Fu, u[4]);
+    sumi += dot_q4_q8_packed(p1 & 0x0F0F0F0Fu, u[1]) + dot_q4_q8_packed((p1 >> 4u) & 0x0F0F0F0Fu, u[5]);
+    sumi += dot_q4_q8_packed(p2 & 0x0F0F0F0Fu, u[2]) + dot_q4_q8_packed((p2 >> 4u) & 0x0F0F0F0Fu, u[6]);
+    sumi += dot_q4_q8_packed(p3 & 0x0F0F0F0Fu, u[3]) + dot_q4_q8_packed((p3 >> 4u) & 0x0F0F0F0Fu, u[7]);
+    return sumi;
+}
+"#;
+            let dot_helpers = if knobs.integer_dot {
+                include_str!("shaders/matmul_gemv_int_dot_packed.wgsl")
+            } else {
+                include_str!("shaders/matmul_gemv_int_dot_scalar.wgsl")
+            };
+            let src = if group == ShaderGroup::Q8BitplaneStage1 {
+                include_str!("shaders/q8_bitplane_stage1.wgsl")
+            } else {
+                include_str!("shaders/q8_bitplane_stage2.wgsl")
+            };
+            ShaderModule::new(&preprocess(
+                src,
+                &[
+                    ("$PACKED_DOT_HELPER", dot_helpers),
+                    ("$NIBBLE4_DOT_HELPER", NIBBLE4_DOT_HELPER),
+                ],
+            ))
+        }
+        ShaderGroup::Q8BitplaneReduce => {
+            ShaderModule::new(include_str!("shaders/q8_bitplane_reduce.wgsl"))
+        }
         ShaderGroup::RoPEDynamic => ShaderModule::new(
             &include_str!("shaders/rope_dynamic.wgsl").replace("$PARAMS", ROPE_PARAMS_WGSL),
         ),
@@ -4985,6 +5023,18 @@ mod tests {
                     vec!["src_a", "src_b", "bias", "relative_k", "dst", "params"]
                 }
                 ShaderEntry::PrefixLast => vec!["src", "valid_len_buf", "dst", "params"],
+                ShaderEntry::Q8BitplanePackNorm => {
+                    vec!["source", "packed_a", "g_state", "params"]
+                }
+                ShaderEntry::Q8BitplaneStage1 => {
+                    vec![
+                        "packed_a", "hi_plane", "rho", "tile_hi", "g_state", "params",
+                    ]
+                }
+                ShaderEntry::Q8BitplaneStage2 => vec![
+                    "packed_a", "hi_plane", "lo_plane", "tile_hi", "g_state", "surv_out", "params",
+                ],
+                ShaderEntry::Q8BitplaneReduce => vec!["g_state", "surv_out", "out_best"],
                 ShaderEntry::GroupNorm | ShaderEntry::GroupNormSilu => {
                     vec!["src", "src_b", "bias", "dst", "params"]
                 }
@@ -5158,6 +5208,10 @@ mod tests {
             ShaderEntry::CachedBlockAttentionCombine,
             ShaderEntry::ChunkedRelativeAttention,
             ShaderEntry::PrefixLast,
+            ShaderEntry::Q8BitplanePackNorm,
+            ShaderEntry::Q8BitplaneStage1,
+            ShaderEntry::Q8BitplaneStage2,
+            ShaderEntry::Q8BitplaneReduce,
             ShaderEntry::RoPEDynamic,
             ShaderEntry::RoPEDynamicFactors,
             ShaderEntry::RoPEPositions,
@@ -5691,6 +5745,29 @@ mod tests {
                     .validate(&m.module)
                     .unwrap_or_else(|e| panic!("{group:?} hd={hd} f16_kv: {e:#?}"));
                 assert!(m.source.contains("unpack2x16float"));
+            }
+        }
+    }
+
+    #[test]
+    fn q8_bitplane_shaders_validate() {
+        let caps = naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32;
+        let flags = naga::valid::ValidationFlags::all() ^ naga::valid::ValidationFlags::BINDINGS;
+        for packed_dot in [true, false] {
+            let knobs = MatmulKnobs {
+                integer_dot: packed_dot,
+                ..MatmulKnobs::default()
+            };
+            for group in [
+                ShaderGroup::Q8BitplanePackNorm,
+                ShaderGroup::Q8BitplaneStage1,
+                ShaderGroup::Q8BitplaneStage2,
+                ShaderGroup::Q8BitplaneReduce,
+            ] {
+                let m = generate_module(group, knobs);
+                naga::valid::Validator::new(flags, caps)
+                    .validate(&m.module)
+                    .unwrap_or_else(|e| panic!("{group:?} packed={packed_dot}: {e:#?}"));
             }
         }
     }

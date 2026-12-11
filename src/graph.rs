@@ -996,6 +996,12 @@ pub enum ParamTransform {
     HorizontalConcat,
     /// Vertical concatenation: append dense source rows without transposing.
     VerticalConcat,
+    /// Split Q8_0 weight into its packed high-nibble + f16-scale plane (`[N*(K/32)*5]` u32).
+    Q8BitplaneHi,
+    /// Split Q8_0 weight into its packed low-nibble plane (`[N*(K/32)*4]` u32).
+    Q8BitplaneLo,
+    /// Per-column residual L2 norm bound `rho` (`[N]` f32) for Q8 bit-plane pruning.
+    Q8BitplaneRho,
 }
 
 /// A derived parameter is created by the optimizer when fusing ops

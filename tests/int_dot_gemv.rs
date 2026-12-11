@@ -1236,3 +1236,224 @@ fn small_batch_int_dot_keeps_unary_epilogue_separate() {
         }
     }
 }
+
+#[test]
+fn q8_bitplane_vocab_head_matches_exact_q8_gemv_argmax() {
+    for &(k, n, target_col) in &[(64usize, 4096usize, 2777usize), (576, 4096, 1337)] {
+        let (packed, deq) = q8_weight(k, n, 701 + k as u32);
+
+        let target_row: Vec<f32> = (0..k).map(|i| deq[i * n + target_col]).collect();
+        let mut rng = crate::support::data::Pcg::new(907 + k as u32);
+        let noise: Vec<f32> = (0..k)
+            .map(|_| ((rng.next_u32() % 2001) as f32 - 1000.0) * 0.001)
+            .collect();
+        let peaked: Vec<f32> = target_row
+            .iter()
+            .zip(&noise)
+            .map(|(t, z)| t * 2.5 + z * 0.5)
+            .collect();
+        let tight: Vec<f32> = target_row
+            .iter()
+            .zip(&noise)
+            .map(|(t, z)| t * 0.15 + z)
+            .collect();
+        let zero = vec![0.0f32; k];
+
+        // Baseline: unfused Q8 integer-dot GEMV + host argmax (LANES=32 Tree, matching Stage 2).
+        let mut g_base = Graph::new();
+        let bx = g_base.input("x", &[1, k]);
+        let bw = g_base.parameter_q8("w", &[k, n]);
+        let by = g_base.matmul(bx, bw);
+        g_base.set_outputs(vec![by]);
+        let mut base_cfg = crate::support::gpu::inference_config();
+        base_cfg.options.quantized_activations = true;
+        base_cfg.options.gemv_shape = Some(meganeura::GemvShape {
+            threads: 32,
+            reduction: meganeura::GemvReduction::Tree,
+            bt_rows: 1,
+            column_groups: 1,
+        });
+        let (mut base_sess, _) = meganeura::build(&g_base, base_cfg);
+        base_sess.set_parameter_packed("w", &packed);
+
+        // Ordinary graph: `argmax_inner(matmul(x, w_q8))` automatically fuses
+        // into the 2-stage bit-plane vocab head via `fuse_q8_gemv_argmax` + `derived_params`.
+        let mut g_bp = Graph::new();
+        let x = g_bp.input("x", &[1, k]);
+        let w = g_bp.parameter_q8("w", &[k, n]);
+        let logits = g_bp.matmul(x, w);
+        let best = g_bp.argmax_inner(logits);
+        g_bp.set_outputs(vec![best]);
+        let (mut bp_sess, _) = meganeura::build(&g_bp, crate::support::gpu::inference_config());
+        assert!(
+            bp_sess
+                .plan()
+                .dispatches
+                .iter()
+                .any(|d| d.shader == meganeura::compile::ShaderEntry::Q8BitplaneStage1),
+            "expected ArgMaxInner(MatMul_Q8) to fuse into Q8BitplaneStage1"
+        );
+        bp_sess.set_parameter_packed("w", &packed);
+
+        for (profile, act) in [
+            ("peaked", &peaked),
+            ("tight", &tight),
+            ("flat_random", &noise),
+            ("zero", &zero),
+        ] {
+            base_sess.set_input("x", act);
+            base_sess.step();
+            base_sess.wait();
+            let logits = base_sess.read_output(n);
+            let mut base_idx = 0usize;
+            let mut base_val = f32::NEG_INFINITY;
+            for (idx, &v) in logits.iter().enumerate() {
+                if v > base_val {
+                    base_val = v;
+                    base_idx = idx;
+                }
+            }
+
+            bp_sess.set_input("x", act);
+            bp_sess.step();
+            bp_sess.wait();
+            let bp_idx = bp_sess.read_output(1)[0] as usize;
+            assert_eq!(
+                bp_idx, base_idx,
+                "k={k} n={n} {profile}: argmax mismatch bp={bp_idx} vs base=({base_idx}, {base_val})"
+            );
+
+            // Verify Stage 1 actually prunes tiles on a peaked vocab head.
+            if k == 576 && profile == "peaked" {
+                let g_state_buf = bp_sess
+                    .plan()
+                    .dispatches
+                    .iter()
+                    .find(|d| d.shader == meganeura::compile::ShaderEntry::Q8BitplaneReduce)
+                    .expect("Q8BitplaneReduce dispatch")
+                    .input_buffers[0];
+                let mut state = [0.0f32; 3];
+                bp_sess.read_buffer(g_state_buf, &mut state);
+                let survivors = state[1].to_bits();
+                let n_tiles = n.div_ceil(16) as u32;
+                assert!(
+                    survivors >= 1 && survivors < n_tiles / 2,
+                    "expected Stage 1 to prune most tiles on peaked N={n}, got {survivors}/{n_tiles}"
+                );
+            }
+        }
+
+        // Also verify the dense `set_parameter` upload path populates the
+        // derived bit-plane buffers and preserves the peaked winner.
+        if k == 64 {
+            bp_sess.set_parameter("w", &deq);
+            bp_sess.set_input("x", &peaked);
+            bp_sess.step();
+            bp_sess.wait();
+            assert_eq!(bp_sess.read_output(1)[0] as usize, target_col);
+        }
+    }
+}
+
+/// Regression tests for edge cases in Stage-1 Cauchy-Schwarz pruning:
+/// 1. `rho == 0` ties with different block scales (`dw=3, q=8` vs `dw=1, q=24`)
+///    must not prune the lowest tied tile due to Stage-1 subtraction rounding.
+/// 2. Tiny activations (`1e-24`, whose squares underflow f32) and huge
+///    activations (`1e20`, whose squares overflow f32) must not zero/corrupt
+///    `||x_q8||_2` and discard a unique winner.
+#[test]
+fn q8_bitplane_vocab_head_preserves_winner_on_zero_rho_ties_and_extreme_scales() {
+    let (k, n) = (32usize, 4096usize);
+    let make_packed_two_tiles = |d0: f32, q0: i8, d1: f32, q1: i8| -> Vec<u8> {
+        let mut packed = Vec::with_capacity(n * Q8_BLOCK_BYTES);
+        for col in 0..n {
+            let mut block = vec![0u8; Q8_BLOCK_BYTES];
+            if col < 16 {
+                block[0..2].copy_from_slice(&half::f16::from_f32(d0).to_bits().to_le_bytes());
+                block[4..].fill(q0 as u8);
+            } else if col < 32 {
+                block[0..2].copy_from_slice(&half::f16::from_f32(d1).to_bits().to_le_bytes());
+                block[4..].fill(q1 as u8);
+            }
+            // Columns 32..n stay zero (scale=0, q=0 -> logit 0.0, below positive winners).
+            packed.extend_from_slice(&block);
+        }
+        packed
+    };
+
+    let cases: [(&str, Vec<u8>, Vec<f32>, usize); 3] = [
+        (
+            "rho_zero_tie",
+            make_packed_two_tiles(3.0, 8, 1.0, 24),
+            vec![0.01_f32 * 9.0; 32],
+            0,
+        ),
+        (
+            "norm_underflow_1e_24",
+            make_packed_two_tiles(1.0, 16, 2.0, 15),
+            vec![1e-24_f32; 32],
+            16,
+        ),
+        (
+            "norm_overflow_1e20",
+            make_packed_two_tiles(1.0, 16, 2.0, 15),
+            vec![1e20_f32; 32],
+            16,
+        ),
+    ];
+
+    for (name, packed, act, expected_idx) in cases {
+        let mut g_base = Graph::new();
+        let bx = g_base.input("x", &[1, k]);
+        let bw = g_base.parameter_q8("w", &[k, n]);
+        let by = g_base.matmul(bx, bw);
+        g_base.set_outputs(vec![by]);
+        let mut base_cfg = crate::support::gpu::inference_config();
+        base_cfg.options.quantized_activations = true;
+        base_cfg.options.gemv_shape = Some(meganeura::GemvShape {
+            threads: 32,
+            reduction: meganeura::GemvReduction::Tree,
+            bt_rows: 1,
+            column_groups: 1,
+        });
+        let (mut base_sess, _) = meganeura::build(&g_base, base_cfg);
+        base_sess.set_parameter_packed("w", &packed);
+        base_sess.set_input("x", &act);
+        base_sess.step();
+        base_sess.wait();
+        let logits = base_sess.read_output(n);
+        let mut base_idx = 0usize;
+        let mut base_val = f32::NEG_INFINITY;
+        for (idx, &v) in logits.iter().enumerate() {
+            if v > base_val {
+                base_val = v;
+                base_idx = idx;
+            }
+        }
+        assert_eq!(base_idx, expected_idx, "{name}: baseline index sanity");
+
+        let mut g_bp = Graph::new();
+        let x = g_bp.input("x", &[1, k]);
+        let w = g_bp.parameter_q8("w", &[k, n]);
+        let logits = g_bp.matmul(x, w);
+        let best = g_bp.argmax_inner(logits);
+        g_bp.set_outputs(vec![best]);
+        let (mut bp_sess, _) = meganeura::build(&g_bp, crate::support::gpu::inference_config());
+        assert!(
+            bp_sess
+                .plan()
+                .dispatches
+                .iter()
+                .any(|d| d.shader == meganeura::compile::ShaderEntry::Q8BitplaneStage1)
+        );
+        bp_sess.set_parameter_packed("w", &packed);
+        bp_sess.set_input("x", &act);
+        bp_sess.step();
+        bp_sess.wait();
+        let bp_idx = bp_sess.read_output(1)[0] as usize;
+        assert_eq!(
+            bp_idx, base_idx,
+            "{name}: argmax mismatch bp={bp_idx} vs base=({base_idx}, {base_val})"
+        );
+    }
+}

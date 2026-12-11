@@ -132,6 +132,9 @@ fn plan_updates<'a>(
                     let (columns, start, rows) = match *transform {
                         ParamTransform::VerticalConcat => (shape[1], offset * shape[1], extent),
                         ParamTransform::HorizontalConcat => (extent, offset, shape[0]),
+                        ParamTransform::Q8BitplaneHi
+                        | ParamTransform::Q8BitplaneLo
+                        | ParamTransform::Q8BitplaneRho => return Err(unsupported()),
                     };
                     debug_assert_eq!(rows * columns, len);
                     debug_assert!(start + (rows - 1) * shape[1] + columns <= capacity);

@@ -214,3 +214,90 @@ pub fn dequantize_q8_0(buf: &[u8], rows: usize, cols: usize) -> Vec<f32> {
     }
     out
 }
+
+/// Split bit-plane representation of a Meganeura Q8 weight matrix `[K, N]`
+/// (`K % 32 == 0`, `N % 4 == 0`) for exact 2-stage argmax decode.
+///
+/// Each signed int8 weight `q in [-128..127]` decomposes losslessly into two
+/// 4-bit unsigned nibble planes:
+///   `hi_nib = (q >> 4) + 8 in [0..15]`
+///   `lo_nib = q & 15 in [0..15]`
+/// so `q = 16 * hi_nib + lo_nib - 128 = (16 * hi_nib - 120) + (lo_nib - 8)`.
+///
+/// Stage 1 streams only `hi_plane` (20 bytes/block, 55.6% of Q8_0 traffic) and
+/// uses the per-column residual L2 norm `rho` for exact Cauchy-Schwarz pruning;
+/// Stage 2 evaluates surviving tiles from `hi_plane` + `lo_plane` (total
+/// 36 bytes/block, identical to Q8_0 plus `4 * N` bytes for `rho`).
+#[derive(Clone, Debug)]
+pub(crate) struct Q8BitplaneWeights {
+    pub(crate) hi_plane: Vec<u32>,
+    pub(crate) lo_plane: Vec<u32>,
+    pub(crate) rho: Vec<f32>,
+}
+
+impl Q8BitplaneWeights {
+    /// Losslessly repack column-major Meganeura Q8 bytes (`N * (K/32) * 36`
+    /// bytes, matching `quantize_q8_0` and `GgufTensor::to_packed` for Q8_0)
+    /// into split high/low bit planes plus per-column residual bounds `rho`.
+    pub(crate) fn from_q8_packed(q8_bytes: &[u8], k: usize, n: usize) -> Self {
+        assert!(
+            k > 0 && k.is_multiple_of(32),
+            "K must be a positive multiple of 32"
+        );
+        assert!(
+            n > 0 && n.is_multiple_of(4),
+            "N must be a positive multiple of 4"
+        );
+        let blocks = k / 32;
+        assert_eq!(
+            q8_bytes.len(),
+            n * blocks * 36,
+            "expected {} Q8 bytes for [{k}, {n}], got {}",
+            n * blocks * 36,
+            q8_bytes.len()
+        );
+        let mut hi_plane = vec![0u32; n * blocks * 5];
+        let mut lo_plane = vec![0u32; n * blocks * 4];
+        let mut rho = vec![0.0f32; n];
+        for col in 0..n {
+            let mut r2 = 0.0f64;
+            for blk in 0..blocks {
+                let qbase = (col * blocks + blk) * 36;
+                let hbase = (col * blocks + blk) * 5;
+                let lbase = (col * blocks + blk) * 4;
+                let scale_bits = u16::from_le_bytes([q8_bytes[qbase], q8_bytes[qbase + 1]]);
+                let dw = f64::from(half::f16::from_bits(scale_bits).to_f32());
+                hi_plane[hbase] = u32::from(scale_bits);
+                let mut ws = [0i8; 32];
+                for e in 0..32 {
+                    let q = q8_bytes[qbase + 4 + e] as i8;
+                    ws[e] = q;
+                    let lo_c = ((i32::from(q) & 15) - 8) as f64;
+                    r2 += (dw * lo_c) * (dw * lo_c);
+                }
+                for j in 0..4 {
+                    let mut hw = 0u32;
+                    let mut lw = 0u32;
+                    for b in 0..4 {
+                        let q0 = i32::from(ws[j * 4 + b]);
+                        let q1 = i32::from(ws[16 + j * 4 + b]);
+                        let hi0 = ((q0 >> 4) + 8) as u32 & 0xF;
+                        let hi1 = ((q1 >> 4) + 8) as u32 & 0xF;
+                        let lo0 = (q0 & 0xF) as u32;
+                        let lo1 = (q1 & 0xF) as u32;
+                        hw |= (hi0 | (hi1 << 4)) << (b * 8);
+                        lw |= (lo0 | (lo1 << 4)) << (b * 8);
+                    }
+                    hi_plane[hbase + 1 + j] = hw;
+                    lo_plane[lbase + j] = lw;
+                }
+            }
+            rho[col] = (r2.sqrt() * 1.001) as f32;
+        }
+        Self {
+            hi_plane,
+            lo_plane,
+            rho,
+        }
+    }
+}

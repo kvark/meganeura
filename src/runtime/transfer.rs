@@ -22,12 +22,15 @@ impl Session {
         // Check regular parameters first
         for &(ref param_name, buf_ref) in &self.plan.param_buffers {
             if param_name == name {
-                if let Some(&(fmt, rows, cols)) = self.plan.weight_buffers.get(&buf_ref) {
-                    let packed = quantize::encode_parameter(name, data, fmt, rows, cols);
-                    self.upload_parameter_bytes(buf_ref, &packed);
-                } else {
-                    self.upload_parameter_bytes(buf_ref, bytemuck::cast_slice(data));
-                }
+                let packed_q8 =
+                    if let Some(&(fmt, rows, cols)) = self.plan.weight_buffers.get(&buf_ref) {
+                        let packed = quantize::encode_parameter(name, data, fmt, rows, cols);
+                        self.upload_parameter_bytes(buf_ref, &packed);
+                        (fmt == crate::compile::WeightFormat::Q8).then_some((packed, rows, cols))
+                    } else {
+                        self.upload_parameter_bytes(buf_ref, bytemuck::cast_slice(data));
+                        None
+                    };
 
                 // If this source param feeds a derived param, fill the
                 // derived buffer according to the transform type.
@@ -38,9 +41,19 @@ impl Session {
                     .filter(|entry| entry.1.iter().any(|s| s.0 == name))
                     .cloned()
                     .collect();
+                if let Some((ref q8_bytes, rows, cols)) = packed_q8 {
+                    let bitplane: Vec<_> = derived
+                        .iter()
+                        .map(|entry| (entry.0, entry.2.clone()))
+                        .collect();
+                    self.upload_q8_bitplane_derived(q8_bytes, rows, cols, &bitplane);
+                }
                 for (derived_buf, sources, transform) in derived {
                     let sources = sources.as_slice();
                     match transform {
+                        crate::graph::ParamTransform::Q8BitplaneHi
+                        | crate::graph::ParamTransform::Q8BitplaneLo
+                        | crate::graph::ParamTransform::Q8BitplaneRho => {}
                         crate::graph::ParamTransform::VerticalConcat => {
                             let ty = &self.plan.param_types[&derived_buf];
                             let bytes = match ty.dtype {
@@ -175,6 +188,15 @@ impl Session {
                 .filter(|entry| entry.1.iter().any(|s| s.0 == name))
                 .cloned()
                 .collect();
+            if let Some(&(crate::compile::WeightFormat::Q8, rows, cols)) =
+                self.plan.weight_buffers.get(&buf_ref)
+            {
+                let bitplane: Vec<_> = derived
+                    .iter()
+                    .map(|entry| (entry.0, entry.2.clone()))
+                    .collect();
+                self.upload_q8_bitplane_derived(data, rows, cols, &bitplane);
+            }
             for (derived_buf, sources, transform) in derived {
                 match transform {
                     crate::graph::ParamTransform::HorizontalConcat => {
@@ -183,11 +205,55 @@ impl Session {
                     crate::graph::ParamTransform::VerticalConcat => {
                         self.copy_parameter_rows(derived_buf, name, data, &sources);
                     }
+                    crate::graph::ParamTransform::Q8BitplaneHi
+                    | crate::graph::ParamTransform::Q8BitplaneLo
+                    | crate::graph::ParamTransform::Q8BitplaneRho => {}
                 }
             }
             return;
         }
         panic!("unknown parameter: {name}");
+    }
+
+    fn upload_q8_bitplane_derived(
+        &self,
+        q8_bytes: &[u8],
+        rows: usize,
+        cols: usize,
+        derived: &[(BufferRef, crate::graph::ParamTransform)],
+    ) {
+        let has_bitplane = derived.iter().any(|entry| {
+            matches!(
+                entry.1,
+                crate::graph::ParamTransform::Q8BitplaneHi
+                    | crate::graph::ParamTransform::Q8BitplaneLo
+                    | crate::graph::ParamTransform::Q8BitplaneRho
+            )
+        });
+        if !has_bitplane {
+            return;
+        }
+        let packed = quantize::Q8BitplaneWeights::from_q8_packed(q8_bytes, rows, cols);
+        for &(derived_buf, ref transform) in derived {
+            match *transform {
+                crate::graph::ParamTransform::Q8BitplaneHi => {
+                    self.upload_parameter_bytes(
+                        derived_buf,
+                        bytemuck::cast_slice(&packed.hi_plane),
+                    );
+                }
+                crate::graph::ParamTransform::Q8BitplaneLo => {
+                    self.upload_parameter_bytes(
+                        derived_buf,
+                        bytemuck::cast_slice(&packed.lo_plane),
+                    );
+                }
+                crate::graph::ParamTransform::Q8BitplaneRho => {
+                    self.upload_parameter_bytes(derived_buf, bytemuck::cast_slice(&packed.rho));
+                }
+                _ => {}
+            }
+        }
     }
 
     pub(super) fn copy_parameter_rows(

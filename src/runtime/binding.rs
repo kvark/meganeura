@@ -11,6 +11,7 @@ use super::{
     MatMulData, MatMulParams, MatMulPrologue2Data, MatMulRmsNormData, MatMulRmsNormParams,
     MaxPool2dData, MaxPool2dGradData, MaxPool2dParams, MulPerChannelData, MulPerChannelParams,
     MultiHeadAttnData, MultiHeadAttnGradData, MultiHeadAttnGradKVData, PrefixLastData,
+    Q8BitplanePackNormData, Q8BitplaneReduceData, Q8BitplaneStage1Data, Q8BitplaneStage2Data,
     ReductionParams, ReductionPass1Data, ReductionPass2RowData, RmsNormAddData, RmsNormData,
     RoPEData, RoPEDynamicData, RoPEDynamicFactorsData, RoPEParams, ScatterAddAtomicData,
     ScatterAddData, ScatterAddParams, Session, SoftmaxParams, TernaryData, TransposeData,
@@ -1085,6 +1086,69 @@ impl Session {
                             k: 0,
                             _pad: 0,
                         },
+                    },
+                );
+            }
+            ShaderEntry::Q8BitplanePackNorm => {
+                pc.bind(
+                    0,
+                    &Q8BitplanePackNormData {
+                        source: buf(dispatch.input_buffers[0]),
+                        packed_a: buf(dispatch.output_buffer),
+                        g_state: buf(dispatch.extra_outputs[0]),
+                        params: MatMulParams {
+                            m: dispatch.params[0],
+                            n: dispatch.params[1],
+                            k: dispatch.params[2],
+                            _pad: 0,
+                        },
+                    },
+                );
+            }
+            ShaderEntry::Q8BitplaneStage1 => {
+                pc.bind(
+                    0,
+                    &Q8BitplaneStage1Data {
+                        packed_a: buf(dispatch.input_buffers[0]),
+                        hi_plane: buf(dispatch.input_buffers[1]),
+                        rho: buf(dispatch.input_buffers[2]),
+                        tile_hi: buf(dispatch.output_buffer),
+                        g_state: buf(dispatch.extra_outputs[0]),
+                        params: MatMulParams {
+                            m: dispatch.params[0],
+                            n: dispatch.params[1],
+                            k: dispatch.params[2],
+                            _pad: 0,
+                        },
+                    },
+                );
+            }
+            ShaderEntry::Q8BitplaneStage2 => {
+                pc.bind(
+                    0,
+                    &Q8BitplaneStage2Data {
+                        packed_a: buf(dispatch.input_buffers[0]),
+                        hi_plane: buf(dispatch.input_buffers[1]),
+                        lo_plane: buf(dispatch.input_buffers[2]),
+                        tile_hi: buf(dispatch.input_buffers[3]),
+                        g_state: buf(dispatch.extra_outputs[0]),
+                        surv_out: buf(dispatch.output_buffer),
+                        params: MatMulParams {
+                            m: dispatch.params[0],
+                            n: dispatch.params[1],
+                            k: dispatch.params[2],
+                            _pad: 0,
+                        },
+                    },
+                );
+            }
+            ShaderEntry::Q8BitplaneReduce => {
+                pc.bind(
+                    0,
+                    &Q8BitplaneReduceData {
+                        g_state: buf(dispatch.input_buffers[0]),
+                        surv_out: buf(dispatch.input_buffers[1]),
+                        out_best: buf(dispatch.output_buffer),
                     },
                 );
             }
