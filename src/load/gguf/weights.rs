@@ -268,9 +268,15 @@ fn load_one(
     config: &ModelConfig,
     report: &mut LoadReport,
 ) -> Result<(), GgufError> {
-    // The table is a list of rows, already in the orientation the gather
-    // wants, and is declared f16 however the file stores it.
+    // Keep Q8_0 embedding tables in their packed Q8_0 layout when `graph`
+    // declared `TOKEN_EMBD` as Q8_0; other formats dequantize to f16 rows.
     if name == graph::TOKEN_EMBD {
+        if graph::embed_tensor_uses_q8(tensor, config) {
+            let (_dtype, bytes) = tensor.to_packed()?;
+            session.set_parameter_packed(name, &bytes);
+            report.packed += 1;
+            return Ok(());
+        }
         let values = tensor.to_f32_rows()?;
         expect_len(name, values.len(), config.vocab_size * config.hidden_size)?;
         session.set_parameter(name, &values);

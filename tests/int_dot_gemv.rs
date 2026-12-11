@@ -1457,3 +1457,84 @@ fn q8_bitplane_vocab_head_preserves_winner_on_zero_rho_ties_and_extreme_scales()
         );
     }
 }
+
+/// Q8_0 embedding gather (`embedding_q8`) matches CPU dequantization and shares
+/// one Q8_0 weight parameter cleanly with a tied `matmul + argmax_inner`
+/// fused into the 2-stage bit-plane vocab head.
+#[test]
+fn q8_bitplane_tied_embedding_q8_gather_and_greedy_head() {
+    let (k, n) = (64usize, 4096usize);
+    let (packed, deq) = q8_weight(k, n, 1337);
+
+    // 1. Standalone Q8 embedding gather matches `deq[col * k ..]` (`[k, n]` column `tok`).
+    let mut g_emb = Graph::new();
+    let idx = g_emb.input_u32("tok", &[3]);
+    let tbl = g_emb.parameter_q8("embed", &[k, n]);
+    let gathered = g_emb.embedding_q8(idx, tbl);
+    g_emb.set_outputs(vec![gathered]);
+    let (mut emb_sess, _) = meganeura::build(&g_emb, crate::support::gpu::inference_config());
+    emb_sess.set_parameter_packed("embed", &packed);
+    let tokens = [0u32, 1234, 4095];
+    emb_sess.set_input_u32("tok", &tokens);
+    emb_sess.step();
+    emb_sess.wait();
+    let got = emb_sess.read_output(tokens.len() * k);
+    for (row, &tok) in tokens.iter().enumerate() {
+        for c in 0..k {
+            let want = deq[c * n + tok as usize];
+            let actual = got[row * k + c];
+            assert!(
+                (actual - want).abs() <= 1e-6,
+                "tok={tok} c={c}: got {actual} want {want}"
+            );
+        }
+    }
+
+    // 2. Tied `embedding_q8 -> matmul -> argmax_inner` fuses into Q8Bitplane*
+    //    and returns the exact same token as full logits argmax.
+    let mut g_logits = Graph::new();
+    let t0 = g_logits.input_u32("tok", &[1]);
+    let w0 = g_logits.parameter_q8("embed", &[k, n]);
+    let h0 = g_logits.embedding_q8(t0, w0);
+    let y0 = g_logits.matmul(h0, w0);
+    g_logits.set_outputs(vec![y0]);
+    let (mut base_sess, _) = meganeura::build(&g_logits, crate::support::gpu::inference_config());
+    base_sess.set_parameter_packed("embed", &packed);
+
+    let mut g_greedy = Graph::new();
+    let t1 = g_greedy.input_u32("tok", &[1]);
+    let w1 = g_greedy.parameter_q8("embed", &[k, n]);
+    let h1 = g_greedy.embedding_q8(t1, w1);
+    let y1 = g_greedy.matmul(h1, w1);
+    let best = g_greedy.argmax_inner(y1);
+    g_greedy.set_outputs(vec![best]);
+    let (mut greedy_sess, _) = meganeura::build(&g_greedy, crate::support::gpu::inference_config());
+    assert!(
+        greedy_sess
+            .plan()
+            .dispatches
+            .iter()
+            .any(|d| d.shader == meganeura::compile::ShaderEntry::Q8BitplaneStage1),
+        "expected tied embedding_q8 + matmul + argmax_inner to fuse"
+    );
+    greedy_sess.set_parameter_packed("embed", &packed);
+
+    for tok in [7u32, 2048, 4095] {
+        base_sess.set_input_u32("tok", &[tok]);
+        base_sess.step();
+        base_sess.wait();
+        let logits = base_sess.read_output(n);
+        let base_idx = logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0;
+
+        greedy_sess.set_input_u32("tok", &[tok]);
+        greedy_sess.step();
+        greedy_sess.wait();
+        let greedy_idx = greedy_sess.read_output(1)[0] as usize;
+        assert_eq!(greedy_idx, base_idx, "tok={tok}: tied greedy head mismatch");
+    }
+}

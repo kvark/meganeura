@@ -26,16 +26,38 @@ fn main() {
         std::process::exit(2);
     }
 
+    let args: Vec<String> = std::env::args().collect();
+    let greedy = args.iter().any(|a| a == "--greedy");
+    let weights = args
+        .iter()
+        .position(|a| a == "--weights")
+        .and_then(|i| args.get(i + 1))
+        .map(|s| match s.as_str() {
+            "f32" => smollm2::ProjectionWeights::F32,
+            "q4" => smollm2::ProjectionWeights::Q4,
+            "q8" => smollm2::ProjectionWeights::Q8,
+            other => {
+                eprintln!("unknown --weights `{other}` (expected f32, q4, or q8)");
+                std::process::exit(2);
+            }
+        })
+        .unwrap_or(smollm2::ProjectionWeights::F32);
+
     let config = smollm2::Config::smollm2_135m();
     let max_seq_len = 128;
 
     eprintln!(
-        "building SmolLM2-135M decode graph (max_seq_len={})",
-        max_seq_len
+        "building SmolLM2-135M decode graph (max_seq_len={max_seq_len}, weights={weights:?}, greedy={greedy})",
     );
     let mut g = Graph::new();
-    let (logits, _k_caches, _v_caches) = smollm2::build_decode_graph(&mut g, &config, max_seq_len);
-    g.set_outputs(vec![logits]);
+    let (logits, _k_caches, _v_caches) =
+        smollm2::build_decode_graph_with(&mut g, &config, max_seq_len, weights);
+    let out = if greedy {
+        g.argmax_inner(logits)
+    } else {
+        logits
+    };
+    g.set_outputs(vec![out]);
 
     eprintln!("compiling...");
     let mut session = meganeura::build(&g, meganeura::SessionConfig::inference_from_env()).0;
@@ -51,9 +73,24 @@ fn main() {
     // after exp(x - max) = exp(0 - 0) = 1, fine actually, but set
     // small values for realism).
     eprintln!("filling weights with small random values...");
+    let derived_bufs: std::collections::HashSet<_> = session
+        .plan()
+        .derived_params
+        .iter()
+        .map(|entry| entry.0)
+        .collect();
     let param_buffers = session.plan().param_buffers.clone();
     for (name, buf_ref) in &param_buffers {
-        let n = session.plan().buffers[buf_ref.0 as usize] / 4;
+        if derived_bufs.contains(buf_ref) {
+            continue;
+        }
+        let n = session
+            .plan()
+            .param_types
+            .get(buf_ref)
+            .map_or(session.plan().buffers[buf_ref.0 as usize] / 4, |ty| {
+                ty.num_elements()
+            });
         let data: Vec<f32> = (0..n)
             .map(|i| {
                 let x = (i as u32).wrapping_mul(2654435761) as f32 / (1u32 << 31) as f32;

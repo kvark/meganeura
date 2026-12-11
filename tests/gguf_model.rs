@@ -1291,3 +1291,102 @@ fn greedy_generator_matches_host_argmax() {
     assert!(greedy.generate_tokens(&[0], &sampled).is_err());
     assert!(greedy.feed(&[0]).is_err());
 }
+
+/// Encode `values` (GGUF row-major `[N, K]`, `K % 32 == 0`) as GGML Q8_0 blocks
+/// (34 bytes per 32-element block: f16 scale + 32 signed int8 quants).
+fn quantize_ggml_q8_0(values: &[f32]) -> Vec<u8> {
+    assert!(values.len().is_multiple_of(32));
+    let mut out = Vec::with_capacity(values.len() / 32 * 34);
+    for block in values.as_chunks::<32>().0 {
+        let absmax = block.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        let d = absmax / 127.0;
+        let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
+        out.extend_from_slice(&half::f16::from_f32(d).to_le_bytes());
+        for &v in block {
+            let q = (v * inv_d).round().clamp(-128.0, 127.0) as i8;
+            out.push(q as u8);
+        }
+    }
+    out
+}
+
+/// GGUF tied Q8_0 `token_embd.weight` keeps its packed Q8_0 encoding (both
+/// `embedding_q8` and Q8 LM head) and `GeneratorOptions::greedy` fuses the
+/// 2-stage bit-plane vocab head across prefill and decode while generating the
+/// exact same token sequence as full-logits greedy decoding.
+#[test]
+fn gguf_q8_tied_embedding_and_greedy_generator_match_logits() {
+    let mut model = tiny_llama();
+    // Use a vocab-sized (4096) Q8_0 tied `token_embd.weight` so both prefill
+    // and decode cross `Q8_BITPLANE_MIN_COLS` and exercise shared derived
+    // bit-plane parameters between prefill and decode. Use a non-periodic hash
+    // so every token column is distinct.
+    let vocab = 4096usize;
+    let embd_values: Vec<f32> = (0..HIDDEN * vocab)
+        .map(|i| {
+            let mut x = (i as u32).wrapping_mul(747796405).wrapping_add(2891336453);
+            x = ((x >> ((x >> 28) + 4)) ^ x).wrapping_mul(277803737);
+            x ^= x >> 22;
+            ((x as f32 / u32::MAX as f32) - 0.5) * 0.5
+        })
+        .collect();
+    model.tensors.insert(
+        "token_embd.weight".to_string(),
+        GgufTensor::new(
+            vec![HIDDEN, vocab],
+            GgmlType::Q8_0,
+            quantize_ggml_q8_0(&embd_values),
+        ),
+    );
+    // Drop tokenizer metadata so `ModelConfig` derives `vocab_size` from
+    // `token_embd.weight` (`4096`) instead of the 32-token synthetic vocab.
+    model.metadata.remove("tokenizer.ggml.tokens");
+    model.metadata.remove("tokenizer.ggml.merges");
+    model.metadata.remove("tokenizer.ggml.model");
+
+    let mut full = Generator::with_options(
+        &model,
+        &GeneratorOptions {
+            max_seq_len: 32,
+            prefill_block: 4,
+            greedy: false,
+            ..Default::default()
+        },
+    )
+    .expect("full generator");
+    let mut greedy = Generator::with_options(
+        &model,
+        &GeneratorOptions {
+            max_seq_len: 32,
+            prefill_block: 4,
+            greedy: true,
+            ..Default::default()
+        },
+    )
+    .expect("greedy generator");
+
+    // Verify `token_embd.weight` stayed packed rather than dequantized.
+    assert!(
+        full.load_report().packed >= 1,
+        "expected Q8_0 token_embd.weight to load packed"
+    );
+
+    let opts = GenerationOptions {
+        max_tokens: 6,
+        temperature: 0.0,
+        repeat_penalty: 1.0,
+        stop_at_end_of_generation: false,
+        ..Default::default()
+    };
+    let prompt = [0u32, 1, 2, 3, 4];
+    let want = full.generate_tokens(&prompt, &opts).unwrap();
+    let got = greedy.generate_tokens(&prompt, &opts).unwrap();
+    assert_eq!(got, want, "greedy generator diverged from logits argmax");
+
+    // Greedy generator refuses non-greedy sampling options cleanly.
+    let bad = GenerationOptions {
+        temperature: 0.8,
+        ..opts
+    };
+    assert!(greedy.generate_tokens(&[0], &bad).is_err());
+}

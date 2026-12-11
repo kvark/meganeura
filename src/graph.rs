@@ -2455,6 +2455,38 @@ impl Graph {
         self.add_node(Op::Embedding, vec![indices, table], ty)
     }
 
+    /// [`Self::embedding`] over a Meganeura `DType::Q8_0` parameter shaped
+    /// `[hidden, vocab]` (`hidden % 32 == 0`).
+    ///
+    /// Meganeura's Q8_0 packs 32-element blocks along `shape[0]` (`hidden`), so
+    /// each column `token_id` is `hidden / 32` contiguous blocks — the exact
+    /// same tensor `g.matmul(x, table)` consumes for a tied LM head.
+    #[track_caller]
+    pub fn embedding_q8(&mut self, indices: NodeId, table: NodeId) -> NodeId {
+        let idx_shape = &self.node(indices).ty.shape;
+        let tbl = self.node(table);
+        assert_eq!(
+            self.node(indices).ty.dtype,
+            DType::U32,
+            "embedding_q8 indices must be U32"
+        );
+        assert_eq!(
+            tbl.ty.dtype,
+            DType::Q8_0,
+            "embedding_q8 table must be Q8_0 (use parameter_q8)"
+        );
+        assert_eq!(idx_shape.len(), 1, "embedding_q8 indices must be 1D");
+        assert_eq!(tbl.ty.shape.len(), 2, "embedding_q8 table must be 2D");
+        let seq_len = idx_shape[0];
+        let hidden = tbl.ty.shape[0];
+        assert!(
+            hidden > 0 && hidden.is_multiple_of(32),
+            "embedding_q8 requires hidden ({hidden}) to be a positive multiple of 32"
+        );
+        let ty = TensorType::f32(vec![seq_len, hidden]);
+        self.add_node(Op::Embedding, vec![indices, table], ty)
+    }
+
     /// Store matrix weights as f16 for an inference graph.
     ///
     /// Converts every f32 parameter whose only uses are the weight operand of

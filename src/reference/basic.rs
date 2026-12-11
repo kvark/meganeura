@@ -407,7 +407,11 @@ fn nchw(node: &Node, t: &Tensor, channels: u32, spatial: usize) -> Result<usize,
     Ok(t.len() / plane)
 }
 
-pub(super) fn eval(node: &Node, ins: &[&Tensor]) -> Result<Vec<f64>, Error> {
+pub(super) fn eval(
+    graph: &crate::graph::Graph,
+    node: &Node,
+    ins: &[&Tensor],
+) -> Result<Vec<f64>, Error> {
     let arg = |i: usize| -> Result<&Tensor, Error> {
         ins.get(i)
             .copied()
@@ -762,14 +766,26 @@ pub(super) fn eval(node: &Node, ins: &[&Tensor]) -> Result<Vec<f64>, Error> {
         Op::GeGLUConcatGrad => glu_concat_grad(node, arg(0)?, arg(1)?, gelu, gelu_derivative)?,
         Op::Embedding => {
             let (indices, table) = (arg(0)?, arg(1)?);
-            let (vocab, dim) = rows_cols(table);
+            let q8_transposed = graph.node(node.inputs[1]).ty.dtype == crate::graph::DType::Q8_0;
+            let (vocab, dim) = if q8_transposed {
+                let (dim, vocab) = rows_cols(table);
+                (vocab, dim)
+            } else {
+                rows_cols(table)
+            };
             let mut out = Vec::with_capacity(indices.len() * dim);
             for i in 0..indices.len() {
                 let v = indices.index(i);
                 if v >= vocab {
                     return Err(invalid(node, format!("index {v} >= vocabulary {vocab}")));
                 }
-                out.extend_from_slice(&table.data[v * dim..(v + 1) * dim]);
+                if q8_transposed {
+                    for k in 0..dim {
+                        out.push(table.data[k * vocab + v]);
+                    }
+                } else {
+                    out.extend_from_slice(&table.data[v * dim..(v + 1) * dim]);
+                }
             }
             out
         }

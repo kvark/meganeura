@@ -116,7 +116,8 @@ pub struct BuildOptions {
     /// End the graph in `argmax_inner`, so output 0 is `[1, 1]` holding the
     /// winning token id (as `f32`) rather than `[1, vocab_size]` logits. A
     /// greedy decoder then reads 4 bytes back per step, not the whole
-    /// vocabulary. Defaults to `false`.
+    /// vocabulary. Enables the exact 2-stage Q8 bit-plane vocab head fusion
+    /// on Q8 LM heads. Defaults to `false`.
     pub greedy: bool,
 }
 
@@ -182,13 +183,23 @@ pub fn build_with_options(
     let position = g.input_u32("position", &[1]);
     let valid = g.input_u32("valid", &[1]);
 
-    // The embedding table is declared f16 whatever the file stores, because
-    // the gather has no block-quantized variant — and because a tied output
-    // head reads this same tensor through `matmul_bt`, which block formats
-    // cannot serve either (their blocks would run along N there, not K).
-    // f16 satisfies both and halves the bytes read per gathered row.
-    let embed = g.parameter_f16(TOKEN_EMBD, &[config.vocab_size, hidden]);
-    let mut x = g.embedding_f16(token_ids, embed);
+    // Keep Q8_0 embedding tables in their packed Q8_0 encoding when `hidden`
+    // is block-aligned: Meganeura's `[hidden, vocab]` Q8_0 layout matches
+    // GGUF's `[ne0=hidden, ne1=vocab]` bytes directly, lets `embedding_q8`
+    // gather rows without dequantizing to f16, and lets a tied LM head run
+    // the Q8 integer-dot GEMV (and bit-plane argmax fusion). Other formats
+    // fall back to f16, which satisfies both `embedding_f16` and `matmul_bt`.
+    let embed_q8 = embed_uses_q8(model, config);
+    let embed = if embed_q8 {
+        g.parameter_q8(TOKEN_EMBD, &[hidden, config.vocab_size])
+    } else {
+        g.parameter_f16(TOKEN_EMBD, &[config.vocab_size, hidden])
+    };
+    let mut x = if embed_q8 {
+        g.embedding_q8(token_ids, embed)
+    } else {
+        g.embedding_f16(token_ids, embed)
+    };
 
     // Gemma scales the embedding by sqrt(n_embd) on the way in. It is a
     // constant factor, so it folds into the graph rather than the weights —
@@ -530,9 +541,13 @@ pub fn build_with_options(
     let last = g.prefix_last(x, valid);
 
     let mut logits = if config.tie_word_embeddings {
-        // The table is [vocab, hidden] and `matmul_bt` wants B as [N, K],
-        // which is the same orientation — no transposed copy is needed.
-        g.matmul_bt(last, embed)
+        if embed_q8 {
+            g.matmul(last, embed)
+        } else {
+            // The table is [vocab, hidden] and `matmul_bt` wants B as [N, K],
+            // which is the same orientation — no transposed copy is needed.
+            g.matmul_bt(last, embed)
+        }
     } else {
         let head = projection(g, model, config, OUTPUT, &[hidden, config.vocab_size])?;
         project(g, last, head)
@@ -540,7 +555,8 @@ pub fn build_with_options(
 
     if options.greedy {
         // The softcap (`cap * tanh(x / cap)`, `cap > 0`) is strictly
-        // increasing, so the argmax is the same without it.
+        // increasing, so the argmax is the same without it, and without it
+        // `fuse_q8_gemv_argmax` can fuse a Q8 vocab head directly.
         logits = g.argmax_inner(logits);
     } else if let Some(cap) = config.final_logit_softcap {
         logits = softcap(g, logits, cap);
@@ -553,6 +569,19 @@ pub fn build_with_options(
         block_size,
         max_seq_len,
     })
+}
+
+/// Whether a [`TOKEN_EMBD`] tensor is kept in packed Q8_0 rather than dequantized to f16.
+pub(super) fn embed_tensor_uses_q8(tensor: &super::GgufTensor, config: &ModelConfig) -> bool {
+    config.hidden_size.is_multiple_of(32) && tensor.ggml_type == super::GgmlType::Q8_0
+}
+
+/// Whether [`TOKEN_EMBD`] in `model` is kept in packed Q8_0 rather than dequantized to f16.
+pub(super) fn embed_uses_q8(model: &GgufModel, config: &ModelConfig) -> bool {
+    model
+        .tensors
+        .get(TOKEN_EMBD)
+        .is_some_and(|t| embed_tensor_uses_q8(t, config))
 }
 
 /// The embedding table's tensor name, which is also the tied output head.

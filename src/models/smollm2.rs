@@ -12,9 +12,10 @@ use crate::graph::{Graph, NodeId};
 /// mirrors the published `config.json`.
 ///
 /// Only the seven per-layer projections (q/k/v/o, gate/up/down) and an
-/// untied `lm_head` are affected. The embedding table stays f32: it is
-/// read by `embedding`, which has no Q4 gather, and a tied `lm_head`
-/// shares it. Norm weights are one-dimensional and not worth packing.
+/// untied `lm_head` are affected by [`ProjectionWeights::Q4`]. With
+/// [`ProjectionWeights::Q8`] and `hidden_size % 32 == 0`, the embedding table
+/// is also stored as Q8_0 (`[hidden, vocab]`), sharing one buffer across
+/// `embedding_q8` and a tied `matmul` LM head. Norm weights stay f32.
 /// On SmolLM2-135M the projections are ~106M of the 135M parameters.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ProjectionWeights {
@@ -23,20 +24,47 @@ pub enum ProjectionWeights {
     F32,
     /// Asymmetric Q4 (~5 bits/element), dequantized in the matmul.
     Q4,
+    /// Symmetric Q8_0 (~9 bits/element) for projections and (when
+    /// `hidden_size % 32 == 0`) the embedding table / tied LM head.
+    ///
+    /// Note: when stored as Q8_0, `model.embed_tokens.weight` has shape
+    /// `[hidden, vocab]` (transposed relative to `[vocab, hidden]`) so its
+    /// blocks run along `hidden` for both `embedding_q8` and tied `matmul`.
+    Q8,
 }
 
 /// A projection weight in the requested format.
 ///
-/// Q4 blocks 32 elements along K, and `quantize_q4_0` drops a trailing
-/// partial block, so a K that is not a multiple of 32 would corrupt the
-/// weight rather than fail. Such a projection stays f32; every SmolLM2
-/// shape in this file satisfies the constraint, so this only guards
-/// hand-written configs.
+/// Block formats pack 32 elements along K, so a K that is not a multiple of 32
+/// stays f32; every SmolLM2 shape in this file satisfies the constraint, so
+/// this only guards hand-written configs.
 fn projection(g: &mut Graph, weights: ProjectionWeights, name: &str, shape: &[usize]) -> NodeId {
-    if weights == ProjectionWeights::Q4 && shape[0].is_multiple_of(32) {
-        g.parameter_q4(name, shape)
+    if !shape[0].is_multiple_of(32) {
+        return g.parameter(name, shape);
+    }
+    match weights {
+        ProjectionWeights::F32 => g.parameter(name, shape),
+        ProjectionWeights::Q4 => g.parameter_q4(name, shape),
+        ProjectionWeights::Q8 => g.parameter_q8(name, shape),
+    }
+}
+
+fn embedding_input(
+    g: &mut Graph,
+    weights: ProjectionWeights,
+    config: &Config,
+    token_ids: NodeId,
+) -> (NodeId, NodeId, bool) {
+    let hidden = config.hidden_size;
+    if weights == ProjectionWeights::Q8 && hidden.is_multiple_of(32) {
+        let embed_weight =
+            g.parameter_q8("model.embed_tokens.weight", &[hidden, config.vocab_size]);
+        let x = g.embedding_q8(token_ids, embed_weight);
+        (embed_weight, x, true)
     } else {
-        g.parameter(name, shape)
+        let embed_weight = g.parameter("model.embed_tokens.weight", &[config.vocab_size, hidden]);
+        let x = g.embedding(token_ids, embed_weight);
+        (embed_weight, x, false)
     }
 }
 
@@ -272,8 +300,7 @@ pub fn build_prefill_graph_with(
     let theta = config.rope_theta;
 
     let token_ids = g.input_u32("token_ids", &[seq_len]);
-    let embed_weight = g.parameter("model.embed_tokens.weight", &[config.vocab_size, hidden]);
-    let mut x = g.embedding(token_ids, embed_weight);
+    let (embed_weight, mut x, embed_q8) = embedding_input(g, weights, config, token_ids);
 
     let mut k_outputs = Vec::new();
     let mut v_outputs = Vec::new();
@@ -369,7 +396,11 @@ pub fn build_prefill_graph_with(
     x = g.rms_norm(x, final_ln_w, eps);
 
     let logits = if config.tie_word_embeddings {
-        g.matmul_bt(x, embed_weight)
+        if embed_q8 {
+            g.matmul(x, embed_weight)
+        } else {
+            g.matmul_bt(x, embed_weight)
+        }
     } else {
         let lm_head = projection(g, weights, "lm_head.weight", &[hidden, config.vocab_size]);
         g.matmul(x, lm_head)
@@ -415,8 +446,7 @@ pub fn build_decode_graph_with(
     // Dynamic position for cache write (u32 scalar)
     let kv_pos = g.input_u32("kv_pos", &[1]);
 
-    let embed_weight = g.parameter("model.embed_tokens.weight", &[config.vocab_size, hidden]);
-    let mut x = g.embedding(token_ids, embed_weight);
+    let (embed_weight, mut x, embed_q8) = embedding_input(g, weights, config, token_ids);
 
     let mut k_cache_params = Vec::new();
     let mut v_cache_params = Vec::new();
@@ -525,7 +555,11 @@ pub fn build_decode_graph_with(
     x = g.rms_norm(x, final_ln_w, eps);
 
     let logits = if config.tie_word_embeddings {
-        g.matmul_bt(x, embed_weight)
+        if embed_q8 {
+            g.matmul(x, embed_weight) // [1, vocab]
+        } else {
+            g.matmul_bt(x, embed_weight)
+        }
     } else {
         let lm_head = projection(g, weights, "lm_head.weight", &[hidden, config.vocab_size]);
         g.matmul(x, lm_head) // [1, vocab]

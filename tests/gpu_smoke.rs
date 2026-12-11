@@ -775,6 +775,102 @@ fn smollm2_q4_projections_match_f32_decode() {
     );
 }
 
+/// SmolLM2 Q8 decode (`ProjectionWeights::Q8`) with `g.argmax_inner(logits)`
+/// automatically fuses the tied Q8 embedding/LM head into the 2-stage bit-plane
+/// vocab head and matches exact Q8 logits argmax.
+#[test]
+#[cfg(feature = "models")]
+fn smollm2_q8_greedy_decode_fuses_bitplane_head_and_matches_logits() {
+    use meganeura::models::smollm2;
+
+    let config = smollm2::Config {
+        vocab_size: 4096,
+        hidden_size: 64,
+        num_hidden_layers: 1,
+        num_attention_heads: 1,
+        num_key_value_heads: 1,
+        intermediate_size: 128,
+        ..smollm2::Config::small_test()
+    };
+
+    let build_and_fill = |greedy: bool| {
+        let mut g = Graph::new();
+        let (logits, _k, _v) =
+            smollm2::build_decode_graph_with(&mut g, &config, 16, smollm2::ProjectionWeights::Q8);
+        let out = if greedy {
+            g.argmax_inner(logits)
+        } else {
+            logits
+        };
+        g.set_outputs(vec![out]);
+        let mut s = meganeura::build(&g, crate::support::gpu::inference_config()).0;
+        let derived: std::collections::HashSet<_> = s
+            .plan()
+            .derived_params
+            .iter()
+            .map(|entry| entry.0)
+            .collect();
+        for (name, buf) in s.plan().param_buffers.clone() {
+            if derived.contains(&buf) {
+                continue;
+            }
+            let n = s
+                .plan()
+                .param_types
+                .get(&buf)
+                .map_or(s.plan().buffers[buf.0 as usize] / 4, |ty| ty.num_elements());
+            if name.contains("kv_cache") {
+                s.set_parameter(&name, &vec![0.0f32; n]);
+                continue;
+            }
+            let seed = name.bytes().fold(2166136261u32, |h, b| {
+                h.wrapping_mul(16777619) ^ u32::from(b)
+            });
+            let data: Vec<f32> = (0..n)
+                .map(|i| {
+                    let x = seed.wrapping_add((i as u32).wrapping_mul(2654435761)) as f32
+                        / (1u32 << 31) as f32;
+                    (x - 1.0) * 0.2
+                })
+                .collect();
+            s.set_parameter(&name, &data);
+        }
+        s
+    };
+
+    let mut base = build_and_fill(false);
+    let mut greedy = build_and_fill(true);
+    assert!(
+        greedy
+            .plan()
+            .dispatches
+            .iter()
+            .any(|d| d.shader == meganeura::compile::ShaderEntry::Q8BitplaneStage1),
+        "expected SmolLM2 Q8 greedy decode to fuse into Q8BitplaneStage1"
+    );
+
+    for (pos, tok) in [1u32, 42, 1337].iter().enumerate() {
+        base.set_input_u32("token_ids", &[*tok]);
+        base.set_input_u32("kv_pos", &[pos as u32]);
+        base.step();
+        base.wait();
+        let logits = base.read_output(config.vocab_size);
+        let want = logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0;
+
+        greedy.set_input_u32("token_ids", &[*tok]);
+        greedy.set_input_u32("kv_pos", &[pos as u32]);
+        greedy.step();
+        greedy.wait();
+        let got = greedy.read_output(1)[0] as usize;
+        assert_eq!(got, want, "pos={pos} tok={tok}: SmolLM2 Q8 greedy mismatch");
+    }
+}
+
 /// A fused epilogue on a matmul small enough to be demoted to 32×32 tiles.
 ///
 /// `select_variants` rewrites `workgroups` for the smaller tile, so the

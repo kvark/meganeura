@@ -2740,6 +2740,7 @@ fn fuse_reduction_chains(plan: &mut ExecutionPlan) {
                 // Plain Embedding dispatch: indexed load, gathered axis ==
                 // reduced axis (params [seq, hidden] = [outer, inner]).
                 let is_embedding = p.shader == ShaderEntry::Embedding
+                    && p.weight_format == WeightFormat::F32
                     && p.reduction().is_none()
                     && p.pointwise().is_none()
                     && p.params.first().copied() == Some(outer)
@@ -3209,6 +3210,7 @@ fn fuse_q8_gemv_argmax_min_cols(plan: &mut ExecutionPlan, min_cols: u32) {
         gi: usize,
         ai: usize,
         a_buf: BufferRef,
+        w_buf: BufferRef,
         param_name: String,
         out_buf: BufferRef,
         k: u32,
@@ -3321,6 +3323,7 @@ fn fuse_q8_gemv_argmax_min_cols(plan: &mut ExecutionPlan, min_cols: u32) {
             gi,
             ai,
             a_buf,
+            w_buf,
             param_name,
             out_buf,
             k,
@@ -3368,7 +3371,9 @@ fn fuse_q8_gemv_argmax_min_cols(plan: &mut ExecutionPlan, min_cols: u32) {
 
     let mut replacements: HashMap<usize, Vec<Dispatch>> = HashMap::new();
     let mut drop_indices: HashSet<usize> = HashSet::new();
+    let mut fused_weight_bufs: Vec<BufferRef> = Vec::new();
     for f in fusions {
+        fused_weight_bufs.push(f.w_buf);
         let blocks = (f.k / 32) as usize;
         let n_usize = f.n as usize;
         let elements = (f.k as usize) * n_usize;
@@ -3473,6 +3478,34 @@ fn fuse_q8_gemv_argmax_min_cols(plan: &mut ExecutionPlan, min_cols: u32) {
             plan.dispatches.extend(seq);
         } else {
             plan.dispatches.push(dispatch);
+        }
+    }
+    // If every consumer of a fused Q8 weight was replaced by its derived
+    // bit-plane buffers, shrink the original Q8 buffer to a 4-byte placeholder
+    // so the session does not hold two copies of the vocabulary table in VRAM.
+    // The parameter metadata stays intact so `set_parameter` /
+    // `set_parameter_packed` still validate and populate the derived planes.
+    for w_buf in fused_weight_bufs {
+        let still_used = plan.output_buffers.contains(&w_buf)
+            || plan.loss_buffer == Some(w_buf)
+            || plan
+                .param_grad_pairs
+                .iter()
+                .any(|&(p, g)| p == w_buf || g == w_buf)
+            || plan.dispatches.iter().any(|d| {
+                d.output_buffer == w_buf
+                    || d.input_buffers.contains(&w_buf)
+                    || d.extra_outputs.contains(&w_buf)
+                    || d.gemv_rmsnorm.as_ref().is_some_and(|rn| rn.weight == w_buf)
+                    || d.matmul_prologue
+                        .as_ref()
+                        .is_some_and(|p| p.factors.iter().any(|&(b, _)| b == w_buf))
+                    || d.matmul_epilogue
+                        .as_ref()
+                        .is_some_and(|e| e.inputs.iter().any(|&(b, _)| b == w_buf))
+            });
+        if !still_used {
+            plan.buffers[w_buf.0 as usize] = 4;
         }
     }
     log::info!(
@@ -5245,7 +5278,8 @@ mod tests {
             plan
         };
 
-        // Vocab-sized Q8 ArgMaxInner(MatMul) fuses into the 4 bit-plane dispatches.
+        // Vocab-sized Q8 ArgMaxInner(MatMul) fuses into the 4 bit-plane dispatches,
+        // and shrinks the dead source Q8 weight buffer to a 4-byte placeholder.
         let fused = build(4096, false, false);
         let shaders: Vec<_> = fused.dispatches.iter().map(|d| d.shader.clone()).collect();
         assert_eq!(
@@ -5258,6 +5292,38 @@ mod tests {
             ]
         );
         assert_eq!(fused.derived_params.len(), 3);
+        let w_buf = fused
+            .param_buffers
+            .iter()
+            .find(|entry| entry.0 == "w")
+            .expect("source param metadata retained")
+            .1;
+        assert_eq!(fused.buffers[w_buf.0 as usize], 4);
+
+        // Tied Q8 embedding + LM head still fuses `MatMul + ArgMaxInner`, while
+        // keeping the Q8 source buffer full-sized because `Embedding` still reads it.
+        let mut tied = Graph::new();
+        let tok = tied.input_u32("tok", &[1]);
+        let embed = tied.parameter_q8("embed", &[64, 4096]);
+        let h = tied.embedding_q8(tok, embed);
+        let logits = tied.matmul(h, embed);
+        let best = tied.argmax_inner(logits);
+        tied.set_outputs(vec![best]);
+        let mut tied_plan = compile(&tied);
+        fuse_q8_gemv_argmax(&mut tied_plan);
+        assert!(
+            tied_plan
+                .dispatches
+                .iter()
+                .any(|d| d.shader == ShaderEntry::Q8BitplaneStage1)
+        );
+        let embed_buf = tied_plan
+            .param_buffers
+            .iter()
+            .find(|entry| entry.0 == "embed")
+            .unwrap()
+            .1;
+        assert_eq!(tied_plan.buffers[embed_buf.0 as usize], 4096 * 2 * 36);
 
         // Below threshold, escaping logits, or Q4 weights stay unfused.
         for plan in [

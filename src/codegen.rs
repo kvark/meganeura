@@ -2834,10 +2834,13 @@ pub fn generate_module_weighted(
                 ..Default::default()
             },
         ),
-        // The f16 embedding is a variant of the same gather, selected by the
-        // table's dtype rather than by a separate op and shader group.
+        // The f16 and q8 embeddings are variants of the same gather, selected
+        // by the table's dtype rather than by a separate op and shader group.
         ShaderGroup::Embedding if format == WeightFormat::F16 => {
             ShaderModule::new(include_str!("shaders/embedding_f16.wgsl"))
+        }
+        ShaderGroup::Embedding if format == WeightFormat::Q8 => {
+            ShaderModule::new(include_str!("shaders/embedding_q8.wgsl"))
         }
         // Packed-u32 f16 KV cache write (`pack2x16float`), selected by the
         // cache parameter's F16 dtype.
@@ -5753,6 +5756,14 @@ mod tests {
     fn q8_bitplane_shaders_validate() {
         let caps = naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32;
         let flags = naga::valid::ValidationFlags::all() ^ naga::valid::ValidationFlags::BINDINGS;
+        let embed_q8 = generate_module_weighted(
+            ShaderGroup::Embedding,
+            WeightFormat::Q8,
+            MatmulKnobs::default(),
+        );
+        naga::valid::Validator::new(flags, caps)
+            .validate(&embed_q8.module)
+            .expect("embedding_q8 should validate");
         for packed_dot in [true, false] {
             let knobs = MatmulKnobs {
                 integer_dot: packed_dot,

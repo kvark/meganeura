@@ -351,7 +351,7 @@ pub fn eval_node(
         | Op::SplitA { .. }
         | Op::SplitB { .. }
         | Op::Upsample2x { .. }
-        | Op::Upsample2xGrad { .. } => basic::eval(node, inputs)?,
+        | Op::Upsample2xGrad { .. } => basic::eval(graph, node, inputs)?,
 
         Op::RmsNorm { .. }
         | Op::RmsNormGradW { .. }

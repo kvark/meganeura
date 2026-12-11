@@ -307,11 +307,11 @@ fn select_target_variants(plan: &mut ExecutionPlan, target: &matmul::Target, fus
     // dispatch-level fusion is numerics-neutral, and keeping the RmsNorm
     // output materialized is the point of debug mode.
     if fuse_prologues {
+        fuse_q8_gemv_argmax(plan);
         fuse_rmsnorm_prologues(plan);
         fuse_rmsnorm_into_add(plan);
         fuse_rmsnorm_into_gemv(plan);
         fuse_swiglu_into_gemv(plan);
-        fuse_q8_gemv_argmax(plan);
     }
     // Aligned native-f32 products share 64-row tiles between four subgroups.
     // Up to 16 K partitions of at least 128 each raise small outputs toward

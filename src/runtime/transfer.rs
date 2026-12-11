@@ -25,7 +25,9 @@ impl Session {
                 let packed_q8 =
                     if let Some(&(fmt, rows, cols)) = self.plan.weight_buffers.get(&buf_ref) {
                         let packed = quantize::encode_parameter(name, data, fmt, rows, cols);
-                        self.upload_parameter_bytes(buf_ref, &packed);
+                        if self.plan.buffers[buf_ref.0 as usize] >= packed.len() {
+                            self.upload_parameter_bytes(buf_ref, &packed);
+                        }
                         (fmt == crate::compile::WeightFormat::Q8).then_some((packed, rows, cols))
                     } else {
                         self.upload_parameter_bytes(buf_ref, bytemuck::cast_slice(data));
@@ -180,7 +182,9 @@ impl Session {
                 "packed parameter `{name}` needs {expected} bytes, got {}",
                 data.len()
             );
-            self.upload_parameter_bytes(buf_ref, data);
+            if self.plan.buffers[buf_ref.0 as usize] >= data.len() {
+                self.upload_parameter_bytes(buf_ref, data);
+            }
             let derived: Vec<_> = self
                 .plan
                 .derived_params
