@@ -7,7 +7,10 @@
   activations as F16 (values with `|x| > 65504` overflow; untuned sessions and
   default `Auto` stay on exact-F32 scalar paths). `Session::swap_tuning_with`
   requires matching quantized cooperative policy when quantized prefill
-  candidates are enabled.
+  candidates are enabled. In `build_measured`, if F16-staged quantized
+  cooperative tiles fail whole-program qualification, the search retries with
+  quantized matmuls pinned to full-precision scalar tiles so a tuned scalar
+  program remains eligible.
 
 - `KernelCosts::measure` collects those constants on a device, as a step of
   its own: it races every candidate kernel on a fixed set of dense products
