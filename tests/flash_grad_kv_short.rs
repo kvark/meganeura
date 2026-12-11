@@ -98,19 +98,28 @@ fn short_cross_self_and_window_attention_gradients_match_scalar() {
     let forward = caps.supports_16x16_f16();
     let backward = forward || caps.f16_attention_rows != 0;
 
-    // Minimum workgroup storage for forward, dQ, dK/dV at each width. The
+    // Minimum workgroup storage of the forward kernel at each width. The
     // window case covers equal query and key lengths. Wide heads must
     // exercise scalar fallback even on cooperative hardware.
-    for (label, q_seq, kv_seq, window, head_dim, storage) in [
-        ("cross", 50, 16, 0, 64, [9_216, 15_552, 20_928]),
-        ("window", 50, 50, 17, 64, [9_216, 15_552, 20_928]),
-        ("wide backward", 33, 33, 0, 256, [33_792, 52_416, 70_080]),
-        ("wide forward", 17, 17, 0, 512, [66_560, 101_568, 135_616]),
+    for (label, q_seq, kv_seq, window, head_dim, forward_storage) in [
+        ("cross", 50, 16, 0, 64, 9_216),
+        ("window", 50, 50, 17, 64, 9_216),
+        ("wide backward", 33, 33, 0, 256, 33_792),
+        ("wide forward", 17, 17, 0, 512, 66_560),
     ] {
         let (scalar, scalar_used_coop) = run(gpu.clone(), q_seq, kv_seq, window, head_dim, false);
         let (cooperative, coop_used_coop) = run(gpu.clone(), q_seq, kv_seq, window, head_dim, true);
         assert_eq!(scalar_used_coop, [false; 3]);
-        let fits = storage.map(|bytes| bytes <= gpu.capabilities().max_compute_shared_memory_size);
+        // The gradients' storage follows their shaders' workgroup arrays,
+        // which the scaled-F16 kernels grew to 324 bytes per head dimension.
+        // Ask the engine, as the compiler does.
+        let storage = [
+            forward_storage,
+            AttentionGrad::new(Part::Q, COOP_F16).shared_bytes(head_dim),
+            AttentionGrad::new(Part::KV, COOP_F16).shared_bytes(head_dim),
+        ];
+        let limit = u64::from(gpu.capabilities().max_compute_shared_memory_size);
+        let fits = storage.map(|bytes| bytes <= limit);
         let expected = [forward && fits[0], backward && fits[1], backward && fits[2]];
         assert_eq!(coop_used_coop, expected, "{label}");
         for (i, name) in ["dQ", "dK", "dV"].into_iter().enumerate() {
