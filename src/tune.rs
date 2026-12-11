@@ -1650,7 +1650,7 @@ impl KernelCost {
 
 /// Cost constants of one device's kernels, for
 /// [`TuneOptions::kernel_costs`]. Like a kernel memo they hold for one device
-/// and driver.
+/// and driver. [`KernelCosts::measure`] collects them.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct KernelCosts {
     /// Milliseconds a dispatch takes whatever its kernel.

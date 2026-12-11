@@ -7,6 +7,7 @@ use crate::{
 };
 use serde::Serialize;
 
+mod costs;
 mod measure;
 mod storage;
 mod winograd;
