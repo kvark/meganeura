@@ -1670,7 +1670,18 @@ fn output_qualifies(
     let identical = reference.is_some_and(|reference| {
         bytemuck::cast_slice::<f32, u8>(reference) == bytemuck::cast_slice::<f32, u8>(output)
     });
-    let agree = if class.split_k {
+    // Split-K matmuls and K-split GEMVs add the same K products in different
+    // orders across partition/thread counts and Tree vs Subgroup reductions,
+    // so near-zero cancelled elements can differ by O(eps * largest).
+    let reorders_k = class.split_k
+        || matches!(
+            class.shader,
+            ShaderEntry::MatMulGemv
+                | ShaderEntry::MatMulGemvAdd
+                | ShaderEntry::MatMulGemvBT
+                | ShaderEntry::MatMulGemvBTAdd
+        );
+    let agree = if reorders_k {
         reordered_outputs_agree
     } else {
         outputs_agree

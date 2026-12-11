@@ -1,5 +1,11 @@
 # Unreleased
 
+- Kernel-tuning qualification now uses `reordered_outputs_agree` for K-split
+  GEMV classes (`MatMulGemv*`), matching split-K matmuls. Different GEMV thread
+  counts and Tree vs Subgroup reductions accumulate K in different orders, so
+  wide quantized vocab GEMVs (`1×576×49152` Q4) previously hit false
+  `InvalidOutput` rejections on cancelled elements under the per-element bound.
+
 - A workgroup-scope cooperative matmul tile that loads a native F16 or BF16
   operand straight from its storage buffer compiles the product's dimensions
   in as constants. NVIDIA's compiler reads a cooperative matrix one element
