@@ -7,7 +7,10 @@
   activations as F16 (values with `|x| > 65504` overflow; untuned sessions and
   default `Auto` stay on exact-F32 scalar paths). `Session::swap_tuning_with`
   requires matching quantized cooperative policy when quantized prefill
-  candidates are enabled.
+  candidates are enabled. In `build_measured`, if F16-staged quantized
+  cooperative tiles fail whole-program qualification, the search retries with
+  quantized matmuls pinned to full-precision scalar tiles so a tuned scalar
+  program remains eligible.
 
 - A GGUF model whose `token_embd.weight` is Q8_0 keeps the table packed
   instead of widening it to f16. `Graph::embedding_q8` gathers from it, and
