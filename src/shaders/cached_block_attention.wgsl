@@ -60,9 +60,9 @@ fn main(
     let scale = inverseSqrt(f32($HEAD_DIM));
     let q_base = query_row * params.num_heads * $HEAD_DIM + head * $HEAD_DIM;
 
-    var my_out: array<$ACC_TYPE, MAX_VALUES_PER_THREAD>;
+    var my_out: array<f32, MAX_VALUES_PER_THREAD>;
     for (var lane = 0u; lane < MAX_VALUES_PER_THREAD; lane++) {
-        my_out[lane] = $ACC_ZERO;
+        my_out[lane] = 0.0;
     }
     var max_score = -1e30;
     var sum_exp = 0.0;
@@ -78,7 +78,7 @@ fn main(
             var partial = 0.0;
             for (var lane = 0u; lane < MAX_VALUES_PER_THREAD; lane++) {
                 let d = lane * 64u + tid;
-                if d < kv_stride && t < kv_len {
+                if d < $HEAD_DIM && t < kv_len {
                     $K_DOT
                 }
             }
@@ -96,8 +96,8 @@ fn main(
             let v_base = t * kv_dim + kv_head_off;
             for (var lane = 0u; lane < MAX_VALUES_PER_THREAD; lane++) {
                 let d = lane * 64u + tid;
-                if d < kv_stride && live {
-                    my_out[lane] = my_out[lane] * correction + weight * $V_LOAD;
+                if d < $HEAD_DIM && live {
+                    $V_STEP
                 }
             }
             max_score = new_max;
@@ -109,8 +109,8 @@ fn main(
     let dst_base = query_row * params.num_heads * $HEAD_DIM + head * $HEAD_DIM;
     for (var lane = 0u; lane < MAX_VALUES_PER_THREAD; lane++) {
         let d = lane * 64u + tid;
-        if d < kv_stride {
-            $OUT_STORE
+        if d < $HEAD_DIM {
+            dst[dst_base + d] = my_out[lane] / safe_sum;
         }
     }
 }

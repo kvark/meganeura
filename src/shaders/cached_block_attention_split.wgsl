@@ -84,9 +84,9 @@ fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) li
         return;
     }
 
-    var my_out: array<$ACC_TYPE, MAX_VALUES_PER_THREAD>;
+    var my_out: array<f32, MAX_VALUES_PER_THREAD>;
     for (var lane = 0u; lane < MAX_VALUES_PER_THREAD; lane++) {
-        my_out[lane] = $ACC_ZERO;
+        my_out[lane] = 0.0;
     }
     var max_score = -1e30;
     var sum_exp = 0.0;
@@ -99,7 +99,7 @@ fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) li
             var partial = 0.0;
             for (var lane = 0u; lane < MAX_VALUES_PER_THREAD; lane++) {
                 let d = lane * 64u + tid;
-                if d < kv_stride && at < split_end {
+                if d < $HEAD_DIM && at < split_end {
                     $K_DOT
                 }
             }
@@ -117,8 +117,8 @@ fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) li
             let v_base = at * kv_dim + kv_head_off;
             for (var lane = 0u; lane < MAX_VALUES_PER_THREAD; lane++) {
                 let d = lane * 64u + tid;
-                if d < kv_stride && live {
-                    my_out[lane] = my_out[lane] * correction + weight * $V_LOAD;
+                if d < $HEAD_DIM && live {
+                    $V_STEP
                 }
             }
             max_score = new_max;
@@ -130,8 +130,8 @@ fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) li
     // Unnormalized: the combine rescales by exp(m_i - m).
     for (var lane = 0u; lane < MAX_VALUES_PER_THREAD; lane++) {
         let d = lane * 64u + tid;
-        if d < kv_stride {
-            $PART_STORE
+        if d < $HEAD_DIM {
+            dst[part + d] = my_out[lane];
         }
     }
     if tid == 0u {

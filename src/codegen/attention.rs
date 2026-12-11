@@ -181,37 +181,30 @@ pub(crate) fn generate_cached_attention_module(
             assert!((1..=512).contains(&hd));
             if f16_kv {
                 assert!(hd.is_multiple_of(2), "F16 KV requires even head_dim");
-                (format!("{hd}u"), (hd / 2).div_ceil(64).max(1))
-            } else {
-                (format!("{hd}u"), hd.div_ceil(64))
             }
+            (format!("{hd}u"), hd.div_ceil(64))
         }
-        None => ("params.head_dim".to_string(), if f16_kv { 4 } else { 8 }),
+        None => ("params.head_dim".to_string(), 8),
     };
-    let (kv_storage, kv_stride, acc_type, acc_zero, k_dot, v_load, out_store, part_store) =
-        if f16_kv {
-            (
-                "u32",
-                format!("({dimension} / 2u)"),
-                "vec2<f32>",
-                "vec2<f32>(0.0)",
-                "let kv = unpack2x16float(src_b[k_base + d]); partial += src_a[q_base + d * 2u] * kv.x + src_a[q_base + d * 2u + 1u] * kv.y;",
-                "unpack2x16float(bias[v_base + d])",
-                "let pair_out = my_out[lane] / safe_sum; dst[dst_base + d * 2u] = pair_out.x; dst[dst_base + d * 2u + 1u] = pair_out.y;",
-                "let pair_out = my_out[lane]; dst[part + d * 2u] = pair_out.x; dst[part + d * 2u + 1u] = pair_out.y;",
-            )
-        } else {
-            (
-                "f32",
-                dimension.clone(),
-                "f32",
-                "0.0",
-                "partial += src_a[q_base + d] * src_b[k_base + d];",
-                "bias[v_base + d]",
-                "dst[dst_base + d] = my_out[lane] / safe_sum;",
-                "dst[part + d] = my_out[lane];",
-            )
-        };
+    // Keep all 64 workgroup lanes active (including at head_dim = 64 on
+    // Wave64 GPUs): each lane owns one scalar d = lane * 64 + tid with
+    // coalesced Q loads and output stores, while adjacent lanes share the
+    // packed u32 K/V word at d >> 1 and pick their half via (d & 1u).
+    let (kv_storage, kv_stride, k_dot, v_step) = if f16_kv {
+        (
+            "u32",
+            format!("({dimension} / 2u)"),
+            "let kp = unpack2x16float(src_b[k_base + (d >> 1u)]); partial += src_a[q_base + d] * select(kp.x, kp.y, (d & 1u) != 0u);",
+            "let vp = unpack2x16float(bias[v_base + (d >> 1u)]); my_out[lane] = my_out[lane] * correction + weight * select(vp.x, vp.y, (d & 1u) != 0u);",
+        )
+    } else {
+        (
+            "f32",
+            dimension.clone(),
+            "partial += src_a[q_base + d] * src_b[k_base + d];",
+            "my_out[lane] = my_out[lane] * correction + weight * bias[v_base + d];",
+        )
+    };
     ShaderModule::new(&preprocess(
         template,
         &[
@@ -220,12 +213,8 @@ pub(crate) fn generate_cached_attention_module(
             ("$VALUES_PER_THREAD", &format!("{values}u")),
             ("$KV_STORAGE", kv_storage),
             ("$KV_STRIDE_DIM", &kv_stride),
-            ("$ACC_TYPE", acc_type),
-            ("$ACC_ZERO", acc_zero),
             ("$K_DOT", k_dot),
-            ("$V_LOAD", v_load),
-            ("$OUT_STORE", out_store),
-            ("$PART_STORE", part_store),
+            ("$V_STEP", v_step),
         ],
     ))
 }
