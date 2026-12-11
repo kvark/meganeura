@@ -944,9 +944,11 @@ enum Variant {
     },
     /// Attention specialization includes the head width and the scalar
     /// backward EPT cap. Both can differ between dispatches in one plan.
-    /// The last flag is permission to store flash Q and K tiles as f16.
-    /// V stays f32: a one-key row reproduces V, and an f16 value misses the
-    /// strict bound. Causal and unmasked forward share that rule.
+    /// For flash attention, the last flag permits storing Q and K tiles as
+    /// f16 (V stays f32: a one-key row reproduces V, and an f16 value misses
+    /// the strict bound; causal and unmasked forward share that rule). For
+    /// `CachedBlockAttention` / `CachedBlockAttentionSplit`, the flag selects
+    /// packed-u32 F16 K/V cache reads.
     Attention(ShaderEntry, u32, Option<u32>, bool),
     BlockAttention(ShaderEntry, AttentionParams),
     /// GEMV with a RmsNorm folded into its A operand, at a weight format
@@ -1089,9 +1091,20 @@ impl Variant {
                 format!("generated-pointwise:{hash:016x}{v4}")
             }
             Variant::BlockAttention(ref e, p) => format!("{e:?}:block-{p:?}"),
-            Variant::Attention(ref e, head_dim, ept, f16_tiles) => {
-                let tiles = if f16_tiles { ":f16-tiles" } else { "" };
-                format!("{e:?}:head-dim-{head_dim}:ept-{ept:?}{tiles}")
+            Variant::Attention(ref e, head_dim, ept, f16_flag) => {
+                let suffix = if f16_flag {
+                    if matches!(
+                        e,
+                        ShaderEntry::CachedBlockAttention | ShaderEntry::CachedBlockAttentionSplit
+                    ) {
+                        ":f16-kv"
+                    } else {
+                        ":f16-tiles"
+                    }
+                } else {
+                    ""
+                };
+                format!("{e:?}:head-dim-{head_dim}:ept-{ept:?}{suffix}")
             }
             Variant::GemvRmsNorm(ref e, format, shape) => {
                 format!("{e:?}:rmsnorm-{format:?}-{shape:?}")
@@ -2449,7 +2462,7 @@ impl Pipelines {
                 ShaderGroup::CachedBlockAttention
                 | ShaderGroup::CachedBlockAttentionSplit
                 | ShaderGroup::CachedBlockAttentionCombine => {
-                    crate::codegen::generate_cached_attention_module(group, Some(hd))
+                    crate::codegen::generate_cached_attention_module(group, Some(hd), f16_tiles)
                 }
                 _ => unreachable!("non-parameterized attention group {group:?}"),
             },
@@ -2722,7 +2735,16 @@ impl Pipelines {
             };
             // Policy and pins are already on the dispatch. The device flag
             // only says whether the generated source can use f16 tiles.
-            let f16_tiles = dispatch.attention_f16_tiles && caps.shader_float16;
+            // Cached block attention reuses this slot for packed-u32 f16 KV
+            // storage (which uses standard unpack2x16float, no f16 extension).
+            let f16_tiles = if matches!(
+                entry,
+                ShaderEntry::CachedBlockAttention | ShaderEntry::CachedBlockAttentionSplit
+            ) {
+                dispatch.weight_format == crate::compile::WeightFormat::F16
+            } else {
+                dispatch.attention_f16_tiles && caps.shader_float16
+            };
             return Variant::Attention(entry, dim, ept, f16_tiles);
         }
         if let Some(shape) = dispatch.gemv_shape() {

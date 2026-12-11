@@ -866,6 +866,11 @@ impl Session {
         if d.shader == crate::compile::ShaderEntry::MaxPool2dGrad && d.params.get(10) == Some(&0) {
             return crate::DType::U32;
         }
+        if d.shader == crate::compile::ShaderEntry::CacheWritePrefix
+            && d.weight_format == crate::compile::WeightFormat::F16
+        {
+            return crate::DType::F16;
+        }
         if d.pointwise_storage.f16_output {
             return crate::DType::F16;
         }
@@ -1006,6 +1011,49 @@ impl Session {
         }
     }
 
+    fn output_buffer_dtype(&self, buf_ref: BufferRef) -> crate::DType {
+        if let Some(ty) = self.plan.param_types.get(&buf_ref) {
+            return ty.dtype;
+        }
+        self.plan
+            .dispatches
+            .iter()
+            .rev()
+            .find(|d| d.output_buffer == buf_ref)
+            .map_or(crate::DType::F32, Self::dispatch_output_dtype)
+    }
+
+    fn read_output_buffer(&self, buf_ref: BufferRef, out: &mut [f32]) {
+        let dtype = self.output_buffer_dtype(buf_ref);
+        if matches!(dtype, crate::DType::F16 | crate::DType::BF16) {
+            let bytes_needed = out.len().saturating_mul(2);
+            assert!(
+                bytes_needed <= self.plan.buffers[buf_ref.0 as usize],
+                "read_output: {dtype:?} view exceeds buffer capacity"
+            );
+            let mut packed = vec![0.0f32; out.len().div_ceil(2)];
+            self.read_raw_f32(
+                self.buffers[buf_ref.0 as usize],
+                &mut packed,
+                self.logical_host_visible(buf_ref),
+            );
+            for (dst, val) in out.iter_mut().zip(packed.into_iter().flat_map(|x| {
+                let bits = x.to_bits();
+                [bits as u16, (bits >> 16) as u16].map(|h| {
+                    if dtype == crate::DType::F16 {
+                        half::f16::from_bits(h).to_f32()
+                    } else {
+                        half::bf16::from_bits(h).to_f32()
+                    }
+                })
+            })) {
+                *dst = val;
+            }
+        } else {
+            self.read_buffer(buf_ref, out);
+        }
+    }
+
     /// Read back the output tensor (first graph output).
     ///
     /// Returns the data as a `Vec<f32>`. For inference graphs this is the
@@ -1014,7 +1062,7 @@ impl Session {
         if let Some(buf_ref) = self.plan.loss_buffer {
             self.check_output_ready(buf_ref);
             let mut out = vec![0.0_f32; len];
-            self.read_buffer(buf_ref, &mut out);
+            self.read_output_buffer(buf_ref, &mut out);
             out
         } else {
             Vec::new()
@@ -1053,11 +1101,12 @@ impl Session {
     /// Read back a graph output by index.
     ///
     /// Index 0 is the primary output (logits/loss). Higher indices are
-    /// additional outputs (e.g. KV tensors from prefill).
+    /// additional outputs (e.g. KV tensors from prefill). Packed F16/BF16
+    /// graph outputs are widened to `f32`.
     pub fn read_output_by_index(&self, index: usize, out: &mut [f32]) {
         let buf_ref = self.plan.output_buffers[index];
         self.check_output_ready(buf_ref);
-        self.read_buffer(buf_ref, out);
+        self.read_output_buffer(buf_ref, out);
     }
 
     /// While a step is prepared, only the prepared outputs are complete.
@@ -1076,17 +1125,23 @@ impl Session {
         let buf_ref = self.plan.output_buffers[index];
         self.check_output_ready(buf_ref);
         let buffer = self.buffers[buf_ref.0 as usize];
+        let dtype = self.output_buffer_dtype(buf_ref);
+        let read_bytes = if matches!(dtype, crate::DType::F16 | crate::DType::BF16) {
+            out.len().div_ceil(2) * 4
+        } else {
+            std::mem::size_of_val(out)
+        };
         let staged = !self.logical_host_visible(buf_ref)
             || self
                 .readback
                 .borrow()
                 .staged
-                .get(&(buffer.data() as usize, std::mem::size_of_val(out)))
+                .get(&(buffer.data() as usize, read_bytes))
                 == Some(&true);
         if !staged {
             self.wait();
         }
-        self.read_buffer(buf_ref, out);
+        self.read_output_buffer(buf_ref, out);
         self.wait();
     }
 

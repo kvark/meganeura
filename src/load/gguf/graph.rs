@@ -122,12 +122,33 @@ pub fn build(
     block_size: usize,
     max_seq_len: usize,
 ) -> Result<ModelGraph, GgufError> {
+    build_with_kv_cache(g, model, config, block_size, max_seq_len, false)
+}
+
+pub(crate) fn build_with_kv_cache(
+    g: &mut Graph,
+    model: &GgufModel,
+    config: &ModelConfig,
+    block_size: usize,
+    max_seq_len: usize,
+    f16_kv_cache: bool,
+) -> Result<ModelGraph, GgufError> {
     check_expressible(model, config)?;
     if block_size == 0 {
         return Err(GgufError::BadMetadata("block_size must be > 0".into()));
     }
     if max_seq_len == 0 {
         return Err(GgufError::BadMetadata("max_seq_len must be > 0".into()));
+    }
+    if f16_kv_cache {
+        for layer in 0..config.num_layers {
+            let head_dim = config.head_dim_at(layer);
+            if !head_dim.is_multiple_of(2) {
+                return Err(GgufError::BadMetadata(format!(
+                    "f16_kv_cache requires even head_dim, got {head_dim} at layer {layer}"
+                )));
+            }
+        }
     }
 
     let arch = config.architecture;
@@ -332,8 +353,16 @@ pub fn build(
                 }
                 None => g.rope_dynamic_offset(k, layer_theta, position, head_dim),
             };
-            let k_cache = g.parameter(&ModelGraph::k_cache_name(layer), &[max_seq_len, kv_dim]);
-            let v_cache = g.parameter(&ModelGraph::v_cache_name(layer), &[max_seq_len, kv_dim]);
+            let k_cache = if f16_kv_cache {
+                g.parameter_f16(&ModelGraph::k_cache_name(layer), &[max_seq_len, kv_dim])
+            } else {
+                g.parameter(&ModelGraph::k_cache_name(layer), &[max_seq_len, kv_dim])
+            };
+            let v_cache = if f16_kv_cache {
+                g.parameter_f16(&ModelGraph::v_cache_name(layer), &[max_seq_len, kv_dim])
+            } else {
+                g.parameter(&ModelGraph::v_cache_name(layer), &[max_seq_len, kv_dim])
+            };
             // Only the valid rows enter the cache, and attention must read
             // the *written* caches: with no data dependency the scheduler
             // may order this block's write after the attention that should

@@ -50,6 +50,10 @@ pub struct GeneratorOptions {
     /// disables the prefill session entirely, halving compile time and
     /// feeding prompts one token at a time.
     pub prefill_block: usize,
+    /// Store KV caches as portable packed-u32 f16 (`pack2x16float` /
+    /// `unpack2x16float`), halving KV cache VRAM and decode attention
+    /// bandwidth on bandwidth-bound GPUs. Defaults to `false` (F32).
+    pub f16_kv_cache: bool,
 }
 
 impl Default for GeneratorOptions {
@@ -57,6 +61,7 @@ impl Default for GeneratorOptions {
         Self {
             max_seq_len: 2048,
             prefill_block: 32,
+            f16_kv_cache: false,
         }
     }
 }
@@ -165,11 +170,23 @@ impl Generator {
         let prefill_block = options.prefill_block.max(1);
 
         let mut decode_graph = crate::Graph::new();
-        let built = graph::build(&mut decode_graph, model, &config, 1, options.max_seq_len)?;
+        let built = graph::build_with_kv_cache(
+            &mut decode_graph,
+            model,
+            &config,
+            1,
+            options.max_seq_len,
+            options.f16_kv_cache,
+        )?;
         decode_graph.set_outputs(built.outputs());
         let (decode, prefill, report) = if prefill_block > 1 {
-            let (mut prefill, mut report) =
-                Self::build_prefill(model, &config, prefill_block, options.max_seq_len)?;
+            let (mut prefill, mut report) = Self::build_prefill(
+                model,
+                &config,
+                prefill_block,
+                options.max_seq_len,
+                options.f16_kv_cache,
+            )?;
             let mut cfg = crate::SessionConfig::inference_from_env_on(prefill.context());
             cfg.share_parameters_from = Some(&mut prefill);
             let mut decode = crate::build(&decode_graph, cfg).0;
@@ -242,9 +259,11 @@ impl Generator {
         config: &ModelConfig,
         block: usize,
         max_seq_len: usize,
+        f16_kv_cache: bool,
     ) -> Result<(Session, weights::LoadReport), GgufError> {
         let mut g = crate::Graph::new();
-        let built = graph::build(&mut g, model, config, block, max_seq_len)?;
+        let built =
+            graph::build_with_kv_cache(&mut g, model, config, block, max_seq_len, f16_kv_cache)?;
         g.set_outputs(built.outputs());
         let mut prefill = crate::build(&g, session_config()).0;
         let report = weights::load(&mut prefill, model, config)?;
@@ -686,6 +705,7 @@ mod tests {
         let options = GeneratorOptions {
             max_seq_len: 8,
             prefill_block: 4,
+            ..GeneratorOptions::default()
         };
         let mut generator = Generator::with_config(&model, config, &options).unwrap();
         let logits = generator.feed(&[3, 4, 5]).unwrap();

@@ -13,8 +13,8 @@ struct Params {
 }
 
 var<storage> src_a: array<f32>;
-var<storage> src_b: array<f32>;
-var<storage> bias: array<f32>;
+var<storage> src_b: array<$KV_STORAGE>;
+var<storage> bias: array<$KV_STORAGE>;
 var<storage> kv_pos_buf: array<u32>;
 var<storage> valid_len_buf: array<u32>;
 var<storage, read_write> dst: array<f32>;
@@ -54,8 +54,9 @@ fn main(
         params.window_size != 0u && kv_len > params.window_size,
     );
     let kv_head = head / (params.num_heads / params.num_kv_heads);
-    let kv_head_off = kv_head * $HEAD_DIM;
-    let kv_dim = params.num_kv_heads * $HEAD_DIM;
+    let kv_stride = $KV_STRIDE_DIM;
+    let kv_head_off = kv_head * kv_stride;
+    let kv_dim = params.num_kv_heads * kv_stride;
     let scale = inverseSqrt(f32($HEAD_DIM));
     let q_base = query_row * params.num_heads * $HEAD_DIM + head * $HEAD_DIM;
 
@@ -78,7 +79,7 @@ fn main(
             for (var lane = 0u; lane < MAX_VALUES_PER_THREAD; lane++) {
                 let d = lane * 64u + tid;
                 if d < $HEAD_DIM && t < kv_len {
-                    partial += src_a[q_base + d] * src_b[k_base + d];
+                    $K_DOT
                 }
             }
             wg_scores[i * 64u + tid] = partial;
@@ -96,7 +97,7 @@ fn main(
             for (var lane = 0u; lane < MAX_VALUES_PER_THREAD; lane++) {
                 let d = lane * 64u + tid;
                 if d < $HEAD_DIM && live {
-                    my_out[lane] = my_out[lane] * correction + weight * bias[v_base + d];
+                    $V_STEP
                 }
             }
             max_score = new_max;

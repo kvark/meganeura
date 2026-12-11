@@ -158,12 +158,13 @@ pub fn generate_attention_module(head_dim: u32) -> ShaderModule {
 }
 
 pub fn generate_module_block_attention() -> ShaderModule {
-    generate_cached_attention_module(ShaderGroup::CachedBlockAttention, None)
+    generate_cached_attention_module(ShaderGroup::CachedBlockAttention, None, false)
 }
 
 pub(crate) fn generate_cached_attention_module(
     group: ShaderGroup,
     head_dim: Option<u32>,
+    f16_kv: bool,
 ) -> ShaderModule {
     let template = match group {
         ShaderGroup::CachedBlockAttention => include_str!("../shaders/cached_block_attention.wgsl"),
@@ -178,9 +179,31 @@ pub(crate) fn generate_cached_attention_module(
     let (dimension, values) = match head_dim {
         Some(hd) => {
             assert!((1..=512).contains(&hd));
+            if f16_kv {
+                assert!(hd.is_multiple_of(2), "F16 KV requires even head_dim");
+            }
             (format!("{hd}u"), hd.div_ceil(64))
         }
         None => ("params.head_dim".to_string(), 8),
+    };
+    // Keep all 64 workgroup lanes active (including at head_dim = 64 on
+    // Wave64 GPUs): each lane owns one scalar d = lane * 64 + tid with
+    // coalesced Q loads and output stores, while adjacent lanes share the
+    // packed u32 K/V word at d >> 1 and pick their half via (d & 1u).
+    let (kv_storage, kv_stride, k_dot, v_step) = if f16_kv {
+        (
+            "u32",
+            format!("({dimension} / 2u)"),
+            "let kp = unpack2x16float(src_b[k_base + (d >> 1u)]); partial += src_a[q_base + d] * select(kp.x, kp.y, (d & 1u) != 0u);",
+            "let vp = unpack2x16float(bias[v_base + (d >> 1u)]); my_out[lane] = my_out[lane] * correction + weight * select(vp.x, vp.y, (d & 1u) != 0u);",
+        )
+    } else {
+        (
+            "f32",
+            dimension.clone(),
+            "partial += src_a[q_base + d] * src_b[k_base + d];",
+            "my_out[lane] = my_out[lane] * correction + weight * bias[v_base + d];",
+        )
     };
     ShaderModule::new(&preprocess(
         template,
@@ -188,6 +211,10 @@ pub(crate) fn generate_cached_attention_module(
             ("$SCORE_REDUCE", &attention_score_reduce(64, "BKV")),
             ("$HEAD_DIM", &dimension),
             ("$VALUES_PER_THREAD", &format!("{values}u")),
+            ("$KV_STORAGE", kv_storage),
+            ("$KV_STRIDE_DIM", &kv_stride),
+            ("$K_DOT", k_dot),
+            ("$V_STEP", v_step),
         ],
     ))
 }
