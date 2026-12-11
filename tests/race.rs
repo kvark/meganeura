@@ -337,3 +337,42 @@ fn supplied_profile_orders_classes_and_skips_negligible_ones() {
     assert!(square_out.iter().all(|&x| x == 256.0 / 8.0));
     assert!(wide_out.iter().all(|&x| x == 256.0 / 8.0));
 }
+
+#[test]
+fn q4_gemv_variants_qualify_across_k_reduction_orders() {
+    let mut graph = Graph::new();
+    let a = graph.input("a", &[1, 576]);
+    let b = graph.parameter_q4("b", &[576, 49152]);
+    let y = graph.matmul(a, b);
+    graph.set_outputs(vec![y]);
+    let mut config = crate::support::gpu::inference_config();
+    config.runtime.coop = CoopPolicy::Disabled;
+    let (mut session, _) = meganeura::build(&graph, config);
+    // Sequential strategy qualifies every legal GEMV challenger (Tree/Subgroup
+    // across 32/64/128/256 threads), exposing any false cross-variant mismatch
+    // caused by different K-reduction summation orders.
+    let report = session
+        .tune_with(TuneOptions {
+            strategy: TuneStrategy::Sequential,
+            calibration: TuneCalibration::Off,
+            max_time: Duration::from_secs(60),
+            max_scratch_bytes: 256 << 20,
+            warmup_runs: 1,
+            sample_pairs: 4,
+            dispatches_per_sample: 1,
+            target_sample_time: None,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!report.outcomes.is_empty(), "expected Q4 GEMV challengers");
+    let invalid: Vec<_> = report
+        .outcomes
+        .iter()
+        .filter(|o| o.decision == TuneDecision::InvalidOutput)
+        .map(|o| (o.candidate, o.failure.clone()))
+        .collect();
+    assert!(
+        invalid.is_empty(),
+        "Q4 GEMV challengers failed qualification: {invalid:#?}"
+    );
+}
