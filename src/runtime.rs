@@ -3727,6 +3727,10 @@ pub struct Session {
     /// Session policy/capabilities after the cooperative smoke test. Tuning
     /// must not re-enable a rejected or explicitly disabled implementation.
     coop_config: Option<crate::codegen::CoopConfig>,
+    /// Cooperative-matrix policy selected at session construction. Tuning uses
+    /// this to decide whether F16-staged quantized cooperative prefill tiles
+    /// may challenge the scalar path.
+    coop_policy: CoopPolicy,
     plan: ExecutionPlan,
     /// Pre-computed barrier groups: each range of dispatch indices shares one
     /// compute pass. Pass boundaries in blade emit ALL_COMMANDS barriers.
@@ -4762,6 +4766,7 @@ impl Session {
             pipelines,
             blend_pipeline: None,
             coop_config,
+            coop_policy: opts.coop,
             plan,
             groups,
             preparation,

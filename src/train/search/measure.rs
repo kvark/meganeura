@@ -82,6 +82,33 @@ pub struct BuildSearchTrial {
     pub outcome: TuneOutcome<(), usize>,
 }
 
+fn has_quantized_f16_coop_tiles(plan: &ExecutionPlan) -> bool {
+    plan.dispatches.iter().any(|d| {
+        d.weight_format.is_quantized()
+            && matches!(
+                d.kernel,
+                crate::compile::Kernel::CooperativeWorkgroup { types: None, .. }
+            )
+    })
+}
+
+fn lock_quantized_scalar_precision(plan: &mut ExecutionPlan) -> bool {
+    let mut changed = false;
+    for d in &mut plan.dispatches {
+        if d.weight_format.is_quantized()
+            && matches!(
+                d.shader,
+                crate::compile::ShaderEntry::MatMul | crate::compile::ShaderEntry::FusedMatMulAdd
+            )
+            && !d.requires_full_precision
+        {
+            d.requires_full_precision = true;
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn plan_bytes(plan: &ExecutionPlan) -> Result<usize, String> {
     plan.buffers
         .iter()
@@ -261,6 +288,7 @@ pub(super) fn select<P: Frontier>(
     let mut pending_submissions = VecDeque::new();
     let mut pending_tuned = None;
     let mut initial_tuning_queued = false;
+    let mut quantized_coop_rejected = false;
     let mut incumbent_step = Duration::ZERO;
     let mut incumbent_qualification = Duration::ZERO;
     let mut probe_submission = true;
@@ -338,9 +366,12 @@ pub(super) fn select<P: Frontier>(
             })
             .or_else(|| programs.next(incumbent_origin))
         });
-        let Some(program) = program else {
+        let Some(mut program) = program else {
             break;
         };
+        if incumbent.is_some() && quantized_coop_rejected {
+            lock_quantized_scalar_precision(&mut program.plan);
+        }
         probe_submission = program.submission_chunks.is_none();
         let lowering_time = lowering.elapsed();
         if !fallback && start.elapsed() >= search_time {
@@ -574,6 +605,29 @@ pub(super) fn select<P: Frontier>(
                     }
                     if let Some((ref mut baseline, ref state)) = incumbent {
                         restore(baseline, state, &mut trial.state_copy_time)?;
+                    }
+                    // If kernel tuning installed F16-staged quantized cooperative
+                    // tiles that then failed whole-program qualification, keep a
+                    // separately qualified tuned-scalar program eligible instead
+                    // of staying on the untuned fallback for the rest of the search.
+                    if has_quantized_f16_coop_tiles(candidate.plan())
+                        && !has_quantized_f16_coop_tiles(&original_plan)
+                    {
+                        quantized_coop_rejected = true;
+                        if pending_tuned.is_none() {
+                            let mut scalar_plan = original_plan;
+                            if lock_quantized_scalar_precision(&mut scalar_plan) {
+                                pending_tuned = Some(Program {
+                                    description: format!(
+                                        "{}, quantized_scalar",
+                                        program.description
+                                    ),
+                                    plan: scalar_plan,
+                                    submission_chunks: program.submission_chunks,
+                                    origin: program.origin,
+                                });
+                            }
+                        }
                     }
                     log::warn!("program {index} qualification failed: {error}");
                     trial.outcome.qualified = false;
@@ -1767,6 +1821,85 @@ mod tests {
                     .unwrap()
                     .contains("optimizers")
             );
+        }
+    }
+
+    #[test]
+    fn quantized_f16_coop_qualification_failure_queues_tuned_scalar_fallback() {
+        let gpu = crate::reference::gpu::shared_context();
+        let mut graph = crate::Graph::new();
+        let x = graph.input("x", &[32, 64]);
+        let w = graph.parameter_q40("w", &[64, 64]);
+        let y = graph.matmul(x, w);
+        graph.set_outputs(vec![y]);
+        let plan = crate::compile::compile(&graph);
+        let mut locked = plan.clone();
+        assert!(lock_quantized_scalar_precision(&mut locked));
+        assert!(!lock_quantized_scalar_precision(&mut locked));
+        assert!(locked.dispatches.iter().any(|d| d.requires_full_precision));
+
+        let mut packed = vec![0u8; 64 * (64 / 32) * 18];
+        for blk in packed.as_chunks_mut::<18>().0 {
+            blk[0..2].copy_from_slice(&half::f16::from_f32(0.0625).to_bits().to_le_bytes());
+            blk[2..].fill(0x99);
+        }
+        let runtime = SessionOptions {
+            coop: crate::CoopPolicy::AllowF16,
+            ..Default::default()
+        };
+        let (_, report) = select(
+            [Program {
+                description: "ordinary".into(),
+                plan: plan.clone(),
+                submission_chunks: Some(1),
+                origin: None,
+            }],
+            gpu,
+            runtime,
+            BuildSearchOptions {
+                max_programs: 4,
+                max_plan_bytes: 16 << 20,
+                max_time: Duration::from_secs(30),
+                min_improvement: 0.0,
+                warmup_runs: 1,
+                warmup_time: Duration::ZERO,
+                tuning: TuneOptions {
+                    max_time: Duration::from_secs(5),
+                    sample_pairs: 4,
+                    min_improvement: 0.0,
+                    target_sample_time: Some(Duration::from_nanos(1)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            |s, _| {
+                s.set_input("x", &[0.25; 32 * 64]);
+                s.set_parameter_packed("w", &packed);
+                Ok(())
+            },
+            |s| {
+                // Reject any quantized F16-staged cooperative plan to verify the
+                // search automatically retries with a separately qualified scalar-tuned plan.
+                if has_quantized_f16_coop_tiles(s.plan()) {
+                    return Err("reject quantized F16 staging".into());
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(report.trials[0].outcome.qualified);
+        if report
+            .trials
+            .get(1)
+            .is_some_and(|t| t.outcome.decision == TuneDecision::InvalidOutput)
+        {
+            let retry = report
+                .trials
+                .get(2)
+                .expect("scalar-tuned retry after F16 staging rejection");
+            assert!(retry.description.contains("quantized_scalar"));
+            assert!(retry.outcome.qualified);
+            assert!(retry.kernel_tuning.is_some());
         }
     }
 }
