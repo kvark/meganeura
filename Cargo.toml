@@ -70,7 +70,7 @@ profiler = ["dep:tracing-subscriber"]
 
 [dependencies]
 # Full-subgroup compute pipelines (`ComputePipelineDesc::full_subgroup_size`).
-blade-graphics = { version = "0.9", git = "https://github.com/kvark/blade", rev = "7569282e1f06d34b44f2cdb030b72fc8ec56a417" }
+blade-graphics = { version = "0.9", git = "https://github.com/kvark/blade", rev = "08f9fbd5d7ebe04eed65b9d5c3194336df1714ba" }
 blade-macros = "0.3"
 # `default-features = false` drops egglog's `bin` stack (clap, mimalloc,
 # env_logger, chrono, graphviz); library builds use the shared rewrite engine.
