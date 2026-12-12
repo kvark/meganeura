@@ -164,6 +164,38 @@ Of the opt-in regression checks, six need cooperative matrices, the Whisper
 comparison needs `whisper_reference.json`, and three tuning checks that
 expect 11 scalar candidates see 38, which they also do on a desktop GPU.
 
+## iOS / iPhone SE (3rd generation)
+
+iPhone qualification uses Metal on the Apple A15 GPU, iOS 27.2.1. It runs
+32-wide SIMD-groups with native shader f16 and 8x8x8 simdgroup matrices for
+f32 and f16 inputs, but no bfloat16, which needs an Apple9 GPU.
+
+The 2026-12-12 qualification, a release build with all features, passed
+704 unit, 169 oracle, 163 regression, 52 smoke and 26 GGUF tests on the
+phone. The opt-in (`--ignored`) checks were not run. As on macOS CI, the run
+sets `MEGANEURA_SKIP_BIT_EXACT=1`: without it,
+`schedule_reduction::narrow_sum_inner_matches_scalar_f32_order_and_ones_matmul`
+differs from the scalar order in the last ULP.
+
+`.cargo/config.toml` names `tools/ios_runner.sh`, a copy of Blade's
+`examples-ios/runner.sh`, as the runner of `aarch64-apple-ios`, so Cargo runs
+each test executable on a connected device. Set up the device and Xcode as in
+Blade's `examples-ios/README.md`: a free Personal Team signs it. Keep the
+device unlocked, with Auto-Lock off, since iOS launches nothing on a locked
+device. Then:
+
+```sh
+rustup target add aarch64-apple-ios
+MEGANEURA_SKIP_BIT_EXACT=1 cargo test --release --target aarch64-apple-ios \
+  --all-features --lib --tests --no-fail-fast -- --skip harness_manifest::
+```
+
+The `harness_manifest::` checks read the checkout, so they run on the host.
+The runner forwards `RUST_*`, `MEGANEURA_*` and `ORACLE_*` variables, and
+copies `bench/results`, when present, to the device, so the opt-in PyTorch
+comparisons find their references. Runs from several checkouts take turns on
+a device through a lock file.
+
 ## Check every op against its definition
 
 [`meganeura::reference`](../src/reference/mod.rs) is the written definition

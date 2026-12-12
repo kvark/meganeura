@@ -221,6 +221,24 @@ jobs:
       - name: Device test binaries
         run: cargo test --target aarch64-linux-android --features models,gguf,profiler --lib --tests --no-run
 
+  ios:
+    name: iOS link (Metal)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+      # No device here. Linking the test executables catches what a check
+      # does not; `tools/ios_runner.sh` runs them on a connected iPhone.
+      - run: cargo test --target aarch64-apple-ios --lib --tests --all-features --no-run
+      # The app bundle the runner would install, short of signing it.
+      - name: Bundle a test executable
+        run: cargo test --target aarch64-apple-ios --test smoke --all-features
+        env:
+          BLADE_IOS_BUNDLE_ONLY: "1"
+
   msrv:
     name: Rust MSRV
     runs-on: ubuntu-latest
