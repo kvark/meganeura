@@ -564,10 +564,17 @@ fn gathers_and_scatters() {
                 let table = g.parameter("table", &[vocab, dim]);
                 let src = g.input("src", &[seq, dim]);
                 let half = g.to_f16(table);
+                // A second, private half table read only by a reduction,
+                // which must not fold the gather in as an f32 load.
+                let other = g.parameter("other", &[vocab, dim]);
+                let private = g.to_f16(other);
+                let norm = g.parameter("norm", &[dim]);
+                let gathered = g.embedding_f16(idx, private);
                 vec![
                     g.embedding(idx, table),
                     g.embedding_f16(idx, half),
                     g.scatter_add(idx, src, vocab),
+                    g.rms_norm(gathered, norm, 1e-6),
                 ]
             },
             |f| {

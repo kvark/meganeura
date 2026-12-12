@@ -1,5 +1,11 @@
 # Unreleased
 
+- An `embedding_f16` gather whose only reader is a reduction (an RmsNorm,
+  say) is no longer folded into it. The folded gather read the half table as
+  f32, so the reduction saw garbage: off by up to 7.8 in a 64-wide RmsNorm on
+  lavapipe and an RTX 5070. GGUF decoders were not affected, because their
+  embedding also feeds the residual add. The plan cache format moves to 54.
+
 - `argmax_inner` splits a row longer than 2048 columns across workgroups
   (`ShaderEntry::ArgMaxSplit`): one dispatch finds the first largest value of
   every 2048 columns and a second picks the first largest of those. One
