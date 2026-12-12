@@ -1,5 +1,14 @@
 # Unreleased
 
+- Snapdragon 888 / Adreno 660 (Android 14, Vulkan 1.1, driver 0530.53) runs
+  the regular suites: blade is updated to a revision that starts compute
+  contexts without dynamic rendering or debug utils. Three kernels avoid
+  forms its compiler gets wrong. `sum_all`/`mean_all` and cross-entropy give
+  every invocation the same trip count through their strided loops: a helper
+  whose loop exit diverged within a wave returned garbage, e.g. a sum of 1000
+  elements. The reversed exclusive cumsum picks its direction outside the
+  loop instead of `select`ing each load's column, which read zeros.
+
 - `argmax_inner` splits a row longer than 2048 columns across workgroups
   (`ShaderEntry::ArgMaxSplit`): one dispatch finds the first largest value of
   every 2048 columns and a second picks the first largest of those. One

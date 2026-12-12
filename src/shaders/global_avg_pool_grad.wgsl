@@ -19,12 +19,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if params.mode == 3u {
         let base = i * params.spatial;
         var acc = 0.0;
-        for (var offset = 0u; offset < params.spatial; offset++) {
-            let col = select(offset, params.spatial - 1u - offset, params.argument != 0u);
-            let index = base + col;
-            let value = src[index];
-            dst[index] = acc;
-            acc += value;
+        // The direction is chosen outside the loop. Adreno 660 (driver
+        // 0530.53) returned zeros for the reversed scan when each load's
+        // column came from a `select` inside it.
+        if params.argument != 0u {
+            for (var offset = params.spatial; offset > 0u; offset--) {
+                let index = base + offset - 1u;
+                let value = src[index];
+                dst[index] = acc;
+                acc += value;
+            }
+        } else {
+            for (var offset = 0u; offset < params.spatial; offset++) {
+                let index = base + offset;
+                let value = src[index];
+                dst[index] = acc;
+                acc += value;
+            }
         }
     } else if params.mode == 2u {
         let col = i32(i % params.spatial);

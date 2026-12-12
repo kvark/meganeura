@@ -46,18 +46,22 @@ fn cross_entropy(b: u32, tid: u32, indexed: bool) {
     var local_max = -3.402823e+38;
     var local_sum = 0.0;
     var local_label_sum = 0.0;
+    // Every invocation runs the same trip count: Adreno 660 (driver 0530.53)
+    // miscompiled these row loops when their exit diverged within a wave.
+    let trips = (features + 255u) / 256u;
     var j = tid;
-    loop {
-        if j >= features { break; }
-        let x = logits[offset + j];
-        if x > local_max {
-            local_sum = local_sum * exp(local_max - x) + 1.0;
-            local_max = x;
-        } else {
-            local_sum += exp(x - local_max);
-        }
-        if !indexed {
-            local_label_sum += bitcast<f32>(labels[offset + j]);
+    for (var trip = 0u; trip < trips; trip++) {
+        if j < features {
+            let x = logits[offset + j];
+            if x > local_max {
+                local_sum = local_sum * exp(local_max - x) + 1.0;
+                local_max = x;
+            } else {
+                local_sum += exp(x - local_max);
+            }
+            if !indexed {
+                local_label_sum += bitcast<f32>(labels[offset + j]);
+            }
         }
         j += 256u;
     }
@@ -86,17 +90,18 @@ fn cross_entropy(b: u32, tid: u32, indexed: bool) {
     let inv_batch = 1.0 / f32(params.batch);
     var local_loss = 0.0;
     j = tid;
-    loop {
-        if j >= features { break; }
-        let log_softmax = logits[offset + j] - log_sum_exp;
-        let softmax = exp(log_softmax);
-        var label = select(0.0, 1.0, index == j);
-        if !indexed {
-            label = bitcast<f32>(labels[offset + j]);
-            local_loss -= label * log_softmax;
-        }
-        if params.write_grad != 0u {
-            grad_out[offset + j] = (softmax * label_sum - label) * inv_batch;
+    for (var trip = 0u; trip < trips; trip++) {
+        if j < features {
+            let log_softmax = logits[offset + j] - log_sum_exp;
+            let softmax = exp(log_softmax);
+            var label = select(0.0, 1.0, index == j);
+            if !indexed {
+                label = bitcast<f32>(labels[offset + j]);
+                local_loss -= label * log_softmax;
+            }
+            if params.write_grad != 0u {
+                grad_out[offset + j] = (softmax * label_sum - label) * inv_batch;
+            }
         }
         j += 256u;
     }
