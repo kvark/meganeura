@@ -1,5 +1,11 @@
 # Unreleased
 
+- An `embedding_f16` gather whose only reader is a reduction (an RmsNorm,
+  say) is no longer folded into it. The folded gather read the half table as
+  f32, so the reduction saw garbage: off by up to 7.8 in a 64-wide RmsNorm on
+  lavapipe and an RTX 5070. GGUF decoders were not affected, because their
+  embedding also feeds the residual add. The plan cache format moves to 54.
+
 - A Q8 integer-dot GEMV at least 1024 columns wide gives each column 32
   lanes and each workgroup four columns, where it used to give one column
   256 lanes. Decoding SmolLM2-135M and Qwen3-0.6B in Q8_0 with

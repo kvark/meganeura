@@ -2740,8 +2740,10 @@ fn fuse_reduction_chains(plan: &mut ExecutionPlan) {
                 }
                 let p = &plan.dispatches[pi];
                 // Plain Embedding dispatch: indexed load, gathered axis ==
-                // reduced axis (params [seq, hidden] = [outer, inner]).
+                // reduced axis (params [seq, hidden] = [outer, inner]). The
+                // folded load reads the table as f32, so only an f32 table.
                 let is_embedding = p.shader == ShaderEntry::Embedding
+                    && p.weight_format == WeightFormat::F32
                     && p.reduction().is_none()
                     && p.pointwise().is_none()
                     && p.params.first().copied() == Some(outer)
