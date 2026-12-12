@@ -62,7 +62,8 @@ pub use train::{
     build_session_unoptimized, compile_plan, compile_training_graph,
 };
 pub use tune::{
-    MachineProfile, MatmulTile, TuneCalibration, TuneClass, TuneConv2d, TuneDecision, TuneError,
-    TuneOptions, TunePhaseTimes, TunePreparationTimes, TuneQualificationTimes, TuneRace,
-    TuneReport, TuneScope, TuneScratchStats, TuneScratchUsage, TuneStrategy,
+    KernelCost, KernelCosts, MachineProfile, MatmulTile, TuneCalibration, TuneClass, TuneConv2d,
+    TuneDecision, TuneError, TuneOptions, TunePhaseTimes, TunePreparationTimes,
+    TuneQualificationTimes, TuneRace, TuneReport, TuneScope, TuneScratchStats, TuneScratchUsage,
+    TuneStrategy,
 };

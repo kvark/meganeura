@@ -1,5 +1,39 @@
 # Unreleased
 
+- `KernelCosts::measure` collects those constants on a device, as a step of
+  its own: it races every candidate kernel on a fixed set of dense products
+  and convolutions (as a session lowers them, without cooperative matrices,
+  and with the typed operands and the K split a measured search tries) and
+  fits each kernel's constants to its times. No model and no search takes
+  part, and a search never updates them. It keeps one processor thread busy
+  while it races, because an idle processor's wake-up is otherwise timed with
+  the samples, and it leaves out of the fit the times over three times their
+  estimate, which something held up: other work on the machine, or the device
+  itself. `examples/kernel_costs.rs` writes them as JSON. On a machine doing
+  nothing else it takes 55 to 90 s on an RTX 5070 and an Arc B570 once their
+  shaders are cached, and 30 s on an RX 7900 XT. With these constants and a
+  `screen_margin` of 1.35, 15 s searches of SmolLM2-135M, Whisper-tiny,
+  SmolVLA and ResNet-50 spend half the time racing kernels (31.8 to 16.0 s on
+  the RTX 5070, 27.1 to 12.0 s on the Arc B570, 20.7 to 10.7 s on the RX 7900
+  XT) and try 9 to 17% more programs, and in no class does the screen leave
+  out the kernel the unscreened search found fastest.
+
+- `TuneOptions::kernel_costs` takes cost constants of a device's kernels
+  (`KernelCosts`: per kernel and operand type, the time of a K step, a
+  workgroup's fixed part, the workgroup count the device runs side by side and
+  how far the kernel's times stray from those three).
+  `TuneClass::estimate_tile` turns them into the time of one dispatch without
+  compiling anything, and every measured challenger reports it as
+  `TuneOutcome::predicted_ms`. With `TuneOptions::screen_margin` (off by
+  default) a search leaves unmeasured the matmul challengers estimated more
+  than that factor behind the best candidate of their class, where the class's
+  first tile counts `min_improvement` faster than its estimate and each kernel
+  is allowed its own spread. A kernel without constants is always measured.
+  Screened challengers are not compiled and not recorded as decided, so a
+  later search without the margin measures them. `TuneClass::screen` is the
+  selection as a function, and `TuneReport::screened_candidates` counts what
+  it left out.
+
 - Kernel-tuning qualification now uses `reordered_outputs_agree` for K-split
   GEMV classes (`MatMulGemv*`), matching split-K matmuls. Different GEMV thread
   counts and Tree vs Subgroup reductions accumulate K in different orders, so

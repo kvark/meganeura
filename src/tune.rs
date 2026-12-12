@@ -445,6 +445,19 @@ impl MatmulTile {
         }
     }
 
+    /// `self` as [`KernelCosts`] holds it. A split tile costs the same per K
+    /// step and workgroup whatever its partition count, so every count is
+    /// held under two.
+    pub(crate) fn costed(mut self) -> Self {
+        if let Self::CooperativeTiled { ref mut splits, .. }
+        | Self::CooperativeWorkgroup { ref mut splits, .. }
+        | Self::CooperativeChecked { ref mut splits, .. } = self
+        {
+            *splits = (*splits).min(2);
+        }
+        self
+    }
+
     /// Kernels whose measured-to-predicted ratio is shared across classes.
     pub(crate) fn family(self) -> TileFamily {
         match self {
@@ -1131,6 +1144,79 @@ impl TuneClass {
             .map(|ms| ms * correction)
     }
 
+    /// Estimated milliseconds of one dispatch of this class with `tile`, from
+    /// the class, the tile and `costs` alone: nothing is compiled or run.
+    /// `None` for a kernel `costs` has no constants for.
+    ///
+    /// A dispatch takes one workgroup's own run time, its K steps and a fixed
+    /// part, for as long as the device runs every workgroup side by side.
+    /// Past [`KernelCost::knee_workgroups`] it grows with their count.
+    pub fn estimate_tile(&self, costs: &KernelCosts, tile: MatmulTile) -> Option<f64> {
+        Some(self.estimate(costs, tile)?.0)
+    }
+
+    /// [`Self::estimate_tile`] with the kernel's [`KernelCost::spread`].
+    fn estimate(&self, costs: &KernelCosts, tile: MatmulTile) -> Option<(f64, f64)> {
+        let multiply = self.matrix_types.map(|types| types.multiply);
+        let cost = costs
+            .kernels
+            .iter()
+            .find(|cost| cost.tile == tile.costed() && cost.multiply == multiply)?;
+        let workgroups: u64 = tile
+            .try_workgroups(self)?
+            .iter()
+            .map(|&count| u64::from(count))
+            .product();
+        let steps = f64::from(self.k) / f64::from(tile.partitions().unwrap_or(1).max(1));
+        let ms = cost.time(costs.dispatch_ms, steps, workgroups as f64);
+        (ms.is_finite() && ms > 0.0).then_some((ms, cost.spread))
+    }
+
+    /// The challengers a search with [`TuneOptions::screen_margin`] still
+    /// measures, best estimate first: those estimated within `margin` of the
+    /// best candidate once their own [`KernelCost::spread`] is allowed for,
+    /// and any that `costs` cannot estimate. A challenger has to beat the
+    /// class's first tile by `min_improvement`, so the first tile counts as
+    /// a candidate that much faster than its estimate. The others are left
+    /// unmeasured, not decided, and a later search without the margin takes
+    /// them up.
+    ///
+    /// Pass the class's whole candidate list. The result then does not move
+    /// as decisions are recorded, and a search that comes back to the class
+    /// finds nothing new to measure.
+    pub fn screen(
+        &self,
+        costs: &KernelCosts,
+        initial: MatmulTile,
+        challengers: &[MatmulTile],
+        margin: f64,
+        min_improvement: f64,
+    ) -> Vec<MatmulTile> {
+        let mut ranked: Vec<(MatmulTile, Option<(f64, f64)>)> = Vec::new();
+        for &tile in challengers {
+            if tile != initial && !ranked.iter().any(|&(seen, _)| seen == tile) {
+                ranked.push((tile, self.estimate(costs, tile)));
+            }
+        }
+        // Stable, so equal estimates and tiles without one keep their order.
+        ranked.sort_by(|a, b| match (a.1, b.1) {
+            (Some(a), Some(b)) => a.0.total_cmp(&b.0),
+            (a, b) => b.is_some().cmp(&a.is_some()),
+        });
+        let first = self
+            .estimate_tile(costs, initial)
+            .map(|ms| ms * (1.0 - min_improvement));
+        let best = ranked
+            .iter()
+            .filter_map(|&(_, cost)| Some(cost?.0))
+            .chain(first)
+            .fold(f64::INFINITY, f64::min);
+        ranked.retain(|&(_, cost)| {
+            cost.is_none_or(|(ms, spread)| ms <= best * margin * spread.exp())
+        });
+        ranked.into_iter().map(|(tile, _)| tile).collect()
+    }
+
     /// A, B, optional addend, output sizes. Reject u32 shader-index overflow,
     /// not just host allocation overflow.
     pub(crate) fn buffer_sizes(&self) -> Option<Vec<usize>> {
@@ -1530,6 +1616,48 @@ pub enum TuneCalibration {
     Profile(MachineProfile),
 }
 
+/// What one kernel costs on one device, as measured there; see
+/// [`TuneClass::estimate_tile`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct KernelCost {
+    /// A tile that splits K stands for every partition count, and is held
+    /// with two partitions.
+    pub tile: MatmulTile,
+    /// What a typed class multiplies in, `None` for an untyped class: the
+    /// same kernel costs differently by operand type.
+    pub multiply: Option<crate::DType>,
+    /// Milliseconds one workgroup takes per K step.
+    pub step_ms: f64,
+    /// The fixed part of a workgroup's run, in K steps.
+    pub fixed_steps: f64,
+    /// Workgroups the device runs side by side before a dispatch slows down.
+    pub knee_workgroups: f64,
+    /// How far the kernel's times stray from these constants: the root mean
+    /// square of the logarithm of measured over estimated time. The screen
+    /// allows a kernel that much on top of its margin.
+    pub spread: f64,
+}
+
+impl KernelCost {
+    /// Milliseconds of a dispatch of `workgroups`, each walking `steps` K
+    /// steps.
+    pub(crate) fn time(&self, dispatch_ms: f64, steps: f64, workgroups: f64) -> f64 {
+        // One smooth corner between the device not full and full.
+        let load = (1.0 + (workgroups / self.knee_workgroups).powi(4)).powf(0.25);
+        dispatch_ms + self.step_ms * (steps + self.fixed_steps) * load
+    }
+}
+
+/// Cost constants of one device's kernels, for
+/// [`TuneOptions::kernel_costs`]. Like a kernel memo they hold for one device
+/// and driver. [`KernelCosts::measure`] collects them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct KernelCosts {
+    /// Milliseconds a dispatch takes whatever its kernel.
+    pub dispatch_ms: f64,
+    pub kernels: Vec<KernelCost>,
+}
+
 /// General properties of the machine that shape a search: how to time it and
 /// roughly how long work takes there. Measured with Meganeura's own kernels,
 /// never looked up by device. Predictions from it only order and bound work;
@@ -1636,6 +1764,20 @@ pub struct TuneOptions {
     /// predicted time, and visiting stops once the classes left are predicted
     /// to total less than 0.1% of the plan.
     pub calibration: TuneCalibration,
+    /// Cost constants of this device's kernels. With them every measured
+    /// challenger reports [`TuneOutcome::predicted_ms`], and
+    /// `screen_margin` can leave challengers unmeasured. `None`, the
+    /// default, estimates nothing.
+    #[serde(skip)]
+    pub kernel_costs: Option<std::sync::Arc<KernelCosts>>,
+    /// Leave unmeasured the challengers [`TuneClass::estimate_tile`] puts
+    /// more than this factor behind the class's best candidate; see
+    /// [`TuneClass::screen`]. They are neither compiled nor recorded as
+    /// decided. A tile `kernel_costs` has no constants for is measured, so
+    /// without `kernel_costs` this does nothing. `None`, the default,
+    /// measures every challenger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_margin: Option<f64>,
 }
 
 impl Default for TuneOptions {
@@ -1652,6 +1794,8 @@ impl Default for TuneOptions {
             min_improvement: 0.05,
             strategy: TuneStrategy::Race,
             calibration: TuneCalibration::Measure,
+            kernel_costs: None,
+            screen_margin: None,
         }
     }
 }
@@ -1684,6 +1828,11 @@ impl TuneOptions {
         }
         if !self.min_improvement.is_finite() || !(0.0..1.0).contains(&self.min_improvement) {
             return Err(TuneError("min_improvement must be finite and in [0, 1)"));
+        }
+        if let Some(margin) = self.screen_margin
+            && (!margin.is_finite() || margin <= 1.0)
+        {
+            return Err(TuneError("screen_margin must be finite and > 1.0"));
         }
         if let TuneCalibration::Profile(ref profile) = self.calibration {
             if [profile.bandwidth, profile.matmul_flops]
@@ -1831,6 +1980,11 @@ pub struct TuneOutcome<Class = TuneClass, Choice = MatmulTile> {
     pub sample_repetitions: Option<u32>,
     pub baseline_median_ms: Option<f64>,
     pub candidate_median_ms: Option<f64>,
+    /// [`TuneClass::estimate_tile`] for `candidate`, when
+    /// [`TuneOptions::kernel_costs`] has its constants. Recorded for checking
+    /// the estimate against the samples; it takes no part in the decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicted_ms: Option<f64>,
     /// Twice the median absolute deviation of paired time differences.
     /// A conservative selection guard, not a statistical confidence interval.
     pub noise_margin_ms: Option<f64>,
@@ -1856,6 +2010,7 @@ impl<Class, Choice: Copy> TuneOutcome<Class, Choice> {
             sample_repetitions: None,
             baseline_median_ms: None,
             candidate_median_ms: None,
+            predicted_ms: None,
             noise_margin_ms: None,
         }
     }
@@ -1925,6 +2080,9 @@ pub struct TuneReport {
     /// Visiting stopped because the classes left were predicted to total less
     /// than 0.1% of the plan.
     pub share_cutoff: bool,
+    /// Challengers [`TuneOptions::screen_margin`] left unmeasured in this call.
+    #[serde(default)]
+    pub screened_candidates: usize,
     /// One record per raced class; challengers still report `outcomes`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub races: Vec<TuneRace>,
@@ -3045,6 +3203,114 @@ mod tests {
         assert!(large > small, "{large} vs {small}");
         let corrected = class.predict_ms(&profile, MatmulTile::Tile64, 2.0).unwrap();
         assert!((corrected - 2.0 * large).abs() < 1e-12);
+    }
+
+    #[test]
+    fn kernel_costs_estimate_tiles_and_the_screen_keeps_the_near_ones() {
+        let cost = |tile, multiply, step_ms| KernelCost {
+            tile,
+            multiply,
+            step_ms,
+            fixed_steps: 24.0,
+            knee_workgroups: 64.0,
+            spread: 0.0,
+        };
+        let checked = |splits| MatmulTile::CooperativeChecked {
+            splits,
+            specialize: false,
+        };
+        let scalar = |k_stage| {
+            MatmulTile::Scalar(crate::codegen::ScalarMatmulShape {
+                tile_size: 64,
+                tile_n: 0,
+                k_stage,
+                interleave_columns: false,
+                unroll_k: false,
+                vector_fragments: false,
+            })
+        };
+        let f16 = Some(crate::DType::F16);
+        let costs = KernelCosts {
+            dispatch_ms: 0.002,
+            kernels: vec![
+                cost(MatmulTile::Tile64, None, 4e-5),
+                cost(MatmulTile::Tile32, None, 3e-5),
+                cost(scalar(8), None, 3.8e-5),
+                cost(checked(1), f16, 1e-5),
+                cost(checked(2), f16, 1e-5),
+            ],
+        };
+        let ms = |class: &TuneClass, tile| class.estimate_tile(&costs, tile).unwrap();
+
+        // Sixteen 64-wide workgroups are under the knee: one workgroup's run.
+        let small = class(256, 256, 512);
+        let run = 0.002 + 4e-5 * (512.0 + 24.0);
+        assert!((ms(&small, MatmulTile::Tile64) / run - 1.0).abs() < 0.002);
+        // Far past the knee the time follows the workgroup count: 4x the
+        // output takes 4x as long, and a 32-wide tile launches 4x as many.
+        let (large, larger) = (class(2048, 2048, 512), class(4096, 4096, 512));
+        let ratio = ms(&larger, MatmulTile::Tile64) / ms(&large, MatmulTile::Tile64);
+        assert!((ratio - 4.0).abs() < 0.02, "{ratio}");
+        assert!(ms(&large, MatmulTile::Tile32) > 2.5 * ms(&large, MatmulTile::Tile64));
+        // Constants hold for one operand type, and a tile of another kernel
+        // family has no time here.
+        let typed = |m, n, k| {
+            let mut class = class(m, n, k);
+            class.matrix_types = Some(crate::codegen::MatrixTypes::reduced(crate::DType::F16));
+            class.binding_bytes = class.buffer_sizes().unwrap();
+            class
+        };
+        let square = typed(1024, 1024, 1024);
+        assert!(square.estimate_tile(&costs, MatmulTile::Tile64).is_none());
+        assert!(small.estimate_tile(&costs, checked(1)).is_none());
+        assert!(small.estimate_tile(&costs, MatmulTile::Tile16).is_none());
+        // K partitions divide a workgroup's steps and multiply the
+        // workgroups: a gain only while the device has room for them. One
+        // set of constants serves every partition count.
+        let split = |class: &TuneClass| ms(class, checked(4)) / ms(class, checked(1));
+        assert!(split(&typed(128, 128, 1024)) < 0.5 && split(&square) > 1.0);
+
+        // The screen keeps what is estimated within the margin of the best
+        // candidate, best first, and whatever has no estimate.
+        let challengers = [MatmulTile::Tile32, scalar(32), scalar(8)];
+        let screen = |class: &TuneClass, margin, min_improvement| {
+            class.screen(
+                &costs,
+                MatmulTile::Tile64,
+                &challengers,
+                margin,
+                min_improvement,
+            )
+        };
+        assert_eq!(screen(&large, 1.05, 0.05), [scalar(8), scalar(32)]);
+        assert_eq!(
+            screen(&large, 1e3, 0.05),
+            [scalar(8), MatmulTile::Tile32, scalar(32)]
+        );
+        // Under the knee the cheaper step wins.
+        assert_eq!(screen(&small, 1.05, 0.05), [MatmulTile::Tile32, scalar(32)]);
+        assert_eq!(
+            screen(&small, 1.1, 0.05),
+            [MatmulTile::Tile32, scalar(8), scalar(32)]
+        );
+        // Nothing estimated comes near a first tile that has to be beaten
+        // by half.
+        assert_eq!(screen(&small, 1.05, 0.5), [scalar(32)]);
+        // A kernel whose times stray from its constants is allowed that much.
+        let mut loose = costs.clone();
+        loose.kernels[2].spread = 0.1;
+        assert_eq!(
+            small.screen(&loose, MatmulTile::Tile64, &challengers, 1.05, 0.05),
+            [MatmulTile::Tile32, scalar(8), scalar(32)]
+        );
+
+        for margin in [0.0, 0.5, 1.0, f64::NAN, f64::INFINITY] {
+            let options = TuneOptions {
+                screen_margin: Some(margin),
+                ..TuneOptions::default()
+            };
+            assert!(options.validate().is_err(), "{margin}");
+        }
     }
 
     #[test]

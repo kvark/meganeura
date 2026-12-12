@@ -327,14 +327,27 @@ fn memo_key(plan: &crate::compile::ExecutionPlan, class: &SearchClass) -> MemoKe
     )
 }
 
-/// Every challenger of `class` already has a recorded decision.
-fn decided(
-    memo: Option<&KernelMemo>,
-    plan: &crate::compile::ExecutionPlan,
+/// `undecided` less what [`TuneOptions::screen_margin`] leaves unmeasured.
+/// The screen reads the class's whole candidate list, so the decisions
+/// recorded since an earlier call do not move it.
+fn unscreened(
     class: &SearchClass,
-) -> bool {
-    memo.and_then(|memo| memo.find_progress(&memo_key(plan, class), class))
-        .is_some_and(|progress| progress.is_complete(class))
+    undecided: Vec<MatmulTile>,
+    options: &TuneOptions,
+) -> Vec<MatmulTile> {
+    let (Some(costs), Some(margin)) = (options.kernel_costs.as_deref(), options.screen_margin)
+    else {
+        return undecided;
+    };
+    let mut kept = class.key.screen(
+        costs,
+        class.initial,
+        &class.challengers,
+        margin,
+        options.min_improvement,
+    );
+    kept.retain(|tile| undecided.contains(tile));
+    kept
 }
 
 /// Predicted milliseconds of all of `class`'s dispatches with their initial tile.
@@ -993,7 +1006,15 @@ impl Session {
         let (classes, _) = self.tune_classes(options);
         let undecided: Vec<&SearchClass> = classes
             .iter()
-            .filter(|class| !decided(memo, &self.plan, class))
+            .filter(|class| {
+                let undecided = memo
+                    .and_then(|memo| memo.find_progress(&memo_key(&self.plan, class), class))
+                    .map_or_else(
+                        || class.challengers.clone(),
+                        |progress| progress.undecided(class),
+                    );
+                !unscreened(class, undecided, options).is_empty()
+            })
             .collect();
         if undecided.is_empty() || options.max_classes == 0 || options.max_time.is_zero() {
             return false;
@@ -1077,6 +1098,10 @@ impl Session {
                 decided_tiles = progress.decided.clone();
                 undecided = progress.undecided(class);
             }
+            // What the screen leaves out stays undecided, for a later search.
+            let listed = undecided.len();
+            let undecided = unscreened(class, undecided, &options);
+            report.screened_candidates += listed - undecided.len();
             if undecided.is_empty() {
                 report.visited_classes += 1;
             } else {
@@ -3294,6 +3319,97 @@ mod tests {
         let third = create().tune_with_memo(options, Some(&mut memo)).unwrap();
         assert_eq!(third.reused_classes.len(), 2);
         assert!(third.outcomes.is_empty() && third.races.is_empty());
+    }
+
+    /// A screened race records what it measured and leaves the rest for a
+    /// search without the margin.
+    #[test]
+    fn screened_challengers_stay_undecided_and_measured_ones_are_recorded() {
+        let gpu = crate::reference::gpu::shared_context();
+        let mut graph = crate::Graph::new();
+        let a = graph.input("a", &[256, 256]);
+        let b = graph.parameter("b", &[256, 512]);
+        let y = graph.matmul(a, b);
+        graph.set_outputs(vec![y]);
+        let plan = crate::compile::compile(&graph);
+        let create = || {
+            let mut session = Session::with_context_opts(
+                plan.clone(),
+                gpu.clone(),
+                crate::SessionOptions {
+                    coop: crate::CoopPolicy::Disabled,
+                    ..Default::default()
+                },
+            );
+            session.set_input("a", &[0.25; 256 * 256]);
+            session.set_parameter("b", &[0.5; 256 * 512]);
+            session
+        };
+        let unscreened = TuneOptions {
+            strategy: TuneStrategy::Race,
+            calibration: TuneCalibration::Off,
+            max_time: Duration::from_secs(60),
+            sample_pairs: 4,
+            ..Default::default()
+        };
+        // Constants that put two challengers ahead of the first tile and
+        // every other one far behind it.
+        let (classes, _) = create().tune_classes(&unscreened);
+        let class = &classes[0];
+        let cost = |tile, step_ms| crate::KernelCost {
+            tile,
+            multiply: None,
+            step_ms,
+            fixed_steps: 0.0,
+            knee_workgroups: 1e9,
+            spread: 0.0,
+        };
+        let mut kernels = vec![cost(class.initial, 1e-4)];
+        kernels.extend(
+            class
+                .challengers
+                .iter()
+                .enumerate()
+                .map(|(index, &tile)| cost(tile, if index < 2 { 5e-5 } else { 1e-3 })),
+        );
+        let left = class.challengers.len() - 2;
+        let screened = TuneOptions {
+            kernel_costs: Some(std::sync::Arc::new(crate::KernelCosts {
+                dispatch_ms: 0.0,
+                kernels,
+            })),
+            screen_margin: Some(1.05),
+            ..unscreened.clone()
+        };
+        let mut memo = KernelMemo::default();
+        let first = create()
+            .tune_with_memo(screened.clone(), Some(&mut memo))
+            .unwrap();
+        assert_eq!((first.outcomes.len(), first.screened_candidates), (2, left));
+        assert!(first.races.len() == 1 && first.races[0].complete);
+        assert!(first.outcomes.iter().all(|o| o.predicted_ms.is_some()));
+        assert_eq!((memo.len(), first.visited_classes), (1, 1));
+        assert!(!create().kernel_probes_pending(&screened, Some(&memo)));
+        assert!(create().kernel_probes_pending(&unscreened, Some(&memo)));
+
+        // The same screen again: the winner is installed, nothing is timed.
+        let second = create().tune_with_memo(screened, Some(&mut memo)).unwrap();
+        assert_eq!(second.reused_classes.len(), 1);
+        assert_eq!(second.screened_candidates, left);
+        assert!(second.outcomes.is_empty() && second.races.is_empty());
+
+        // Without the margin, only what the screen left out is measured.
+        let third = create()
+            .tune_with_memo(unscreened.clone(), Some(&mut memo))
+            .unwrap();
+        assert_eq!(third.outcomes.len(), left);
+        assert!(third.outcomes.iter().all(|late| {
+            first
+                .outcomes
+                .iter()
+                .all(|early| early.candidate != late.candidate)
+        }));
+        assert!(!create().kernel_probes_pending(&unscreened, Some(&memo)));
     }
 
     #[test]
