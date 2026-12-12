@@ -2796,10 +2796,13 @@ pub fn generate_module_weighted(
                 ..Default::default()
             },
         ),
-        // The f16 embedding is a variant of the same gather, selected by the
-        // table's dtype rather than by a separate op and shader group.
+        // The f16 and Q8 embeddings are variants of the same gather, selected
+        // by the table's dtype rather than by a separate op and shader group.
         ShaderGroup::Embedding if format == WeightFormat::F16 => {
             ShaderModule::new(include_str!("shaders/embedding_f16.wgsl"))
+        }
+        ShaderGroup::Embedding if format == WeightFormat::Q8 => {
+            ShaderModule::new(include_str!("shaders/embedding_q8.wgsl"))
         }
         // Packed-u32 f16 KV cache write (`pack2x16float`), selected by the
         // cache parameter's F16 dtype.
