@@ -20,11 +20,17 @@ var<workgroup> wg_index: array<u32, 256>;
 // partial sums with a second, single-workgroup dispatch.
 fn slice_sum(tid: u32, group: u32, groups: u32) -> f32 {
     var acc = 0.0;
-    var idx = group * 256u + tid;
+    let start = group * 256u;
+    var idx = start + tid;
     let stride = groups * 256u;
-    loop {
-        if idx >= params.len { break; }
-        acc += src[idx];
+    // Every invocation of the workgroup runs the same trip count. Adreno 660
+    // (driver 0530.53) returned garbage from this helper when the strided
+    // loop's exit diverged within a wave, e.g. 1000 elements in one group.
+    let trips = select(0u, (params.len - start - 1u) / stride + 1u, params.len > start);
+    for (var trip = 0u; trip < trips; trip++) {
+        if idx < params.len {
+            acc += src[idx];
+        }
         idx += stride;
     }
     wg_data[tid] = acc;

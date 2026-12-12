@@ -193,6 +193,34 @@ jobs:
       - name: GEMV source-generation regression
         run: cargo test --lib --all-features codegen::tests::packed_gemv_rmsnorm_keeps_the_decoder -- --exact
 
+  android:
+    name: Android cross-build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      # The runner image ships the NDK. Linking proves the test binaries
+      # could be pushed to a device, which `cargo check` does not, and
+      # builds the C code under `tokenizers` for Android.
+      - name: Configure the NDK toolchain
+        run: |
+          bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          {
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android29-clang"
+            echo "CC_aarch64_linux_android=$bin/aarch64-linux-android29-clang"
+            echo "CXX_aarch64_linux_android=$bin/aarch64-linux-android29-clang++"
+            echo "AR_aarch64_linux_android=$bin/llvm-ar"
+          } >> "$GITHUB_ENV"
+      # What an embedder links: the core library without features.
+      - name: Library, no features
+        run: cargo build --target aarch64-linux-android --lib
+      # The binaries docs/testing.md pushes to an Android device.
+      - name: Device test binaries
+        run: cargo test --target aarch64-linux-android --features models,gguf,profiler --lib --tests --no-run
+
   msrv:
     name: Rust MSRV
     runs-on: ubuntu-latest

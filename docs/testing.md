@@ -138,6 +138,32 @@ After testing, broadcast
 `com.oculus.vrpowermanager.automation_disable` and restore the saved global
 setting. Use `adb -s <serial-or-ip:port>` when multiple transports are present.
 
+## Android / Snapdragon 888 (Adreno 660)
+
+The OnePlus 9 runs Android 14 with an Adreno 660 Vulkan 1.1.128 driver
+(`a1cf8ab5e3, I428bf45773, 1699535026`, 2023-11-09). It lacks dynamic
+rendering and debug utils, which blade needs only to render and to label
+objects ([kvark/blade#434](https://github.com/kvark/blade/pull/434)); it
+has neither native shader f16, cooperative matrices nor integer dot
+products. Subgroups are 64 lanes, with full subgroups of 64 or 128, and
+workgroups get 32 KiB of shared memory.
+
+The 2026-12-12 run passed 52 smoke, 169 oracle, 162 of 163 regular
+regression, 26 GGUF and 705 unit tests, plus the opt-in ResNet-50 training,
+ResNet PyTorch comparison, and unit tuning checks. Build and run as for the
+Quest above.
+
+The remaining regression failure,
+`laprop::adaptive_optimizers_preserve_tiny_variance_and_nonfinite_state`,
+is driver semantics: `sqrt`, `inverseSqrt` and `log` of a negative value
+return the result for its magnitude (`sqrt(-inf)` is `+inf`), where the test
+expects NaN. Vulkan leaves these results undefined. NaN still propagates
+through arithmetic and `sqrt(NaN)`.
+
+Of the opt-in regression checks, six need cooperative matrices, the Whisper
+comparison needs `whisper_reference.json`, and three tuning checks that
+expect 11 scalar candidates see 38, which they also do on a desktop GPU.
+
 ## Check every op against its definition
 
 [`meganeura::reference`](../src/reference/mod.rs) is the written definition
