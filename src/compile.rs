@@ -344,6 +344,9 @@ pub enum ShaderEntry {
     ScatterAddAtomic,
     SumAll,
     MeanAll,
+    /// Argmax over rows too long for one workgroup, in two dispatches: one
+    /// writes the winner of every chunk of a row, one combines them.
+    ArgMaxSplit,
     CrossEntropyLoss,
     CrossEntropyLossIndices,
     BceLoss,
@@ -550,6 +553,7 @@ impl ShaderEntry {
 
             ShaderEntry::SumAll
             | ShaderEntry::MeanAll
+            | ShaderEntry::ArgMaxSplit
             | ShaderEntry::CrossEntropyLoss
             | ShaderEntry::CrossEntropyLossIndices
             | ShaderEntry::BceLoss
@@ -670,7 +674,9 @@ impl ShaderEntry {
             ShaderEntry::AdamUpdate => ShaderGroup::Adam,
             ShaderEntry::ScatterAdd => ShaderGroup::ScatterAdd,
             ShaderEntry::ScatterAddAtomic => ShaderGroup::ScatterAddAtomic,
-            ShaderEntry::SumAll | ShaderEntry::MeanAll => ShaderGroup::Reduce,
+            ShaderEntry::SumAll | ShaderEntry::MeanAll | ShaderEntry::ArgMaxSplit => {
+                ShaderGroup::Reduce
+            }
             ShaderEntry::CrossEntropyLoss | ShaderEntry::CrossEntropyLossIndices => {
                 ShaderGroup::CrossEntropy
             }
@@ -803,6 +809,7 @@ impl ShaderEntry {
             ShaderEntry::CrossEntropyLossIndices => "indexed",
             ShaderEntry::SumAll => "sum_all",
             ShaderEntry::MeanAll => "mean_all",
+            ShaderEntry::ArgMaxSplit => "argmax_split",
             ShaderEntry::RmsNormAdd => "main",
             ShaderEntry::Embedding => "main",
             ShaderEntry::ToF16 => "main",

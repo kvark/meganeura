@@ -12,6 +12,10 @@ fn scalar_flash_attention(shader: &ShaderEntry) -> bool {
     }
 }
 
+/// Columns one workgroup of [`ShaderEntry::ArgMaxSplit`] scans: eight loads
+/// for each of its 256 lanes.
+const ARGMAX_CHUNK: u32 = 2048;
+
 /// Storage of an explicit reduced-precision dense product, which runs on the
 /// typed cooperative kernel: any BF16 operand, or two F16 operands. `None`
 /// for ordinary products and other operations.
@@ -576,6 +580,33 @@ impl<'a> Compiler<'a> {
             params: vec![rows, inner, 1.0_f32.to_bits(), 0],
 
             kernel: Kernel::Reduction(kernel),
+            ..Default::default()
+        });
+    }
+
+    /// Argmax of each row longer than [`ARGMAX_CHUNK`] columns. One workgroup
+    /// scanning a vocabulary-sized row waits on its loads one after another,
+    /// so a workgroup per chunk writes the chunk's first largest value and
+    /// column, and one more per row picks the first largest of those.
+    fn emit_argmax_split(&mut self, input: BufferRef, output: BufferRef, rows: u32, columns: u32) {
+        let parts = columns.div_ceil(ARGMAX_CHUNK);
+        let winners = self.alloc_buffer((rows * parts * 2) as usize * 4);
+        self.plan.dispatches.push(Dispatch {
+            shader: ShaderEntry::ArgMaxSplit,
+            workgroups: [rows * parts, 1, 1],
+            input_buffers: vec![input],
+            output_buffer: winners,
+            extra_outputs: vec![],
+            params: vec![columns, 0, ARGMAX_CHUNK, 0],
+            ..Default::default()
+        });
+        self.plan.dispatches.push(Dispatch {
+            shader: ShaderEntry::ArgMaxSplit,
+            workgroups: [rows, 1, 1],
+            input_buffers: vec![winners],
+            output_buffer: output,
+            extra_outputs: vec![],
+            params: vec![parts, 0, 0, 0],
             ..Default::default()
         });
     }
@@ -1510,20 +1541,24 @@ impl<'a> Compiler<'a> {
                 let input = self.get_buffer(node.inputs[0]);
                 let in_shape = &self.graph.node(node.inputs[0]).ty.shape;
                 let (rows, cols) = (in_shape[0] as u32, in_shape[1] as u32);
-                // A narrow row takes a power-of-two lane group of its own.
-                let rows_per_workgroup = if cols <= 32 {
-                    256 / cols.next_power_of_two()
+                if cols > ARGMAX_CHUNK && rows * cols.div_ceil(ARGMAX_CHUNK) <= 65535 {
+                    self.emit_argmax_split(input, out_buf, rows, cols);
                 } else {
-                    1
-                };
-                self.emit_inner_reduction(
-                    crate::schedule::ReduceOp::ArgMax,
-                    input,
-                    out_buf,
-                    rows,
-                    cols,
-                    rows_per_workgroup,
-                );
+                    // A narrow row takes a power-of-two lane group of its own.
+                    let rows_per_workgroup = if cols <= 32 {
+                        256 / cols.next_power_of_two()
+                    } else {
+                        1
+                    };
+                    self.emit_inner_reduction(
+                        crate::schedule::ReduceOp::ArgMax,
+                        input,
+                        out_buf,
+                        rows,
+                        cols,
+                        rows_per_workgroup,
+                    );
+                }
             }
 
             Op::BroadcastInner { inner } => {

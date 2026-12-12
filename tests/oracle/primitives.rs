@@ -625,17 +625,25 @@ fn tied_rows(rows: usize, cols: usize) -> Vec<f32> {
         .collect()
 }
 
-/// Packed narrow rows, one lane per column, and wide rows spread over a
-/// whole workgroup.
+/// Packed narrow rows, one lane per column, wide rows spread over a whole
+/// workgroup, and long rows split across workgroups. In a long row the
+/// maximum sits in a later chunk, tied with one in the chunk after it, and a
+/// NaN never wins unless it is in column 0.
 #[test]
 fn argmax_inner() {
-    for (rows, cols) in [(5, 1), (8, 3), (9, 5), (12, 32), (8, 300)] {
+    for (rows, cols) in [(5, 1), (8, 3), (9, 5), (12, 32), (8, 300), (5, 9000)] {
         let what = format!("argmax_inner {rows}x{cols}");
         let build = |g: &mut Graph| {
             let x = g.parameter("x", &[rows, cols]);
             g.argmax_inner(x)
         };
-        let x = tied_rows(rows, cols);
+        let mut x = tied_rows(rows, cols);
+        if cols == 9000 {
+            x[2049] = f32::NAN;
+            x[6500] = 10.0;
+            x[8500] = 10.0;
+            x[4 * cols] = f32::NAN;
+        }
         inference_case(&what, build, |feeds| {
             feeds.set("x", &x);
         });

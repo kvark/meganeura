@@ -1,5 +1,17 @@
 # Unreleased
 
+- `argmax_inner` splits a row longer than 2048 columns across workgroups
+  (`ShaderEntry::ArgMaxSplit`): one dispatch finds the first largest value of
+  every 2048 columns and a second picks the first largest of those. One
+  workgroup scanning a whole vocabulary waited on its loads one after
+  another: the argmax of Qwen3-0.6B's 151,936 logits drops from 159 to about
+  13 us on an RTX 5070 and from 224 to about 22 us on an Arc B570, and
+  greedy `gguf_generate` decodes 3% faster on the RTX 5070 (146.3 to 150.6
+  tokens/s) and 2% faster on the Arc B570 (92.2 to 93.9). SmolLM2-135M's
+  49,152 logits go from 29 to about 10 us and from 64 to about 20 us. Ties
+  keep the first column, and a NaN wins only in column 0, as in the
+  reference. The plan cache format moves to 53.
+
 - `KernelCosts::measure` collects those constants on a device, as a step of
   its own: it races every candidate kernel on a fixed set of dense products
   and convolutions (as a session lowers them, without cooperative matrices,
