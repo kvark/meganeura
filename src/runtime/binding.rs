@@ -328,7 +328,7 @@ impl Session {
                     },
                 );
             }
-            ShaderEntry::SumAll | ShaderEntry::MeanAll => {
+            ShaderEntry::SumAll | ShaderEntry::MeanAll | ShaderEntry::ArgMaxSplit => {
                 pc.bind(
                     0,
                     &UnaryData {
@@ -337,7 +337,7 @@ impl Session {
                         params: UnaryParams {
                             len: dispatch.params[0],
                             _pad0: dispatch.params.get(1).copied().unwrap_or(0), // mean divisor
-                            _pad1: 0,
+                            _pad1: dispatch.params.get(2).copied().unwrap_or(0), // argmax chunk
                             _pad2: 0,
                         },
                     },

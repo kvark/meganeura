@@ -4059,6 +4059,7 @@ mod tests {
             .collect();
         assert!(names.contains(&"sum_all"));
         assert!(names.contains(&"mean_all"));
+        assert!(names.contains(&"argmax_split"));
 
         let m = generate_module(ShaderGroup::SumRows, MatmulKnobs::default());
         let names: Vec<&str> = m
@@ -4905,6 +4906,7 @@ mod tests {
                 }
                 ShaderEntry::SumAll
                 | ShaderEntry::MeanAll
+                | ShaderEntry::ArgMaxSplit
                 | ShaderEntry::SumRows
                 | ShaderEntry::RoPE
                 | ShaderEntry::RoPEGrad => vec!["src", "dst", "params"],
@@ -5087,6 +5089,7 @@ mod tests {
             ShaderEntry::GradAccum,
             ShaderEntry::SumAll,
             ShaderEntry::MeanAll,
+            ShaderEntry::ArgMaxSplit,
             ShaderEntry::CrossEntropyLoss,
             ShaderEntry::CrossEntropyLossIndices,
             ShaderEntry::Transpose,

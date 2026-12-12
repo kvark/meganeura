@@ -3092,7 +3092,10 @@ pub fn shader_data_layout(entry: &ShaderEntry) -> blade_graphics::ShaderDataLayo
         | ShaderEntry::SwiGLUConcatGrad
         | ShaderEntry::GeGLUConcat
         | ShaderEntry::GeGLUConcatGrad => BinaryData::layout(),
-        ShaderEntry::SumAll | ShaderEntry::MeanAll | ShaderEntry::SumRows => UnaryData::layout(),
+        ShaderEntry::SumAll
+        | ShaderEntry::MeanAll
+        | ShaderEntry::ArgMaxSplit
+        | ShaderEntry::SumRows => UnaryData::layout(),
         ShaderEntry::CrossEntropyLoss | ShaderEntry::CrossEntropyLossIndices => {
             CrossEntropyData::layout()
         }
