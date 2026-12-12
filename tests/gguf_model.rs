@@ -966,6 +966,7 @@ fn f16_kv_cache_matches_f32_across_prefill_and_split_decode() {
                 max_seq_len: 128,
                 prefill_block: 4,
                 f16_kv_cache,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1247,4 +1248,46 @@ fn f16_kv_cache_wide_heads_live_splits_and_window_match_f32() {
             );
         }
     }
+}
+
+/// A greedy generator takes the argmax on the GPU and reads back the token
+/// id alone. Across a wide prefill and single-token decode it must produce
+/// the tokens a host argmax over the logits does, and it has no logits to
+/// sample from.
+#[test]
+fn greedy_generator_matches_host_argmax() {
+    let model = tiny_llama();
+    let generator = |greedy: bool| {
+        Generator::with_options(
+            &model,
+            &GeneratorOptions {
+                max_seq_len: 32,
+                prefill_block: 4,
+                greedy,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let mut full = generator(false);
+    let mut greedy = generator(true);
+
+    let options = GenerationOptions {
+        max_tokens: 12,
+        temperature: 0.0,
+        repeat_penalty: 1.0,
+        stop_at_end_of_generation: false,
+        ..Default::default()
+    };
+    let prompt = [0u32, 1, 2, 3, 4];
+    let want = full.generate_tokens(&prompt, &options).unwrap();
+    assert_eq!(want.len(), 12);
+    assert_eq!(greedy.generate_tokens(&prompt, &options).unwrap(), want);
+
+    let sampled = GenerationOptions {
+        temperature: 0.8,
+        ..options
+    };
+    assert!(greedy.generate_tokens(&[0], &sampled).is_err());
+    assert!(greedy.feed(&[0]).is_err());
 }

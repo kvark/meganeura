@@ -94,7 +94,7 @@ use crate::graph::DType;
 
 pub use arch::{Architecture, ModelConfig};
 pub use generate::{GenerationOptions, Generator, GeneratorOptions};
-pub use graph::ModelGraph;
+pub use graph::{BuildOptions, ModelGraph};
 pub use vocab::{TokenizerKind, Vocab};
 pub use weights::LoadReport;
 

@@ -71,7 +71,8 @@ use super::{GgufError, GgufModel};
 /// different output indices can arrange its own.
 #[derive(Clone, Debug)]
 pub struct ModelGraph {
-    /// Logits for the last valid row, `[1, vocab_size]`.
+    /// Logits for the last valid row, `[1, vocab_size]`; under
+    /// [`BuildOptions::greedy`], the id of their largest entry, `[1, 1]`.
     pub logits: NodeId,
     /// Per-layer key caches after this block's write, `[max_seq_len, kv_dim]`.
     pub k_caches: Vec<NodeId>,
@@ -106,6 +107,19 @@ impl ModelGraph {
     }
 }
 
+/// Options for [`build_with_options`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BuildOptions {
+    /// Store KV caches as portable packed-u32 f16 (`pack2x16float` /
+    /// `unpack2x16float`). Defaults to `false` (F32).
+    pub f16_kv_cache: bool,
+    /// End the graph in `argmax_inner`, so output 0 is `[1, 1]` holding the
+    /// winning token id (as `f32`) rather than `[1, vocab_size]` logits. A
+    /// greedy decoder then reads 4 bytes back per step, not the whole
+    /// vocabulary. Defaults to `false`.
+    pub greedy: bool,
+}
+
 /// Build the decoder `config` describes into `g`.
 ///
 /// `block_size` is how many token slots one step consumes and `max_seq_len`
@@ -122,17 +136,26 @@ pub fn build(
     block_size: usize,
     max_seq_len: usize,
 ) -> Result<ModelGraph, GgufError> {
-    build_with_kv_cache(g, model, config, block_size, max_seq_len, false)
+    build_with_options(
+        g,
+        model,
+        config,
+        block_size,
+        max_seq_len,
+        BuildOptions::default(),
+    )
 }
 
-pub(crate) fn build_with_kv_cache(
+/// [`build`] with the KV cache storage and the output chosen by `options`.
+pub fn build_with_options(
     g: &mut Graph,
     model: &GgufModel,
     config: &ModelConfig,
     block_size: usize,
     max_seq_len: usize,
-    f16_kv_cache: bool,
+    options: BuildOptions,
 ) -> Result<ModelGraph, GgufError> {
+    let f16_kv_cache = options.f16_kv_cache;
     check_expressible(model, config)?;
     if block_size == 0 {
         return Err(GgufError::BadMetadata("block_size must be > 0".into()));
@@ -515,7 +538,11 @@ pub(crate) fn build_with_kv_cache(
         project(g, last, head)
     };
 
-    if let Some(cap) = config.final_logit_softcap {
+    if options.greedy {
+        // The softcap (`cap * tanh(x / cap)`, `cap > 0`) is strictly
+        // increasing, so the argmax is the same without it.
+        logits = g.argmax_inner(logits);
+    } else if let Some(cap) = config.final_logit_softcap {
         logits = softcap(g, logits, cap);
     }
 

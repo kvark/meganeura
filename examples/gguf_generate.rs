@@ -107,6 +107,7 @@ fn main() {
         &model,
         &GeneratorOptions {
             max_seq_len: args.context,
+            greedy: args.options.is_greedy(),
             ..GeneratorOptions::default()
         },
     ) {
