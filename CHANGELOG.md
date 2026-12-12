@@ -1,5 +1,15 @@
 # Unreleased
 
+- A Q8 integer-dot GEMV at least 1024 columns wide gives each column 32
+  lanes and each workgroup four columns, where it used to give one column
+  256 lanes. Decoding SmolLM2-135M and Qwen3-0.6B in Q8_0 with
+  `gguf_generate` gets 1.32x and 1.47x faster on an RTX 5070 (293 to 388 and
+  147 to 216 tokens/s) and 1.24x and 1.58x faster on an Arc B570 (184 to 229
+  and 92 to 145). Against F32 activations the logits stay as close as
+  before, but the summation order changes, so greedy text can diverge from
+  earlier builds after a few dozen tokens. An explicit `gemv_shape` still
+  wins, and Q4_0 GEMVs keep one column per workgroup.
+
 - `argmax_inner` splits a row longer than 2048 columns across workgroups
   (`ShaderEntry::ArgMaxSplit`): one dispatch finds the first largest value of
   every 2048 columns and a second picks the first largest of those. One
