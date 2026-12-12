@@ -268,8 +268,20 @@ fn load_one(
     config: &ModelConfig,
     report: &mut LoadReport,
 ) -> Result<(), GgufError> {
-    // The table is a list of rows, already in the orientation the gather
-    // wants, and is declared f16 however the file stores it.
+    // A Q8_0 table keeps its blocks. Any other is a list of rows, already
+    // in the orientation the gather wants, declared f16 however the file
+    // stores it.
+    if name == graph::TOKEN_EMBD && graph::keeps_q8_table(tensor) {
+        expect_len(
+            name,
+            tensor.dims.iter().product(),
+            config.vocab_size * config.hidden_size,
+        )?;
+        let (_dtype, bytes) = tensor.to_packed()?;
+        session.set_parameter_packed(name, &bytes);
+        report.packed += 1;
+        return Ok(());
+    }
     if name == graph::TOKEN_EMBD {
         let values = tensor.to_f32_rows()?;
         expect_len(name, values.len(), config.vocab_size * config.hidden_size)?;

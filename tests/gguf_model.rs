@@ -649,6 +649,58 @@ fn a_quantized_model_agrees_with_its_own_dequantization() {
     );
 }
 
+/// Quantize to GGML Q8_0: per 32 elements, an f16 scale and 32 int8s.
+fn quantize_q8_0(values: &[f32]) -> Vec<u8> {
+    assert!(values.len().is_multiple_of(32));
+    let mut out = Vec::with_capacity(values.len() / 32 * 34);
+    for block in values.chunks(32) {
+        let d = block.iter().fold(0.0f32, |m, v| m.max(v.abs())) / 127.0;
+        let inv = if d != 0.0 { 1.0 / d } else { 0.0 };
+        out.extend_from_slice(&half::f16::from_f32(d).to_bits().to_le_bytes());
+        out.extend(block.iter().map(|&v| (v * inv).round() as i8 as u8));
+    }
+    out
+}
+
+/// A Q8_0 embedding table keeps its blocks for both the gather and the
+/// tied head, and the model agrees with the same table dequantized, which
+/// loads as f16 and reaches the head through `matmul_bt` instead.
+#[test]
+fn a_q8_0_table_stays_packed_and_agrees_with_its_dequantization() {
+    let mut quantized = tiny_llama();
+    let table = quantized.tensors["token_embd.weight"]
+        .to_f32_rows()
+        .unwrap();
+    quantized.tensors.insert(
+        "token_embd.weight".to_string(),
+        GgufTensor::new(vec![HIDDEN, VOCAB], GgmlType::Q8_0, quantize_q8_0(&table)),
+    );
+    let unpacked = dequantized(&quantized);
+    let mut generators = [&quantized, &unpacked].map(|model| {
+        Generator::with_options(
+            model,
+            &GeneratorOptions {
+                max_seq_len: 32,
+                prefill_block: 4,
+                ..GeneratorOptions::default()
+            },
+        )
+        .unwrap()
+    });
+    assert_eq!(generators[0].load_report().packed, 1);
+    assert_eq!(generators[1].load_report().packed, 0);
+    let [from_packed, from_f32] = generators
+        .each_mut()
+        .map(|generator| generator.feed(&[2, 5, 1, 7, 3]).unwrap());
+    assert!(
+        close(&from_packed, &from_f32, 5.0e-3),
+        "the packed and unpacked forms of the same table disagree.\n \
+         packed: {:?}\n f32: {:?}",
+        &from_packed[..6],
+        &from_f32[..6],
+    );
+}
+
 /// A guard on the test above: if quantizing were a no-op, that agreement
 /// would be trivially true. Q4_0 is lossy, so the quantized model must
 /// differ measurably from the f32 original it was made from.

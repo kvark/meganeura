@@ -1,5 +1,13 @@
 # Unreleased
 
+- A GGUF model whose `token_embd.weight` is Q8_0 keeps the table packed
+  instead of widening it to f16. `Graph::embedding_q8` gathers from it, and a
+  tied output head multiplies by it as a Q8 weight. Qwen3-0.6B Q8_0 decodes
+  1.05-1.09x faster on an RTX 5070 and 1.13-1.19x faster on an Arc B570 than
+  with the grouped Q8 GEMV alone, SmolLM2-135M 1.01x and 1.05x, and their
+  plans shrink from 1019.6 to 889.8 MiB and from 238.0 to 214.4 MiB. The
+  head now quantizes its input to 8 bits like the other Q8 products.
+
 - An `embedding_f16` gather whose only reader is a reduction (an RmsNorm,
   say) is no longer folded into it. The folded gather read the half table as
   f32, so the reduction saw garbage: off by up to 7.8 in a 64-wide RmsNorm on

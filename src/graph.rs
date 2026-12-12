@@ -2449,6 +2449,37 @@ impl Graph {
         self.add_node(Op::Embedding, vec![indices, table], ty)
     }
 
+    /// Embedding gather from a **Q8** table → f32 output, for inference.
+    ///
+    /// The table is a [`Self::parameter_q8`] shaped `[hidden, vocab]`, the
+    /// orientation of a matmul weight, so `matmul(x, table)` reads the same
+    /// buffer as a tied output head. `hidden` must be a multiple of 32.
+    #[track_caller]
+    pub fn embedding_q8(&mut self, indices: NodeId, table: NodeId) -> NodeId {
+        let idx_shape = &self.node(indices).ty.shape;
+        let tbl = self.node(table);
+        assert_eq!(
+            self.node(indices).ty.dtype,
+            DType::U32,
+            "embedding_q8 indices must be U32"
+        );
+        assert_eq!(
+            tbl.ty.dtype,
+            DType::Q8_0,
+            "embedding_q8 table must be Q8 (use parameter_q8)"
+        );
+        assert_eq!(idx_shape.len(), 1, "embedding_q8 indices must be 1D");
+        assert_eq!(tbl.ty.shape.len(), 2, "embedding_q8 table must be 2D");
+        let seq_len = idx_shape[0];
+        let hidden = tbl.ty.shape[0];
+        assert!(
+            hidden.is_multiple_of(32),
+            "embedding_q8 hidden size {hidden} is not a multiple of 32"
+        );
+        let ty = TensorType::f32(vec![seq_len, hidden]);
+        self.add_node(Op::Embedding, vec![indices, table], ty)
+    }
+
     /// Store matrix weights as f16 for an inference graph.
     ///
     /// Converts every f32 parameter whose only uses are the weight operand of
