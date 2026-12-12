@@ -2039,10 +2039,15 @@ impl<'a> Compiler<'a> {
                 let tbl_node = self.graph.node(node.inputs[1]);
                 let tbl_shape = &tbl_node.ty.shape;
                 let seq = idx_shape[0] as u32;
-                let hidden = tbl_shape[1] as u32;
                 // The table's storage format picks the gather variant, so an
-                // f16 table cannot silently be read by the f32 kernel.
+                // f16 table cannot silently be read by the f32 kernel. A Q8
+                // table is [hidden, vocab], the orientation of a matmul weight.
                 let wf = WeightFormat::from_dtype(tbl_node.ty.dtype);
+                let (rows, hidden) = if wf == WeightFormat::Q8 {
+                    (tbl_shape[1] as u32, tbl_shape[0] as u32)
+                } else {
+                    (tbl_shape[0] as u32, tbl_shape[1] as u32)
+                };
                 let workgroups = seq
                     .checked_mul(hidden)
                     .expect("embedding output exceeds u32 indexing")
@@ -2053,7 +2058,7 @@ impl<'a> Compiler<'a> {
                     input_buffers: vec![indices, table],
                     output_buffer: out_buf,
                     extra_outputs: vec![],
-                    params: vec![seq, hidden, tbl_shape[0] as u32, 0],
+                    params: vec![seq, hidden, rows, 0],
 
                     weight_format: wf,
                     ..Default::default()
