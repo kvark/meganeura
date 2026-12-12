@@ -77,6 +77,7 @@ fn cpu_both_tile_sizes_generate_valid_f32_shaders() {
             assert!(!module.source.contains('$'));
             assert!(!module.source.contains("enable f16"));
             let parsed = naga::front::wgsl::parse_str(&module.source).unwrap();
+            #[cfg_attr(target_vendor = "apple", expect(unused_variables))]
             let info = naga::valid::Validator::new(
                 // Blade assigns bindings when it creates the pipeline.
                 naga::valid::ValidationFlags::all() ^ naga::valid::ValidationFlags::BINDINGS,

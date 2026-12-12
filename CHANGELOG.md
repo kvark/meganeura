@@ -1,5 +1,12 @@
 # Unreleased
 
+- The tests run on a connected iPhone or iPad: `cargo test --target
+  aarch64-apple-ios` hands each executable to `tools/ios_runner.sh`, which
+  Xcode signs it through and `devicectl` installs and runs it with. Every
+  unit, oracle, regression, smoke and GGUF test passes on an iPhone SE (3rd
+  generation, A15). CI links the test executables for iOS and assembles one
+  into an app bundle.
+
 - Snapdragon 888 / Adreno 660 (Android 14, Vulkan 1.1, driver 0530.53) runs
   the regular suites: blade is updated to a revision that starts compute
   contexts without dynamic rendering or debug utils. Three kernels avoid

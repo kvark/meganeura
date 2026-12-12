@@ -2,3 +2,12 @@
 # Workstation default: the suites share one GPU. CI passes `--test-threads=4`.
 # An explicit caller setting still wins over this.
 RUST_TEST_THREADS = "1"
+# For `tools/ios_runner.sh`: the reference files of the opt-in comparisons,
+# when present, and the settings the tests read from the environment.
+BLADE_IOS_RESOURCES = "bench/results"
+BLADE_IOS_FORWARD = "MEGANEURA_ ORACLE_"
+
+# Runs `cargo test --target aarch64-apple-ios` on a connected device, see
+# `docs/testing.md`. The runner is a copy of Blade's `examples-ios/runner.sh`.
+[target.aarch64-apple-ios]
+runner = "tools/ios_runner.sh"
