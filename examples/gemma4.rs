@@ -68,6 +68,7 @@ fn main() {
     let do_profile = args.iter().any(|a| a == "--profile");
     let do_tune = args.iter().any(|a| a == "--tune");
     let f32_activations = args.iter().any(|a| a == "--f32-activations");
+    let greedy = args.iter().any(|a| a == "--greedy");
     let steps: usize = args
         .iter()
         .position(|a| a == "--steps")
@@ -96,7 +97,18 @@ fn main() {
         std::process::exit(1);
     });
     let mut graph = Graph::new();
-    let built = gguf::graph::build(&mut graph, &gguf, &config, 1, max_seq).unwrap_or_else(|e| {
+    let built = gguf::graph::build_with_options(
+        &mut graph,
+        &gguf,
+        &config,
+        1,
+        max_seq,
+        gguf::graph::BuildOptions {
+            greedy,
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1);
     });

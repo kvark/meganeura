@@ -54,6 +54,11 @@ pub struct GeneratorOptions {
     /// `unpack2x16float`), halving KV cache VRAM and decode attention
     /// bandwidth on bandwidth-bound GPUs. Defaults to `false` (F32).
     pub f16_kv_cache: bool,
+    /// Take the argmax on the GPU, so each step reads back the winning token
+    /// id (4 bytes) rather than the logits of the whole vocabulary. Generation
+    /// options must then satisfy [`GenerationOptions::is_greedy`], and
+    /// [`Generator::feed`] has no logits to return. Defaults to `false`.
+    pub greedy: bool,
 }
 
 impl Default for GeneratorOptions {
@@ -62,6 +67,7 @@ impl Default for GeneratorOptions {
             max_seq_len: 2048,
             prefill_block: 32,
             f16_kv_cache: false,
+            greedy: false,
         }
     }
 }
@@ -90,6 +96,14 @@ pub struct GenerationOptions {
     pub seed: u64,
     /// Whether an end-of-generation token stops the loop.
     pub stop_at_end_of_generation: bool,
+}
+
+impl GenerationOptions {
+    /// Whether every token is simply the likeliest one, which is all a
+    /// generator built with [`GeneratorOptions::greedy`] can produce.
+    pub fn is_greedy(&self) -> bool {
+        self.temperature <= 0.0 && (self.repeat_penalty == 1.0 || self.repeat_window == 0)
+    }
 }
 
 impl Default for GenerationOptions {
@@ -142,6 +156,8 @@ pub struct Generator {
     report: weights::LoadReport,
     /// Why [`Self::vocab`] is absent, when it is.
     vocab_error: Option<String>,
+    /// Whether the graphs end in `argmax_inner`: output 0 is a token id.
+    greedy: bool,
 }
 
 impl Generator {
@@ -169,14 +185,18 @@ impl Generator {
         }
         let prefill_block = options.prefill_block.max(1);
 
+        let build_opts = graph::BuildOptions {
+            f16_kv_cache: options.f16_kv_cache,
+            greedy: options.greedy,
+        };
         let mut decode_graph = crate::Graph::new();
-        let built = graph::build_with_kv_cache(
+        let built = graph::build_with_options(
             &mut decode_graph,
             model,
             &config,
             1,
             options.max_seq_len,
-            options.f16_kv_cache,
+            build_opts,
         )?;
         decode_graph.set_outputs(built.outputs());
         let (decode, prefill, report) = if prefill_block > 1 {
@@ -185,7 +205,7 @@ impl Generator {
                 &config,
                 prefill_block,
                 options.max_seq_len,
-                options.f16_kv_cache,
+                build_opts,
             )?;
             let mut cfg = crate::SessionConfig::inference_from_env_on(prefill.context());
             cfg.share_parameters_from = Some(&mut prefill);
@@ -249,6 +269,7 @@ impl Generator {
             history: Vec::new(),
             report,
             vocab_error,
+            greedy: options.greedy,
         })
     }
 
@@ -259,11 +280,11 @@ impl Generator {
         config: &ModelConfig,
         block: usize,
         max_seq_len: usize,
-        f16_kv_cache: bool,
+        build_opts: graph::BuildOptions,
     ) -> Result<(Session, weights::LoadReport), GgufError> {
         let mut g = crate::Graph::new();
         let built =
-            graph::build_with_kv_cache(&mut g, model, config, block, max_seq_len, f16_kv_cache)?;
+            graph::build_with_options(&mut g, model, config, block, max_seq_len, build_opts)?;
         g.set_outputs(built.outputs());
         let mut prefill = crate::build(&g, session_config()).0;
         let report = weights::load(&mut prefill, model, config)?;
@@ -310,6 +331,52 @@ impl Generator {
     /// and more than one token left to feed; a lone token goes through the
     /// decode session, whose single-row matmuls take the K-split GEMV.
     pub fn feed(&mut self, tokens: &[u32]) -> Result<Vec<f32>, GgufError> {
+        if self.greedy {
+            return Err(GgufError::BadMetadata(
+                "a greedy generator keeps no logits; use feed_greedy".into(),
+            ));
+        }
+        let mut logits = vec![0.0f32; self.config.vocab_size];
+        self.advance(tokens)?.read_output_by_index(0, &mut logits);
+        Ok(logits)
+    }
+
+    /// [`Self::feed`], returning the likeliest next token in place of the
+    /// logits. Under [`GeneratorOptions::greedy`] the argmax ran on the GPU
+    /// and this reads back 4 bytes.
+    pub fn feed_greedy(&mut self, tokens: &[u32]) -> Result<u32, GgufError> {
+        if !self.greedy {
+            return Ok(argmax(&self.feed(tokens)?));
+        }
+        let mut id = [0.0f32];
+        self.advance(tokens)?.read_output_by_index(0, &mut id);
+        Ok(id[0] as u32)
+    }
+
+    /// Feed `tokens` and choose the token that follows them.
+    fn next_token(
+        &mut self,
+        tokens: &[u32],
+        options: &GenerationOptions,
+        rng: &mut Rng,
+    ) -> Result<u32, GgufError> {
+        if self.greedy {
+            if !options.is_greedy() {
+                return Err(GgufError::BadMetadata(
+                    "a greedy generator cannot sample: it needs temperature 0 and no repeat penalty"
+                        .into(),
+                ));
+            }
+            return self.feed_greedy(tokens);
+        }
+        let mut logits = self.feed(tokens)?;
+        Ok(self.sample(&mut logits, options, rng))
+    }
+
+    /// Run `tokens` through the model, extending the cache, and return the
+    /// session that took the last of them: its first output now follows the
+    /// whole prefix.
+    fn advance(&mut self, tokens: &[u32]) -> Result<&Session, GgufError> {
         if tokens.is_empty() {
             return Err(GgufError::BadMetadata(
                 "feed needs at least one token".into(),
@@ -324,25 +391,28 @@ impl Generator {
             )));
         }
 
-        let mut logits = Vec::new();
+        let mut wide = false;
         let mut at = 0;
         while at < tokens.len() {
             let remaining = tokens.len() - at;
-            let wide = self.prefill.is_some() && remaining > 1;
+            wide = self.prefill.is_some() && remaining > 1;
             let take = if wide {
                 remaining.min(self.prefill_block)
             } else {
                 1
             };
-            logits = self.run(&tokens[at..at + take], wide);
+            self.run(&tokens[at..at + take], wide);
             at += take;
         }
         self.history.extend_from_slice(tokens);
-        Ok(logits)
+        Ok(match self.prefill {
+            Some(ref prefill) if wide => prefill,
+            _ => &self.decode,
+        })
     }
 
-    /// One step of whichever session, returning the last row's logits.
-    fn run(&mut self, tokens: &[u32], wide: bool) -> Vec<f32> {
+    /// One step of whichever session.
+    fn run(&mut self, tokens: &[u32], wide: bool) {
         let block = if wide { self.prefill_block } else { 1 };
         let session = if wide {
             self.prefill
@@ -370,11 +440,7 @@ impl Generator {
         session.set_input_u32("valid", &[tokens.len() as u32]);
         session.step();
         session.wait();
-
-        let mut logits = vec![0.0f32; self.config.vocab_size];
-        session.read_output_by_index(0, &mut logits);
         self.position += tokens.len();
-        logits
     }
 
     /// Continue from `prompt`, returning the new tokens.
@@ -386,12 +452,11 @@ impl Generator {
         prompt: &[u32],
         options: &GenerationOptions,
     ) -> Result<Vec<u32>, GgufError> {
-        let mut logits = self.feed(prompt)?;
         let mut rng = Rng::new(options.seed);
+        let mut next = self.next_token(prompt, options, &mut rng)?;
         let mut out = Vec::new();
 
         for _ in 0..options.max_tokens {
-            let next = self.sample(&mut logits, options, &mut rng);
             let ends = options.stop_at_end_of_generation
                 && self
                     .vocab
@@ -406,7 +471,7 @@ impl Generator {
                 // the caller can see it from `position`.
                 break;
             }
-            logits = self.feed(&[next])?;
+            next = self.next_token(&[next], options, &mut rng)?;
         }
         Ok(out)
     }
@@ -459,15 +524,14 @@ impl Generator {
             ));
         }
 
-        let mut logits = self.feed(&prompt_tokens)?;
         let mut rng = Rng::new(options.seed);
+        let mut next = self.next_token(&prompt_tokens, options, &mut rng)?;
         // Decoded a token at a time, a multi-byte character arrives in
         // pieces; buffering the bytes keeps the text whole.
         let mut emitted: Vec<u32> = Vec::new();
         let mut shown = 0usize;
 
         for _ in 0..options.max_tokens {
-            let next = self.sample(&mut logits, options, &mut rng);
             let vocab = self.vocab.as_ref().expect("checked above");
             if options.stop_at_end_of_generation && vocab.is_end_of_generation(next) {
                 break;
@@ -493,7 +557,7 @@ impl Generator {
                     // than the one the caller was shown — and differ from
                     // the same output stopped by `max_tokens`.
                     if self.position < self.built.max_seq_len {
-                        self.feed(&[next])?;
+                        self.advance(&[next])?;
                     }
                     return Ok(());
                 }
@@ -502,7 +566,7 @@ impl Generator {
             if self.position >= self.built.max_seq_len {
                 break;
             }
-            logits = self.feed(&[next])?;
+            next = self.next_token(&[next], options, &mut rng)?;
         }
 
         // Whatever was held back waiting for a continuation that never
@@ -566,17 +630,20 @@ fn apply_repeat_penalty(logits: &mut [f32], history: &[u32], options: &Generatio
     }
 }
 
+/// The first largest logit, which is the token `argmax_inner` picks on the GPU.
 fn argmax(logits: &[f32]) -> u32 {
-    logits
-        .iter()
-        .enumerate()
-        // A diverged model can produce NaN, and it must neither panic the
-        // sampler — as `partial_cmp().unwrap()` would — nor win it, as
-        // `total_cmp` alone would: that ranks a positive NaN above every
-        // real number, so one bad logit would choose the token.
-        .filter(|&(_, l)| !l.is_nan())
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .map_or(0, |(i, _)| i as u32)
+    let mut best = 0;
+    let mut top = f32::NEG_INFINITY;
+    for (i, &logit) in logits.iter().enumerate() {
+        // A diverged model can produce NaN. It compares false here, so it
+        // neither panics the sampler, as `partial_cmp().unwrap()` would, nor
+        // wins it, as `total_cmp` would by ranking it above every number.
+        if logit > top {
+            top = logit;
+            best = i;
+        }
+    }
+    best as u32
 }
 
 fn sample_with_temperature(logits: &[f32], options: &GenerationOptions, rng: &mut Rng) -> u32 {
