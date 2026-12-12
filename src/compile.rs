@@ -287,6 +287,21 @@ impl CompileOptions {
             };
             shape.threads = 256 / shape.column_groups;
         }
+        // A Q8 integer-dot GEMV reads 32-value blocks along K; 256 threads on
+        // one column leave most lanes a block or less, so 32 lanes take a
+        // column and a workgroup takes four. On an RTX 5070 and an Arc B570
+        // this halves most decoder products (1x1024x6144: 27 to 12 us and 57
+        // to 24 us) and a 151,936-wide vocabulary head (617 to 324 us and
+        // 1580 to 540 us). Narrow outputs keep one column per workgroup.
+        if self.gemv_shape.is_none()
+            && format == WeightFormat::Q8
+            && self.quantized_activations
+            && matches!(group, ShaderGroup::MatMulGemv | ShaderGroup::MatMulGemvAdd)
+            && n >= 1024
+        {
+            shape.threads = 32;
+            shape.column_groups = 4;
+        }
         if format.is_quantized() && !(format == WeightFormat::Q8 && self.quantized_activations) {
             shape.column_groups = 1;
         }
@@ -2725,8 +2740,10 @@ fn fuse_reduction_chains(plan: &mut ExecutionPlan) {
                 }
                 let p = &plan.dispatches[pi];
                 // Plain Embedding dispatch: indexed load, gathered axis ==
-                // reduced axis (params [seq, hidden] = [outer, inner]).
+                // reduced axis (params [seq, hidden] = [outer, inner]). The
+                // folded load reads the table as f32, so only an f32 table.
                 let is_embedding = p.shader == ShaderEntry::Embedding
+                    && p.weight_format == WeightFormat::F32
                     && p.reduction().is_none()
                     && p.pointwise().is_none()
                     && p.params.first().copied() == Some(outer)
@@ -4966,13 +4983,19 @@ mod tests {
             (Kind::Q8Grouped, 16384),
         ] {
             let plan = build(n, kind);
-            if matches!(kind, Kind::Q8Grouped) {
+            // A default Q8 GEMV this wide groups four columns a workgroup.
+            let groups = match kind {
+                Kind::Q8 => 4,
+                Kind::Q8Grouped => 8,
+                _ => 1,
+            };
+            if groups > 1 {
                 let gemv = plan
                     .dispatches
                     .iter()
                     .find(|d| d.shader == ShaderEntry::MatMulGemv)
                     .expect("grouped Q8 GEMV dispatch");
-                assert_eq!(gemv.workgroups[0], (n / 32) as u32);
+                assert_eq!(gemv.workgroups[0], (n / 4 / groups) as u32);
             }
             assert!(
                 plan.dispatches.iter().all(|d| d.gemv_rmsnorm.is_none()),

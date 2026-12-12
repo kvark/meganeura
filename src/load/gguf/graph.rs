@@ -182,13 +182,23 @@ pub fn build_with_options(
     let position = g.input_u32("position", &[1]);
     let valid = g.input_u32("valid", &[1]);
 
-    // The embedding table is declared f16 whatever the file stores, because
-    // the gather has no block-quantized variant — and because a tied output
-    // head reads this same tensor through `matmul_bt`, which block formats
-    // cannot serve either (their blocks would run along N there, not K).
-    // f16 satisfies both and halves the bytes read per gathered row.
-    let embed = g.parameter_f16(TOKEN_EMBD, &[config.vocab_size, hidden]);
-    let mut x = g.embedding_f16(token_ids, embed);
+    // A Q8_0 table keeps its blocks: they run along `hidden`, so the table
+    // is a [hidden, vocab] matmul weight that a tied head multiplies by
+    // directly. Any other table is declared f16 whatever the file stores,
+    // because the gather has no other block variant, and because a tied
+    // head reads it through `matmul_bt`, where block formats would run
+    // along N rather than K. f16 serves both and halves the bytes per row.
+    let q8_table = model.tensors.get(TOKEN_EMBD).is_some_and(keeps_q8_table);
+    let embed = if q8_table {
+        g.parameter_q8(TOKEN_EMBD, &[hidden, config.vocab_size])
+    } else {
+        g.parameter_f16(TOKEN_EMBD, &[config.vocab_size, hidden])
+    };
+    let mut x = if q8_table {
+        g.embedding_q8(token_ids, embed)
+    } else {
+        g.embedding_f16(token_ids, embed)
+    };
 
     // Gemma scales the embedding by sqrt(n_embd) on the way in. It is a
     // constant factor, so it folds into the graph rather than the weights —
@@ -529,7 +539,9 @@ pub fn build_with_options(
     // output head, the widest matmul in the model, rather than after.
     let last = g.prefix_last(x, valid);
 
-    let mut logits = if config.tie_word_embeddings {
+    let mut logits = if config.tie_word_embeddings && q8_table {
+        g.matmul(last, embed)
+    } else if config.tie_word_embeddings {
         // The table is [vocab, hidden] and `matmul_bt` wants B as [N, K],
         // which is the same orientation — no transposed copy is needed.
         g.matmul_bt(last, embed)
@@ -553,6 +565,13 @@ pub fn build_with_options(
         block_size,
         max_seq_len,
     })
+}
+
+/// Whether the [`TOKEN_EMBD`] tensor keeps its Q8_0 blocks rather than
+/// becoming f16. [`super::weights`] reads this too, so the loader uploads
+/// the form the graph declared.
+pub(super) fn keeps_q8_table(tensor: &super::GgufTensor) -> bool {
+    tensor.ggml_type == super::GgmlType::Q8_0 && tensor.dims[0].is_multiple_of(32)
 }
 
 /// The embedding table's tensor name, which is also the tied output head.
@@ -1527,33 +1546,51 @@ mod tests {
     }
 
     #[test]
-    fn the_embedding_table_is_f16_whatever_the_file_stores() {
+    fn the_embedding_table_is_q8_or_f16() {
         // Q4_K would be the natural reading of a quantized table, but the
-        // gather has no block variant and a tied head could not read it
-        // through matmul_bt either.
-        let model = fixture::model_with("llama", |m| {
-            let hidden = 64;
-            let vocab = 32;
-            m.tensors.insert(
-                TOKEN_EMBD.to_string(),
-                GgufTensor::new(
-                    vec![hidden, vocab],
-                    GgmlType::Q4K,
-                    vec![0; (hidden * vocab / 256) * 144],
-                ),
+        // gather has no Q4_K variant and a tied head could not read it
+        // through matmul_bt either. Q8_0 has both: its own gather, and its
+        // blocks run along K for a tied head that multiplies by the table.
+        let (hidden, vocab) = (64, 32);
+        for (ggml, bytes, dtype, shape) in [
+            (GgmlType::Q4K, 144 / 8, DType::F16, [vocab, hidden]),
+            (GgmlType::Q8_0, 34, DType::Q8_0, [hidden, vocab]),
+        ] {
+            let model = fixture::model_with("llama", |m| {
+                m.tensors.insert(
+                    TOKEN_EMBD.to_string(),
+                    GgufTensor::new(
+                        vec![hidden, vocab],
+                        ggml,
+                        vec![0; hidden * vocab / 32 * bytes],
+                    ),
+                );
+            });
+            let config = ModelConfig::from_gguf(&model).unwrap();
+            assert!(config.tie_word_embeddings);
+            let mut g = Graph::new();
+            let built = build(&mut g, &model, &config, 4, 16).unwrap();
+            let table = g
+                .nodes()
+                .iter()
+                .find(|n| {
+                    matches!(n.op, crate::graph::Op::Parameter { ref name } if name == TOKEN_EMBD)
+                })
+                .unwrap();
+            assert_eq!(table.ty.dtype, dtype, "{ggml:?}");
+            assert_eq!(table.ty.shape, shape, "{ggml:?}");
+            let head = g.node(built.logits);
+            let tied = match head.op {
+                crate::graph::Op::MatMul => dtype == DType::Q8_0,
+                crate::graph::Op::MatMulBT => dtype == DType::F16,
+                _ => false,
+            };
+            assert!(
+                tied && head.inputs[1] == table.id,
+                "{ggml:?}: {:?}",
+                head.op
             );
-        });
-        let config = ModelConfig::from_gguf(&model).unwrap();
-        let mut g = Graph::new();
-        build(&mut g, &model, &config, 4, 16).unwrap();
-        let table = g
-            .nodes()
-            .iter()
-            .find(
-                |n| matches!(n.op, crate::graph::Op::Parameter { ref name } if name == TOKEN_EMBD),
-            )
-            .unwrap();
-        assert_eq!(table.ty.dtype, crate::graph::DType::F16);
+        }
     }
 
     #[test]
