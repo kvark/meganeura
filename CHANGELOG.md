@@ -7,6 +7,13 @@
   generation, A15). CI links the test executables for iOS and assembles one
   into an app bundle.
 
+- Metal offers the subgroup-tiled kernels to the search: native
+  half-precision Winograd products, gathered convolutions, subgroup weight
+  gradients and subgroup-tiled matrix products. Blade now reports the
+  32-wide SIMD-groups of Apple7 and later GPUs, where it reported a zero
+  width that turned them all off, and naga adds cooperative matrices in
+  Metal, which the fused addend of a subgroup-tiled product needs.
+
 - Snapdragon 888 / Adreno 660 (Android 14, Vulkan 1.1, driver 0530.53) runs
   the regular suites: blade is updated to a revision that starts compute
   contexts without dynamic rendering or debug utils. Three kernels avoid
