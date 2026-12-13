@@ -70,7 +70,7 @@ profiler = ["dep:tracing-subscriber"]
 
 [dependencies]
 # Full-subgroup compute pipelines (`ComputePipelineDesc::full_subgroup_size`).
-blade-graphics = { version = "0.9", git = "https://github.com/kvark/blade", rev = "08f9fbd5d7ebe04eed65b9d5c3194336df1714ba" }
+blade-graphics = { version = "0.9", git = "https://github.com/kvark/blade", rev = "1c7ed041cb24b707ed84fb986df366e36425989c" }
 blade-macros = "0.3"
 # `default-features = false` drops egglog's `bin` stack (clap, mimalloc,
 # env_logger, chrono, graphviz); library builds use the shared rewrite engine.
@@ -94,7 +94,7 @@ tracing-subscriber = { version = "0.3", optional = true, features = ["registry"]
 # downstream crates that just want the inference runtime.
 [dev-dependencies]
 # Shader validation and SPIR-V inspection for tests and developer tools.
-naga = { git = "https://github.com/kvark/wgpu", rev = "9964733300924e724b6d41ef268e7c2933f3dcdb", version = "30", default-features = false, features = ["wgsl-in", "spv-out"] }
+naga = { git = "https://github.com/kvark/wgpu", rev = "9a3cc064f6bfbbd9de7a7e3d0ad13c0cb2483f17", version = "30", default-features = false, features = ["wgsl-in", "spv-out"] }
 # Replay small paired timing differences without lossy f64 JSON parsing.
 serde_json = { version = "1", features = ["float_roundtrip"] }
 env_logger = "0.11"

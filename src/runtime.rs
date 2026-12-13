@@ -1892,10 +1892,10 @@ fn required_full_subgroup_size(
     {
         return Ok(Some(req.size));
     }
-    // Backends that do not report `subgroup_size` or `full_subgroups` (for
-    // example Metal, where Apple Silicon runs fixed 32-lane simdgroups) report
-    // `subgroup_size == 0 && full_subgroups.is_none()` and rely on
-    // `checked_subgroup_kernel_width(0) == 32`.
+    // Backends that report neither `subgroup_size` nor `full_subgroups` (for
+    // example Metal on GPUs before Apple7, which still run 32-lane
+    // simdgroups) rely on `checked_subgroup_kernel_width(0) == 32`. Apple7
+    // and later report both, as 32.
     if (caps.subgroup_size == req.size
         || (caps.subgroup_size == 0 && caps.full_subgroups.is_none()))
         && caps
