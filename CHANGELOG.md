@@ -1,5 +1,14 @@
 # Unreleased
 
+- A GGUF model whose `token_embd.weight` is Q6_K (Qwen3 Q4_0 and Q4_K_M,
+  Gemma 4) keeps the table packed instead of widening it to f16.
+  `Graph::embedding_q6k` gathers from it, and a tied output head multiplies
+  by it on the grouped K-quant GEMV, which also quantizes the head's input
+  to 8 bits like the other integer-dot products. Qwen3-0.6B Q4_0 decodes
+  in 4.06 instead of 4.44 ms a token on an RTX 5070 and in 6.36 instead of
+  7.49 ms on an Arc B570, and prepares in 0.76 instead of 1.64 s and in
+  4.33 instead of 6.16 s.
+
 - Integer-dot GEMVs at least 1024 columns wide against Q4_K, Q5_K, Q6_K and
   Q3_K weights take the grouped shape too: 32 lanes per column and eight
   groups of four columns per workgroup, sharing one quantized activation

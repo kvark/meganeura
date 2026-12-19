@@ -2040,10 +2040,11 @@ impl<'a> Compiler<'a> {
                 let tbl_shape = &tbl_node.ty.shape;
                 let seq = idx_shape[0] as u32;
                 // The table's storage format picks the gather variant, so an
-                // f16 table cannot silently be read by the f32 kernel. A Q8
-                // table is [hidden, vocab], the orientation of a matmul weight.
+                // f16 table cannot silently be read by the f32 kernel. A Q8 or
+                // Q6_K table is [hidden, vocab], the orientation of a matmul
+                // weight.
                 let wf = WeightFormat::from_dtype(tbl_node.ty.dtype);
-                let (rows, hidden) = if wf == WeightFormat::Q8 {
+                let (rows, hidden) = if matches!(wf, WeightFormat::Q8 | WeightFormat::Q6K) {
                     (tbl_shape[1] as u32, tbl_shape[0] as u32)
                 } else {
                     (tbl_shape[0] as u32, tbl_shape[1] as u32)

@@ -1445,3 +1445,35 @@ fn prefill_products_decode_quantized_weights_within_f16_rounding() {
         }
     }
 }
+
+/// `embedding_q6k` reads token columns of the same `[k, n]` Q6_K layout a
+/// matmul does, exactly, with int8 scales on both sides of zero, every
+/// superblock alignment the 210-byte stride produces, and an id past the
+/// table reading its last token.
+#[test]
+fn q6k_embedding_gathers_exact_columns() {
+    let (hidden, vocab) = (512, 37);
+    let (packed, reference) = weight(Format::Q6K, hidden, vocab, 61);
+    let ids = [0u32, 36, 5, 5, 200, 17];
+    let mut g = Graph::new();
+    let idx = g.input_u32("idx", &[ids.len()]);
+    let table = g.parameter_q6k("table", &[hidden, vocab]);
+    let rows = g.embedding_q6k(idx, table);
+    g.set_outputs(vec![rows]);
+    let mut session = meganeura::build(&g, crate::support::gpu::inference_config()).0;
+    session.set_input_u32("idx", &ids);
+    session.set_parameter_packed("table", &packed);
+    session.step();
+    session.wait();
+    let got = session.read_output(ids.len() * hidden);
+    for (row, &id) in ids.iter().enumerate() {
+        let token = (id as usize).min(vocab - 1);
+        for h in 0..hidden {
+            assert_eq!(
+                got[row * hidden + h].to_bits(),
+                reference[h * vocab + token].to_bits(),
+                "id {id}, element {h}"
+            );
+        }
+    }
+}
