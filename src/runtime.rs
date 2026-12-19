@@ -804,6 +804,21 @@ struct PrefixLastData {
     params: MatMulParams, // cols, rows, _pad0, _pad1
 }
 
+#[derive(blade_macros::ShaderData)]
+struct QuantizeQ8_1Data {
+    src: blade_graphics::BufferPiece,
+    dst: blade_graphics::BufferPiece,
+    params: MatMulParams, // m, k, _pad0, _pad1
+}
+
+#[derive(blade_macros::ShaderData)]
+struct RmsNormQuantizeQ8_1Data {
+    src: blade_graphics::BufferPiece,
+    weight: blade_graphics::BufferPiece,
+    dst: blade_graphics::BufferPiece,
+    params: MatMulParams, // m, k, eps_bits, _pad
+}
+
 // layer_norm: var src, src_b (weight), bias, dst, params
 #[derive(blade_macros::ShaderData)]
 struct LayerNormData {
@@ -960,12 +975,14 @@ enum Variant {
         crate::codegen::GemvShape,
     ),
     /// The Q8_1-activation, integer-dot K-split GEMV at a measured shape,
-    /// with the weight format selecting between the GGML Q4_0 and Meganeura
-    /// Q8 kernels, and the trailing flag selecting fused Gate+Up SwiGLU.
+    /// with the weight format selecting between the GGML Q4_0, Meganeura Q8,
+    /// and K-quant kernels, the first flag selecting fused Gate+Up SwiGLU,
+    /// and the second flag selecting pre-quantized Q8_1 input activations.
     GemvIntDot(
         ShaderEntry,
         crate::compile::WeightFormat,
         crate::codegen::GemvShape,
+        bool,
         bool,
     ),
     /// Same, with the source RmsNorm folded into the prologue.
@@ -976,8 +993,9 @@ enum Variant {
         bool,
     ),
     /// Small-batch (`M` in `2..=8`) Q8_1-activation integer-dot matmul against
-    /// GGML Q4_0 or Meganeura Q8 weights.
-    SmallBatchIntDot(ShaderEntry, crate::compile::WeightFormat),
+    /// GGML Q4_0 or Meganeura Q8 weights, with the trailing flag selecting
+    /// pre-quantized Q8_1 input activations.
+    SmallBatchIntDot(ShaderEntry, crate::compile::WeightFormat, bool),
     /// A K-split GEMV at a measured workgroup width and reduction, for the
     /// weight format it reads. Every other axis of the GEMV family — fused
     /// add, transposed B, f16, block-packed — is already in the entry and
@@ -1037,8 +1055,8 @@ impl Variant {
             | Variant::ScalarMatmul(ref e, _, _)
             | Variant::GemvRmsNorm(ref e, _, _)
             | Variant::Gemv(ref e, _, _)
-            | Variant::GemvIntDot(ref e, _, _, _)
-            | Variant::SmallBatchIntDot(ref e, _)
+            | Variant::GemvIntDot(ref e, _, _, _, _)
+            | Variant::SmallBatchIntDot(ref e, _, _)
             | Variant::GemvRmsNormIntDot(ref e, _, _, _)
             | Variant::Weight(ref e, _)
             | Variant::Coop(ref e, _)
@@ -1109,12 +1127,14 @@ impl Variant {
             Variant::GemvRmsNorm(ref e, format, shape) => {
                 format!("{e:?}:rmsnorm-{format:?}-{shape:?}")
             }
-            Variant::GemvIntDot(ref e, format, shape, swiglu) => {
+            Variant::GemvIntDot(ref e, format, shape, swiglu, prequant) => {
                 let glu = if swiglu { "-swiglu" } else { "" };
-                format!("{e:?}:gemv-intdot{glu}-{format:?}-{shape:?}")
+                let pq = if prequant { "-preq8" } else { "" };
+                format!("{e:?}:gemv-intdot{glu}{pq}-{format:?}-{shape:?}")
             }
-            Variant::SmallBatchIntDot(ref e, format) => {
-                format!("{e:?}:small-batch-intdot-{format:?}")
+            Variant::SmallBatchIntDot(ref e, format, prequant) => {
+                let pq = if prequant { "-preq8" } else { "" };
+                format!("{e:?}:small-batch-intdot{pq}-{format:?}")
             }
             Variant::GemvRmsNormIntDot(ref e, format, shape, swiglu) => {
                 let glu = if swiglu { "-swiglu" } else { "" };
@@ -2310,15 +2330,16 @@ impl Pipelines {
                     .expect("specialized convolution");
                 tuning::tile_module(dispatch, tile, matmul_knobs, &capabilities)
             }
-            Variant::SmallBatchIntDot(ref entry, format) => {
+            Variant::SmallBatchIntDot(ref entry, format, prequant) => {
                 crate::codegen::generate_module_small_batch_int_dot(
                     entry.shader_group(),
                     format,
                     matmul_knobs.integer_dot,
+                    prequant,
                 )
             }
             Variant::Gemv(_, _, shape)
-            | Variant::GemvIntDot(_, _, shape, _)
+            | Variant::GemvIntDot(_, _, shape, _, _)
             | Variant::GemvRmsNorm(_, _, shape)
             | Variant::GemvRmsNormIntDot(_, _, shape, _) => {
                 if dispatch.gemv_rmsnorm.is_some() {
@@ -2666,7 +2687,7 @@ impl Pipelines {
             return Variant::ScalarMatmul(entry, dispatch.weight_format, shape);
         }
         if dispatch.is_small_batch_int_dot() {
-            return Variant::SmallBatchIntDot(entry, dispatch.weight_format);
+            return Variant::SmallBatchIntDot(entry, dispatch.weight_format, dispatch.prequant_a);
         }
         if dispatch.gemv_int_dot() || dispatch.gemv_rmsnorm.is_some() {
             let shape = dispatch
@@ -2681,7 +2702,13 @@ impl Pipelines {
                         dispatch.gemv_swiglu,
                     )
                 } else {
-                    Variant::GemvIntDot(entry, dispatch.weight_format, shape, dispatch.gemv_swiglu)
+                    Variant::GemvIntDot(
+                        entry,
+                        dispatch.weight_format,
+                        shape,
+                        dispatch.gemv_swiglu,
+                        dispatch.prequant_a,
+                    )
                 }
             } else {
                 Variant::GemvRmsNorm(entry, dispatch.weight_format, shape)
@@ -3165,6 +3192,8 @@ pub fn shader_data_layout(entry: &ShaderEntry) -> blade_graphics::ShaderDataLayo
         ShaderEntry::CachedBlockAttentionCombine => CachedBlockAttentionCombineData::layout(),
         ShaderEntry::ChunkedRelativeAttention => ChunkedRelativeAttentionData::layout(),
         ShaderEntry::PrefixLast => PrefixLastData::layout(),
+        ShaderEntry::QuantizeQ8_1 => QuantizeQ8_1Data::layout(),
+        ShaderEntry::RmsNormQuantizeQ8_1 => RmsNormQuantizeQ8_1Data::layout(),
         ShaderEntry::MaxPool2d => MaxPool2dData::layout(),
         ShaderEntry::MaxPool2dGrad => MaxPool2dGradData::layout(),
         ShaderEntry::GlobalAvgPool => GlobalAvgPoolData::layout(),

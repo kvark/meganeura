@@ -1267,3 +1267,154 @@ fn q8_embedding_gathers_exact_columns() {
         }
     }
 }
+
+/// Shared `QuantizeQ8_1` and fused `RmsNormQuantizeQ8_1` produce the exact
+/// same quantized activation arithmetic as inline Q8_1 quantization across
+/// wide Q4_0, Q8 (grouped), K-quant GEMVs, sibling GEMVs, and `SmallBatchIntDot`.
+#[test]
+fn prequant_q8_1_matches_inline_across_gemv_and_small_batch() {
+    let add_param = |g: &mut Graph, format: Format, name: &str, shape: &[usize]| match format {
+        Format::Q40 => g.parameter_q40(name, shape),
+        Format::Q8 => g.parameter_q8(name, shape),
+        Format::Q4K => g.parameter_q4k(name, shape),
+        Format::Q5K => g.parameter_q5k(name, shape),
+        Format::Q6K => g.parameter_q6k(name, shape),
+        Format::Q3K => g.parameter_q3k(name, shape),
+    };
+
+    // 1. Standalone QuantizeQ8_1 across wide Q4_0, Q8 (grouped), Q4_K, and Q6_K.
+    for format in [Format::Q40, Format::Q8, Format::Q4K, Format::Q6K] {
+        let (k, n) = (256usize, 4096usize);
+        let (packed, _) = weight(format, k, n, 401);
+        let a = activation(k);
+        let (_, lo, hi) = int_dot_reference(format, &a, &packed, k, n);
+        let scale = lo
+            .iter()
+            .chain(&hi)
+            .fold(0.0f32, |m, &v| m.max(v.abs()))
+            .max(1.0);
+
+        let mut g = Graph::new();
+        let x = g.input("x", &[1, k]);
+        let w = add_param(&mut g, format, "w", &[k, n]);
+        let y = g.matmul(x, w);
+        g.set_outputs(vec![y]);
+        let mut cfg = crate::support::gpu::inference_config();
+        cfg.options.quantized_activations = true;
+        let (mut sess, _) = meganeura::build(&g, cfg);
+        assert!(
+            sess.plan()
+                .dispatches
+                .iter()
+                .any(|d| d.shader == ShaderEntry::QuantizeQ8_1),
+            "{format:?}: expected QuantizeQ8_1 dispatch"
+        );
+        assert!(
+            sess.plan()
+                .dispatches
+                .iter()
+                .any(|d| d.shader == ShaderEntry::MatMulGemv && d.prequant_a),
+            "{format:?}: expected prequant_a GEMV"
+        );
+        sess.set_input("x", &a);
+        sess.set_parameter_packed("w", &packed);
+        sess.step();
+        sess.wait();
+        let got = sess.read_output(n);
+        if let Some(why) = within_envelope(&got, &lo, &hi, scale * 2.0e-5) {
+            panic!("{format:?} prequant GEMV: {why}");
+        }
+    }
+
+    // 2. Fused RmsNormQuantizeQ8_1 -> wide Q8 GEMV matches CPU RmsNorm + int-dot reference.
+    {
+        let (k, n) = (256usize, 8192usize);
+        let (packed, _) = weight(Format::Q8, k, n, 409);
+        let a = activation(k);
+        let nw: Vec<f32> = (0..k).map(|i| 0.5 + ((i % 11) as f32) * 0.1).collect();
+        let eps = 1e-5f32;
+        let rms = (a.iter().map(|v| v * v).sum::<f32>() / k as f32 + eps).sqrt();
+        let normed: Vec<f32> = a.iter().zip(&nw).map(|(v, g)| v / rms * g).collect();
+        let (_, lo, hi) = int_dot_reference(Format::Q8, &normed, &packed, k, n);
+        let scale = lo
+            .iter()
+            .chain(&hi)
+            .fold(0.0f32, |m, &v| m.max(v.abs()))
+            .max(1.0);
+
+        let mut g = Graph::new();
+        let x = g.input("x", &[1, k]);
+        let gamma = g.parameter("gamma", &[k]);
+        let h = g.rms_norm(x, gamma, eps);
+        let w = g.parameter_q8("w", &[k, n]);
+        let y = g.matmul(h, w);
+        g.set_outputs(vec![y]);
+        let mut cfg = crate::support::gpu::inference_config();
+        cfg.options.quantized_activations = true;
+        let (mut sess, _) = meganeura::build(&g, cfg);
+        assert!(
+            sess.plan()
+                .dispatches
+                .iter()
+                .any(|d| d.shader == ShaderEntry::RmsNormQuantizeQ8_1),
+            "expected RmsNormQuantizeQ8_1"
+        );
+        sess.set_input("x", &a);
+        sess.set_parameter("gamma", &nw);
+        sess.set_parameter_packed("w", &packed);
+        sess.step();
+        sess.wait();
+        let got = sess.read_output(n);
+        if let Some(why) = within_envelope(&got, &lo, &hi, scale * 5.0e-5) {
+            panic!("RmsNormQuantizeQ8_1 Q8 GEMV: {why}");
+        }
+    }
+
+    // 3. SmallBatchIntDot (M=4, N=1024) with pre-quantized Q8_1 matches reference.
+    for format in [Format::Q40, Format::Q8] {
+        let (m, k, n) = (4usize, 256usize, 1024usize);
+        let (packed, _) = weight(format, k, n, 419);
+        let a: Vec<f32> = (0..m * k)
+            .map(|i| (((i * 19 + 7) % 97) as f32 - 48.0) * 0.03)
+            .collect();
+
+        let mut g = Graph::new();
+        let x = g.input("x", &[m, k]);
+        let w = add_param(&mut g, format, "w", &[k, n]);
+        let y = g.matmul(x, w);
+        g.set_outputs(vec![y]);
+        let mut cfg = crate::support::gpu::inference_config();
+        cfg.options.quantized_activations = true;
+        let (mut sess, _) = meganeura::build(&g, cfg);
+        assert!(
+            sess.plan()
+                .dispatches
+                .iter()
+                .any(|d| d.shader == ShaderEntry::QuantizeQ8_1),
+            "SmallBatchIntDot {format:?}: expected QuantizeQ8_1"
+        );
+        assert!(
+            sess.plan()
+                .dispatches
+                .iter()
+                .any(|d| d.is_small_batch_int_dot() && d.prequant_a),
+            "SmallBatchIntDot {format:?}: expected prequant_a"
+        );
+        sess.set_input("x", &a);
+        sess.set_parameter_packed("w", &packed);
+        sess.step();
+        sess.wait();
+        let got = sess.read_output(m * n);
+        for r in 0..m {
+            let (_, lo, hi) = int_dot_reference(format, &a[r * k..(r + 1) * k], &packed, k, n);
+            let scale = lo
+                .iter()
+                .chain(&hi)
+                .fold(0.0f32, |m, &v| m.max(v.abs()))
+                .max(1.0);
+            if let Some(why) = within_envelope(&got[r * n..(r + 1) * n], &lo, &hi, scale * 2.0e-5) {
+                panic!("SmallBatchIntDot {format:?} row={r}: {why}");
+            }
+        }
+    }
+}

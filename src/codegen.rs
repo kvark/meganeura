@@ -814,6 +814,8 @@ pub enum ShaderGroup {
     CachedBlockAttention,
     ChunkedRelativeAttention,
     PrefixLast,
+    QuantizeQ8_1,
+    RmsNormQuantizeQ8_1,
     RoPEDynamic,
     MaxPool2d,
     MaxPool2dGrad,
@@ -1040,6 +1042,10 @@ pub fn generate_module(group: ShaderGroup, knobs: MatmulKnobs) -> ShaderModule {
             ShaderModule::new(include_str!("shaders/chunked_relative_attention.wgsl"))
         }
         ShaderGroup::PrefixLast => ShaderModule::new(include_str!("shaders/prefix_last.wgsl")),
+        ShaderGroup::QuantizeQ8_1 => ShaderModule::new(include_str!("shaders/quantize_q8_1.wgsl")),
+        ShaderGroup::RmsNormQuantizeQ8_1 => {
+            ShaderModule::new(include_str!("shaders/rmsnorm_quantize_q8_1.wgsl"))
+        }
         ShaderGroup::RoPEDynamic => ShaderModule::new(
             &include_str!("shaders/rope_dynamic.wgsl").replace("$PARAMS", ROPE_PARAMS_WGSL),
         ),
@@ -3131,6 +3137,7 @@ pub(crate) fn generate_module_gemv_int_dot(
     packed_dot: bool,
     norm: bool,
     swiglu: bool,
+    prequant: bool,
 ) -> ShaderModule {
     assert!(
         shape.column_groups == 1 || (format == WeightFormat::Q8 && !swiglu),
@@ -3139,6 +3146,10 @@ pub(crate) fn generate_module_gemv_int_dot(
     assert!(
         !swiglu || (group == ShaderGroup::MatMulGemv && format == WeightFormat::Q40),
         "SwiGLU integer-dot GEMV requires MatMulGemv with Q40 weights",
+    );
+    assert!(
+        !prequant || (!norm && !swiglu),
+        "pre-quantized Q8_1 GEMV does not combine with inline RmsNorm or SwiGLU",
     );
     let dot_helpers = if packed_dot {
         include_str!("shaders/matmul_gemv_int_dot_packed.wgsl")
@@ -3186,7 +3197,9 @@ pub(crate) fn generate_module_gemv_int_dot(
         WeightFormat::Q40 | WeightFormat::Q8 => "",
         _ => unreachable!("checked above"),
     };
-    let (norm_decl, a_fn, norm_prologue) = if norm {
+    let (norm_decl, a_fn, norm_prologue) = if prequant {
+        ("", "", "")
+    } else if norm {
         (
             include_str!("shaders/matmul_gemv_int_dot_norm_decl.wgsl"),
             include_str!("shaders/matmul_gemv_int_dot_norm_a.wgsl"),
@@ -3195,9 +3208,116 @@ pub(crate) fn generate_module_gemv_int_dot(
     } else {
         ("", include_str!("shaders/matmul_gemv_int_dot_a.wgsl"), "")
     };
+    const INLINE_LOAD_A_S8: &str = r#"        // Quantize this block of the activation to Q8_1.
+        let abase = blk * 32u;
+        var amax = 0.0;
+        for (var i = 0u; i < 32u; i++) {
+            amax = max(amax, abs(a_val(abase + i)));
+        }
+        let d8 = amax / 127.0;
+        let inv = select(0.0, 1.0 / d8, amax > 0.0);
+        var u: array<u32, 8>;
+        var qsum = 0;
+        for (var j = 0u; j < 8u; j++) {
+            var word = 0u;
+            for (var b = 0u; b < 4u; b++) {
+                let q = clamp(i32(round(a_val(abase + j * 4u + b) * inv)), -127, 127);
+                qsum += q;
+                word |= (bitcast<u32>(q) & 0xFFu) << (b * 8u);
+            }
+            u[j] = word;
+        }
+        let s8 = d8 * f32(qsum);"#;
+    const INLINE_LOAD_A_NO_S8: &str = r#"        // Quantize this block of the activation to Q8_1.
+        let abase = blk * 32u;
+        var amax = 0.0;
+        for (var i = 0u; i < 32u; i++) {
+            amax = max(amax, abs(a_val(abase + i)));
+        }
+        let d8 = amax / 127.0;
+        let inv = select(0.0, 1.0 / d8, amax > 0.0);
+        var u: array<u32, 8>;
+        for (var j = 0u; j < 8u; j++) {
+            var word = 0u;
+            for (var b = 0u; b < 4u; b++) {
+                let q = clamp(i32(round(a_val(abase + j * 4u + b) * inv)), -127, 127);
+                word |= (bitcast<u32>(q) & 0xFFu) << (b * 8u);
+            }
+            u[j] = word;
+        }"#;
+    const PREQUANT_LOAD_A_S8: &str = r#"        let qbase = blk * 10u;
+        let d8 = bitcast<f32>(matrix_a[qbase]);
+        let s8 = bitcast<f32>(matrix_a[qbase + 1u]);
+        var u: array<u32, 8>;
+        for (var j = 0u; j < 8u; j++) {
+            u[j] = matrix_a[qbase + 2u + j];
+        }"#;
+    const PREQUANT_LOAD_A_NO_S8: &str = r#"        let qbase = blk * 10u;
+        let d8 = bitcast<f32>(matrix_a[qbase]);
+        var u: array<u32, 8>;
+        for (var j = 0u; j < 8u; j++) {
+            u[j] = matrix_a[qbase + 2u + j];
+        }"#;
+    const GROUPED_SHARED_INLINE: &str = r#"var<workgroup> a_scale: array<f32, LANES>;
+// Consecutive packing lanes write consecutive words at each byte position.
+var<workgroup> a_quant: array<u32, 8u * LANES>;"#;
+    const GROUPED_LOAD_INLINE: &str = r#"        if column_group == 0u && blk < blocks {
+            // Preserve the inline Q8_1 quantizer's scale, reciprocal and RNE.
+            let abase = blk * 32u;
+            var amax = 0.0;
+            for (var i = 0u; i < 32u; i++) {
+                amax = max(amax, abs(a_val(abase + i)));
+            }
+            let d8 = amax / 127.0;
+            let inv = select(0.0, 1.0 / d8, amax > 0.0);
+            a_scale[lane] = d8;
+            for (var j = 0u; j < 8u; j++) {
+                var word = 0u;
+                for (var b = 0u; b < 4u; b++) {
+                    let q = clamp(i32(round(a_val(abase + j * 4u + b) * inv)), -127, 127);
+                    word |= (bitcast<u32>(q) & 0xFFu) << (b * 8u);
+                }
+                a_quant[j * LANES + lane] = word;
+            }
+        }
+        workgroupBarrier();"#;
+    const GROUPED_FETCH_INLINE: &str = r#"            let d8 = a_scale[lane];
+            var u: array<u32, 8>;
+            for (var j = 0u; j < 8u; j++) {
+                u[j] = a_quant[j * LANES + lane];
+            }"#;
+    const GROUPED_FETCH_PREQUANT: &str = r#"            let qbase = blk * 10u;
+            let d8 = bitcast<f32>(matrix_a[qbase]);
+            var u: array<u32, 8>;
+            for (var j = 0u; j < 8u; j++) {
+                u[j] = matrix_a[qbase + 2u + j];
+            }"#;
+    let matrix_a_type = if prequant { "u32" } else { "f32" };
+    let load_a_block = match (prequant, format) {
+        (true, WeightFormat::Q8) => PREQUANT_LOAD_A_NO_S8,
+        (true, _) => PREQUANT_LOAD_A_S8,
+        (false, WeightFormat::Q8) => INLINE_LOAD_A_NO_S8,
+        (false, _) => INLINE_LOAD_A_S8,
+    };
+    let (grouped_shared, grouped_load, grouped_fetch, grouped_barrier) = if prequant {
+        ("", "", GROUPED_FETCH_PREQUANT, "")
+    } else {
+        (
+            GROUPED_SHARED_INLINE,
+            GROUPED_LOAD_INLINE,
+            GROUPED_FETCH_INLINE,
+            "        workgroupBarrier();",
+        )
+    };
     let source = preprocess(
         base,
         &[
+            ("$MATRIX_A_TYPE", matrix_a_type),
+            ("$LOAD_A_BLOCK", load_a_block),
+            ("$GROUPED_A_SHARED_DECL", grouped_shared),
+            ("$GROUPED_A_LOAD", grouped_load),
+            ("$GROUPED_A_FETCH", grouped_fetch),
+            ("$GROUPED_A_BARRIER", grouped_barrier),
             ("$PACKED_DOT_HELPER", dot_helpers),
             ("$A_FN_DECL", a_fn),
             ("$NORM_DECL", norm_decl),
@@ -3224,6 +3344,7 @@ pub(crate) fn generate_module_small_batch_int_dot(
     group: ShaderGroup,
     format: WeightFormat,
     packed_dot: bool,
+    prequant: bool,
 ) -> ShaderModule {
     let dot_helpers = if packed_dot {
         include_str!("shaders/matmul_gemv_int_dot_packed.wgsl")
@@ -3271,8 +3392,16 @@ fn load_block(col: u32, blocks: u32, blk: u32) -> BlockW {
     );
 }
 "#;
-    let (weight_helpers, a_s8_decl, s8_init, s8_accum, s8_store, dot_fn, scale_term) = match format
-    {
+    let (
+        weight_helpers,
+        a_s8_decl,
+        s8_init,
+        s8_accum,
+        s8_store,
+        dot_fn,
+        scale_term_inline,
+        scale_term_prequant,
+    ) = match format {
         WeightFormat::Q40 => (
             format!(
                 "{}{Q40_LOAD_BLOCK}",
@@ -3284,6 +3413,7 @@ fn load_block(col: u32, blocks: u32, blk: u32) -> BlockW {
             "            a_s8[slot] = d8 * f32(qsum);",
             "dot_q4_q8_packed",
             "a_d8[slot] * f32(sumi) - 8.0 * a_s8[slot]",
+            "bitcast<f32>(matrix_a[qbase]) * f32(sumi) - 8.0 * bitcast<f32>(matrix_a[qbase + 1u])",
         ),
         WeightFormat::Q8 => (
             Q8_LOAD_BLOCK.to_string(),
@@ -3293,12 +3423,74 @@ fn load_block(col: u32, blocks: u32, blk: u32) -> BlockW {
             "",
             "dot_q8_q8_packed",
             "a_d8[slot] * f32(sumi)",
+            "bitcast<f32>(matrix_a[qbase]) * f32(sumi)",
         ),
         _ => panic!("no small-batch int-dot variant for {format:?}"),
+    };
+    const SB_SHARED_INLINE: &str = r#"var<workgroup> a_q: array<u32, MAX_M * LANES * 8u>;
+var<workgroup> a_d8: array<f32, MAX_M * LANES>;
+$A_S8_DECL"#;
+    const SB_BLOCK_ROW_DOT_INLINE: &str = r#"fn block_row_dot(w: BlockW, lane: u32, _blk: u32, _blocks: u32, r: u32) -> f32 {
+    let slot = r * LANES + lane;
+    let base_q = slot * 8u;
+    var sumi = $DOT_FN(w.w0, a_q[base_q + 0u]) + $DOT_FN(w.w1, a_q[base_q + 1u]);
+    sumi += $DOT_FN(w.w2, a_q[base_q + 2u]) + $DOT_FN(w.w3, a_q[base_q + 3u]);
+    sumi += $DOT_FN(w.w4, a_q[base_q + 4u]) + $DOT_FN(w.w5, a_q[base_q + 5u]);
+    sumi += $DOT_FN(w.w6, a_q[base_q + 6u]) + $DOT_FN(w.w7, a_q[base_q + 7u]);
+    return w.dw * ($SCALE_TERM);
+}"#;
+    const SB_BLOCK_ROW_DOT_PREQUANT: &str = r#"fn block_row_dot(w: BlockW, _lane: u32, blk: u32, blocks: u32, r: u32) -> f32 {
+    let qbase = (r * blocks + blk) * 10u;
+    var sumi = $DOT_FN(w.w0, matrix_a[qbase + 2u]) + $DOT_FN(w.w1, matrix_a[qbase + 3u]);
+    sumi += $DOT_FN(w.w2, matrix_a[qbase + 4u]) + $DOT_FN(w.w3, matrix_a[qbase + 5u]);
+    sumi += $DOT_FN(w.w4, matrix_a[qbase + 6u]) + $DOT_FN(w.w5, matrix_a[qbase + 7u]);
+    sumi += $DOT_FN(w.w6, matrix_a[qbase + 8u]) + $DOT_FN(w.w7, matrix_a[qbase + 9u]);
+    return w.dw * ($SCALE_TERM);
+}"#;
+    const SB_TILE_QUANT_INLINE: &str = r#"        let q_blk = tile + q_lane;
+        if q_row < m && q_blk < blocks {
+            let abase = q_row * k + q_blk * 32u;
+            var amax = 0.0;
+            for (var i = 0u; i < 32u; i++) {
+                amax = max(amax, abs(matrix_a[abase + i]));
+            }
+            let d8 = amax / 127.0;
+            let inv = select(0.0, 1.0 / d8, amax > 0.0);
+            let slot = q_row * LANES + q_lane;
+$QUANT_S8_INIT
+            for (var j = 0u; j < 8u; j++) {
+                var word = 0u;
+                for (var b = 0u; b < 4u; b++) {
+                    let q = clamp(i32(round(matrix_a[abase + j * 4u + b] * inv)), -127, 127);
+$QUANT_S8_ACCUM
+                    word |= (bitcast<u32>(q) & 0xFFu) << (b * 8u);
+                }
+                a_q[slot * 8u + j] = word;
+            }
+            a_d8[slot] = d8;
+$QUANT_S8_STORE
+        }
+        workgroupBarrier();"#;
+    let matrix_a_type = if prequant { "u32" } else { "f32" };
+    let (sb_shared, sb_row_dot, sb_tile_quant, sb_tile_barrier, scale_term) = if prequant {
+        ("", SB_BLOCK_ROW_DOT_PREQUANT, "", "", scale_term_prequant)
+    } else {
+        (
+            SB_SHARED_INLINE,
+            SB_BLOCK_ROW_DOT_INLINE,
+            SB_TILE_QUANT_INLINE,
+            "        workgroupBarrier();",
+            scale_term_inline,
+        )
     };
     let source = preprocess(
         include_str!("shaders/matmul_small_batch_int_dot.wgsl"),
         &[
+            ("$MATRIX_A_TYPE", matrix_a_type),
+            ("$SB_A_SHARED_DECL", sb_shared),
+            ("$SB_BLOCK_ROW_DOT", sb_row_dot),
+            ("$SB_TILE_QUANT", sb_tile_quant),
+            ("$SB_TILE_BARRIER", sb_tile_barrier),
             ("$PACKED_DOT_HELPER", dot_helpers),
             ("$WEIGHT_HELPERS", &weight_helpers),
             ("$ADDEND_DECL", addend_decl),
@@ -4990,6 +5182,8 @@ mod tests {
                     vec!["src_a", "src_b", "bias", "relative_k", "dst", "params"]
                 }
                 ShaderEntry::PrefixLast => vec!["src", "valid_len_buf", "dst", "params"],
+                ShaderEntry::QuantizeQ8_1 => vec!["src", "dst", "params"],
+                ShaderEntry::RmsNormQuantizeQ8_1 => vec!["src", "weight", "dst", "params"],
                 ShaderEntry::GroupNorm | ShaderEntry::GroupNormSilu => {
                     vec!["src", "src_b", "bias", "dst", "params"]
                 }
@@ -5164,6 +5358,8 @@ mod tests {
             ShaderEntry::CachedBlockAttentionCombine,
             ShaderEntry::ChunkedRelativeAttention,
             ShaderEntry::PrefixLast,
+            ShaderEntry::QuantizeQ8_1,
+            ShaderEntry::RmsNormQuantizeQ8_1,
             ShaderEntry::RoPEDynamic,
             ShaderEntry::RoPEDynamicFactors,
             ShaderEntry::RoPEPositions,
@@ -5544,9 +5740,9 @@ mod tests {
                             continue;
                         }
                         for packed_dot in [true, false] {
-                            for norm in [false, true] {
+                            for (norm, prequant) in [(false, false), (true, false), (false, true)] {
                                 let module = generate_module_gemv_int_dot(
-                                    group, format, shape, packed_dot, norm, false,
+                                    group, format, shape, packed_dot, norm, false, prequant,
                                 );
                                 let caps = naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32
                                     | match reduction {
@@ -5627,6 +5823,7 @@ mod tests {
                                 packed_dot,
                                 norm,
                                 true,
+                                false,
                             );
                             naga::valid::Validator::new(flags, caps)
                                 .validate(&module.module)
@@ -5651,24 +5848,37 @@ mod tests {
         for group in [ShaderGroup::MatMul, ShaderGroup::MatMulAdd] {
             for format in [WeightFormat::Q40, WeightFormat::Q8] {
                 for packed_dot in [true, false] {
-                    let module = generate_module_small_batch_int_dot(group, format, packed_dot);
-                    naga::valid::Validator::new(flags, caps)
-                        .validate(&module.module)
-                        .unwrap_or_else(|e| {
-                            panic!("{group:?} {format:?} packed={packed_dot}: {e:#?}")
-                        });
-                    assert_eq!(
-                        module.source.contains("dot4I8Packed("),
-                        packed_dot,
-                        "{group:?} {format:?}: packed-dot mismatch"
-                    );
-                    assert_eq!(
-                        module.source.contains("src[r * n + col]"),
-                        group == ShaderGroup::MatMulAdd,
-                        "{group:?} {format:?}: residual add mismatch"
-                    );
+                    for prequant in [false, true] {
+                        let module = generate_module_small_batch_int_dot(
+                            group, format, packed_dot, prequant,
+                        );
+                        naga::valid::Validator::new(flags, caps)
+                            .validate(&module.module)
+                            .unwrap_or_else(|e| {
+                                panic!(
+                                    "{group:?} {format:?} packed={packed_dot} prequant={prequant}: {e:#?}"
+                                )
+                            });
+                        assert_eq!(
+                            module.source.contains("dot4I8Packed("),
+                            packed_dot,
+                            "{group:?} {format:?}: packed-dot mismatch"
+                        );
+                        assert_eq!(
+                            module.source.contains("src[r * n + col]"),
+                            group == ShaderGroup::MatMulAdd,
+                            "{group:?} {format:?}: residual add mismatch"
+                        );
+                    }
                 }
             }
+        }
+        // Also validate the standalone and RmsNorm-fused Q8_1 quantizer shaders.
+        for group in [ShaderGroup::QuantizeQ8_1, ShaderGroup::RmsNormQuantizeQ8_1] {
+            let module = generate_module(group, MatmulKnobs::default());
+            naga::valid::Validator::new(flags, naga::valid::Capabilities::empty())
+                .validate(&module.module)
+                .unwrap_or_else(|e| panic!("{group:?}: {e:#?}"));
         }
     }
 

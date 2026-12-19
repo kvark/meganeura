@@ -532,6 +532,7 @@ pub(super) fn tile_module(
                 knobs.integer_dot,
                 dispatch.gemv_rmsnorm.is_some(),
                 dispatch.gemv_swiglu,
+                dispatch.prequant_a,
             );
         }
         if dispatch.gemv_rmsnorm.is_some() {
@@ -3820,7 +3821,7 @@ mod tests {
         ));
         assert!(matches!(
             tile_variant(&dispatch, MatmulTile::Gemv(shape), &bg::Capabilities::default()),
-            Variant::GemvIntDot(_, format, selected, false) if format == crate::compile::WeightFormat::Q40 && selected == shape
+            Variant::GemvIntDot(_, format, selected, false, _) if format == crate::compile::WeightFormat::Q40 && selected == shape
         ));
         assert!(
             tile_module(

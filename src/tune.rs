@@ -53,6 +53,9 @@ pub struct TuneClass {
     /// `SwiGLUConcat` folded into this integer-dot GEMV (`output_n == n / 2`).
     #[serde(default)]
     pub gemv_swiglu: bool,
+    /// Input A is a pre-quantized Q8_1 `array<u32>` buffer rather than raw `f32`.
+    #[serde(default)]
+    pub gemv_prequant: bool,
     /// The output holds K partitions that a following SumRows adds. Such a
     /// product keeps its reduction: candidates write two or more partitions
     /// into the partial buffer, whose size is the output binding's.
@@ -1058,6 +1061,7 @@ impl TuneClass {
                 .map(|rn| rn.eps_bits)
                 .unwrap_or(0),
             gemv_swiglu: dispatch.gemv_swiglu,
+            gemv_prequant: dispatch.prequant_a,
             split_k: partitions > 1,
             matrix_types,
             cooperative_f16: matches!(
