@@ -293,13 +293,17 @@ impl CompileOptions {
         // this halves most decoder products (1x1024x6144: 27 to 12 us and 57
         // to 24 us) and a 151,936-wide vocabulary head (617 to 324 us and
         // 1580 to 540 us). Narrow outputs keep one column per workgroup.
-        // A group is one vec4 of outputs, four columns. GGML Q4_0's
-        // single-group kernel quantizes the activation once per group;
-        // grouped, one quantization serves eight groups, 32 columns. On the
-        // RTX 5070 eight groups run 1x10240x2560 in 28 us and four in 40; Q8
-        // gains nothing past four groups.
+        // A group is one vec4 of outputs, four columns. GGML Q4_0's and the
+        // K-quants' single-group kernels quantize the activation once per
+        // group; grouped, one quantization serves eight groups, 32 columns.
+        // On the RTX 5070 eight groups run 1x10240x2560 in 28 us and four in
+        // 40 (Q4_0); against one group they take Qwen3's 1x6144x1024 Q4_K
+        // product from 42 to 9 us, 1x10240x2560 from 117 to 31 us and a
+        // 151,936-wide Q6_K head from 1029 to 224 us. Q8 gains nothing past
+        // four groups.
         if self.gemv_shape.is_none()
-            && matches!(format, WeightFormat::Q8 | WeightFormat::Q40)
+            && format.is_quantized()
+            && format != WeightFormat::Q4
             && self.quantized_activations
             && matches!(group, ShaderGroup::MatMulGemv | ShaderGroup::MatMulGemvAdd)
             && n >= 1024
@@ -307,10 +311,7 @@ impl CompileOptions {
             shape.threads = 32;
             shape.column_groups = if format == WeightFormat::Q8 { 4 } else { 8 };
         }
-        if format.is_quantized()
-            && !(matches!(format, WeightFormat::Q8 | WeightFormat::Q40)
-                && self.quantized_activations)
-        {
+        if format.is_quantized() && !(format != WeightFormat::Q4 && self.quantized_activations) {
             shape.column_groups = 1;
         }
         Kernel::Gemv {

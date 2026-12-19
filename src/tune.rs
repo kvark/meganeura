@@ -767,7 +767,12 @@ impl MatmulTile {
                             crate::compile::WeightFormat::F32 | crate::compile::WeightFormat::F16
                         ) || (matches!(
                             class.weight_format,
-                            crate::compile::WeightFormat::Q8 | crate::compile::WeightFormat::Q40
+                            crate::compile::WeightFormat::Q8
+                                | crate::compile::WeightFormat::Q40
+                                | crate::compile::WeightFormat::Q4K
+                                | crate::compile::WeightFormat::Q5K
+                                | crate::compile::WeightFormat::Q6K
+                                | crate::compile::WeightFormat::Q3K
                         ) && class.gemv_int_dot))))
             {
                 return None;
