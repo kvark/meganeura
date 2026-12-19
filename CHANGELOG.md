@@ -1,5 +1,25 @@
 # Unreleased
 
+- Parameters live in device-local memory and are uploaded through one
+  staging buffer kept for the session; they used to be host-visible. The
+  NVIDIA driver serves only about 4.5 GB of host-visible VRAM on a 12 GB
+  RTX 5070 even with resizable BAR, and past that the allocator fell back to
+  system memory without saying so. Gemma 4 E4B Q4_0 had 26 of its 42 packed
+  gate/up weights there: a 128-token prefill now takes 232 ms instead of
+  411 ms and a decode step 28.2 ms instead of 77.3 ms, and the model
+  prepares in 7.5 s instead of 12-14 s. Migration:
+  - `SessionOptions::device_parameters: None` now means device-local where
+    it meant host-visible; `Some(Memory::Shared)`
+    (`MEGANEURA_DEVICE_PARAMETERS=0`) asks for the old placement, and `1`,
+    which used to opt in, is the default.
+  - `SessionOptions::reuse_upload_staging` is renamed
+    `release_upload_staging`, with the opposite sense and a default of
+    keeping the buffer. With `MEGANEURA_REUSE_UPLOAD` unset the staging
+    buffer is now kept for the session; `0` releases it after each upload.
+  - Measured on discrete GPUs only (RTX 5070, Arc B570, RX 7900 XT), not on
+    unified-memory devices; `Memory::Shared` restores the old placement
+    where the staging copy costs preparation time and buys nothing.
+
 - Gemma 4's per-layer embeddings take each layer's rows with a gather
   instead of a one-hot matrix product, which multiplied a 128x5376 constant
   (2.75 MB per layer, 115 MB in all) by the table at every prefill. The

@@ -1036,7 +1036,11 @@ mod tests {
                     gpu.clone(),
                     SessionOptions {
                         coop: crate::CoopPolicy::Disabled,
-                        device_parameters: device.then_some(blade_graphics::Memory::Device),
+                        device_parameters: Some(if device {
+                            blade_graphics::Memory::Device
+                        } else {
+                            blade_graphics::Memory::Shared
+                        }),
                         ..Default::default()
                     },
                     BuildSearchOptions {

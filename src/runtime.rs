@@ -3499,12 +3499,24 @@ pub struct SessionOptions {
     /// [`crate::memplan::ARENA_CHUNK_BYTES`]); smaller values spread the
     /// optimizer over more dispatches, for testing.
     pub arena_chunk_bytes: Option<usize>,
-    /// Reuse one staging buffer across `set_parameter` uploads instead of
-    /// restaging per parameter.
-    pub reuse_upload_staging: bool,
-    /// Experimental parameter placement for parameters whose buffers stay
-    /// unaliased: host-visible by default, `Some(Memory::DeviceTransient)`
-    /// or `Some(Memory::Device)` relocates them for measurement.
+    /// Release the upload staging buffer after every upload to a
+    /// device-local buffer instead of keeping one for the session. Keeping
+    /// it is the default: a model with hundreds of parameters otherwise
+    /// allocates and frees a staging buffer per parameter, which made
+    /// Qwen3-0.6B take 5.7 s instead of 1.4 s to prepare on an RTX 5070.
+    pub release_upload_staging: bool,
+    /// Placement of parameter buffers that stay unaliased. `None` puts them
+    /// in device-local memory (`Memory::DeviceTransient`) and uploads them
+    /// through a staging buffer; `Some(Memory::Shared)` keeps them
+    /// host-visible, and `Some(Memory::Device)` selects the other
+    /// device-local allocator. Debug sessions and `no_device_local` keep
+    /// every buffer host-visible.
+    ///
+    /// Host-visible VRAM is not all of VRAM: NVIDIA's driver serves about
+    /// 4.5 GB of it on a 12 GB RTX 5070 even with resizable BAR, and the
+    /// allocator then silently falls back to host-visible system memory,
+    /// which the GPU reads over PCIe. Gemma 4 E4B's packed gate/up weights
+    /// landed there and took 6x longer per decode token.
     pub device_parameters: Option<blade_graphics::Memory>,
     /// Directory to write every WGSL shader the session's pipeline layer
     /// compiles into, up front and during tuning. Debug hook: each file
@@ -3853,7 +3865,7 @@ pub struct Session {
     packed_concat_staging: HashMap<crate::compile::BufferRef, Vec<u8>>,
     upload_staging: RefCell<Option<UploadStaging>>,
     readback: RefCell<Readback>,
-    reuse_upload_staging: bool,
+    release_upload_staging: bool,
     /// Parameter-invariant dispatches may be skipped at all: the session
     /// has no gradients, and none of their inputs is shared with or
     /// imported from storage this session cannot watch.
@@ -4287,7 +4299,11 @@ impl Session {
             opts.arena_chunk_bytes
                 .unwrap_or(crate::memplan::ARENA_CHUNK_BYTES),
         );
-        let device_parameters = opts.device_parameters;
+        let device_parameters = match opts.device_parameters {
+            None => Some(blade_graphics::Memory::DeviceTransient),
+            Some(blade_graphics::Memory::Shared) => None,
+            explicit => explicit,
+        };
         // Only a parameter-bearing physical allocation may be
         // relocated, and it must be on its own physical buffer.
         let mut parameter_memory = vec![None; alias.sizes.len()];
@@ -4803,7 +4819,7 @@ impl Session {
             packed_concat_staging: HashMap::new(),
             upload_staging: RefCell::new(None),
             readback: RefCell::new(Readback::default()),
-            reuse_upload_staging: opts.reuse_upload_staging,
+            release_upload_staging: opts.release_upload_staging,
             invariants_cacheable,
             invariants_valid: std::cell::Cell::new(false),
         }

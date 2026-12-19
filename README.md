@@ -181,8 +181,8 @@ an uninitialized model. See [compiler search](docs/compiler-search.md).
 | `MEGANEURA_EGRAPH_COST` | Extraction objective: `ast-size` \| `tensor-traffic`. |
 | `MEGANEURA_EGRAPH_CUTOFF=<n>` | Saturation segment-size ceiling (default 300). |
 | `MEGANEURA_GREEDY_PACK_SWIGLU=0` | Skip packing consecutive SwiGLU ops into one parameter buffer during graph optimization (legacy variable name). |
-| `MEGANEURA_DEVICE_PARAMETERS` | Experimental placement of unaliased parameter buffers on the device: `1` → device-transient, `device-buddy` → device. Default is host-visible. |
-| `MEGANEURA_REUSE_UPLOAD` | Reuse one staging buffer across `set_parameter` uploads instead of restaging per parameter. |
+| `MEGANEURA_DEVICE_PARAMETERS` | Placement of unaliased parameter buffers: `1` → device-transient (default), `device-buddy` → device, `0` → host-visible. |
+| `MEGANEURA_REUSE_UPLOAD` | Set to `0` to release the upload staging buffer after every device-local upload instead of keeping one per session. |
 | `MEGANEURA_WAIT` | How `Session::wait` waits for a step: `block` (default) sleeps; `poll` keeps one core busy and the processor out of its idle states (`SessionOptions::wait`). |
 | `MEGANEURA_TUNE` | Opt-in bounded matmul, convolution and GEMV search at build (`SessionConfig { tune: true }`), using private scratch. Scalar tiles and GEMV shapes also support reduced-storage weights. |
 | `MEGANEURA_FLASH_EPT_CAP=<n>` | Flash forward elements-per-thread cap (power of two ≥ 2). |

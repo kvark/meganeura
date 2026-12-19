@@ -176,11 +176,11 @@ registry! {
         "Set to 0 to skip packing consecutive SwiGLU ops into one parameter buffer \
          during graph optimization (legacy environment variable name).";
     DEVICE_PARAMETERS: "MEGANEURA_DEVICE_PARAMETERS", Text, Diagnostic,
-        "Experimental placement of unaliased parameter buffers on the device: \
-         1 → device-transient, device-buddy → device (default: host-visible).";
+        "Placement of unaliased parameter buffers: 1 → device-transient (default), \
+         device-buddy → device, 0 → host-visible.";
     REUSE_UPLOAD: "MEGANEURA_REUSE_UPLOAD", Bool, Diagnostic,
-        "Reuse one staging buffer across set_parameter uploads instead of \
-         restaging per parameter.";
+        "Set to 0 to release the upload staging buffer after every \
+         device-local upload instead of keeping one per session.";
 
     // --- Tuning defaults (explicit code-level options win) ---
     TUNE: "MEGANEURA_TUNE", Bool, Tuning,
@@ -366,14 +366,16 @@ impl SessionOptions {
             dump_plan: DUMP_PLAN.bool_or(false),
             pin_buffers: PIN_BUFS.text(),
             arena_chunk_bytes: ARENA_CHUNK_BYTES.u32_value().map(|bytes| bytes as usize),
-            // Reuse one staging buffer over restaging per set_parameter call.
-            reuse_upload_staging: REUSE_UPLOAD.bool_or(false),
+            // Keep one staging buffer over restaging per set_parameter call.
+            release_upload_staging: !REUSE_UPLOAD.bool_or(true),
             device_parameters: match DEVICE_PARAMETERS.text().as_deref() {
-                None | Some("") | Some("0") => None,
-                Some("1") => Some(blade_graphics::Memory::DeviceTransient),
+                None | Some("") | Some("1") => None,
+                Some("0") => Some(blade_graphics::Memory::Shared),
                 Some("device-buddy") => Some(blade_graphics::Memory::Device),
                 Some(other) => {
-                    log::warn!("unknown MEGANEURA_DEVICE_PARAMETERS={other:?}; using host-visible");
+                    log::warn!(
+                        "unknown MEGANEURA_DEVICE_PARAMETERS={other:?}; using device-transient"
+                    );
                     None
                 }
             },
