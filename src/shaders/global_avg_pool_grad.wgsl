@@ -21,10 +21,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var acc = 0.0;
         // The direction is chosen outside the loop. Adreno 660 (driver
         // 0530.53) returned zeros for the reversed scan when each load's
-        // column came from a `select` inside it.
+        // column came from a `select` inside it, and an RTX 5070 (driver
+        // 595.112.07) when the loop counted an unsigned offset down to zero;
+        // both loops count up.
         if params.argument != 0u {
-            for (var offset = params.spatial; offset > 0u; offset--) {
-                let index = base + offset - 1u;
+            for (var offset = 0u; offset < params.spatial; offset++) {
+                let index = base + params.spatial - 1u - offset;
                 let value = src[index];
                 dst[index] = acc;
                 acc += value;
