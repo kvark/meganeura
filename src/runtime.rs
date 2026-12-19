@@ -958,14 +958,17 @@ enum Variant {
         ShaderEntry,
         crate::compile::WeightFormat,
         crate::codegen::GemvShape,
+        bool,
     ),
     /// The Q8_1-activation, integer-dot K-split GEMV at a measured shape,
     /// with the weight format selecting between the GGML Q4_0 and Meganeura
-    /// Q8 kernels, and the trailing flag selecting fused Gate+Up SwiGLU.
+    /// Q8 kernels, and the trailing flags selecting fused Gate+Up SwiGLU and
+    /// fused ArgMaxInner partial reduction.
     GemvIntDot(
         ShaderEntry,
         crate::compile::WeightFormat,
         crate::codegen::GemvShape,
+        bool,
         bool,
     ),
     /// Same, with the source RmsNorm folded into the prologue.
@@ -974,6 +977,7 @@ enum Variant {
         crate::compile::WeightFormat,
         crate::codegen::GemvShape,
         bool,
+        bool,
     ),
     /// Small-batch (`M` in `2..=8`) Q8_1-activation integer-dot matmul against
     /// GGML Q4_0 or Meganeura Q8 weights.
@@ -981,11 +985,13 @@ enum Variant {
     /// A K-split GEMV at a measured workgroup width and reduction, for the
     /// weight format it reads. Every other axis of the GEMV family — fused
     /// add, transposed B, f16, block-packed — is already in the entry and
-    /// the format, so the shape is the only thing this adds.
+    /// the format, so the shape and fused-argmax flag are the only things
+    /// this adds.
     Gemv(
         ShaderEntry,
         crate::compile::WeightFormat,
         crate::codegen::GemvShape,
+        bool,
     ),
     /// Non-f32 weight storage (f16, Q4, Q8) on non-product kernels (GEMV).
     Weight(ShaderEntry, crate::compile::WeightFormat),
@@ -1035,11 +1041,11 @@ impl Variant {
             | Variant::RegisterConv(ref e, _, _)
             | Variant::RegisterMatmul(ref e, _, _)
             | Variant::ScalarMatmul(ref e, _, _)
-            | Variant::GemvRmsNorm(ref e, _, _)
-            | Variant::Gemv(ref e, _, _)
-            | Variant::GemvIntDot(ref e, _, _, _)
+            | Variant::GemvRmsNorm(ref e, _, _, _)
+            | Variant::Gemv(ref e, _, _, _)
+            | Variant::GemvIntDot(ref e, _, _, _, _)
             | Variant::SmallBatchIntDot(ref e, _)
-            | Variant::GemvRmsNormIntDot(ref e, _, _, _)
+            | Variant::GemvRmsNormIntDot(ref e, _, _, _, _)
             | Variant::Weight(ref e, _)
             | Variant::Coop(ref e, _)
             | Variant::Horizontal(ref e, _, _)
@@ -1106,21 +1112,27 @@ impl Variant {
                 };
                 format!("{e:?}:head-dim-{head_dim}:ept-{ept:?}{suffix}")
             }
-            Variant::GemvRmsNorm(ref e, format, shape) => {
-                format!("{e:?}:rmsnorm-{format:?}-{shape:?}")
+            Variant::GemvRmsNorm(ref e, format, shape, argmax) => {
+                let am = if argmax { "-argmax" } else { "" };
+                format!("{e:?}:rmsnorm{am}-{format:?}-{shape:?}")
             }
-            Variant::GemvIntDot(ref e, format, shape, swiglu) => {
+            Variant::GemvIntDot(ref e, format, shape, swiglu, argmax) => {
                 let glu = if swiglu { "-swiglu" } else { "" };
-                format!("{e:?}:gemv-intdot{glu}-{format:?}-{shape:?}")
+                let am = if argmax { "-argmax" } else { "" };
+                format!("{e:?}:gemv-intdot{glu}{am}-{format:?}-{shape:?}")
             }
             Variant::SmallBatchIntDot(ref e, format) => {
                 format!("{e:?}:small-batch-intdot-{format:?}")
             }
-            Variant::GemvRmsNormIntDot(ref e, format, shape, swiglu) => {
+            Variant::GemvRmsNormIntDot(ref e, format, shape, swiglu, argmax) => {
                 let glu = if swiglu { "-swiglu" } else { "" };
-                format!("{e:?}:gemv-rmsnorm-intdot{glu}-{format:?}-{shape:?}")
+                let am = if argmax { "-argmax" } else { "" };
+                format!("{e:?}:gemv-rmsnorm-intdot{glu}{am}-{format:?}-{shape:?}")
             }
-            Variant::Gemv(ref e, format, shape) => format!("{e:?}:gemv-{format:?}-{shape:?}"),
+            Variant::Gemv(ref e, format, shape, argmax) => {
+                let am = if argmax { "-argmax" } else { "" };
+                format!("{e:?}:gemv{am}-{format:?}-{shape:?}")
+            }
             Variant::Weight(ref e, format) => format!("{e:?}:weight-{format:?}"),
             Variant::Coop(ref e, crate::compile::WeightFormat::F32) => format!("{e:?}:cooperative"),
             Variant::Coop(ref e, format) => format!("{e:?}:cooperative-{format:?}-weights"),
@@ -2317,10 +2329,10 @@ impl Pipelines {
                     matmul_knobs.integer_dot,
                 )
             }
-            Variant::Gemv(_, _, shape)
-            | Variant::GemvIntDot(_, _, shape, _)
-            | Variant::GemvRmsNorm(_, _, shape)
-            | Variant::GemvRmsNormIntDot(_, _, shape, _) => {
+            Variant::Gemv(_, _, shape, _)
+            | Variant::GemvIntDot(_, _, shape, _, _)
+            | Variant::GemvRmsNorm(_, _, shape, _)
+            | Variant::GemvRmsNormIntDot(_, _, shape, _, _) => {
                 if dispatch.gemv_rmsnorm.is_some() {
                     layout = <MatMulRmsNormData as blade_graphics::ShaderData>::layout();
                 }
@@ -2679,12 +2691,19 @@ impl Pipelines {
                         dispatch.weight_format,
                         shape,
                         dispatch.gemv_swiglu,
+                        dispatch.gemv_argmax,
                     )
                 } else {
-                    Variant::GemvIntDot(entry, dispatch.weight_format, shape, dispatch.gemv_swiglu)
+                    Variant::GemvIntDot(
+                        entry,
+                        dispatch.weight_format,
+                        shape,
+                        dispatch.gemv_swiglu,
+                        dispatch.gemv_argmax,
+                    )
                 }
             } else {
-                Variant::GemvRmsNorm(entry, dispatch.weight_format, shape)
+                Variant::GemvRmsNorm(entry, dispatch.weight_format, shape, dispatch.gemv_argmax)
             };
         }
         if let Some(kernel) = dispatch.reduction() {
@@ -2748,7 +2767,11 @@ impl Pipelines {
             return Variant::Attention(entry, dim, ept, f16_tiles);
         }
         if let Some(shape) = dispatch.gemv_shape() {
-            return Variant::Gemv(entry, dispatch.weight_format, shape);
+            return Variant::Gemv(entry, dispatch.weight_format, shape, dispatch.gemv_argmax);
+        }
+        if dispatch.gemv_argmax {
+            let shape = crate::codegen::GemvShape::initial(entry.shader_group());
+            return Variant::Gemv(entry, dispatch.weight_format, shape, true);
         }
         if dispatch.weight_format.uses_reduced_storage() {
             return Variant::Weight(entry, dispatch.weight_format);

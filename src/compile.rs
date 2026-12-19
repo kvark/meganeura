@@ -1316,6 +1316,12 @@ pub struct Dispatch {
     /// to `[1, half_n]`.
     #[serde(default)]
     pub gemv_swiglu: bool,
+    /// Fused workgroup-level argmax epilogue on `MatMulGemv*` or
+    /// `SmallBatchIntDot`: writes `[M, parts, 2]` `(best_val, best_col)` pairs
+    /// directly for `ShaderEntry::ArgMaxSplit`'s merge dispatch instead of
+    /// materializing `[M, N]` logits in VRAM.
+    #[serde(default)]
+    pub gemv_argmax: bool,
     /// Multiplicative prologue applied during matmul A-tile staging.
     /// When present, the coop matmul fills `$A_TRANSFORM` and
     /// `$PROLOGUE_DECL` template variables from the prologue's factors.
@@ -1673,7 +1679,7 @@ impl ExecutionPlan {
                     e.inputs.iter().map(|i| i.1.clone()).collect::<Vec<_>>()
                 };
                 format!(
-                    "{:?} {:?} {:?} {:?} in={} extra={} epilogue={:?} prologue={:?} norm={:?} swiglu={} weights={:?} batch={} precision={:?}",
+                    "{:?} {:?} {:?} {:?} in={} extra={} epilogue={:?} prologue={:?} norm={:?} swiglu={} argmax={} weights={:?} batch={} precision={:?}",
                     d.shader,
                     d.kernel,
                     d.params,
@@ -1686,6 +1692,7 @@ impl ExecutionPlan {
                         .map(|p| p.factors.iter().map(|f| f.1.clone()).collect::<Vec<_>>()),
                     d.gemv_rmsnorm.as_ref().map(|n| n.eps_bits),
                     d.gemv_swiglu,
+                    d.gemv_argmax,
                     d.weight_format,
                     d.horizontal_batch,
                     (d.requires_full_precision, d.is_derivative),
@@ -1771,7 +1778,7 @@ impl ExecutionPlan {
             let produced = hash((
                 (structural_key(&d.shader), structural_key(&d.kernel)),
                 (&d.params, d.workgroups, reads),
-                (epilogue, prologue, norm, d.gemv_swiglu),
+                (epilogue, prologue, norm, d.gemv_swiglu, d.gemv_argmax),
                 structural_key(&d.weight_format),
                 (
                     d.horizontal_batch,
@@ -3163,6 +3170,241 @@ pub fn fuse_swiglu_into_gemv(plan: &mut ExecutionPlan) {
         plan.dispatches.remove(si);
     }
     log::info!("fuse_swiglu_into_gemv: folded {dropped} SwiGLUConcat dispatches into their GEMVs");
+}
+
+/// Fuse `MatMulGemv*` (any weight format, inline or RmsNorm-folded) or
+/// `SmallBatchIntDot` (`M = 2..=8`) feeding `ArgMaxSplit` (chunk scan + merge)
+/// so each matmul workgroup reduces its own output columns into one
+/// `(best_val, best_col)` pair for the merge pass, eliminating the `[M, N]`
+/// logits buffer allocation, writeback, and `ArgMaxSplit` chunk scan dispatch.
+pub fn fuse_matmul_argmax(plan: &mut ExecutionPlan) {
+    use std::collections::{HashMap, HashSet};
+
+    let mut producer: HashMap<BufferRef, Vec<usize>> = HashMap::new();
+    let mut readers: HashMap<BufferRef, HashSet<usize>> = HashMap::new();
+    for (i, d) in plan.dispatches.iter().enumerate() {
+        producer.entry(d.output_buffer).or_default().push(i);
+        for &eo in &d.extra_outputs {
+            producer.entry(eo).or_default().push(i);
+        }
+        for &b in &d.input_buffers {
+            readers.entry(b).or_default().insert(i);
+        }
+        if let Some(ref rn) = d.gemv_rmsnorm {
+            readers.entry(rn.weight).or_default().insert(i);
+        }
+        if let Some(ref p) = d.matmul_prologue {
+            for &(b, _) in &p.factors {
+                readers.entry(b).or_default().insert(i);
+            }
+        }
+        if let Some(ref e) = d.matmul_epilogue {
+            for &(b, _) in &e.inputs {
+                readers.entry(b).or_default().insert(i);
+            }
+        }
+    }
+    let external = plan.externally_visible_buffers();
+
+    // Maximum persistent/grid-stride workgroups for fused MatMul+ArgMaxInner.
+    // Keeps the downstream single-workgroup ArgMaxSplit merge pass to <= 2
+    // loads per lane (512 pairs = 4 KiB/row) while saturating both GPUs and
+    // amortizing RmsNorm + Q8_1 activation quantization across strided tiles.
+    const ARGMAX_MAX_PARTS: u32 = 512;
+
+    struct SplitRewrite {
+        gi: usize,
+        mi: usize,
+        logits_buf: BufferRef,
+        winners_buf: BufferRef,
+        parts: u32,
+        new_winners_bytes: usize,
+        full_prec: bool,
+        is_deriv: bool,
+        origin: Vec<NodeId>,
+    }
+
+    let mut drop_chunks: Vec<usize> = Vec::new();
+    let mut split_rewrites: Vec<SplitRewrite> = Vec::new();
+    let mut reduce_rewrites: Vec<(usize, usize, BufferRef, u32, u32, usize)> = Vec::new();
+    let mut used_prods: HashSet<usize> = HashSet::new();
+
+    for (ci, consumer) in plan.dispatches.iter().enumerate() {
+        let is_split_chunk = consumer.shader == ShaderEntry::ArgMaxSplit
+            && consumer.params.get(2).copied().unwrap_or(0) != 0;
+        let is_plain_argmax = !is_split_chunk
+            && consumer.reduction().is_some_and(|r| {
+                r.op == crate::schedule::ReduceOp::ArgMax
+                    && r.n_per_elem == 1
+                    && r.n_per_row == 0
+                    && r.epilogue.is_none()
+                    && r.extra_prologues.is_empty()
+                    && r.gather_elem.is_empty()
+                    && r.input_row_repeats.is_empty()
+                    && r.prologue.n_inputs == 1
+                    && r.prologue.ops == [Pw::LoadInput(0)]
+                    && r.prologue.output == 0
+            })
+            && consumer.pointwise_storage == crate::schedule::PointwiseStorage::default();
+        if !is_split_chunk && !is_plain_argmax {
+            continue;
+        }
+        let logits_buf = consumer.input_buffers[0];
+        if external.contains(&logits_buf) {
+            continue;
+        }
+        if readers
+            .get(&logits_buf)
+            .is_none_or(|rs| rs.len() != 1 || !rs.contains(&ci))
+        {
+            continue;
+        }
+        let Some(ps) = producer.get(&logits_buf) else {
+            continue;
+        };
+        if ps.len() != 1 {
+            continue;
+        }
+        let gi = ps[0];
+        if gi >= ci || !used_prods.insert(gi) {
+            continue;
+        }
+        let prod = &plan.dispatches[gi];
+        if prod.gemv_argmax
+            || prod.gemv_swiglu
+            || prod.matmul_prologue.is_some()
+            || prod.matmul_epilogue.is_some()
+            || prod.horizontal_batch >= 2
+            || prod.fusion_barrier
+            || prod.schedule_locked
+            || !prod.extra_outputs.is_empty()
+        {
+            continue;
+        }
+        let is_gemv = matches!(
+            prod.shader,
+            ShaderEntry::MatMulGemv
+                | ShaderEntry::MatMulGemvAdd
+                | ShaderEntry::MatMulGemvBT
+                | ShaderEntry::MatMulGemvBTAdd
+        );
+        if !is_gemv {
+            continue;
+        }
+        let Some((m, n, _k)) = prod.mnk() else {
+            continue;
+        };
+        if m == 0 || m > 65535 {
+            continue;
+        }
+        let orig_parts = prod.workgroups[0].saturating_mul(prod.workgroups[1]);
+        if orig_parts == 0 {
+            continue;
+        }
+        let parts = orig_parts.min(ARGMAX_MAX_PARTS);
+        let new_winners_bytes = (m as usize)
+            .checked_mul(parts as usize)
+            .and_then(|v| v.checked_mul(8))
+            .unwrap_or(0);
+        if new_winners_bytes == 0 {
+            continue;
+        }
+
+        if is_split_chunk {
+            let winners_buf = consumer.output_buffer;
+            if external.contains(&winners_buf) {
+                continue;
+            }
+            let Some(merge_rs) = readers.get(&winners_buf) else {
+                continue;
+            };
+            if merge_rs.len() != 1 {
+                continue;
+            }
+            let mi = *merge_rs.iter().next().unwrap();
+            if mi <= ci {
+                continue;
+            }
+            let merge = &plan.dispatches[mi];
+            if merge.shader != ShaderEntry::ArgMaxSplit
+                || merge.params.get(2).copied().unwrap_or(1) != 0
+            {
+                continue;
+            }
+            if consumer.params.first().copied() != Some(n) || merge.workgroups[0] != m {
+                continue;
+            }
+            if written_between(&plan.dispatches, winners_buf, gi, ci) {
+                continue;
+            }
+            split_rewrites.push(SplitRewrite {
+                gi,
+                mi,
+                logits_buf,
+                winners_buf,
+                parts,
+                new_winners_bytes,
+                full_prec: consumer.requires_full_precision,
+                is_deriv: consumer.is_derivative,
+                origin: consumer.origin.clone(),
+            });
+            drop_chunks.push(ci);
+        } else {
+            if consumer.params.first().copied() != Some(m)
+                || consumer.params.get(1).copied() != Some(n)
+            {
+                continue;
+            }
+            reduce_rewrites.push((gi, ci, logits_buf, m, parts, new_winners_bytes));
+        }
+    }
+
+    if drop_chunks.is_empty() && reduce_rewrites.is_empty() {
+        return;
+    }
+
+    let fused_total = split_rewrites.len() + reduce_rewrites.len();
+    for SplitRewrite {
+        gi,
+        mi,
+        logits_buf,
+        winners_buf,
+        parts,
+        new_winners_bytes,
+        full_prec,
+        is_deriv,
+        origin,
+    } in split_rewrites
+    {
+        plan.buffers[winners_buf.0 as usize] = new_winners_bytes.max(4);
+        plan.buffers[logits_buf.0 as usize] = 4;
+        let prod = &mut plan.dispatches[gi];
+        prod.workgroups = [parts, 1, 1];
+        prod.gemv_argmax = true;
+        prod.output_buffer = winners_buf;
+        prod.requires_full_precision |= full_prec;
+        prod.is_derivative |= is_deriv;
+        prod.origin.extend(origin);
+        plan.dispatches[mi].params[0] = parts;
+    }
+    for (gi, ci, logits_buf, m, parts, new_winners_bytes) in reduce_rewrites {
+        plan.buffers[logits_buf.0 as usize] = new_winners_bytes.max(4);
+        let prod = &mut plan.dispatches[gi];
+        prod.workgroups = [parts, 1, 1];
+        prod.gemv_argmax = true;
+        let merge = &mut plan.dispatches[ci];
+        merge.shader = ShaderEntry::ArgMaxSplit;
+        merge.kernel = Kernel::Default;
+        merge.workgroups = [m, 1, 1];
+        merge.params = vec![parts, 0, 0, 0];
+    }
+    drop_chunks.sort_unstable();
+    for ci in drop_chunks.into_iter().rev() {
+        plan.dispatches.remove(ci);
+    }
+    log::info!(
+        "fuse_matmul_argmax: fused {fused_total} ArgMaxInner passes into their MatMulGemv/SmallBatchIntDot epilogues"
+    );
 }
 
 /// Whether a dispatch between positions `from` and `to` writes `buffer`.
@@ -6198,6 +6440,65 @@ mod tests {
             p_fill.dataflow_digest(),
             p_const.dataflow_digest(),
             "Fill and bit-identical uniform Constant must produce the same dataflow digest"
+        );
+    }
+
+    #[test]
+    fn fuse_matmul_argmax_rewrites_head_and_skips_exposed_logits() {
+        let mut g = Graph::new();
+        let x = g.input("x", &[1, 128]);
+        let w = g.parameter_q8("w", &[128, 4096]);
+        let logits = g.matmul(x, w);
+        let tok = g.argmax_inner(logits);
+        g.set_outputs(vec![tok]);
+
+        let opts = CompileOptions {
+            quantized_activations: true,
+            ..CompileOptions::default()
+        };
+        let mut plan = compile_with(&g, &opts);
+        fuse_matmul_argmax(&mut plan);
+        let gemv = plan
+            .dispatches
+            .iter()
+            .find(|d| d.shader == ShaderEntry::MatMulGemv)
+            .expect("fused MatMulGemv");
+        assert!(gemv.gemv_argmax, "head GEMV should fuse argmax epilogue");
+        let split_dispatches: Vec<_> = plan
+            .dispatches
+            .iter()
+            .filter(|d| d.shader == ShaderEntry::ArgMaxSplit)
+            .collect();
+        assert_eq!(
+            split_dispatches.len(),
+            1,
+            "chunk scan pass should be elided leaving only the merge pass"
+        );
+        assert_eq!(split_dispatches[0].params[2], 0, "remaining pass is merge");
+        assert_eq!(split_dispatches[0].params[0], gemv.workgroups[0]);
+        assert_eq!(
+            plan.buffers[gemv.output_buffer.0 as usize],
+            (gemv.workgroups[0] as usize) * 8,
+            "logits buffer should shrink to [1, parts, 2] u32"
+        );
+
+        // Exposing logits must prevent fusion so callers still read full logits.
+        let mut g_exposed = Graph::new();
+        let x2 = g_exposed.input("x", &[1, 128]);
+        let w2 = g_exposed.parameter_q8("w", &[128, 4096]);
+        let logits2 = g_exposed.matmul(x2, w2);
+        let tok2 = g_exposed.argmax_inner(logits2);
+        g_exposed.set_outputs(vec![logits2, tok2]);
+        let mut plan_exposed = compile_with(&g_exposed, &opts);
+        fuse_matmul_argmax(&mut plan_exposed);
+        let gemv2 = plan_exposed
+            .dispatches
+            .iter()
+            .find(|d| d.shader == ShaderEntry::MatMulGemv)
+            .expect("unfused MatMulGemv");
+        assert!(
+            !gemv2.gemv_argmax,
+            "must not fuse argmax when logits are an external output"
         );
     }
 }

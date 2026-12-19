@@ -47,7 +47,7 @@ struct Params {
 var<storage> matrix_a: array<f32>;
 $NORM_DECL
 var<storage> matrix_b: array<u32>;
-var<storage, read_write> matrix_c: array<vec4<f32>>;
+var<storage, read_write> matrix_c: array<$MATRIX_C_TYPE>;
 $ADDEND_DECL
 var<uniform> params: Params;
 // Workgroup width; see `matmul_gemv.wgsl`.
@@ -79,18 +79,19 @@ $PACKED_DOT_HELPER
 $WEIGHT_HELPERS
 
 $A_FN_DECL
+$ARGMAX_DECL
 
 @compute @workgroup_size(LANES)
-fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>$SUBGROUP_ARGS) {
-    let col4 = wgid.x;
+fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(num_workgroups) num_wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>$SUBGROUP_ARGS) {
     let lane = lid.x;
     let n_v4 = params.n / 4u;
     let k = params.k;
 $NORM_PROLOGUE
-    if col4 >= n_v4 { return; }
     let blocks = k / 32u;
-
+$ARGMAX_PREQUANT
+$ARGMAX_LOOP_BEGIN
     var acc = vec4<f32>(0.0);
+$ARGMAX_FAST_BRANCH
     var blk = lane;
     loop {
         if blk >= blocks { break; }
@@ -129,9 +130,8 @@ $NORM_PROLOGUE
         }
         blk += LANES;
     }
+$ARGMAX_FAST_END
 
 $REDUCTION
-    if lane == 0u {
-        matrix_c[col4] = $TOTAL$ADDEND;
-    }
+$STORE_EPILOGUE
 }

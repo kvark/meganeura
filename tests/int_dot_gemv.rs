@@ -1267,3 +1267,216 @@ fn q8_embedding_gathers_exact_columns() {
         }
     }
 }
+
+/// Fused `MatMul + ArgMaxInner` must agree with the unfused two-pass path
+/// across float (`F32`, `F16` forward & BT) and quantized (`Q4_0`, `Q8`
+/// grouped & ungrouped, `Q4_K`, `Q6_K`, `SmallBatchIntDot` `M=4`) heads,
+/// including non-multiple vocab tails, RmsNorm fusion, ties, and NaN at col 0.
+#[test]
+fn fused_matmul_argmax_matches_unfused_across_formats() {
+    let run_argmax = |g: &Graph,
+                      x: &[f32],
+                      norm_w: Option<&[f32]>,
+                      w_f32: Option<&[f32]>,
+                      w_packed: Option<&[u8]>,
+                      quantized_activations: bool,
+                      shape: Option<meganeura::GemvShape>,
+                      rows: usize,
+                      expect_fused: bool|
+     -> Vec<u32> {
+        let mut cfg = crate::support::gpu::inference_config();
+        cfg.options.quantized_activations = quantized_activations;
+        cfg.options.gemv_shape = shape;
+        let (mut session, _) = meganeura::build(g, cfg);
+        let has_fused = session.plan().dispatches.iter().any(|d| d.gemv_argmax);
+        assert_eq!(
+            has_fused,
+            expect_fused,
+            "unexpected gemv_argmax fusion state; dispatches={:#?}",
+            session.plan().dispatches
+        );
+        session.set_input("x", x);
+        if let Some(nw) = norm_w {
+            session.set_parameter("norm", nw);
+        }
+        if let Some(wf) = w_f32 {
+            session.set_parameter("w", wf);
+        }
+        if let Some(wp) = w_packed {
+            session.set_parameter_packed("w", wp);
+        }
+        session.step();
+        session.wait();
+        let out_idx = if expect_fused { 0 } else { 1 };
+        let mut buf = vec![0.0f32; rows];
+        session.read_output_by_index(out_idx, &mut buf);
+        buf.into_iter().map(|v| v as u32).collect()
+    };
+
+    // 1. Float F32 & F16 (forward and BT), including tail N=500 and ties.
+    for &(k, n, bt, f16) in &[
+        (64usize, 500usize, false, false),
+        (64, 500, true, false),
+        (64, 40, false, true),
+        (64, 513, true, true),
+        (64, 4096, false, true),
+    ] {
+        let x = activation(k);
+        let mut rng = crate::support::data::Pcg::new(101 + n as u32 + bt as u32);
+        let w_data: Vec<f32> = (0..k * n)
+            .map(|_| ((rng.next_u32() % 2001) as f32 - 1000.0) * 0.01)
+            .collect();
+        let build_float = |expose_logits: bool| {
+            let mut g = Graph::new();
+            let xi = g.input("x", &[1, k]);
+            let wi = if bt {
+                if f16 {
+                    g.parameter_f16("w", &[n, k])
+                } else {
+                    g.parameter("w", &[n, k])
+                }
+            } else if f16 {
+                g.parameter_f16("w", &[k, n])
+            } else {
+                g.parameter("w", &[k, n])
+            };
+            let logits = if bt {
+                g.matmul_bt(xi, wi)
+            } else {
+                g.matmul(xi, wi)
+            };
+            let tok = g.argmax_inner(logits);
+            if expose_logits {
+                g.set_outputs(vec![logits, tok]);
+            } else {
+                g.set_outputs(vec![tok]);
+            }
+            g
+        };
+        let packed_f16: Option<Vec<u8>> = f16.then(|| {
+            w_data
+                .iter()
+                .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+                .collect()
+        });
+        let wf = (!f16).then_some(w_data.as_slice());
+        let wp = packed_f16.as_deref();
+        let g_fused = build_float(false);
+        let g_ref = build_float(true);
+        let fused = run_argmax(&g_fused, &x, None, wf, wp, false, None, 1, true);
+        let unfused = run_argmax(&g_ref, &x, None, wf, wp, false, None, 1, false);
+        assert_eq!(
+            fused, unfused,
+            "float argmax mismatch k={k} n={n} bt={bt} f16={f16}"
+        );
+    }
+
+    // 2. Quantized M=1 GEMV (f32 and int-dot, RmsNorm, grouped Q8, K-quants).
+    for &(format, k, n, int_dot, with_norm, col_groups) in &[
+        (Format::Q40, 128usize, 500usize, false, false, 1u32),
+        (Format::Q40, 128, 500, true, true, 1),
+        (Format::Q8, 128, 500, true, true, 1),
+        (Format::Q8, 128, 516, true, true, 8),
+        (Format::Q4K, 256, 300, true, false, 1),
+        (Format::Q6K, 256, 132, true, true, 1),
+        (Format::Q8, 128, 4100, true, true, 1),
+    ] {
+        let (packed, _) = weight(format, k, n, 701 + n as u32);
+        let x = activation(k);
+        let norm_w: Vec<f32> = (0..k).map(|i| 0.5 + (i % 7) as f32 * 0.1).collect();
+        let shape = (col_groups > 1).then_some(meganeura::GemvShape {
+            threads: 32,
+            column_groups: col_groups,
+            bt_rows: 1,
+            reduction: meganeura::GemvReduction::Tree,
+        });
+        let build_q = |expose_logits: bool| {
+            let mut g = Graph::new();
+            let xi = g.input("x", &[1, k]);
+            let act = if with_norm {
+                let nw = g.parameter("norm", &[k]);
+                g.rms_norm(xi, nw, 1e-6)
+            } else {
+                xi
+            };
+            let w = match format {
+                Format::Q40 => g.parameter_q40("w", &[k, n]),
+                Format::Q8 => g.parameter_q8("w", &[k, n]),
+                Format::Q4K => g.parameter_q4k("w", &[k, n]),
+                Format::Q6K => g.parameter_q6k("w", &[k, n]),
+                _ => unreachable!(),
+            };
+            let logits = g.matmul(act, w);
+            let tok = g.argmax_inner(logits);
+            if expose_logits {
+                g.set_outputs(vec![logits, tok]);
+            } else {
+                g.set_outputs(vec![tok]);
+            }
+            g
+        };
+        let nw = with_norm.then_some(norm_w.as_slice());
+        let g_fused = build_q(false);
+        let g_ref = build_q(true);
+        let fused = run_argmax(
+            &g_fused,
+            &x,
+            nw,
+            None,
+            Some(&packed),
+            int_dot,
+            shape,
+            1,
+            true,
+        );
+        let unfused = run_argmax(
+            &g_ref,
+            &x,
+            nw,
+            None,
+            Some(&packed),
+            int_dot,
+            shape,
+            1,
+            false,
+        );
+        assert_eq!(
+            fused, unfused,
+            "quantized argmax mismatch {format:?} k={k} n={n} int_dot={int_dot} norm={with_norm} groups={col_groups}"
+        );
+    }
+
+    // 3. Tie-breaking (lowest column wins) and NaN semantics.
+    {
+        let (k, n) = (32usize, 300usize);
+        let x = vec![1.0f32; k];
+        // All-equal columns -> column 0 must win.
+        let w_tie = vec![0.25f32; k * n];
+        let mut g = Graph::new();
+        let xi = g.input("x", &[1, k]);
+        let wi = g.parameter("w", &[k, n]);
+        let logits = g.matmul(xi, wi);
+        let tok = g.argmax_inner(logits);
+        g.set_outputs(vec![tok]);
+        let tie_got = run_argmax(&g, &x, None, Some(&w_tie), None, false, None, 1, true);
+        assert_eq!(tie_got, vec![0], "tie should pick lowest index 0");
+
+        // NaN at col 0 matches the reference argmax contract: column 0 is never replaced.
+        let mut w_nan0 = vec![-1.0f32; k * n];
+        w_nan0[0] = f32::NAN;
+        w_nan0[5] = -0.5;
+        let nan0_got = run_argmax(&g, &x, None, Some(&w_nan0), None, false, None, 1, true);
+        assert_eq!(
+            nan0_got,
+            vec![0],
+            "NaN at col 0 must match reference (col 0)"
+        );
+
+        // NaN at a non-zero column is skipped so the highest finite column wins.
+        let mut w_nan2 = vec![-1.0f32; k * n];
+        w_nan2[2] = f32::NAN;
+        w_nan2[5] = -0.5;
+        let nan2_got = run_argmax(&g, &x, None, Some(&w_nan2), None, false, None, 1, true);
+        assert_eq!(nan2_got, vec![5], "NaN at col 2 must be skipped");
+    }
+}
