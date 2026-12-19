@@ -1,5 +1,13 @@
 # Unreleased
 
+- An integer-dot GEMV against GGML Q4_0 weights at least 1024 columns wide
+  gives each column 32 lanes and each workgroup eight groups of four
+  columns, which share one quantized activation block. It used to give one
+  column 256 lanes and quantize the activation again for every four
+  columns. One grouped kernel serves Q8 and Q4_0. Qwen3-0.6B Q4_0 decodes in 4.55 instead of
+  6.57 ms a token on an RTX 5070 and in 7.49 instead of 10.52 ms on an Arc
+  B570.
+
 - Prefill-sized products (M of 9 or more) against GGML Q4_0, Q4_K, Q5_K
   and Q6_K and Meganeura Q4 and Q8 weights run on the subgroup-tiled
   cooperative kernel, which decodes each weight tile to f16 as it stages

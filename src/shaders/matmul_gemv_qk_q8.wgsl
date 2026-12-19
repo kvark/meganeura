@@ -55,25 +55,6 @@ const LANES: u32 = $LANESu;
 
 var<workgroup> reduce_buf: array<vec4<f32>, LANES>;
 
-// One byte at `byte_base + off`, and four consecutive bytes as one word.
-// The 210- and 110-byte superblocks are not whole numbers of words, so
-// every read is byte-addressed and the unaligned ones stitch two words;
-// the word-aligned Q4_K and Q5_K take the shift-zero path for free.
-fn kq_byte_at(byte_base: u32, off: u32) -> u32 {
-    let at = byte_base + off;
-    return (matrix_b[at / 4u] >> ((at % 4u) * 8u)) & 0xFFu;
-}
-
-fn kq_word4(byte_base: u32, off: u32) -> u32 {
-    let at = byte_base + off;
-    let word = matrix_b[at / 4u];
-    let shift = (at % 4u) * 8u;
-    if shift == 0u {
-        return word;
-    }
-    return (word >> shift) | (matrix_b[at / 4u + 1u] << (32u - shift));
-}
-
 $PACKED_DOT_HELPER
 
 $WEIGHT_HELPERS
