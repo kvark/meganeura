@@ -1,5 +1,11 @@
 # Unreleased
 
+- A reversed `exclusive_cumsum` no longer returns zeros on NVIDIA's 595
+  driver (an RTX 5070): its loop counted an unsigned offset down to zero,
+  which the driver miscompiled. The oracle tests
+  `primitives::exclusive_cumsum` and `basic::row_normalization_and_scans`
+  failed on main there and pass now.
+
 - A GGUF model whose `token_embd.weight` is Q8_0 keeps the table packed
   instead of widening it to f16. `Graph::embedding_q8` gathers from it, and
   a tied output head multiplies by it as a Q8 weight. Qwen3-0.6B Q8_0
