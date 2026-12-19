@@ -29,7 +29,6 @@ const HEAD_DIM: usize = HIDDEN / HEADS as usize;
 /// The vocabulary covers `VOCAB` consecutive bytes from here. Printable
 /// ASCII, so a test prompt is readable and every byte has a token.
 const FIRST_BYTE: u8 = b'a';
-const KV_DIM: usize = KV_HEADS as usize * HEAD_DIM;
 
 /// Small, bounded, and different at every index, so a transposed or
 /// misindexed weight changes the answer rather than hiding in symmetry.
@@ -50,16 +49,23 @@ fn tensor(dims: Vec<usize>, salt: usize) -> GgufTensor {
 /// A complete llama-shaped model: metadata, weights, and a tiny
 /// byte-level BPE vocabulary.
 fn tiny_llama() -> GgufModel {
+    llama_sized(HIDDEN, FFN)
+}
+
+/// [`tiny_llama`] at another width: K-quant tensors need rows of whole
+/// 256-value superblocks.
+fn llama_sized(hidden: usize, ffn: usize) -> GgufModel {
+    let kv_dim = KV_HEADS as usize * hidden / HEADS as usize;
     let mut metadata: HashMap<String, GgufValue> = HashMap::new();
     let mut set = |k: &str, v: GgufValue| {
         metadata.insert(k.to_string(), v);
     };
     set("general.architecture", GgufValue::String("llama".into()));
-    set("llama.embedding_length", GgufValue::U32(HIDDEN as u32));
+    set("llama.embedding_length", GgufValue::U32(hidden as u32));
     set("llama.block_count", GgufValue::U32(LAYERS as u32));
     set("llama.attention.head_count", GgufValue::U32(HEADS));
     set("llama.attention.head_count_kv", GgufValue::U32(KV_HEADS));
-    set("llama.feed_forward_length", GgufValue::U32(FFN as u32));
+    set("llama.feed_forward_length", GgufValue::U32(ffn as u32));
     set(
         "llama.attention.layer_norm_rms_epsilon",
         GgufValue::F32(1.0e-5),
@@ -86,46 +92,46 @@ fn tiny_llama() -> GgufModel {
 
     // GGUF names dimensions fastest-first, so a weight is [K, N] and the
     // embedding table is [n_embd, n_vocab].
-    add(&mut tensors, "token_embd.weight", vec![HIDDEN, VOCAB]);
-    add(&mut tensors, "output_norm.weight", vec![HIDDEN]);
+    add(&mut tensors, "token_embd.weight", vec![hidden, VOCAB]);
+    add(&mut tensors, "output_norm.weight", vec![hidden]);
     for layer in 0..LAYERS {
         let p = format!("blk.{layer}");
-        add(&mut tensors, &format!("{p}.attn_norm.weight"), vec![HIDDEN]);
+        add(&mut tensors, &format!("{p}.attn_norm.weight"), vec![hidden]);
         add(
             &mut tensors,
             &format!("{p}.attn_q.weight"),
-            vec![HIDDEN, HIDDEN],
+            vec![hidden, hidden],
         );
         add(
             &mut tensors,
             &format!("{p}.attn_k.weight"),
-            vec![HIDDEN, KV_DIM],
+            vec![hidden, kv_dim],
         );
         add(
             &mut tensors,
             &format!("{p}.attn_v.weight"),
-            vec![HIDDEN, KV_DIM],
+            vec![hidden, kv_dim],
         );
         add(
             &mut tensors,
             &format!("{p}.attn_output.weight"),
-            vec![HIDDEN, HIDDEN],
+            vec![hidden, hidden],
         );
-        add(&mut tensors, &format!("{p}.ffn_norm.weight"), vec![HIDDEN]);
+        add(&mut tensors, &format!("{p}.ffn_norm.weight"), vec![hidden]);
         add(
             &mut tensors,
             &format!("{p}.ffn_gate.weight"),
-            vec![HIDDEN, FFN],
+            vec![hidden, ffn],
         );
         add(
             &mut tensors,
             &format!("{p}.ffn_up.weight"),
-            vec![HIDDEN, FFN],
+            vec![hidden, ffn],
         );
         add(
             &mut tensors,
             &format!("{p}.ffn_down.weight"),
-            vec![FFN, HIDDEN],
+            vec![ffn, hidden],
         );
     }
 
@@ -699,6 +705,89 @@ fn a_q8_0_table_stays_packed_and_agrees_with_its_dequantization() {
         &from_packed[..6],
         &from_f32[..6],
     );
+}
+
+/// One Q6_K superblock (210 bytes for 256 weights): full-range 6-bit
+/// quants, int8 sub-block scales on both sides of zero and an f16
+/// super-scale, so the weights reach about 1.5 in magnitude.
+fn q6k_superblock(seed: u32) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9) | 1;
+    let mut next = || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        state >> 16
+    };
+    let mut block = vec![0u8; 210];
+    for byte in &mut block[..192] {
+        *byte = (next() % 256) as u8;
+    }
+    for byte in &mut block[192..208] {
+        *byte = ((next() % 80) as i32 - 40) as i8 as u8;
+    }
+    block[208..].copy_from_slice(&half::f16::from_f32(0.0012).to_bits().to_le_bytes());
+    block
+}
+
+/// A Q6_K embedding table goes through the loader packed, for the gather
+/// and for a tied head, and the model agrees with the same table
+/// dequantized, which loads as f16 and reaches a tied head through
+/// `matmul_bt`. With an untied head the packed table only gathers. A table
+/// stored or oriented differently from what the graph declared would
+/// change every logit.
+#[test]
+fn a_q6_k_table_stays_packed_and_agrees_with_its_dequantization() {
+    const WIDE: usize = 256;
+    for tied in [true, false] {
+        let mut quantized = llama_sized(WIDE, 2 * WIDE);
+        let table: Vec<u8> = (0..VOCAB as u32).flat_map(q6k_superblock).collect();
+        quantized.tensors.insert(
+            "token_embd.weight".to_string(),
+            GgufTensor::new(vec![WIDE, VOCAB], GgmlType::Q6K, table),
+        );
+        if !tied {
+            quantized
+                .tensors
+                .insert("output.weight".to_string(), tensor(vec![WIDE, VOCAB], 97));
+        }
+        let unpacked = dequantized(&quantized);
+        let mut generators = [&quantized, &unpacked].map(|model| {
+            Generator::with_options(
+                model,
+                &GeneratorOptions {
+                    max_seq_len: 32,
+                    prefill_block: 4,
+                    ..GeneratorOptions::default()
+                },
+            )
+            .unwrap()
+        });
+        assert_eq!(generators[0].load_report().packed, 1, "tied={tied}");
+        assert_eq!(generators[1].load_report().packed, 0, "tied={tied}");
+        // A prefill block, then single-token steps on the decode graph.
+        let mut logits = generators.each_mut().map(|generator| {
+            let mut rows = generator.feed(&[2, 5, 1, 7]).unwrap();
+            rows.extend(generator.feed(&[3]).unwrap());
+            rows.extend(generator.feed(&[30]).unwrap());
+            rows
+        });
+        let [from_packed, from_f32] = &mut logits;
+        assert!(
+            from_f32.iter().any(|&x| x.abs() > 1.0e-2),
+            "tied={tied}: the logits are too small to compare"
+        );
+        // The gather is exact, so an untied model differs only by the f16
+        // rounding of the unpacked table. The packed tied head also rounds
+        // its input to 8 bits a block, as the Q8_0 tied head does, so it is
+        // not numerically the f16 head and gets a tolerance of its own.
+        // Measured on lavapipe: 6.8e-3 tied, 3.9e-5 untied.
+        let tolerance = if tied { 1.5e-2 } else { 5.0e-4 };
+        assert!(
+            close(from_packed, from_f32, tolerance),
+            "tied={tied}: the packed and unpacked forms of the same table disagree.\n \
+             packed: {:?}\n f32: {:?}",
+            &from_packed[..6],
+            &from_f32[..6],
+        );
+    }
 }
 
 /// A guard on the test above: if quantizing were a no-op, that agreement

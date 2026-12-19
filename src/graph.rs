@@ -2480,6 +2480,38 @@ impl Graph {
         self.add_node(Op::Embedding, vec![indices, table], ty)
     }
 
+    /// Embedding gather from a GGML **Q6_K** table → f32 output, for
+    /// inference.
+    ///
+    /// Like [`Self::embedding_q8`], the table is a [`Self::parameter_q6k`]
+    /// shaped `[hidden, vocab]`, so a tied output head can `matmul` by the
+    /// same buffer. `hidden` must be a multiple of 256, the superblock.
+    #[track_caller]
+    pub fn embedding_q6k(&mut self, indices: NodeId, table: NodeId) -> NodeId {
+        let idx_shape = &self.node(indices).ty.shape;
+        let tbl = self.node(table);
+        assert_eq!(
+            self.node(indices).ty.dtype,
+            DType::U32,
+            "embedding_q6k indices must be U32"
+        );
+        assert_eq!(
+            tbl.ty.dtype,
+            DType::Q6K,
+            "embedding_q6k table must be Q6_K (use parameter_q6k)"
+        );
+        assert_eq!(idx_shape.len(), 1, "embedding_q6k indices must be 1D");
+        assert_eq!(tbl.ty.shape.len(), 2, "embedding_q6k table must be 2D");
+        let seq_len = idx_shape[0];
+        let hidden = tbl.ty.shape[0];
+        assert!(
+            hidden.is_multiple_of(256),
+            "embedding_q6k hidden size {hidden} is not a multiple of 256"
+        );
+        let ty = TensorType::f32(vec![seq_len, hidden]);
+        self.add_node(Op::Embedding, vec![indices, table], ty)
+    }
+
     /// Store matrix weights as f16 for an inference graph.
     ///
     /// Converts every f32 parameter whose only uses are the weight operand of
