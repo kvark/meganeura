@@ -27,17 +27,6 @@ $PACKED_DOT_HELPER
 $A_FN_DECL
 $WEIGHT_HELPERS
 
-fn q40_col_dot(col: u32, blocks: u32, blk: u32, d8: f32, s8: f32, u: array<u32, 8>) -> f32 {
-    let byte_base = (col * blocks + blk) * 18u;
-    var sumi = 0;
-    for (var i = 0u; i < 4u; i++) {
-        let vi = q40_nibbles(byte_base, i);
-        sumi += dot_q4_q8_packed(vi & 0x0F0F0F0Fu, u[i]);
-        sumi += dot_q4_q8_packed((vi >> 4u) & 0x0F0F0F0Fu, u[4u + i]);
-    }
-    return q40_scale(byte_base) * (d8 * f32(sumi) - 8.0 * s8);
-}
-
 @compute @workgroup_size(LANES)
 fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>$SUBGROUP_ARGS) {
     let col4 = wgid.x;
@@ -77,8 +66,8 @@ $NORM_PROLOGUE
 
         let col = col4 * 4u;
         for (var c = 0u; c < 4u; c++) {
-            acc_gate[c] += q40_col_dot(col + c, blocks, blk, d8, s8, u);
-            acc_up[c] += q40_col_dot(half_n + col + c, blocks, blk, d8, s8, u);
+            acc_gate[c] += q40_block_dot(col + c, blk, &u, d8, s8);
+            acc_up[c] += q40_block_dot(half_n + col + c, blk, &u, d8, s8);
         }
         blk += LANES;
     }

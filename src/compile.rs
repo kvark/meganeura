@@ -293,16 +293,24 @@ impl CompileOptions {
         // this halves most decoder products (1x1024x6144: 27 to 12 us and 57
         // to 24 us) and a 151,936-wide vocabulary head (617 to 324 us and
         // 1580 to 540 us). Narrow outputs keep one column per workgroup.
+        // A group is one vec4 of outputs, four columns. GGML Q4_0's
+        // single-group kernel quantizes the activation once per group;
+        // grouped, one quantization serves eight groups, 32 columns. On the
+        // RTX 5070 eight groups run 1x10240x2560 in 28 us and four in 40; Q8
+        // gains nothing past four groups.
         if self.gemv_shape.is_none()
-            && format == WeightFormat::Q8
+            && matches!(format, WeightFormat::Q8 | WeightFormat::Q40)
             && self.quantized_activations
             && matches!(group, ShaderGroup::MatMulGemv | ShaderGroup::MatMulGemvAdd)
             && n >= 1024
         {
             shape.threads = 32;
-            shape.column_groups = 4;
+            shape.column_groups = if format == WeightFormat::Q8 { 4 } else { 8 };
         }
-        if format.is_quantized() && !(format == WeightFormat::Q8 && self.quantized_activations) {
+        if format.is_quantized()
+            && !(matches!(format, WeightFormat::Q8 | WeightFormat::Q40)
+                && self.quantized_activations)
+        {
             shape.column_groups = 1;
         }
         Kernel::Gemv {
@@ -4797,7 +4805,11 @@ mod tests {
 
     #[test]
     fn grouped_gemv_override_preserves_mixed_weight_dispatches() {
-        for add in [false, true] {
+        // A Q4_0 GEMV groups columns only on its integer-dot kernel; the
+        // F32-activation decoder reads one column per workgroup.
+        for (add, quantized_activations) in
+            [(false, true), (true, true), (false, false), (true, false)]
+        {
             let mut graph = Graph::new();
             let a = graph.input("a", &[1, 256]);
             let dense = graph.parameter("dense", &[256, 36]);
@@ -4825,11 +4837,12 @@ mod tests {
                         bt_rows: 1,
                         column_groups: 8,
                     }),
+                    quantized_activations,
                     ..Default::default()
                 },
             );
             for dispatch in &plan.dispatches {
-                let groups = if dispatch.weight_format.is_quantized() {
+                let groups = if dispatch.weight_format.is_quantized() && !quantized_activations {
                     1
                 } else {
                     8

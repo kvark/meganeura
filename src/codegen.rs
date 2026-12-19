@@ -3114,11 +3114,8 @@ fn generate_gemv(
 
 /// The Q8_1-activation, integer-dot GEMV at an explicit shape.
 ///
-/// The weight format selects the kernel: GGML Q4_0 feeds
-/// `dot_q4_q8_packed` through its split-nibble blocks, which hand out two
-/// int8x4 vectors of consecutive elements per word, exactly what
-/// `dot4I8Packed` wants. Meganeura Q8 stores four int8s per whole word and
-/// pairs directly as `dot_q8_q8_packed`. See the two shader files.
+/// The shape selects the kernel and the weight format its block dot product,
+/// from that format's `matmul_gemv_*_helpers.wgsl`.
 ///
 /// `packed_dot` selects the hardware `dot4I8Packed` (DP4A) intrinsic where
 /// the device reports `shader_integer_dot_product`; other devices run the
@@ -3133,8 +3130,9 @@ pub(crate) fn generate_module_gemv_int_dot(
     swiglu: bool,
 ) -> ShaderModule {
     assert!(
-        shape.column_groups == 1 || (format == WeightFormat::Q8 && !swiglu),
-        "grouped integer-dot GEMV requires non-SwiGLU Q8 weights",
+        shape.column_groups == 1
+            || (matches!(format, WeightFormat::Q8 | WeightFormat::Q40) && !swiglu),
+        "grouped integer-dot GEMV requires non-SwiGLU Q8 or Q4_0 weights",
     );
     assert!(
         !swiglu || (group == ShaderGroup::MatMulGemv && format == WeightFormat::Q40),
@@ -3150,41 +3148,34 @@ pub(crate) fn generate_module_gemv_int_dot(
         ShaderGroup::MatMulGemvAdd => ("var<storage> src: array<vec4<f32>>;", " + src[col4]"),
         _ => panic!("no int-dot variant for {group:?}"),
     };
-    let base = match format {
-        WeightFormat::Q40 if swiglu => {
-            include_str!("shaders/matmul_gemv_int_dot_swiglu.wgsl")
+    let base = if swiglu {
+        include_str!("shaders/matmul_gemv_int_dot_swiglu.wgsl")
+    } else if shape.column_groups > 1 {
+        include_str!("shaders/matmul_gemv_int_dot_grouped.wgsl")
+    } else {
+        match format {
+            WeightFormat::Q40 => include_str!("shaders/matmul_gemv_q40_q8.wgsl"),
+            WeightFormat::Q8 => include_str!("shaders/matmul_gemv_q8_q8.wgsl"),
+            _ => include_str!("shaders/matmul_gemv_qk_q8.wgsl"),
         }
-        WeightFormat::Q40 => include_str!("shaders/matmul_gemv_q40_q8.wgsl"),
-        WeightFormat::Q8 if shape.column_groups > 1 => {
-            include_str!("shaders/matmul_gemv_q8_q8_grouped.wgsl")
-        }
-        WeightFormat::Q8 => include_str!("shaders/matmul_gemv_q8_q8.wgsl"),
-        WeightFormat::Q4K | WeightFormat::Q5K | WeightFormat::Q6K | WeightFormat::Q3K => {
-            include_str!("shaders/matmul_gemv_qk_q8.wgsl")
-        }
-        _ => unreachable!("checked above"),
     };
-    let weight_helpers = match format {
-        WeightFormat::Q40 => include_str!("shaders/matmul_gemv_q40_helpers.wgsl").to_string(),
-        WeightFormat::Q8 => String::new(),
-        WeightFormat::Q4K | WeightFormat::Q5K | WeightFormat::Q6K | WeightFormat::Q3K => {
-            preprocess(
-                include_str!("shaders/matmul_gemv_qk_helpers.wgsl"),
-                &[
-                    ("$F16_DECODE_FN", F16_DECODE_FN),
-                    ("$K_SCALE_MIN_FN", K_SCALE_MIN_FN),
-                ],
-            )
-        }
-        _ => unreachable!("checked above"),
-    };
-    let block_dot = match format {
-        WeightFormat::Q4K => "q4k_block_dot",
-        WeightFormat::Q5K => "q5k_block_dot",
-        WeightFormat::Q6K => "q6k_block_dot",
-        WeightFormat::Q3K => "q3k_block_dot",
-        WeightFormat::Q40 | WeightFormat::Q8 => "",
-        _ => unreachable!("checked above"),
+    let qk_helpers = include_str!("shaders/matmul_gemv_qk_helpers.wgsl");
+    let (weight_helpers, block_dot, reads_sum) = match format {
+        WeightFormat::Q40 => (
+            include_str!("shaders/matmul_gemv_q40_helpers.wgsl"),
+            "q40_block_dot",
+            true,
+        ),
+        WeightFormat::Q8 => (
+            include_str!("shaders/matmul_gemv_q8_helpers.wgsl"),
+            "q8_block_dot",
+            false,
+        ),
+        WeightFormat::Q4K => (qk_helpers, "q4k_block_dot", true),
+        WeightFormat::Q5K => (qk_helpers, "q5k_block_dot", true),
+        WeightFormat::Q6K => (qk_helpers, "q6k_block_dot", false),
+        WeightFormat::Q3K => (qk_helpers, "q3k_block_dot", false),
+        _ => panic!("no int-dot variant for {format:?}"),
     };
     let (norm_decl, a_fn, norm_prologue) = if norm {
         (
@@ -3205,7 +3196,10 @@ pub(crate) fn generate_module_gemv_int_dot(
             ("$NORM_VALUE", "matrix_a[si]"),
             ("$ADDEND_DECL", addend_decl),
             ("$ADDEND", addend),
-            ("$WEIGHT_HELPERS", weight_helpers.as_str()),
+            ("$WEIGHT_HELPERS", weight_helpers),
+            ("$F16_DECODE_FN", F16_DECODE_FN),
+            ("$K_SCALE_MIN_FN", K_SCALE_MIN_FN),
+            ("$READS_SUM", if reads_sum { "true" } else { "false" }),
             ("$BLOCK_DOT", block_dot),
         ],
     );
@@ -5538,9 +5532,7 @@ mod tests {
                             bt_rows: 1,
                             column_groups,
                         };
-                        if !shape.valid_columns()
-                            || (column_groups > 1 && format != WeightFormat::Q8)
-                        {
+                        if !shape.valid_columns() {
                             continue;
                         }
                         for packed_dot in [true, false] {
