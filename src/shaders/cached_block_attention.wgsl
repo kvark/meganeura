@@ -19,27 +19,17 @@ var<storage> kv_pos_buf: array<u32>;
 var<storage> valid_len_buf: array<u32>;
 var<storage, read_write> dst: array<f32>;
 var<uniform> params: Params;
-var<workgroup> wg_scores: array<f32, 1024>;
-var<workgroup> wave_slots: atomic<u32>;
 
-// Tokens per reduction round; the round's masked tail costs no extra
-// barrier, so a ragged remainder costs one round instead of one per token.
+// Keys per tile; the tile's masked tail costs no extra barrier, so a
+// ragged remainder costs one tile instead of one per key.
 const BKV: u32 = 16u;
+const LANES_PER_KEY: u32 = 64u / BKV;
+// One partial per lane, then one score per key of the tile.
+var<workgroup> wg_scores: array<f32, 64u + BKV>;
 const MAX_VALUES_PER_THREAD: u32 = $VALUES_PER_THREAD;
 
-// One round of the BKV-wide score reduction: every thread's per-token
-// partial in wg_scores collapses to one value per slot, visible to all
-// threads. Tree reduction measured faster here than the subgroup alternative.
-fn tree_reduce_bkv(tid: u32, sg_id: u32) {
-$SCORE_REDUCE
-}
-
 @compute @workgroup_size(64)
-fn main(
-    @builtin(workgroup_id) wgid: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
-    @builtin(subgroup_invocation_id) sg_id: u32,
-) {
+fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let query_row = wgid.x;
     let head = wgid.y;
     let tid = lid.x;
@@ -67,42 +57,69 @@ fn main(
     var max_score = -1e30;
     var sum_exp = 0.0;
 
-    // Every tile is a full BKV-wide reduction round; the final one masks the
-    // slots past kv_len, so a ragged remainder costs one round instead of a
-    // per-token loop of barrier rounds.
-    let rounds = (kv_len - first_kv + BKV - 1u) / BKV;
-    for (var round = 0u; round < rounds; round++) {
-        for (var i = 0u; i < BKV; i++) {
-            let t = first_kv + round * BKV + i;
-            let k_base = t * kv_dim + kv_head_off;
-            var partial = 0.0;
-            for (var lane = 0u; lane < MAX_VALUES_PER_THREAD; lane++) {
-                let d = lane * 64u + tid;
-                if d < $HEAD_DIM && t < kv_len {
+    // Each key of a tile takes LANES_PER_KEY lanes, interleaved along the
+    // head so neighbouring lanes read neighbouring elements, and one
+    // partial sum per lane; a lane per key then adds its key's partials.
+    // The tile then rescales once by its own maximum and folds its keys in
+    // with independent weights, so the value loads of all BKV keys can be
+    // in flight together. Three barriers a tile, where a tree over all 64
+    // lanes took eight.
+    let key = tid / LANES_PER_KEY;
+    let stretch = ($HEAD_DIM + LANES_PER_KEY - 1u) / LANES_PER_KEY;
+    let first_d = tid % LANES_PER_KEY;
+    var t = first_kv;
+    while t < kv_len {
+        let at = t + key;
+        var partial = 0.0;
+        if at < kv_len {
+            let k_base = at * kv_dim + kv_head_off;
+            for (var e = 0u; e < stretch; e++) {
+                let d = first_d + e * LANES_PER_KEY;
+                if d < $HEAD_DIM {
                     $K_DOT
                 }
             }
-            wg_scores[i * 64u + tid] = partial;
         }
-        tree_reduce_bkv(tid, sg_id);
+        wg_scores[tid] = partial;
+        workgroupBarrier();
+        if tid < BKV {
+            var score = 0.0;
+            for (var j = 0u; j < LANES_PER_KEY; j++) {
+                score += wg_scores[tid * LANES_PER_KEY + j];
+            }
+            wg_scores[64u + tid] = score;
+        }
+        workgroupBarrier();
+        var tile_max = max_score;
         for (var i = 0u; i < BKV; i++) {
-            let t = first_kv + round * BKV + i;
-            let live = t < kv_len;
-            let score = select(-1e30, wg_scores[i * 64u] * scale, live);
-            let new_max = max(max_score, score);
-            let correction = exp(max_score - new_max);
-            let weight = select(0.0, exp(score - new_max), live);
-            sum_exp = sum_exp * correction + weight;
-            let v_base = t * kv_dim + kv_head_off;
+            let live = t + i < kv_len;
+            tile_max = max(tile_max, select(-1e30, wg_scores[64u + i] * scale, live));
+        }
+        let correction = exp(max_score - tile_max);
+        sum_exp *= correction;
+        for (var lane = 0u; lane < MAX_VALUES_PER_THREAD; lane++) {
+            my_out[lane] *= correction;
+        }
+        for (var i = 0u; i < BKV; i++) {
+            let at = min(t + i, kv_len - 1u);
+            let live = t + i < kv_len;
+            // A masked slot of the last tile re-reads the last live row, so its
+            // load stays unconditional and in flight with the others; the value
+            // step selects zero for it, since a zero weight alone would turn a
+            // non-finite value into NaN.
+            let weight = select(0.0, exp(wg_scores[64u + i] * scale - tile_max), live);
+            sum_exp += weight;
+            let v_base = at * kv_dim + kv_head_off;
             for (var lane = 0u; lane < MAX_VALUES_PER_THREAD; lane++) {
                 let d = lane * 64u + tid;
-                if d < $HEAD_DIM && live {
+                if d < $HEAD_DIM {
                     $V_STEP
                 }
             }
-            max_score = new_max;
         }
+        max_score = tile_max;
         workgroupBarrier();
+        t += BKV;
     }
 
     let safe_sum = select(sum_exp, 1.0, sum_exp == 0.0);

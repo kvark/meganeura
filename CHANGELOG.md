@@ -1,5 +1,12 @@
 # Unreleased
 
+- Cached attention, the kernel behind GGUF prefill and decode, gives each
+  key of a 16-key tile four lanes and one sum instead of reducing every key
+  over all 64 lanes, and rescales once per tile so the value loads of its
+  keys overlap. Three barriers a tile instead of eight. GGUF prefill and
+  decode take 0.90-0.98 of the time on an RTX 5070 and 0.92-0.97 on an Arc
+  B570.
+
 - Parameters live in device-local memory and are uploaded through one
   staging buffer kept for the session; they used to be host-visible. The
   NVIDIA driver serves only about 4.5 GB of host-visible VRAM on a 12 GB
