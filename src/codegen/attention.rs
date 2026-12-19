@@ -187,28 +187,35 @@ pub(crate) fn generate_cached_attention_module(
         None => ("params.head_dim".to_string(), 8),
     };
     // Keep all 64 workgroup lanes active (including at head_dim = 64 on
-    // Wave64 GPUs): each lane owns one scalar d = lane * 64 + tid with
-    // coalesced Q loads and output stores, while adjacent lanes share the
-    // packed u32 K/V word at d >> 1 and pick their half via (d & 1u).
+    // Wave64 GPUs). The two steps map lanes to elements differently:
+    // - K: each key of a tile takes four lanes, and lane `tid` reads the
+    //   elements d = tid % 4 + 4 * e of key tid / 4, so the four lanes of
+    //   a key read neighbouring Q and K elements;
+    // - V and the output: lane `tid` owns the elements d = lane * 64 + tid
+    //   of every key, with coalesced V loads and output stores.
+    // With F16 storage, adjacent elements share the packed u32 word at
+    // d >> 1 and pick their half via (d & 1u).
+    // The value step only accumulates (both kernels rescale once per key
+    // tile), and a masked slot of the last tile adds an exact zero through
+    // the select whatever it loaded, so its load stays unconditional.
     let (kv_storage, kv_stride, k_dot, v_step) = if f16_kv {
         (
             "u32",
             format!("({dimension} / 2u)"),
             "let kp = unpack2x16float(src_b[k_base + (d >> 1u)]); partial += src_a[q_base + d] * select(kp.x, kp.y, (d & 1u) != 0u);",
-            "let vp = unpack2x16float(bias[v_base + (d >> 1u)]); my_out[lane] = my_out[lane] * correction + weight * select(vp.x, vp.y, (d & 1u) != 0u);",
+            "let vp = unpack2x16float(bias[v_base + (d >> 1u)]); my_out[lane] = my_out[lane] + select(0.0, weight * select(vp.x, vp.y, (d & 1u) != 0u), live);",
         )
     } else {
         (
             "f32",
             dimension.clone(),
             "partial += src_a[q_base + d] * src_b[k_base + d];",
-            "my_out[lane] = my_out[lane] * correction + weight * bias[v_base + d];",
+            "my_out[lane] = my_out[lane] + select(0.0, weight * bias[v_base + d], live);",
         )
     };
     ShaderModule::new(&preprocess(
         template,
         &[
-            ("$SCORE_REDUCE", &attention_score_reduce(64, "BKV")),
             ("$HEAD_DIM", &dimension),
             ("$VALUES_PER_THREAD", &format!("{values}u")),
             ("$KV_STORAGE", kv_storage),
