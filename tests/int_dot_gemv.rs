@@ -781,14 +781,33 @@ fn host_dequant_matches_ggml() {
 /// output bit, including the fused residual and zero-activation cases.
 #[test]
 fn grouped_sharing_preserves_tails_norm_and_residual() {
-    for (format, k, n, norm, zero) in [Format::Q8, Format::Q40].into_iter().flat_map(|format| {
-        [
-            (96, 12, false, false),
-            (1056, 36, true, false),
-            (8224, 4, false, false),
-            (96, 4, true, true),
-        ]
-        .map(|(k, n, norm, zero)| (format, k, n, norm, zero))
+    // K-quant superblocks span 256 elements; 1280 and 8448 still leave a
+    // partial tile of 32-element blocks.
+    let formats = [
+        Format::Q8,
+        Format::Q40,
+        Format::Q4K,
+        Format::Q5K,
+        Format::Q6K,
+        Format::Q3K,
+    ];
+    for (format, k, n, norm, zero) in formats.into_iter().flat_map(|format| {
+        let shapes = if matches!(format, Format::Q8 | Format::Q40) {
+            [
+                (96, 12, false, false),
+                (1056, 36, true, false),
+                (8224, 4, false, false),
+                (96, 4, true, true),
+            ]
+        } else {
+            [
+                (256, 12, false, false),
+                (1280, 36, true, false),
+                (8448, 4, false, false),
+                (256, 4, true, true),
+            ]
+        };
+        shapes.map(|(k, n, norm, zero)| (format, k, n, norm, zero))
     }) {
         let (packed, _) = weight(format, k, n, 137);
         let x = if norm {
@@ -808,7 +827,11 @@ fn grouped_sharing_preserves_tails_norm_and_residual() {
         };
         let weight = match format {
             Format::Q8 => graph.parameter_q8("w", &[k, n]),
-            _ => graph.parameter_q40("w", &[k, n]),
+            Format::Q40 => graph.parameter_q40("w", &[k, n]),
+            Format::Q4K => graph.parameter_q4k("w", &[k, n]),
+            Format::Q5K => graph.parameter_q5k("w", &[k, n]),
+            Format::Q6K => graph.parameter_q6k("w", &[k, n]),
+            Format::Q3K => graph.parameter_q3k("w", &[k, n]),
         };
         let product = graph.matmul(input, weight);
         let output = if norm {

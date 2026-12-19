@@ -3130,9 +3130,8 @@ pub(crate) fn generate_module_gemv_int_dot(
     swiglu: bool,
 ) -> ShaderModule {
     assert!(
-        shape.column_groups == 1
-            || (matches!(format, WeightFormat::Q8 | WeightFormat::Q40) && !swiglu),
-        "grouped integer-dot GEMV requires non-SwiGLU Q8 or Q4_0 weights",
+        shape.column_groups == 1 || (format != WeightFormat::Q4 && !swiglu),
+        "grouped integer-dot GEMV requires non-SwiGLU Q8, Q4_0 or K-quant weights",
     );
     assert!(
         !swiglu || (group == ShaderGroup::MatMulGemv && format == WeightFormat::Q40),
@@ -5504,20 +5503,14 @@ mod tests {
     #[test]
     fn the_int_dot_gemv_takes_every_shape() {
         for group in [ShaderGroup::MatMulGemv, ShaderGroup::MatMulGemvAdd] {
-            for format in [
-                crate::compile::WeightFormat::Q40,
-                crate::compile::WeightFormat::Q8,
+            for (format, block_dot) in [
+                (WeightFormat::Q40, "q40_block_dot(col"),
+                (WeightFormat::Q8, "dot_q8_q8_packed(matrix_b"),
+                (WeightFormat::Q4K, "q4k_block_dot(col"),
+                (WeightFormat::Q5K, "q5k_block_dot(col"),
+                (WeightFormat::Q6K, "q6k_block_dot(col"),
+                (WeightFormat::Q3K, "q3k_block_dot(col"),
             ] {
-                let dot_call = match format {
-                    crate::compile::WeightFormat::Q40 => "return dot4I8Packed(q4, q8)",
-                    crate::compile::WeightFormat::Q8 => "return dot4I8Packed(a, b)",
-                    _ => unreachable!(),
-                };
-                let helper_name = match format {
-                    crate::compile::WeightFormat::Q40 => "fn dot_q4_q8_packed",
-                    crate::compile::WeightFormat::Q8 => "fn dot_q8_q8_packed",
-                    _ => unreachable!(),
-                };
                 for threads in [32, 64, 128, 256] {
                     for (reduction, column_groups) in [
                         (GemvReduction::Tree, 1),
@@ -5552,9 +5545,9 @@ mod tests {
                                 naga::valid::Validator::new(flags, caps)
                                     .validate(&module.module)
                                     .unwrap_or_else(|e| panic!("{group:?} {shape:?}: {e:#?}"));
-                                assert!(module.source.contains(helper_name));
+                                assert!(module.source.contains(block_dot));
                                 assert_eq!(
-                                    module.source.contains(dot_call),
+                                    module.source.contains("dot4I8Packed("),
                                     packed_dot,
                                     "{group:?} {format:?} {shape:?}: wrong packed-dot implementation"
                                 );
