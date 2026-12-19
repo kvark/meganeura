@@ -467,6 +467,42 @@ impl ExecutionPlan {
         self.splice_k_partials(index, producer, columns, splits, max_partial_bytes)
     }
 
+    /// Partition a subgroup-tiled product with block-quantized weights into
+    /// `splits` K ranges whose partials a following SumRows adds up. The
+    /// addend, if any, seeds partition zero.
+    pub(crate) fn split_quantized_workgroup_matmul(
+        &mut self,
+        index: usize,
+        shape: crate::codegen::WorkgroupMatmulShape,
+        splits: u32,
+        max_partial_bytes: usize,
+    ) -> Result<(), TuneError> {
+        let dispatch = &self.dispatches[index];
+        let product = dispatch.product().ok_or(TuneError("not a dense product"))?;
+        if !(2..=shape.k_blocks(product.k).min(0xFFFF)).contains(&splits)
+            || dispatch.matmul_epilogue.is_some()
+        {
+            return Err(TuneError("illegal quantized split-K"));
+        }
+        let columns = product
+            .m
+            .checked_mul(product.n)
+            .ok_or(TuneError("matrix size overflow"))?;
+        let mut producer = dispatch.clone();
+        producer.kernel = super::Kernel::CooperativeWorkgroup {
+            shape,
+            types: None,
+            splits,
+        };
+        producer.workgroups = product
+            .launch(
+                crate::kernels::matmul::Variant::CooperativeWorkgroup(shape),
+                splits,
+            )
+            .workgroups;
+        self.splice_k_partials(index, producer, columns, splits, max_partial_bytes)
+    }
+
     /// Experimentally lower selected scalar convolution weight gradients to
     /// partials followed by the existing SumRows reduction, before allocating a session.
     ///

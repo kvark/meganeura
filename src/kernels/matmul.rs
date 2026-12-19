@@ -491,16 +491,27 @@ impl Code {
             // Its own pipeline, shared with batch-major products.
             Kernel::RegisterMatmul(_) | Kernel::SmallBatchIntDot => return None,
             Kernel::CooperativeWorkgroup { shape, types, .. } => {
-                let types = types.unwrap_or(MatrixTypes::F32_AS_F16);
+                // Block-quantized weights decode to F16 as they are staged.
+                let quantized = dispatch.weight_format.is_quantized();
+                let types = if quantized {
+                    crate::codegen::workgroup::QUANTIZED_WEIGHT_TYPES
+                } else {
+                    types.unwrap_or(MatrixTypes::F32_AS_F16)
+                };
                 let row_bounds = dims.is_some_and(|[m, _, _]| shape.ragged_rows(m));
                 (
                     CodeImpl::CooperativeWorkgroup {
                         shape,
                         types,
                         row_bounds,
-                        dimensions: dims.filter(|_| shape.loads_storage(types, row_bounds)),
+                        dimensions: dims
+                            .filter(|_| !quantized && shape.loads_storage(types, row_bounds)),
                     },
-                    WeightFormat::F32,
+                    if quantized {
+                        dispatch.weight_format
+                    } else {
+                        WeightFormat::F32
+                    },
                     epilogue,
                     Vec::new(),
                 )
@@ -606,7 +617,12 @@ impl Code {
                 let constant = dimensions
                     .map(|[m, n, k]| format!("-{m}x{n}x{k}"))
                     .unwrap_or_default();
-                format!("{e:?}:workgroup-{shape:?}-{types:?}{suffix}{epi}{constant}")
+                let weights = if self.weights.is_quantized() {
+                    format!("-{:?}", self.weights)
+                } else {
+                    String::new()
+                };
+                format!("{e:?}:workgroup{weights}-{shape:?}-{types:?}{suffix}{epi}{constant}")
             }
             CodeImpl::CooperativeTyped { types, staging } => {
                 let multiply = MatrixTypes::name(types.multiply);
@@ -873,6 +889,24 @@ pub(crate) fn module(
             let (native, subgroup) =
                 workgroup_shape_and_subgroup(shape, types, target.capabilities)
                     .ok_or_else(|| checked_matrix_unsupported(types.multiply))?;
+            if code.weights.is_quantized() {
+                if shape.subgroup_rows == 0 {
+                    return Err("quantized weights need a subgroup-tiled product".to_owned());
+                }
+                return Ok((
+                    crate::codegen::workgroup::generate_quantized_subgroup_matmul(
+                        group,
+                        shape,
+                        code.weights,
+                        native,
+                        subgroup,
+                        row_bounds,
+                        epi.as_ref(),
+                    ),
+                    layout,
+                    entry_point,
+                ));
+            }
             crate::codegen::generate_workgroup_matmul_for_device(
                 group,
                 shape,

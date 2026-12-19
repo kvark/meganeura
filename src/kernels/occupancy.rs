@@ -161,6 +161,21 @@ pub(crate) const CONV_WEIGHT_SPLITS: PartitionPolicy = PartitionPolicy {
     power_of_two: false,
 };
 
+/// Subgroup-tiled products that decode block-quantized weights while
+/// staging: split output grids below 128 workgroups toward 256, with at
+/// least 256 K (eight Q4_0 or Q8 blocks) per partition. At M = 128 on an
+/// RTX 5070, 1024x3072 Q4_0 went from 99 to 39 us and 2560x10240 from 336
+/// to 218, while splitting the 192 tiles of 6144x1024 lost (44 to 58 us);
+/// on an Arc B570 1024x3072 went from 271 to 110-150 us.
+pub(crate) const QUANTIZED_WORKGROUP_SPLITS: PartitionPolicy = PartitionPolicy {
+    occupied_groups: 128,
+    target_groups: 256,
+    min_reduction: 512,
+    min_chunk: 256,
+    max_splits: 16,
+    power_of_two: false,
+};
+
 /// Native-F32 cooperative tiled products: power-of-two K partitions up to 16,
 /// raising output grids toward 512 workgroups with at least 128 K each.
 pub(crate) const NATIVE_F32_TILED_SPLITS: PartitionPolicy = PartitionPolicy {
