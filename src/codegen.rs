@@ -10,7 +10,7 @@ mod coop_tiled;
 mod cooperative;
 mod matrix_types;
 pub(crate) mod winograd;
-mod workgroup;
+pub(crate) mod workgroup;
 pub use coop_tiled::{CooperativeMatmulShape, generate_tiled_coop_matmul};
 pub use matrix_types::MatrixTypes;
 pub(crate) use workgroup::{
