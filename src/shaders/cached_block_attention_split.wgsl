@@ -27,14 +27,12 @@ var<storage> kv_pos_buf: array<u32>;
 var<storage> valid_len_buf: array<u32>;
 var<storage, read_write> dst: array<f32>;
 var<uniform> params: Params;
-var<workgroup> wg_scores: array<f32, 2048>;
 
 const BKV: u32 = 16u;
+const LANES_PER_KEY: u32 = 64u / BKV;
+// One partial per lane, then one score per key of the tile.
+var<workgroup> wg_scores: array<f32, 64u + BKV>;
 const MAX_VALUES_PER_THREAD: u32 = $VALUES_PER_THREAD;
-
-fn tree_reduce_bkv(tid: u32) {
-$SCORE_REDUCE
-}
 
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
@@ -91,38 +89,68 @@ fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) li
     var max_score = -1e30;
     var sum_exp = 0.0;
 
+    // Each key of a tile takes LANES_PER_KEY lanes, interleaved along the
+    // head so neighbouring lanes read neighbouring elements, and one
+    // partial sum per lane; a lane per key then adds its key's partials.
+    // Three barriers a tile, where a tree over all 64 lanes took eight.
+    let key = tid / LANES_PER_KEY;
+    let stretch = ($HEAD_DIM + LANES_PER_KEY - 1u) / LANES_PER_KEY;
+    let first_d = tid % LANES_PER_KEY;
     var t = split_begin;
     while t < split_end {
-        for (var i = 0u; i < BKV; i++) {
-            let at = t + i;
+        let at = t + key;
+        var partial = 0.0;
+        if at < split_end {
             let k_base = at * kv_dim + kv_head_off;
-            var partial = 0.0;
-            for (var lane = 0u; lane < MAX_VALUES_PER_THREAD; lane++) {
-                let d = lane * 64u + tid;
-                if d < $HEAD_DIM && at < split_end {
+            for (var e = 0u; e < stretch; e++) {
+                let d = first_d + e * LANES_PER_KEY;
+                if d < $HEAD_DIM {
                     $K_DOT
                 }
             }
-            wg_scores[i * 64u + tid] = partial;
         }
-        tree_reduce_bkv(tid);
+        wg_scores[tid] = partial;
+        workgroupBarrier();
+        if tid < BKV {
+            var score = 0.0;
+            for (var j = 0u; j < LANES_PER_KEY; j++) {
+                score += wg_scores[tid * LANES_PER_KEY + j];
+            }
+            wg_scores[64u + tid] = score;
+        }
+        workgroupBarrier();
+        // Rescale once per tile by the tile's maximum, then fold its keys
+        // in with weights that do not depend on one another, so the value
+        // loads of all BKV keys can be in flight together rather than one
+        // per online-softmax step.
+        var tile_max = max_score;
         for (var i = 0u; i < BKV; i++) {
-            let at = t + i;
-            let live = at < split_end;
-            let score = select(-1e30, wg_scores[i * 64u] * scale, live);
-            let new_max = max(max_score, score);
-            let correction = exp(max_score - new_max);
-            let weight = select(0.0, exp(score - new_max), live);
-            sum_exp = sum_exp * correction + weight;
+            let live = t + i < split_end;
+            tile_max = max(tile_max, select(-1e30, wg_scores[64u + i] * scale, live));
+        }
+        let correction = exp(max_score - tile_max);
+        sum_exp *= correction;
+        for (var lane = 0u; lane < MAX_VALUES_PER_THREAD; lane++) {
+            my_out[lane] *= correction;
+        }
+        for (var i = 0u; i < BKV; i++) {
+            let at = min(t + i, split_end - 1u);
+            let live = t + i < split_end;
+            // A masked slot of the last tile re-reads the last live row, so its
+            // load stays unconditional and in flight with the others; the value
+            // step selects zero for it, since a zero weight alone would turn a
+            // non-finite value into NaN.
+            let weight = select(0.0, exp(wg_scores[64u + i] * scale - tile_max), live);
+            sum_exp += weight;
             let v_base = at * kv_dim + kv_head_off;
             for (var lane = 0u; lane < MAX_VALUES_PER_THREAD; lane++) {
                 let d = lane * 64u + tid;
-                if d < $HEAD_DIM && live {
+                if d < $HEAD_DIM {
                     $V_STEP
                 }
             }
-            max_score = new_max;
         }
+        max_score = tile_max;
         workgroupBarrier();
         t += BKV;
     }

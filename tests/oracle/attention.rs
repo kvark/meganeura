@@ -862,6 +862,59 @@ fn cached_block_attention() {
 }
 
 #[test]
+fn cached_block_attention_masks_the_tail() {
+    // A partial last key tile must neither read past the live keys nor let
+    // a masked slot touch the result. Rows past the last live key are NaN in
+    // both caches, and the last live value row holds +inf in one element per
+    // head: the last query row must return exactly +inf there (a masked slot
+    // folded in with a zero weight would make it NaN) and stay finite
+    // elsewhere. Covers the unsplit kernel, automatic and forced splits, and
+    // a window.
+    let mut sweep = Sweep::default();
+    type Case = (usize, usize, u32, u32, u32, u32, Option<u32>);
+    let cases: &[Case] = &[
+        // block, max_seq, head_dim, window, kv_pos, valid_len, splits
+        (1, 40, 64, 0, 17, 1, None),
+        (1, 100, 64, 0, 90, 1, None), // 4 splits
+        (1, 100, 80, 7, 60, 1, None), // split with window
+        (4, 30, 64, 0, 9, 4, None),
+        (5, 50, 100, 3, 20, 5, None),
+        (3, 96, 64, 37, 50, 3, Some(4)), // forced split on a block
+    ];
+    for (n, &(block, max_seq, dim, window, kv_pos, valid_len, splits)) in cases.iter().enumerate() {
+        let s = shape(block, max_seq, 2, 1, dim);
+        let g = cached_graph(s, Some(window));
+        let mut feeds = Feeds::new();
+        feeds.set_u32("kv_pos", &[kv_pos]);
+        feeds.set_u32("valid_len", &[valid_len]);
+        feeds.fill_random(&g, 650 + n as u64, 1.5);
+        let width = s.kv_width();
+        let last_live = (kv_pos + valid_len - 1) as usize;
+        for name in ["k_cache", "v_cache"] {
+            let mut data = feeds.f32(name).unwrap();
+            data[(last_live + 1) * width..].fill(f32::NAN);
+            if name == "v_cache" {
+                for head in 0..s.kv_heads as usize {
+                    data[last_live * width + head * dim as usize + 3] = f32::INFINITY;
+                }
+            }
+            feeds.set(name, &data);
+        }
+        let mut options = gpu::Options::default();
+        options.compile.cached_attention_splits = splits;
+        sweep.inference(
+            &format!(
+                "{s:?} window={window} kv_pos={kv_pos} valid_len={valid_len} splits={splits:?}"
+            ),
+            &g,
+            &feeds,
+            &options,
+        );
+    }
+    sweep.finish();
+}
+
+#[test]
 fn chunked_relative_attention() {
     let mut sweep = Sweep::default();
     let options = gpu::Options::default();
