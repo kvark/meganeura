@@ -9,6 +9,8 @@ use std::{io, path::Path};
 
 /// Increment whenever the serialized execution plan or build pipeline changes
 /// in a way that can make an older plan unsafe to reuse.
+// Version 55 gives wide GGML Q4_0 integer-dot GEMVs eight column groups per
+// workgroup; a cached plan would keep the single-group shape.
 // Version 54 stops folding an F16 embedding gather into a reduction, which
 // read the half table as f32 (older plans can carry that fold).
 // Version 53 splits argmax rows longer than 2048 columns across workgroups
@@ -81,7 +83,7 @@ use std::{io, path::Path};
 // Version 13 reduces loss partials into a scalar, lowers LayerNorm to the
 // two-pass kernel, carries RoPE's static offset into the dynamic kernels, and
 // changes which dispatches fusion may merge.
-const CACHE_FORMAT_VERSION: u32 = 54;
+const CACHE_FORMAT_VERSION: u32 = 55;
 
 /// Cached execution plan with a graph fingerprint for invalidation.
 #[derive(Serialize, Deserialize)]

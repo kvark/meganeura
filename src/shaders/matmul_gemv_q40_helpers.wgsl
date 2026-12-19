@@ -23,3 +23,23 @@ fn q40_nibbles(byte_base: u32, i: u32) -> u32 {
     // early-return/dynamic-shift version inside the block accumulation loop.
     return select((lo >> 16u) | (hi << 16u), hi, (byte_base & 2u) != 0u);
 }
+
+// `d4 * (d8 * sum(q4 * q8) - 8 * s8)` over one block; `matmul_gemv_q40_q8.wgsl`
+// derives it. A nibble word's low halves are elements 4i..4i+3 and its high
+// ones 16+4i..16+4i+3, so they pair with quant words i and 4+i.
+fn q40_block_dot(
+    col: u32,
+    blk: u32,
+    u: ptr<function, array<u32, 8u>>,
+    d8: f32,
+    s8: f32,
+) -> f32 {
+    let byte_base = (col * (params.k / 32u) + blk) * 18u;
+    var sumi = 0;
+    for (var i = 0u; i < 4u; i++) {
+        let vi = q40_nibbles(byte_base, i);
+        sumi += dot_q4_q8_packed(vi & 0x0F0F0F0Fu, (*u)[i]);
+        sumi += dot_q4_q8_packed((vi >> 4u) & 0x0F0F0F0Fu, (*u)[4u + i]);
+    }
+    return q40_scale(byte_base) * (d8 * f32(sumi) - 8.0 * s8);
+}
