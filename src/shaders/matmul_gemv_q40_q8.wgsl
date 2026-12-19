@@ -104,16 +104,7 @@ $NORM_PROLOGUE
         // Four columns share the quantized block.
         let col = col4 * 4u;
         for (var c = 0u; c < 4u; c++) {
-            let byte_base = ((col + c) * blocks + blk) * 18u;
-            var sumi = 0;
-            for (var i = 0u; i < 4u; i++) {
-                let vi = q40_nibbles(byte_base, i);
-                // Low nibbles are elements 4i..4i+3, high nibbles are
-                // 16+4i..16+4i+3, so they pair with quant words i and 4+i.
-                sumi += dot_q4_q8_packed(vi & 0x0F0F0F0Fu, u[i]);
-                sumi += dot_q4_q8_packed((vi >> 4u) & 0x0F0F0F0Fu, u[4u + i]);
-            }
-            acc[c] += q40_scale(byte_base) * (d8 * f32(sumi) - 8.0 * s8);
+            acc[c] += q40_block_dot(col + c, blk, &u, d8, s8);
         }
         blk += LANES;
     }

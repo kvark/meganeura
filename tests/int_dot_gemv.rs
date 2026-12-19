@@ -780,14 +780,17 @@ fn host_dequant_matches_ggml() {
 /// keep the RMS reduction exact across widths, so grouping must preserve every
 /// output bit, including the fused residual and zero-activation cases.
 #[test]
-fn grouped_q8_sharing_preserves_tails_norm_and_residual() {
-    for (k, n, norm, zero) in [
-        (96, 12, false, false),
-        (1056, 36, true, false),
-        (8224, 4, false, false),
-        (96, 4, true, true),
-    ] {
-        let (packed, _) = q8_weight(k, n, 137);
+fn grouped_sharing_preserves_tails_norm_and_residual() {
+    for (format, k, n, norm, zero) in [Format::Q8, Format::Q40].into_iter().flat_map(|format| {
+        [
+            (96, 12, false, false),
+            (1056, 36, true, false),
+            (8224, 4, false, false),
+            (96, 4, true, true),
+        ]
+        .map(|(k, n, norm, zero)| (format, k, n, norm, zero))
+    }) {
+        let (packed, _) = weight(format, k, n, 137);
         let x = if norm {
             vec![if zero { 0.0 } else { 1.0 }; k]
         } else {
@@ -803,7 +806,10 @@ fn grouped_q8_sharing_preserves_tails_norm_and_residual() {
         } else {
             input
         };
-        let weight = graph.parameter_q8("w", &[k, n]);
+        let weight = match format {
+            Format::Q8 => graph.parameter_q8("w", &[k, n]),
+            _ => graph.parameter_q40("w", &[k, n]),
+        };
         let product = graph.matmul(input, weight);
         let output = if norm {
             product
@@ -856,7 +862,7 @@ fn grouped_q8_sharing_preserves_tails_norm_and_residual() {
                     assert_eq!(
                         output.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
                         want.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-                        "k={k}, n={n}, norm={norm}, zero={zero}, shape={shape:?}"
+                        "{format:?} k={k}, n={n}, norm={norm}, zero={zero}, shape={shape:?}"
                     );
                 } else {
                     baseline = Some(output);
