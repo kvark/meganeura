@@ -486,8 +486,7 @@ pub fn build_with_options(
         }
 
         // Gemma4's per-layer embedding mixing: the block gates its own
-        // output against the layer's PLE row, projects, normed, and adds —
-        // the one-hot matmul selects layer `layer`'s token-major rows.
+        // output against the layer's PLE row, projects, normed, and adds.
         if let Some(ple) = ple {
             let ple_size = config.per_layer_embed_size;
             let w_gate = projection(
@@ -508,13 +507,15 @@ pub fn build_with_options(
             check_vector(&post_name, require_tensor(model, &post_name)?, hidden)?;
             let post = g.parameter(&post_name, &[hidden]);
 
-            let mut sel = vec![0.0f32; block_size * ple_rows];
-            for (t, slot) in sel.chunks_mut(ple_rows).enumerate() {
-                slot[t * config.num_layers + layer] = 1.0;
-            }
-            let sel = g.constant(sel, &[block_size, ple_rows]);
-            let selected = g.matmul(sel, ple);
-            let ple_layer = g.reshape(selected, &[block_size, ple_size]);
+            // The table is token-major, so token `t`'s row for this layer
+            // is `t * num_layers + layer`: a gather, exact and free of the
+            // zeros a one-hot product multiplied (a [block, layers * block]
+            // constant per layer, 2.75 MB each at a 128-token block).
+            let rows: Vec<u32> = (0..block_size)
+                .map(|t| (t * config.num_layers + layer) as u32)
+                .collect();
+            let rows = g.constant_u32(&rows, &[block_size]);
+            let ple_layer = g.embedding(rows, ple);
 
             let gated = project(g, x, w_gate);
             let gated = g.gelu(gated);
@@ -1404,6 +1405,36 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// The per-layer table is token-major: token `t`'s row for layer `l` is
+    /// `t * num_layers + l`. Every block gathers exactly its own row of each
+    /// token, so the blocks together read the table once.
+    #[test]
+    fn gemma4_blocks_gather_their_own_token_major_ple_rows() {
+        let (g, _, config) = build_fixture("gemma4");
+        let nodes = g.nodes();
+        let block = 4;
+        let table_shape = [block * config.num_layers, config.per_layer_embed_size];
+        let gathers: Vec<Vec<usize>> = nodes
+            .iter()
+            .filter_map(|node| {
+                if !matches!(node.op, crate::graph::Op::Embedding) {
+                    return None;
+                }
+                let indices = &nodes[node.inputs[0] as usize];
+                let table = &nodes[node.inputs[1] as usize];
+                let crate::graph::Op::Constant { ref data } = indices.op else {
+                    return None;
+                };
+                (table.ty.shape == table_shape).then(|| data.iter().map(|&v| v as usize).collect())
+            })
+            .collect();
+        // Blocks are built in layer order.
+        let expected: Vec<Vec<usize>> = (0..config.num_layers)
+            .map(|layer| (0..block).map(|t| t * config.num_layers + layer).collect())
+            .collect();
+        assert_eq!(gathers, expected);
     }
 
     #[test]

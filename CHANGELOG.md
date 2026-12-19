@@ -1,5 +1,11 @@
 # Unreleased
 
+- Gemma 4's per-layer embeddings take each layer's rows with a gather
+  instead of a one-hot matrix product, which multiplied a 128x5376 constant
+  (2.75 MB per layer, 115 MB in all) by the table at every prefill. The
+  logits are bit-identical; a 128-token prefill takes 2 ms less on an
+  RTX 5070 and 5 ms less on an Arc B570.
+
 - A reversed `exclusive_cumsum` no longer returns zeros on NVIDIA's 595
   driver (an RTX 5070): its loop counted an unsigned offset down to zero,
   which the driver miscompiled. The oracle tests
