@@ -975,9 +975,9 @@ enum Variant {
         crate::codegen::GemvShape,
         bool,
     ),
-    /// Small-batch (`M` in `2..=8`) Q8_1-activation integer-dot matmul against
-    /// GGML Q4_0 or Meganeura Q8 weights.
-    SmallBatchIntDot(ShaderEntry, crate::compile::WeightFormat),
+    /// Small-batch (`M` in `2..=16`) Q8_1-activation integer-dot matmul against
+    /// GGML Q4_0 or Meganeura Q8 weights (`wide_rows = m > 8`).
+    SmallBatchIntDot(ShaderEntry, crate::compile::WeightFormat, bool),
     /// A K-split GEMV at a measured workgroup width and reduction, for the
     /// weight format it reads. Every other axis of the GEMV family — fused
     /// add, transposed B, f16, block-packed — is already in the entry and
@@ -1038,7 +1038,7 @@ impl Variant {
             | Variant::GemvRmsNorm(ref e, _, _)
             | Variant::Gemv(ref e, _, _)
             | Variant::GemvIntDot(ref e, _, _, _)
-            | Variant::SmallBatchIntDot(ref e, _)
+            | Variant::SmallBatchIntDot(ref e, _, _)
             | Variant::GemvRmsNormIntDot(ref e, _, _, _)
             | Variant::Weight(ref e, _)
             | Variant::Coop(ref e, _)
@@ -1113,8 +1113,9 @@ impl Variant {
                 let glu = if swiglu { "-swiglu" } else { "" };
                 format!("{e:?}:gemv-intdot{glu}-{format:?}-{shape:?}")
             }
-            Variant::SmallBatchIntDot(ref e, format) => {
-                format!("{e:?}:small-batch-intdot-{format:?}")
+            Variant::SmallBatchIntDot(ref e, format, wide) => {
+                let w = if wide { "-m16" } else { "-m8" };
+                format!("{e:?}:small-batch-intdot{w}-{format:?}")
             }
             Variant::GemvRmsNormIntDot(ref e, format, shape, swiglu) => {
                 let glu = if swiglu { "-swiglu" } else { "" };
@@ -2310,11 +2311,12 @@ impl Pipelines {
                     .expect("specialized convolution");
                 tuning::tile_module(dispatch, tile, matmul_knobs, &capabilities)
             }
-            Variant::SmallBatchIntDot(ref entry, format) => {
+            Variant::SmallBatchIntDot(ref entry, format, wide) => {
                 crate::codegen::generate_module_small_batch_int_dot(
                     entry.shader_group(),
                     format,
                     matmul_knobs.integer_dot,
+                    wide,
                 )
             }
             Variant::Gemv(_, _, shape)
@@ -2666,7 +2668,8 @@ impl Pipelines {
             return Variant::ScalarMatmul(entry, dispatch.weight_format, shape);
         }
         if dispatch.is_small_batch_int_dot() {
-            return Variant::SmallBatchIntDot(entry, dispatch.weight_format);
+            let wide = dispatch.params.first().copied().unwrap_or(0) > 8;
+            return Variant::SmallBatchIntDot(entry, dispatch.weight_format, wide);
         }
         if dispatch.gemv_int_dot() || dispatch.gemv_rmsnorm.is_some() {
             let shape = dispatch

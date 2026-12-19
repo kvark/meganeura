@@ -1343,3 +1343,81 @@ fn greedy_generator_matches_host_argmax() {
     assert!(greedy.generate_tokens(&[0], &sampled).is_err());
     assert!(greedy.feed(&[0]).is_err());
 }
+
+#[test]
+fn speculative_suffix_decode_matches_greedy_bit_for_bit() {
+    // Test both F32 and Q4_0 models, including cache-sharing, KV rollback on
+    // rejected drafts, and multi-turn continuation.
+    for (label, model) in [("f32", tiny_llama()), ("q4_0", tiny_llama_q4_0())] {
+        let mut baseline = Generator::with_options(
+            &model,
+            &GeneratorOptions {
+                max_seq_len: 96,
+                prefill_block: 4,
+                greedy: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut spec = Generator::with_options(
+            &model,
+            &GeneratorOptions {
+                max_seq_len: 96,
+                prefill_block: 4,
+                greedy: true,
+                speculative_draft_tokens: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let opts = GenerationOptions {
+            max_tokens: 24,
+            temperature: 0.0,
+            repeat_penalty: 1.0,
+            stop_at_end_of_generation: false,
+            ..Default::default()
+        };
+
+        // First discover the greedy trajectory, then seed a prompt containing
+        // repeated bigrams/trigrams from that trajectory so SuffixDrafter fires
+        // on both matching and mismatching continuations.
+        let probe = baseline.generate_tokens(&[0, 1, 2, 3], &opts).unwrap();
+        baseline.reset();
+
+        let mut prompt = vec![0u32, 1, 2, 3];
+        // Plant an exact prefix of the model's own continuation plus a decoy tail.
+        prompt.extend_from_slice(&probe[..6]);
+        prompt.extend_from_slice(&[31, 30, 0, 1, 2, 3]);
+
+        let want = baseline.generate_tokens(&prompt, &opts).unwrap();
+        let got = spec.generate_tokens(&prompt, &opts).unwrap();
+        assert_eq!(
+            got, want,
+            "{label}: speculative decode must match M=1 greedy token-for-token"
+        );
+        assert_eq!(
+            spec.position(),
+            baseline.position(),
+            "{label}: final KV cache position must match after speculative rollbacks"
+        );
+        let stats = spec.speculative_stats();
+        assert!(
+            stats.verify_steps > 0,
+            "{label}: expected SuffixDrafter to trigger at least one verify step, got {stats:?}"
+        );
+
+        // Continuation must also stay bit-for-bit identical (proving rejected
+        // KV slots were overwritten cleanly without stale leakage).
+        let cont_opts = GenerationOptions {
+            max_tokens: 8,
+            ..opts
+        };
+        let want_cont = baseline.generate_tokens(&[4, 5], &cont_opts).unwrap();
+        let got_cont = spec.generate_tokens(&[4, 5], &cont_opts).unwrap();
+        assert_eq!(
+            got_cont, want_cont,
+            "{label}: continuation after speculative rollback diverged"
+        );
+    }
+}

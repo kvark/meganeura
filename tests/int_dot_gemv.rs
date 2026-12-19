@@ -1090,6 +1090,9 @@ fn small_batch_int_dot_matches_model_and_bounds_f32_error() {
             (4, 576, 64, false, false),
             (7, 256, 37, true, false),
             (8, 288, 65, false, true),
+            (9, 128, 35, true, false),
+            (12, 256, 64, false, true),
+            (16, 128, 67, true, false),
         ] {
             let (packed, _) = weight(format, k, n, 409 + m as u32);
             let mut rng = crate::support::data::Pcg::new(71 + m as u32 * 13);

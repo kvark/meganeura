@@ -59,6 +59,12 @@ pub struct GeneratorOptions {
     /// options must then satisfy [`GenerationOptions::is_greedy`], and
     /// [`Generator::feed`] has no logits to return. Defaults to `false`.
     pub greedy: bool,
+    /// Number of speculative draft tokens proposed per greedy decode step by
+    /// the zero-VRAM CPU [`super::SuffixDrafter`] (`0` disables speculative
+    /// decoding; clamped to `1..=15` so the verification batch `K + 1` stays
+    /// within `SmallBatchIntDot`'s `M <= 16` kernel). Output is bit-for-bit
+    /// identical to `M = 1` greedy decoding. Defaults to `0`.
+    pub speculative_draft_tokens: usize,
 }
 
 impl Default for GeneratorOptions {
@@ -68,6 +74,7 @@ impl Default for GeneratorOptions {
             prefill_block: 32,
             f16_kv_cache: false,
             greedy: false,
+            speculative_draft_tokens: 0,
         }
     }
 }
@@ -141,6 +148,14 @@ pub struct Generator {
     /// Absent when [`GeneratorOptions::prefill_block`] is 1, in which case
     /// prompts go through the decode session a token at a time.
     prefill: Option<Session>,
+    /// Multi-token greedy verification session for speculative decoding,
+    /// sharing all weights and KV caches with `decode`. Absent when
+    /// [`GeneratorOptions::speculative_draft_tokens`] is 0.
+    verify: Option<Session>,
+    /// Block size (`draft_tokens + 1`, in `2..=16`) of `verify`.
+    verify_block: usize,
+    /// Cumulative speculative verification counters.
+    spec_stats: super::speculative::SpeculativeStats,
     /// The per-layer token-embedding table, kept for the per-step host
     /// gather on architectures that carry one.
     ple_table: Option<super::GgufTensor>,
@@ -188,6 +203,7 @@ impl Generator {
         let build_opts = graph::BuildOptions {
             f16_kv_cache: options.f16_kv_cache,
             greedy: options.greedy,
+            verify_all_rows: false,
         };
         let mut decode_graph = crate::Graph::new();
         let built = graph::build_with_options(
@@ -199,7 +215,7 @@ impl Generator {
             build_opts,
         )?;
         decode_graph.set_outputs(built.outputs());
-        let (decode, prefill, report) = if prefill_block > 1 {
+        let (mut decode, prefill, mut report) = if prefill_block > 1 {
             let (mut prefill, mut report) = Self::build_prefill(
                 model,
                 &config,
@@ -234,6 +250,41 @@ impl Generator {
             (decode, None, report)
         };
 
+        let verify_draft = options.speculative_draft_tokens.min(15);
+        let (verify, verify_block) = if verify_draft > 0 {
+            let vblock = verify_draft + 1;
+            let verify_opts = graph::BuildOptions {
+                f16_kv_cache: options.f16_kv_cache,
+                greedy: true,
+                verify_all_rows: true,
+            };
+            let mut verify_graph = crate::Graph::new();
+            let vbuilt = graph::build_with_options(
+                &mut verify_graph,
+                model,
+                &config,
+                vblock,
+                options.max_seq_len,
+                verify_opts,
+            )?;
+            verify_graph.set_outputs(vbuilt.outputs());
+            let mut cfg = crate::SessionConfig::inference_from_env_on(decode.context());
+            cfg.share_parameters_from = Some(&mut decode);
+            let mut verify_session = crate::build(&verify_graph, cfg).0;
+            for entry in &verify_session.plan().param_buffers {
+                let name = &entry.0;
+                if decode.has_parameter(name) && !verify_session.shares_parameter(&decode, name) {
+                    return Err(GgufError::BadMetadata(format!(
+                        "the verify and decode sessions store `{name}` differently"
+                    )));
+                }
+            }
+            weights::load_private(&mut verify_session, &decode, model, &config, &mut report)?;
+            (Some(verify_session), vblock)
+        } else {
+            (None, 0)
+        };
+
         // A file may carry weights and no vocabulary, which is still
         // usable through the token-level API — but keep *why* it has none,
         // so "no tokenizer" is not reported for a tokenizer this loader
@@ -259,6 +310,9 @@ impl Generator {
 
         Ok(Self {
             prefill,
+            verify,
+            verify_block,
+            spec_stats: super::speculative::SpeculativeStats::default(),
             decode,
             prefill_block,
             built,
@@ -317,11 +371,18 @@ impl Generator {
         self.built.max_seq_len
     }
 
+    /// Cumulative speculative decoding counters (zero when speculative
+    /// decoding is disabled or no draft matched).
+    pub fn speculative_stats(&self) -> super::speculative::SpeculativeStats {
+        self.spec_stats
+    }
+
     /// Forget the conversation: empty the cache and the history.
     pub fn reset(&mut self) {
         weights::reset_caches(&mut self.decode, &self.built, &self.config);
         self.position = 0;
         self.history.clear();
+        self.spec_stats = super::speculative::SpeculativeStats::default();
     }
 
     /// Run `tokens` through the model, extending the cache, and return the
@@ -443,6 +504,37 @@ impl Generator {
         self.position += tokens.len();
     }
 
+    /// Run one multi-token greedy speculative verification step on
+    /// `[anchor, drafts...]`. Returns the target model's greedy prediction for
+    /// every position in the batch. Does **not** advance `self.position` or
+    /// `self.history`; the caller commits the accepted prefix so rejected KV
+    /// slots are rolled back in O(1) by advancing `self.position` only over
+    /// accepted tokens.
+    fn run_verify(&mut self, batch: &[u32]) -> Vec<u32> {
+        let block = self.verify_block;
+        debug_assert!(!batch.is_empty() && batch.len() <= block);
+        let session = self
+            .verify
+            .as_mut()
+            .expect("run_verify requires a verify session");
+        let mut padded = vec![0u32; block];
+        padded[..batch.len()].copy_from_slice(batch);
+        if let Some(ref table) = self.ple_table {
+            let gathered =
+                super::weights::gather_per_layer_embeddings(table, &self.config, &padded)
+                    .expect("the per-layer embedding gather is in range");
+            session.set_input("ple", &gathered);
+        }
+        session.set_input_u32("token_ids", &padded);
+        session.set_input_u32("position", &[self.position as u32]);
+        session.set_input_u32("valid", &[batch.len() as u32]);
+        session.step();
+        session.wait();
+        let mut raw = vec![0.0f32; block];
+        session.read_output_by_index(0, &mut raw);
+        raw[..batch.len()].iter().map(|&v| v as u32).collect()
+    }
+
     /// Continue from `prompt`, returning the new tokens.
     ///
     /// The cache is *not* reset, so successive calls continue one
@@ -455,8 +547,9 @@ impl Generator {
         let mut rng = Rng::new(options.seed);
         let mut next = self.next_token(prompt, options, &mut rng)?;
         let mut out = Vec::new();
+        let use_spec = self.verify.is_some() && options.is_greedy();
 
-        for _ in 0..options.max_tokens {
+        while out.len() < options.max_tokens {
             let ends = options.stop_at_end_of_generation
                 && self
                     .vocab
@@ -471,7 +564,62 @@ impl Generator {
                 // the caller can see it from `position`.
                 break;
             }
-            next = self.next_token(&[next], options, &mut rng)?;
+            let remaining_out = options.max_tokens - out.len();
+            let room_after_anchor = self.built.max_seq_len - self.position - 1;
+            let max_draft = if use_spec && remaining_out > 0 && room_after_anchor > 0 {
+                (self.verify_block - 1)
+                    .min(remaining_out)
+                    .min(room_after_anchor)
+            } else {
+                0
+            };
+            let drafts = if max_draft > 0 {
+                super::speculative::SuffixDrafter::draft(&self.history, next, max_draft)
+            } else {
+                Vec::new()
+            };
+            if drafts.is_empty() {
+                next = self.next_token(&[next], options, &mut rng)?;
+                continue;
+            }
+
+            let mut batch = Vec::with_capacity(1 + drafts.len());
+            batch.push(next);
+            batch.extend_from_slice(&drafts);
+            let preds = self.run_verify(&batch);
+            self.spec_stats.verify_steps += 1;
+            self.spec_stats.draft_tokens += drafts.len();
+
+            // Commit the anchor token, whose KV entry is already written at `self.position`.
+            self.position += 1;
+            self.history.push(next);
+
+            let mut next_candidate = preds[0];
+            let mut stopped_eog = false;
+            for (i, &draft_tok) in drafts.iter().enumerate() {
+                if preds[i] != draft_tok {
+                    next_candidate = preds[i];
+                    break;
+                }
+                self.spec_stats.accepted_tokens += 1;
+                let draft_eog = options.stop_at_end_of_generation
+                    && self
+                        .vocab
+                        .as_ref()
+                        .is_some_and(|v| v.is_end_of_generation(draft_tok));
+                if draft_eog {
+                    stopped_eog = true;
+                    break;
+                }
+                out.push(draft_tok);
+                self.position += 1;
+                self.history.push(draft_tok);
+                next_candidate = preds[i + 1];
+            }
+            if stopped_eog {
+                break;
+            }
+            next = next_candidate;
         }
         Ok(out)
     }

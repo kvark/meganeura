@@ -118,6 +118,12 @@ pub struct BuildOptions {
     /// greedy decoder then reads 4 bytes back per step, not the whole
     /// vocabulary. Defaults to `false`.
     pub greedy: bool,
+    /// Project every row of the token block through the LM head instead of
+    /// narrowing with `prefix_last`. Used by multi-token speculative
+    /// verification: combined with [`Self::greedy`], output 0 has shape
+    /// `[block_size, 1]` holding the winning token id for each position in
+    /// the block. Defaults to `false`.
+    pub verify_all_rows: bool,
 }
 
 /// Build the decoder `config` describes into `g`.
@@ -536,18 +542,23 @@ pub fn build_with_options(
     let x = norm(g, model, config, OUTPUT_NORM, x, eps)?;
 
     // Narrow to the one row that can predict the next token before the
-    // output head, the widest matmul in the model, rather than after.
-    let last = g.prefix_last(x, valid);
+    // output head, the widest matmul in the model, rather than after — unless
+    // multi-token verification needs predictions for every row in the block.
+    let head_in = if options.verify_all_rows {
+        x
+    } else {
+        g.prefix_last(x, valid)
+    };
 
     let mut logits = if config.tie_word_embeddings && q8_table {
-        g.matmul(last, embed)
+        g.matmul(head_in, embed)
     } else if config.tie_word_embeddings {
         // The table is [vocab, hidden] and `matmul_bt` wants B as [N, K],
         // which is the same orientation — no transposed copy is needed.
-        g.matmul_bt(last, embed)
+        g.matmul_bt(head_in, embed)
     } else {
         let head = projection(g, model, config, OUTPUT, &[hidden, config.vocab_size])?;
-        project(g, last, head)
+        project(g, head_in, head)
     };
 
     if options.greedy {
