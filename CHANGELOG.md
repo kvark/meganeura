@@ -1,5 +1,12 @@
 # Unreleased
 
+- Integer-dot GEMVs at least 1024 columns wide against Q4_K, Q5_K, Q6_K and
+  Q3_K weights take the grouped shape too: 32 lanes per column and eight
+  groups of four columns per workgroup, sharing one quantized activation
+  block. Qwen3-0.6B Q4_K_M (Q4_K and Q6_K tensors) decodes in 4.85 instead
+  of 8.28 ms a token on an RTX 5070 and in 8.03 instead of 12.13 ms on an
+  Arc B570; Q5_K and Q3_K are covered by tests, not by a timed model.
+
 - An integer-dot GEMV against GGML Q4_0 weights at least 1024 columns wide
   gives each column 32 lanes and each workgroup eight groups of four
   columns, which share one quantized activation block. It used to give one
