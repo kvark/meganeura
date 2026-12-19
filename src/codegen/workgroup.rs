@@ -1,5 +1,6 @@
 use super::{MatMulCoopVariant, MatrixTypes, ShaderGroup, ShaderModule, coop_shape};
 use crate::DType;
+use crate::compile::WeightFormat;
 
 /// A complete workgroup output tile, reduction stage and invocation count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -460,7 +461,14 @@ pub(crate) fn generate_workgroup_matmul_for_device(
             DType::F32 | DType::F16 | DType::BF16
         ));
         return generate_subgroup_matmul(
-            group, shape, types, native, subgroup, row_bounds, epilogue,
+            group,
+            shape,
+            types,
+            native,
+            subgroup,
+            row_bounds,
+            epilogue,
+            WeightFormat::F32,
         );
     }
     assert!(matches!(types.multiply, DType::F16 | DType::BF16));
@@ -669,6 +677,70 @@ fn conv_split_images(split: bool, batch: u32) -> Images {
     }
 }
 
+/// Matrix types of a product whose B is block-quantized: F32 activations,
+/// weights decoded to F16 as they are staged, F16 multiplication.
+pub(crate) const QUANTIZED_WEIGHT_TYPES: MatrixTypes = MatrixTypes {
+    a: DType::F32,
+    b: DType::F16,
+    multiply: DType::F16,
+    output: DType::F32,
+};
+
+/// Decode four consecutive K elements of column `col` of a packed `[K, N]`
+/// weight, starting at `k0` (a multiple of four), as F16. Packing lays each
+/// column's 32-element blocks out contiguously along K, so the staging plan
+/// reads B as a K-contiguous (transposed) operand through this gather.
+fn quantized_b_gather(weights: WeightFormat) -> String {
+    const SCALE_MIN: &str = include_str!("../shaders/dequant_k_scale_min.wgsl");
+    let (helpers, gather) = match weights {
+        WeightFormat::Q40 => ("", include_str!("../shaders/dequant_b4_q40.wgsl")),
+        WeightFormat::Q4 => ("", include_str!("../shaders/dequant_b4_q4.wgsl")),
+        WeightFormat::Q8 => ("", include_str!("../shaders/dequant_b4_q8.wgsl")),
+        WeightFormat::Q4K => (SCALE_MIN, include_str!("../shaders/dequant_b4_q4k.wgsl")),
+        WeightFormat::Q5K => (SCALE_MIN, include_str!("../shaders/dequant_b4_q5k.wgsl")),
+        WeightFormat::Q6K => ("", include_str!("../shaders/dequant_b4_q6k.wgsl")),
+        other => panic!("no staged decoder for {other:?} weights"),
+    };
+    format!("{helpers}{gather}")
+}
+
+/// A subgroup-tiled `MatMul` or `FusedMatMulAdd` with block-quantized B
+/// (`Q40`, `Q4`, `Q8`, `Q4K`, `Q5K` or `Q6K`), decoded to F16 while staging. Takes the place of the
+/// scalar dequantizing tile for prefill-sized products.
+pub(crate) fn generate_quantized_subgroup_matmul(
+    group: ShaderGroup,
+    shape: WorkgroupMatmulShape,
+    weights: WeightFormat,
+    native: [u32; 3],
+    subgroup: u32,
+    row_bounds: bool,
+    epilogue: Option<&crate::compile::MatMulEpilogue>,
+) -> ShaderModule {
+    assert!(
+        shape.subgroup_rows != 0,
+        "quantized B needs a subgroup tile"
+    );
+    assert!(matches!(
+        weights,
+        WeightFormat::Q40
+            | WeightFormat::Q4
+            | WeightFormat::Q8
+            | WeightFormat::Q4K
+            | WeightFormat::Q5K
+            | WeightFormat::Q6K
+    ));
+    generate_subgroup_matmul(
+        group,
+        shape,
+        QUANTIZED_WEIGHT_TYPES,
+        native,
+        subgroup,
+        row_bounds,
+        epilogue,
+        weights,
+    )
+}
+
 /// Subgroup-tiled NN/AT/BT products: `threads / subgroup` subgroups in a
 /// `subgroup_rows` grid split the workgroup tile, each accumulating `native`
 /// F32 matrices over operands staged through shared memory in the
@@ -676,6 +748,7 @@ fn conv_split_images(split: bool, batch: u32) -> Images {
 /// and K may end inside a stage. Partitions own whole K stages and write
 /// compact M*N slices; ragged rows, fused epilogues and reduced outputs leave
 /// through a per-subgroup shared tile.
+#[allow(clippy::too_many_arguments)]
 fn generate_subgroup_matmul(
     group: ShaderGroup,
     shape: WorkgroupMatmulShape,
@@ -684,16 +757,32 @@ fn generate_subgroup_matmul(
     subgroup: u32,
     row_bounds: bool,
     epilogue: Option<&crate::compile::MatMulEpilogue>,
+    weights: WeightFormat,
 ) -> ShaderModule {
-    let (addend, variant) = coop_shape(group).expect("workgroup matmul group");
+    let (addend, mut variant) = coop_shape(group).expect("workgroup matmul group");
+    let quantized = weights.is_quantized();
     let mut header = String::from(
         "struct Params { m: u32, n: u32, k: u32, splits: u32 }\nvar<uniform> params: Params;\n",
     );
-    for (name, storage) in [("a", types.a), ("b", types.b)] {
+    header += &format!(
+        "var<storage> matrix_a: array<vec4<{}>>;\n",
+        MatrixTypes::name(types.a)
+    );
+    if quantized {
+        header += "var<storage> matrix_b: array<u32>;\n";
+        header += &quantized_b_gather(weights);
+    } else {
         header += &format!(
-            "var<storage> matrix_{name}: array<vec4<{}>>;\n",
-            MatrixTypes::name(storage)
+            "var<storage> matrix_b: array<vec4<{}>>;\n",
+            MatrixTypes::name(types.b)
         );
+    }
+    if quantized {
+        assert!(
+            variant == MatMulCoopVariant::Normal,
+            "quantized weights pack along K of a plain [K, N] B"
+        );
+        variant = MatMulCoopVariant::BT;
     }
     header += &format!(
         "var<storage, read_write> matrix_c: array<{}>;\n",
@@ -723,7 +812,13 @@ fn generate_subgroup_matmul(
             copies: 1,
             row_bounds,
             column_bounds: false,
-            gather: [None, None],
+            gather: [
+                None,
+                quantized.then_some(Gather {
+                    name: "dequant_b",
+                    vector: true,
+                }),
+            ],
             scatter: None,
         },
     )

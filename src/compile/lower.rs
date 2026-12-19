@@ -96,7 +96,9 @@ impl ExecutionPlan {
             allow_raw_f16: target.coop_policy == CoopPolicy::AllowF16,
             prefer: self.knobs.prefer_matmul,
         };
-        select_target_variants(self, &matmul, !target.debug);
+        let quantized_tile = quantized_workgroup_tile(target.capabilities, target.coop_policy)
+            .map(|shape| (shape, target.capabilities));
+        select_target_variants(self, &matmul, !target.debug, quantized_tile);
         select_workgroup_matmuls(
             self,
             target.capabilities,
@@ -271,18 +273,160 @@ pub(crate) fn select_workgroup_matmuls(
     }
 }
 
+/// The subgroup tile that prefill-sized products with block-quantized
+/// weights take on `caps`: 2x2 subgroups of 2x2 native F16 tiles over a
+/// 32-deep stage, one Q4_0 or Q8 block of each column. `None` where F16
+/// subgroup matrices are missing or the policy keeps native F32 / scalar
+/// arithmetic.
+pub(crate) fn quantized_workgroup_tile(
+    caps: &blade_graphics::Capabilities,
+    coop_policy: CoopPolicy,
+) -> Option<WorkgroupMatmulShape> {
+    if !matches!(coop_policy, CoopPolicy::Auto | CoopPolicy::AllowF16) || !caps.shader_float16 {
+        return None;
+    }
+    let ([nm, nn, _], subgroup) = crate::codegen::native_subgroup_shape(caps, crate::DType::F16)?;
+    Some(WorkgroupMatmulShape {
+        rows: 2 * 2 * nm,
+        columns: 2 * 2 * nn,
+        k_stage: 32,
+        threads: 2 * 2 * subgroup,
+        stage_operands: false,
+        subgroup_rows: 2,
+        prefetch: false,
+    })
+}
+
+/// Move prefill-sized plain products with GGML Q4_0, Q4_K, Q5_K or Q6_K, or
+/// Meganeura Q4 or Q8 weights
+/// off the scalar dequantizing tile onto the subgroup-tiled cooperative
+/// kernel, which decodes each weight block to F16 as it stages it (as
+/// llama.cpp's `mul_mm` does). Single rows and small batches keep their
+/// integer-dot GEMV kernels; full-precision products keep the scalar tile.
+/// The tile for prompt-sized products with outputs up to 2048 wide: twice
+/// as many subgroups in a column of 2x1 tiles, so 128 rows take one tile row
+/// on the RTX 5070 and every weight block is fetched and decoded once rather
+/// than once per 64 rows. Prefilling 128 tokens, all products on it ran
+/// 0.83-0.98 of the square tile on that GPU and 0.89-0.93 on an Arc B570;
+/// products 6144 or more wide lost up to 28% on the 5070 in isolation.
+/// `None` past 256 invocations (64-wide subgroups).
+fn tall_quantized_tile(shape: WorkgroupMatmulShape) -> Option<WorkgroupMatmulShape> {
+    let tall = WorkgroupMatmulShape {
+        rows: shape.rows * 2,
+        columns: shape.columns / 2,
+        threads: shape.threads * 2,
+        subgroup_rows: shape.subgroup_rows * 2,
+        ..shape
+    };
+    (tall.threads <= 256).then_some(tall)
+}
+
+fn select_quantized_workgroup_matmuls(
+    plan: &mut ExecutionPlan,
+    square: WorkgroupMatmulShape,
+    caps: &blade_graphics::Capabilities,
+) {
+    // Partials are transient: the memory plan aliases one product's with
+    // the next, so each is capped on its own rather than charged to a sum.
+    const MAX_PARTIAL_BYTES: usize = 64 << 20;
+    let tall = tall_quantized_tile(square);
+    for index in (0..plan.dispatches.len()).rev() {
+        let dispatch = &mut plan.dispatches[index];
+        if !matches!(
+            dispatch.weight_format,
+            WeightFormat::Q40
+                | WeightFormat::Q4
+                | WeightFormat::Q8
+                | WeightFormat::Q4K
+                | WeightFormat::Q5K
+                | WeightFormat::Q6K
+        ) || !matches!(
+            dispatch.shader,
+            ShaderEntry::MatMul | ShaderEntry::FusedMatMulAdd
+        ) || !matches!(
+            dispatch.kernel,
+            Kernel::Default | Kernel::SmallTile | Kernel::ScalarMatmul(_)
+        ) || dispatch.horizontal_batch > 1
+            || dispatch.matmul_prologue.is_some()
+            || dispatch
+                .matmul_epilogue
+                .as_ref()
+                .is_some_and(|e| !e.inputs.is_empty())
+            || dispatch.full_precision()
+            || dispatch.schedule_locked
+        {
+            continue;
+        }
+        let Some(product) = dispatch.product() else {
+            continue;
+        };
+        let block = match dispatch.weight_format {
+            WeightFormat::Q4K | WeightFormat::Q5K | WeightFormat::Q6K => 256,
+            _ => 32,
+        };
+        if product.m < 9 || !product.k.is_multiple_of(block) {
+            continue;
+        }
+        // What the device can launch, not only what the native tile allows:
+        // the tall tile's stores take 22 KiB of workgroup memory on a 16x16
+        // tile where the square one takes 15. The tall tile where it pays,
+        // else the square one, else the scalar tile the product already has.
+        let launches = |shape: WorkgroupMatmulShape| {
+            product.n.is_multiple_of(shape.columns)
+                && shape.supports_layout(
+                    caps,
+                    crate::codegen::workgroup::QUANTIZED_WEIGHT_TYPES,
+                    Some(product.layout.group()),
+                    product.m,
+                    product.n,
+                    product.k,
+                )
+        };
+        let Some(shape) = tall
+            .filter(|&tall| product.m >= 128 && product.n <= 2048 && launches(tall))
+            .or_else(|| launches(square).then_some(square))
+        else {
+            continue;
+        };
+        dispatch.kernel = Kernel::CooperativeWorkgroup {
+            shape,
+            types: None,
+            splits: 1,
+        };
+        dispatch.workgroups = product
+            .launch(matmul::Variant::CooperativeWorkgroup(shape), 1)
+            .workgroups;
+        // Narrow outputs leave most of the device idle: partition K.
+        let groups = dispatch.workgroups[0].saturating_mul(dispatch.workgroups[1]);
+        let policy = crate::kernels::occupancy::QUANTIZED_WORKGROUP_SPLITS;
+        let splits = policy.splits(groups, product.k);
+        if splits >= 2 && dispatch.matmul_epilogue.is_none() {
+            // A partial that would not fit keeps the product whole.
+            let _ = plan.split_quantized_workgroup_matmul(index, shape, splits, MAX_PARTIAL_BYTES);
+        }
+    }
+}
+
 /// Per-dispatch kernel-variant selection: each convolution and dense product
 /// takes the path its kernel family selects (cooperative tiles with their
 /// padding, or 32-wide / wide scalar tiles), then scalar split-K and the
 /// RmsNorm→matmul prologue fusions that depend on cooperative paths run.
 /// Mutates the plan in place. Tuning may replace these initial choices by
 /// measurement, asking the same families what is legal.
-fn select_target_variants(plan: &mut ExecutionPlan, target: &matmul::Target, fuse_prologues: bool) {
+fn select_target_variants(
+    plan: &mut ExecutionPlan,
+    target: &matmul::Target,
+    fuse_prologues: bool,
+    quantized_tile: Option<(WorkgroupMatmulShape, &blade_graphics::Capabilities)>,
+) {
     let coop_config = target.cooperative.as_ref();
     reset_workgroup_matmuls(plan);
     select_conv_paths(plan, coop_config, target.allow_raw_f16);
     select_matmul_paths(plan, target);
     select_batch_register_matmuls(plan, target);
+    if let Some((shape, caps)) = quantized_tile {
+        select_quantized_workgroup_matmuls(plan, shape, caps);
+    }
     let wg = crate::schedule::GridShape::default().workgroup_size;
     for dispatch in &mut plan.dispatches {
         if let Some(dag) = dispatch.pointwise() {
@@ -524,7 +668,7 @@ pub(crate) fn select_variants(
         allow_raw_f16,
         prefer: plan.knobs.prefer_matmul,
     };
-    select_target_variants(plan, &target, fuse_prologues);
+    select_target_variants(plan, &target, fuse_prologues, None);
 }
 
 #[cfg(test)]
@@ -571,6 +715,46 @@ mod tests {
         compile::compile(&g)
     }
 
+    /// A quantized prefill product takes the tallest subgroup tile the
+    /// device can launch: the tall tile's ragged stores need 22 KiB of
+    /// workgroup memory on a 16x16 tile, the square one 15, and a device
+    /// with less keeps the scalar tile.
+    #[test]
+    fn quantized_prefill_tiles_respect_workgroup_memory() {
+        let mut caps = caps();
+        caps.subgroup_size = 32;
+        caps.cooperative_matrix.f16_f32_shapes = vec![[16, 16, 16]];
+        for (shared, m, n, expect) in [
+            (32768, 128, 1024, Some((128, 32))),
+            (32768, 200, 1024, Some((128, 32))),
+            // Fewer than 128 rows: the square tile.
+            (32768, 64, 1024, Some((64, 64))),
+            // Whole tall tiles need no store tiles and still fit.
+            (16384, 128, 1024, Some((128, 32))),
+            // Ragged tall tiles do not; the square one does.
+            (16384, 200, 1024, Some((64, 64))),
+            // Only the tall tile divides 96 columns.
+            (32768, 200, 96, Some((128, 32))),
+            (16384, 200, 96, None),
+            (8192, 128, 1024, None),
+        ] {
+            caps.max_compute_shared_memory_size = shared;
+            let square = quantized_workgroup_tile(&caps, CoopPolicy::Auto).unwrap();
+            let mut g = Graph::new();
+            let a = g.input("a", &[m, 512]);
+            let w = g.parameter_q8("w", &[512, n]);
+            let y = g.matmul(a, w);
+            g.set_outputs(vec![y]);
+            let mut plan = compile::compile(&g);
+            select_quantized_workgroup_matmuls(&mut plan, square, &caps);
+            let tile = plan.dispatches.iter().find_map(|d| match d.kernel {
+                Kernel::CooperativeWorkgroup { shape, .. } => Some((shape.rows, shape.columns)),
+                _ => None,
+            });
+            assert_eq!(tile, expect, "{shared} bytes, {m}x512x{n}");
+        }
+    }
+
     #[test]
     fn scalar_splits_survive_register_selection() {
         for matrix_hardware in [false, true] {
@@ -586,7 +770,7 @@ mod tests {
                 (32, 1024, 4096, 4),
             ] {
                 let mut plan = matmul_plan(m, n, k);
-                select_target_variants(&mut plan, &target, false);
+                select_target_variants(&mut plan, &target, false, None);
                 if !matrix_hardware && k == 4096 {
                     assert!(matches!(
                         plan.dispatches[0].kernel,

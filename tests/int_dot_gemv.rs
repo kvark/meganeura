@@ -1267,3 +1267,152 @@ fn q8_embedding_gathers_exact_columns() {
         }
     }
 }
+
+/// Prefill-sized products against GGML Q4_0, Q4_K, Q5_K and Q6_K and
+/// Meganeura Q4 and Q8 decode each
+/// weight block to F16 while staging it for cooperative tiles, where a
+/// device has them. Their only error is two F16 roundings a term — of the
+/// activation and of the decoded weight — so each output is held to
+/// `2.2 * 2^-11` of the sum of its terms' magnitudes against the exactly
+/// dequantized reference. Rows cover a partial 64-row tile (9, 77) and whole
+/// ones, and from 128 rows the tall tile of narrow products, partial at 200;
+/// K covers even and odd Q4_0 block counts; the addend case is the fused
+/// residual form.
+#[test]
+fn prefill_products_decode_quantized_weights_within_f16_rounding() {
+    // `None` is Meganeura's Q4 (GGML Q4_1's repack), quantized on upload.
+    // K-quant superblocks span 256 elements, so their K are multiples of it.
+    let formats = [
+        Some(Format::Q40),
+        Some(Format::Q8),
+        None,
+        Some(Format::Q4K),
+        Some(Format::Q5K),
+        Some(Format::Q6K),
+    ];
+    for format in formats {
+        let superblocks = matches!(format, Some(Format::Q4K | Format::Q5K | Format::Q6K));
+        let shapes = if superblocks {
+            [
+                (9, 256, 64, false),
+                (77, 1280, 192, true),
+                (128, 512, 128, false),
+                (64, 2304, 64, true),
+                (200, 1280, 96, true),
+            ]
+        } else {
+            [
+                (9, 96, 64, false),
+                (77, 1056, 192, true),
+                (128, 512, 128, false),
+                (64, 2080, 64, true),
+                (200, 1056, 96, true),
+            ]
+        };
+        for (m, k, n, add) in shapes {
+            let dense: Vec<f32> = (0..k * n)
+                .map(|i| ((i * 104_729 % 2003) as f32 - 1001.0) / 1700.0)
+                .collect();
+            let (packed, w) = match format {
+                Some(format) => weight(format, k, n, 991 + m as u32),
+                None => {
+                    let packed = meganeura::runtime::quantize_q4_0(&dense, k, n);
+                    let w = meganeura::runtime::dequantize_q4_0(&packed, k, n);
+                    (packed, w)
+                }
+            };
+            let x: Vec<f32> = (0..m * k)
+                .map(|i| ((i * 7919 % 1013) as f32 - 506.0) / 397.0)
+                .collect();
+            let d: Vec<f32> = (0..m * n).map(|i| (i % 29) as f32 / 8.0 - 1.5).collect();
+            let mut g = Graph::new();
+            let xi = g.input("x", &[m, k]);
+            let wi = match format {
+                Some(Format::Q40) => g.parameter_q40("w", &[k, n]),
+                Some(Format::Q8) => g.parameter_q8("w", &[k, n]),
+                Some(Format::Q4K) => g.parameter_q4k("w", &[k, n]),
+                Some(Format::Q5K) => g.parameter_q5k("w", &[k, n]),
+                Some(Format::Q6K) => g.parameter_q6k("w", &[k, n]),
+                Some(Format::Q3K) => unreachable!(),
+                None => g.parameter_q4("w", &[k, n]),
+            };
+            let mut y = g.matmul(xi, wi);
+            if add {
+                let di = g.input("d", &[m, n]);
+                y = g.add(y, di);
+            }
+            g.set_outputs(vec![y]);
+            let (mut session, _): (Session, _) = meganeura::train::build(
+                &g,
+                SessionConfig {
+                    mode: Mode::Inference,
+                    ..crate::support::gpu::config()
+                },
+            );
+            let kernels: Vec<_> = session
+                .plan()
+                .dispatches
+                .iter()
+                .map(|d| format!("{:?}", d.kernel))
+                .collect();
+            // A scalar tile would pass the bound below too. Wherever F16
+            // subgroup matrices are 16 columns wide the square tile is 64
+            // columns and fits Vulkan's minimum of workgroup memory, so
+            // these outputs must be on the cooperative kernel.
+            let caps = session.context().capabilities();
+            let cooperative = matches!(
+                crate::support::gpu::config().runtime.coop,
+                meganeura::CoopPolicy::Auto | meganeura::CoopPolicy::AllowF16
+            ) && caps.shader_float16
+                && matches!(caps.subgroup_size, 16 | 32 | 64)
+                && caps
+                    .cooperative_matrix
+                    .f16_f32_shapes
+                    .iter()
+                    .any(|shape| matches!(shape, [16 | 8, 16, 16]))
+                && caps.max_compute_shared_memory_size >= 16384;
+            if cooperative && n % 64 == 0 {
+                assert!(
+                    kernels
+                        .iter()
+                        .any(|k| k.starts_with("CooperativeWorkgroup")),
+                    "{format:?} m={m} k={k} n={n}: expected the subgroup-tiled kernel, \
+                     got {kernels:?}"
+                );
+            }
+            session.set_input("x", &x);
+            if add {
+                session.set_input("d", &d);
+            }
+            if format.is_some() {
+                session.set_parameter_packed("w", &packed);
+            } else {
+                session.set_parameter("w", &dense);
+            }
+            session.step();
+            session.wait();
+            let got = session.read_output(m * n);
+            for row in 0..m {
+                for col in 0..n {
+                    let (mut want, mut scale) = (0.0f64, 0.0f64);
+                    for e in 0..k {
+                        let term = f64::from(x[row * k + e]) * f64::from(w[e * n + col]);
+                        want += term;
+                        scale += term.abs();
+                    }
+                    if add {
+                        want += f64::from(d[row * n + col]);
+                    }
+                    let error = (f64::from(got[row * n + col]) - want).abs();
+                    assert!(
+                        error <= scale * 2.2 / 2048.0 + 1e-5,
+                        "{format:?} m={m} k={k} n={n} add={add} [{row}, {col}]: \
+                         {} vs {want} (bound {}), kernels {kernels:?}",
+                        got[row * n + col],
+                        scale * 2.2 / 2048.0
+                    );
+                }
+            }
+        }
+    }
+}

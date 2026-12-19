@@ -1,5 +1,16 @@
 # Unreleased
 
+- Prefill-sized products (M of 9 or more) against GGML Q4_0, Q4_K, Q5_K
+  and Q6_K and Meganeura Q4 and Q8 weights run on the subgroup-tiled
+  cooperative kernel, which decodes each weight tile to f16 as it stages
+  it, instead of the scalar dequantizing kernel; under 128 workgroups they
+  split K. From 128 rows, outputs up to 2048 wide take a tile twice as tall
+  and half as wide, which decodes each weight block once per 128 rows.
+  Prefilling 128 tokens on an RTX 5070: Qwen3-0.6B Q4_0 33.6 to 11.5 ms,
+  Q4_K_M 23.5 to 12.2 ms, Q8_0 35.0 to 11.3 ms, SmolLM2-135M Q8_0 10.9 to
+  5.8 ms; on an Arc B570 80.5 to 25.9, 61.9 to 27.0, 76.3 to 24.9 and 28.8
+  to 9.3 ms. Products agree with an f64 reference within f16 rounding.
+
 - Cached attention, the kernel behind GGUF prefill and decode, gives each
   key of a 16-key tile four lanes and one sum instead of reducing every key
   over all 64 lanes, and rescales once per tile so the value loads of its
