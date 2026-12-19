@@ -866,10 +866,13 @@ impl Session {
         if d.shader == crate::compile::ShaderEntry::MaxPool2dGrad && d.params.get(10) == Some(&0) {
             return crate::DType::U32;
         }
-        if d.shader == crate::compile::ShaderEntry::CacheWritePrefix
-            && d.weight_format == crate::compile::WeightFormat::F16
-        {
-            return crate::DType::F16;
+        if d.shader == crate::compile::ShaderEntry::CacheWritePrefix {
+            if d.weight_format == crate::compile::WeightFormat::F16 {
+                return crate::DType::F16;
+            }
+            if d.weight_format == crate::compile::WeightFormat::Q4 {
+                return crate::DType::Q4_0;
+            }
         }
         if d.pointwise_storage.f16_output {
             return crate::DType::F16;
@@ -1049,6 +1052,37 @@ impl Session {
             })) {
                 *dst = val;
             }
+        } else if dtype == crate::DType::Q4_0 {
+            assert!(
+                out.len().is_multiple_of(32),
+                "read_output: Q4_0 view length {} must be a multiple of 32",
+                out.len()
+            );
+            let blocks = out.len() / 32;
+            let words = blocks * 5;
+            let bytes_needed = words * 4;
+            assert!(
+                bytes_needed <= self.plan.buffers[buf_ref.0 as usize],
+                "read_output: Q4_0 view exceeds buffer capacity"
+            );
+            let mut raw = vec![0.0f32; words];
+            self.read_raw_f32(
+                self.buffers[buf_ref.0 as usize],
+                &mut raw,
+                self.logical_host_visible(buf_ref),
+            );
+            for b in 0..blocks {
+                let hdr = raw[b * 5].to_bits();
+                let scale = half::f16::from_bits(hdr as u16).to_f32();
+                let min_v = half::f16::from_bits((hdr >> 16) as u16).to_f32();
+                for w in 0..4 {
+                    let packed = raw[b * 5 + 1 + w].to_bits();
+                    for j in 0..8 {
+                        let nib = ((packed >> (j * 4)) & 0xF) as f32;
+                        out[b * 32 + w * 8 + j] = nib * scale + min_v;
+                    }
+                }
+            }
         } else {
             self.read_buffer(buf_ref, out);
         }
@@ -1128,6 +1162,8 @@ impl Session {
         let dtype = self.output_buffer_dtype(buf_ref);
         let read_bytes = if matches!(dtype, crate::DType::F16 | crate::DType::BF16) {
             out.len().div_ceil(2) * 4
+        } else if dtype == crate::DType::Q4_0 {
+            out.len().div_ceil(32) * 20
         } else {
             std::mem::size_of_val(out)
         };

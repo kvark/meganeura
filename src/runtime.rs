@@ -950,6 +950,8 @@ enum Variant {
     /// `CachedBlockAttention` / `CachedBlockAttentionSplit`, the flag selects
     /// packed-u32 F16 K/V cache reads.
     Attention(ShaderEntry, u32, Option<u32>, bool),
+    /// Cached block attention specialized by `(entry, head_dim, kv_format)`.
+    CachedAttention(ShaderEntry, u32, crate::compile::WeightFormat),
     BlockAttention(ShaderEntry, AttentionParams),
     /// GEMV with a RmsNorm folded into its A operand, at a weight format
     /// and measured shape. Packing and width are part of the key so a Q4_0
@@ -1030,6 +1032,7 @@ impl Variant {
             | Variant::WinogradMatmul(ref e, _, _)
             | Variant::BlockAttention(ref e, _)
             | Variant::Attention(ref e, _, _, _)
+            | Variant::CachedAttention(ref e, _, _)
             | Variant::CoopConv(ref e, _, _, _, _)
             | Variant::SpecializedConv(ref e, _, _, _)
             | Variant::RegisterConv(ref e, _, _)
@@ -1092,19 +1095,11 @@ impl Variant {
             }
             Variant::BlockAttention(ref e, p) => format!("{e:?}:block-{p:?}"),
             Variant::Attention(ref e, head_dim, ept, f16_flag) => {
-                let suffix = if f16_flag {
-                    if matches!(
-                        e,
-                        ShaderEntry::CachedBlockAttention | ShaderEntry::CachedBlockAttentionSplit
-                    ) {
-                        ":f16-kv"
-                    } else {
-                        ":f16-tiles"
-                    }
-                } else {
-                    ""
-                };
+                let suffix = if f16_flag { ":f16-tiles" } else { "" };
                 format!("{e:?}:head-dim-{head_dim}:ept-{ept:?}{suffix}")
+            }
+            Variant::CachedAttention(ref e, head_dim, kv_format) => {
+                format!("{e:?}:head-dim-{head_dim}:kv-{kv_format:?}")
             }
             Variant::GemvRmsNorm(ref e, format, shape) => {
                 format!("{e:?}:rmsnorm-{format:?}-{shape:?}")
@@ -2459,13 +2454,11 @@ impl Pipelines {
                 ShaderGroup::CachedQueryAttention => {
                     crate::codegen::generate_cached_query_attention_module(hd)
                 }
-                ShaderGroup::CachedBlockAttention
-                | ShaderGroup::CachedBlockAttentionSplit
-                | ShaderGroup::CachedBlockAttentionCombine => {
-                    crate::codegen::generate_cached_attention_module(group, Some(hd), f16_tiles)
-                }
                 _ => unreachable!("non-parameterized attention group {group:?}"),
             },
+            Variant::CachedAttention(_, hd, kv_format) => {
+                crate::codegen::generate_cached_attention_module(group, Some(hd), kv_format)
+            }
             Variant::Pointwise { vec4, .. } => {
                 let dag = dispatch.pointwise().expect("pointwise implementation");
                 layout = pointwise_data_layout(dag.n_inputs);
@@ -2729,22 +2722,21 @@ impl Pipelines {
                     AttentionParams::from_words(&dispatch.params).expect("attention parameters"),
                 );
             }
+            if matches!(
+                entry,
+                ShaderEntry::CachedBlockAttention
+                    | ShaderEntry::CachedBlockAttentionSplit
+                    | ShaderEntry::CachedBlockAttentionCombine
+            ) {
+                return Variant::CachedAttention(entry, dim, dispatch.weight_format);
+            }
             let ept = match dispatch.kernel {
                 crate::compile::Kernel::AttentionBackward { ept_cap } => Some(ept_cap),
                 _ => None,
             };
             // Policy and pins are already on the dispatch. The device flag
             // only says whether the generated source can use f16 tiles.
-            // Cached block attention reuses this slot for packed-u32 f16 KV
-            // storage (which uses standard unpack2x16float, no f16 extension).
-            let f16_tiles = if matches!(
-                entry,
-                ShaderEntry::CachedBlockAttention | ShaderEntry::CachedBlockAttentionSplit
-            ) {
-                dispatch.weight_format == crate::compile::WeightFormat::F16
-            } else {
-                dispatch.attention_f16_tiles && caps.shader_float16
-            };
+            let f16_tiles = dispatch.attention_f16_tiles && caps.shader_float16;
             return Variant::Attention(entry, dim, ept, f16_tiles);
         }
         if let Some(shape) = dispatch.gemv_shape() {

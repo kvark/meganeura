@@ -1343,3 +1343,321 @@ fn greedy_generator_matches_host_argmax() {
     assert!(greedy.generate_tokens(&[0], &sampled).is_err());
     assert!(greedy.feed(&[0]).is_err());
 }
+
+#[test]
+fn q4_kv_cache_compresses_buffer_6_4x_and_matches_f32_across_gqa_and_splits() {
+    use meganeura::Graph;
+    use meganeura::compile::{CompileOptions, ShaderEntry, WeightFormat};
+    use meganeura::train::{Mode, SessionConfig};
+
+    for &(heads, kv_heads, head_dim, window_size) in &[
+        (9u32, 3u32, 64u32, 0u32), // GQA=3 (q_group=3), SmolLM2 shape
+        (16, 2, 128, 0),           // GQA=8 (q_group=4), Qwen 3B shape
+        (4, 2, 96, 48),            // GQA=2 (q_group=2), non-pow2 head_dim + window
+        (4, 4, 256, 0),            // MHA (q_group=1), wide head_dim
+    ] {
+        let (max_seq, block, steps) = (96usize, 4usize, 16usize);
+        let q_dim = (heads * head_dim) as usize;
+        let kv_dim = (kv_heads * head_dim) as usize;
+
+        let build = |q4: bool, splits: u32| {
+            let mut g = Graph::new();
+            let q = g.input("q", &[block, q_dim]);
+            let k = g.input("k", &[block, kv_dim]);
+            let v = g.input("v", &[block, kv_dim]);
+            let pos = g.input_u32("pos", &[1]);
+            let valid = g.input_u32("valid", &[1]);
+            let kc = if q4 {
+                g.parameter_q4("k_cache", &[max_seq, kv_dim])
+            } else {
+                g.parameter("k_cache", &[max_seq, kv_dim])
+            };
+            let vc = if q4 {
+                g.parameter_q4("v_cache", &[max_seq, kv_dim])
+            } else {
+                g.parameter("v_cache", &[max_seq, kv_dim])
+            };
+            let kw = g.cache_write_prefix(k, kc, pos, valid);
+            let vw = g.cache_write_prefix(v, vc, pos, valid);
+            let out = g.cached_block_attention(
+                q,
+                kw,
+                vw,
+                pos,
+                valid,
+                heads,
+                kv_heads,
+                head_dim,
+                window_size,
+            );
+            g.set_outputs(vec![out, kw, vw]);
+            let (mut session, _) = meganeura::build(
+                &g,
+                SessionConfig {
+                    mode: Mode::Inference,
+                    options: CompileOptions {
+                        cached_attention_splits: Some(splits),
+                        ..CompileOptions::from_env()
+                    },
+                    ..Default::default()
+                },
+            );
+            let plan = session.plan();
+            let k_ref = plan
+                .param_buffers
+                .iter()
+                .find(|(name, _)| name == "k_cache")
+                .unwrap()
+                .1;
+            let k_bytes = plan.buffers[k_ref.0 as usize];
+            let expected_wf = if q4 {
+                WeightFormat::Q4
+            } else {
+                WeightFormat::F32
+            };
+            assert!(plan.dispatches.iter().any(|d| {
+                d.shader == ShaderEntry::CacheWritePrefix && d.weight_format == expected_wf
+            }));
+            let attn_shader = if splits > 1 {
+                ShaderEntry::CachedBlockAttentionSplit
+            } else {
+                ShaderEntry::CachedBlockAttention
+            };
+            assert!(
+                plan.dispatches
+                    .iter()
+                    .any(|d| d.shader == attn_shader && d.weight_format == expected_wf)
+            );
+            if q4 {
+                let zeros = vec![0u8; (max_seq * kv_dim / 32) * 20];
+                session.set_parameter_packed("k_cache", &zeros);
+                session.set_parameter_packed("v_cache", &zeros);
+            } else {
+                session.set_parameter("k_cache", &vec![0.0; max_seq * kv_dim]);
+                session.set_parameter("v_cache", &vec![0.0; max_seq * kv_dim]);
+            }
+            (session, k_bytes)
+        };
+
+        let q_data: Vec<f32> = (0..block * q_dim)
+            .map(|i| ((i * 17 % 97) as f32 - 48.0) * 0.02)
+            .collect();
+        let k_steps: Vec<Vec<f32>> = (0..steps)
+            .map(|s| {
+                (0..block * kv_dim)
+                    .map(|i| (((i * 23 + s * 13) % 89) as f32 - 44.0) * 0.02)
+                    .collect()
+            })
+            .collect();
+        let v_steps: Vec<Vec<f32>> = (0..steps)
+            .map(|s| {
+                (0..block * kv_dim)
+                    .map(|i| (((i * 31 + s * 7) % 83) as f32 - 41.0) * 0.02)
+                    .collect()
+            })
+            .collect();
+
+        for splits in [1u32, 4] {
+            let (mut s32, bytes32) = build(false, splits);
+            let (mut s4, bytes4) = build(true, splits);
+            assert_eq!(
+                bytes4 * 32,
+                bytes32 * 5,
+                "Q4 KV cache must be 5/32 (6.4x smaller) of F32"
+            );
+
+            for s in [&mut s32, &mut s4] {
+                for step in 0..steps {
+                    s.set_input("q", &q_data);
+                    s.set_input("k", &k_steps[step]);
+                    s.set_input("v", &v_steps[step]);
+                    s.set_input_u32("pos", &[(step * block) as u32]);
+                    s.set_input_u32("valid", &[block as u32]);
+                    s.step();
+                    s.wait();
+                }
+            }
+            let out32 = s32.read_output(block * q_dim);
+            let out4 = s4.read_output(block * q_dim);
+            assert!(out4.iter().all(|v| v.is_finite()));
+            // 4-bit quantization (16 levels per 32-elem block) has ~3.3% max step error;
+            // attention weighted average stays well within 0.05 absolute of F32.
+            assert!(
+                close(&out4, &out32, 6.0e-2),
+                "heads={heads} kv={kv_heads} hd={head_dim} win={window_size} splits={splits}: Q4 KV attention drifted too far from F32"
+            );
+
+            // Logical readback of Q4 cache outputs widens packed KV32 blocks cleanly.
+            let mut k32_out = vec![0.0f32; max_seq * kv_dim];
+            let mut k4_out = vec![0.0f32; max_seq * kv_dim];
+            s32.read_output_by_index(1, &mut k32_out);
+            s4.read_output_by_index(1, &mut k4_out);
+            assert!(
+                close(&k4_out, &k32_out, 8.0e-2),
+                "read_output_by_index on Q4 K cache drifted from F32"
+            );
+        }
+    }
+}
+
+#[test]
+fn q4_and_hybrid_kv_cache_generator_runs_and_resets_cleanly() {
+    use meganeura::load::gguf::KvCacheFormat;
+
+    // Build a synthetic Llama with head_dim = 32 (divisible by 32 for Q4 KV).
+    let (hidden, layers, heads, kv_heads, ffn, vocab) =
+        (128usize, 2usize, 4u32, 2u32, 256usize, 32usize);
+    let head_dim = hidden / heads as usize;
+    let kv_dim = kv_heads as usize * head_dim;
+    let mut metadata: HashMap<String, GgufValue> = HashMap::new();
+    metadata.insert(
+        "general.architecture".into(),
+        GgufValue::String("llama".into()),
+    );
+    metadata.insert(
+        "llama.embedding_length".into(),
+        GgufValue::U32(hidden as u32),
+    );
+    metadata.insert("llama.block_count".into(), GgufValue::U32(layers as u32));
+    metadata.insert("llama.attention.head_count".into(), GgufValue::U32(heads));
+    metadata.insert(
+        "llama.attention.head_count_kv".into(),
+        GgufValue::U32(kv_heads),
+    );
+    metadata.insert(
+        "llama.feed_forward_length".into(),
+        GgufValue::U32(ffn as u32),
+    );
+    metadata.insert(
+        "llama.attention.layer_norm_rms_epsilon".into(),
+        GgufValue::F32(1.0e-5),
+    );
+    metadata.insert("llama.rope.freq_base".into(), GgufValue::F32(10_000.0));
+    metadata.insert("llama.context_length".into(), GgufValue::U32(512));
+    let tokens: Vec<GgufValue> = (0..vocab)
+        .map(|i| GgufValue::String(((FIRST_BYTE + i as u8) as char).to_string()))
+        .collect();
+    metadata.insert("tokenizer.ggml.tokens".into(), GgufValue::Array(tokens));
+    let mut tensors = HashMap::new();
+    tensors.insert("token_embd.weight".into(), tensor(vec![hidden, vocab], 1));
+    tensors.insert("output_norm.weight".into(), tensor(vec![hidden], 2));
+    tensors.insert("output.weight".into(), tensor(vec![hidden, vocab], 3));
+    for l in 0..layers {
+        let s = 10 + l * 20;
+        tensors.insert(format!("blk.{l}.attn_norm.weight"), tensor(vec![hidden], s));
+        tensors.insert(
+            format!("blk.{l}.attn_q.weight"),
+            tensor(vec![hidden, hidden], s + 1),
+        );
+        tensors.insert(
+            format!("blk.{l}.attn_k.weight"),
+            tensor(vec![hidden, kv_dim], s + 2),
+        );
+        tensors.insert(
+            format!("blk.{l}.attn_v.weight"),
+            tensor(vec![hidden, kv_dim], s + 3),
+        );
+        tensors.insert(
+            format!("blk.{l}.attn_output.weight"),
+            tensor(vec![hidden, hidden], s + 4),
+        );
+        tensors.insert(
+            format!("blk.{l}.ffn_norm.weight"),
+            tensor(vec![hidden], s + 5),
+        );
+        tensors.insert(
+            format!("blk.{l}.ffn_gate.weight"),
+            tensor(vec![hidden, ffn], s + 6),
+        );
+        tensors.insert(
+            format!("blk.{l}.ffn_up.weight"),
+            tensor(vec![hidden, ffn], s + 7),
+        );
+        tensors.insert(
+            format!("blk.{l}.ffn_down.weight"),
+            tensor(vec![ffn, hidden], s + 8),
+        );
+    }
+    let model = GgufModel { metadata, tensors };
+
+    // Hybrid on a Gemma2-style alternating windowed config must assign F16 to
+    // windowed layers and Q4_0 to global layers.
+    let mut g_hybrid = meganeura::Graph::new();
+    let mut cfg = ModelConfig::from_gguf(&model).unwrap();
+    cfg.sliding_window = Some(16);
+    cfg.sliding_window_pattern = 2;
+    cfg.architecture = meganeura::load::gguf::Architecture::Gemma2;
+    let mut model_gemma2 = model.clone();
+    for l in 0..layers {
+        model_gemma2.tensors.insert(
+            format!("blk.{l}.post_attention_norm.weight"),
+            tensor(vec![hidden], 200 + l),
+        );
+        model_gemma2.tensors.insert(
+            format!("blk.{l}.post_ffw_norm.weight"),
+            tensor(vec![hidden], 210 + l),
+        );
+    }
+    meganeura::load::gguf::graph::build_with_options(
+        &mut g_hybrid,
+        &model_gemma2,
+        &cfg,
+        1,
+        32,
+        meganeura::load::gguf::BuildOptions {
+            kv_cache_format: Some(KvCacheFormat::Hybrid),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let find_dtype = |name: &str| {
+        g_hybrid
+            .nodes()
+            .iter()
+            .find(|n| matches!(&n.op, meganeura::graph::Op::Parameter { name: n_name } if n_name == name))
+            .unwrap()
+            .ty
+            .dtype
+    };
+    assert_eq!(find_dtype("cache.0.k"), meganeura::DType::F16);
+    assert_eq!(find_dtype("cache.1.k"), meganeura::DType::Q4_0);
+
+    for fmt in [KvCacheFormat::Q4, KvCacheFormat::Hybrid] {
+        let mut gen_f32 = Generator::with_options(
+            &model,
+            &GeneratorOptions {
+                max_seq_len: 32,
+                prefill_block: 4,
+                kv_cache_format: Some(KvCacheFormat::F32),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut gen_q = Generator::with_options(
+            &model,
+            &GeneratorOptions {
+                max_seq_len: 32,
+                prefill_block: 4,
+                kv_cache_format: Some(fmt),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let logits32 = gen_f32.feed(&[0, 1, 2, 3, 4]).unwrap();
+        let logits_q = gen_q.feed(&[0, 1, 2, 3, 4]).unwrap();
+        assert!(logits_q.iter().all(|v| v.is_finite()));
+        assert!(
+            close(&logits_q, &logits32, 0.25),
+            "{fmt:?}: logits drifted too far from F32"
+        );
+
+        // Resetting caches must leave a clean, repeatable state.
+        gen_q.reset();
+        let logits_again = gen_q.feed(&[0, 1, 2, 3, 4]).unwrap();
+        assert_eq!(
+            logits_again, logits_q,
+            "{fmt:?}: reset did not reproduce logits"
+        );
+    }
+}

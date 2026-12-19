@@ -796,6 +796,30 @@ pub(super) fn eval(node: &Node, ins: &[&Tensor]) -> Result<Vec<f64>, Error> {
                 for (d, &s) in dst.iter_mut().zip(&new_kv.data[..count * dim]) {
                     *d = super::round_f16(s.clamp(-65504.0, 65504.0));
                 }
+            } else if node.ty.dtype == crate::graph::DType::Q4_0 {
+                let src = &new_kv.data[..count * dim];
+                for (d_blk, s_blk) in dst
+                    .as_chunks_mut::<32>()
+                    .0
+                    .iter_mut()
+                    .zip(src.as_chunks::<32>().0)
+                {
+                    let mut vmin = s_blk[0] as f32;
+                    let mut vmax = vmin;
+                    for &x in &s_blk[1..] {
+                        let v = x as f32;
+                        vmin = vmin.min(v);
+                        vmax = vmax.max(v);
+                    }
+                    let scale =
+                        half::f16::from_f32(((vmax - vmin) / 15.0).clamp(0.0, 65504.0)).to_f32();
+                    let min_c = half::f16::from_f32(vmin.clamp(-65504.0, 65504.0)).to_f32();
+                    let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+                    for (d, &x) in d_blk.iter_mut().zip(s_blk) {
+                        let q = ((x as f32 - min_c) * inv).round().clamp(0.0, 15.0);
+                        *d = f64::from(q * scale + min_c);
+                    }
+                }
             } else {
                 dst.copy_from_slice(&new_kv.data[..count * dim]);
             }

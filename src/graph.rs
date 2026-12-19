@@ -3346,14 +3346,20 @@ impl Graph {
         }
         let ty = self.node(cache).ty.clone();
         assert!(
-            matches!(ty.dtype, DType::F32 | DType::F16),
-            "cache_write_prefix supports F32 or F16 caches, got {:?}",
+            matches!(ty.dtype, DType::F32 | DType::F16 | DType::Q4_0),
+            "cache_write_prefix supports F32, F16, or Q4_0 caches, got {:?}",
             ty.dtype
         );
         if ty.dtype == DType::F16 {
             assert!(
                 c_shape[1].is_multiple_of(2),
                 "F16 KV cache requires even dim, got {}",
+                c_shape[1]
+            );
+        } else if ty.dtype == DType::Q4_0 {
+            assert!(
+                c_shape[1].is_multiple_of(32),
+                "Q4 KV cache requires dim multiple of 32, got {}",
                 c_shape[1]
             );
         }
@@ -3471,13 +3477,18 @@ impl Graph {
         let v_dtype = self.node(v_cache).ty.dtype;
         assert_eq!(k_dtype, v_dtype, "K/V cache dtypes must match");
         assert!(
-            matches!(k_dtype, DType::F32 | DType::F16),
-            "cached_block_attention supports F32 or F16 caches, got {k_dtype:?}"
+            matches!(k_dtype, DType::F32 | DType::F16 | DType::Q4_0),
+            "cached_block_attention supports F32, F16, or Q4_0 caches, got {k_dtype:?}"
         );
         if k_dtype == DType::F16 {
             assert!(
                 head_dim.is_multiple_of(2),
                 "F16 KV cache requires even head_dim, got {head_dim}"
+            );
+        } else if k_dtype == DType::Q4_0 {
+            assert!(
+                head_dim.is_multiple_of(32),
+                "Q4 KV cache requires head_dim multiple of 32, got {head_dim}"
             );
         }
         for (name, input) in [("kv_pos", kv_pos), ("valid_len", valid_len)] {

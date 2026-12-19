@@ -84,8 +84,11 @@ fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) li
         return;
     }
 
+    var my_q: array<f32, MAX_VALUES_PER_THREAD>;
     var my_out: array<f32, MAX_VALUES_PER_THREAD>;
     for (var lane = 0u; lane < MAX_VALUES_PER_THREAD; lane++) {
+        let d = lane * 64u + tid;
+        my_q[lane] = select(0.0, src_a[q_base + d], d < $HEAD_DIM);
         my_out[lane] = 0.0;
     }
     var max_score = -1e30;

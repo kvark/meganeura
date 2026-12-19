@@ -891,7 +891,7 @@ pub fn generate_module(group: ShaderGroup, knobs: MatmulKnobs) -> ShaderModule {
         ShaderGroup::CrossEntropy => ShaderModule::new(include_str!("shaders/cross_entropy.wgsl")),
         ShaderGroup::RmsNormAdd => generate_rms_norm_add_module(),
         ShaderGroup::CachedBlockAttentionSplit | ShaderGroup::CachedBlockAttentionCombine => {
-            generate_cached_attention_module(group, None, false)
+            generate_cached_attention_module(group, None, WeightFormat::F32)
         }
         ShaderGroup::Embedding => ShaderModule::new(include_str!("shaders/embedding.wgsl")),
         ShaderGroup::ToF16 => ShaderModule::new(include_str!("shaders/to_f16.wgsl")),
@@ -2804,10 +2804,13 @@ pub fn generate_module_weighted(
         ShaderGroup::Embedding if format == WeightFormat::Q8 => {
             ShaderModule::new(include_str!("shaders/embedding_q8.wgsl"))
         }
-        // Packed-u32 f16 KV cache write (`pack2x16float`), selected by the
-        // cache parameter's F16 dtype.
+        // Packed-u32 f16 and asymmetric 4-bit (KV32) KV cache writes,
+        // selected by the cache parameter's dtype.
         ShaderGroup::CacheWritePrefix if format == WeightFormat::F16 => {
             ShaderModule::new(include_str!("shaders/cache_write_prefix_f16.wgsl"))
+        }
+        ShaderGroup::CacheWritePrefix if format == WeightFormat::Q4 => {
+            ShaderModule::new(include_str!("shaders/cache_write_prefix_q4.wgsl"))
         }
         // Every block-packed format takes the same K-split GEMV with its
         // own decoder substituted, so the format picks the helper rather
@@ -5687,16 +5690,30 @@ mod tests {
             .expect("cache_write_prefix_f16 should validate");
         assert!(write_mod.source.contains("pack2x16float"));
 
+        let q4_write_mod = generate_module_weighted(
+            ShaderGroup::CacheWritePrefix,
+            WeightFormat::Q4,
+            MatmulKnobs::default(),
+        );
+        naga::valid::Validator::new(flags, naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32)
+            .validate(&q4_write_mod.module)
+            .expect("cache_write_prefix_q4 should validate");
+        assert!(q4_write_mod.source.contains("pack2x16float"));
+
         for group in [
             ShaderGroup::CachedBlockAttention,
             ShaderGroup::CachedBlockAttentionSplit,
         ] {
             for hd in [64u32, 96, 128, 256, 512] {
-                let m = generate_cached_attention_module(group, Some(hd), true);
-                naga::valid::Validator::new(flags, caps)
-                    .validate(&m.module)
-                    .unwrap_or_else(|e| panic!("{group:?} hd={hd} f16_kv: {e:#?}"));
-                assert!(m.source.contains("unpack2x16float"));
+                for format in [WeightFormat::F32, WeightFormat::F16, WeightFormat::Q4] {
+                    let m = generate_cached_attention_module(group, Some(hd), format);
+                    naga::valid::Validator::new(flags, caps)
+                        .validate(&m.module)
+                        .unwrap_or_else(|e| panic!("{group:?} hd={hd} fmt={format:?}: {e:#?}"));
+                    if format != WeightFormat::F32 {
+                        assert!(m.source.contains("unpack2x16float"));
+                    }
+                }
             }
         }
     }

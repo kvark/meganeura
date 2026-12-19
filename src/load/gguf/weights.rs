@@ -386,7 +386,7 @@ pub fn gather_per_layer_embeddings(
 pub fn reset_caches(session: &mut Session, built: &graph::ModelGraph, config: &ModelConfig) {
     // Caches differ in width where heads do — zero each with its own span.
     let mut zeros_f32: Vec<f32> = Vec::new();
-    let mut zeros_f16: Vec<u8> = Vec::new();
+    let mut zeros_packed: Vec<u8> = Vec::new();
     for layer in 0..config.num_layers {
         let span = built.max_seq_len * config.kv_dim_at(layer);
         for name in [
@@ -396,19 +396,27 @@ pub fn reset_caches(session: &mut Session, built: &graph::ModelGraph, config: &M
             let Some(buf) = session.param_buffer(&name) else {
                 continue;
             };
-            let is_f16 = session
+            let dtype = session
                 .plan()
                 .param_types
                 .get(&buf)
-                .is_some_and(|ty| ty.dtype == crate::graph::DType::F16);
-            if is_f16 {
-                // IEEE 754 f16 +0.0 is all zero bytes; upload directly to avoid
-                // per-element f32 -> f16 encoding in `set_parameter`.
-                zeros_f16.resize(span * 2, 0);
-                session.set_parameter_packed(&name, &zeros_f16);
-            } else {
-                zeros_f32.resize(span, 0.0);
-                session.set_parameter(&name, &zeros_f32);
+                .map_or(crate::graph::DType::F32, |ty| ty.dtype);
+            match dtype {
+                crate::graph::DType::F16 => {
+                    // IEEE 754 f16 +0.0 is all zero bytes; upload directly to avoid
+                    // per-element f32 -> f16 encoding in `set_parameter`.
+                    zeros_packed.resize(span * 2, 0);
+                    session.set_parameter_packed(&name, &zeros_packed);
+                }
+                crate::graph::DType::Q4_0 => {
+                    // All-zero KV32 blocks encode scale=0.0, min=0.0, nibbles=0 -> 0.0.
+                    zeros_packed.resize((span / 32) * 20, 0);
+                    session.set_parameter_packed(&name, &zeros_packed);
+                }
+                _ => {
+                    zeros_f32.resize(span, 0.0);
+                    session.set_parameter(&name, &zeros_f32);
+                }
             }
         }
     }

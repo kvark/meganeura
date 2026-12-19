@@ -52,8 +52,13 @@ pub struct GeneratorOptions {
     pub prefill_block: usize,
     /// Store KV caches as portable packed-u32 f16 (`pack2x16float` /
     /// `unpack2x16float`), halving KV cache VRAM and decode attention
-    /// bandwidth on bandwidth-bound GPUs. Defaults to `false` (F32).
+    /// bandwidth on bandwidth-bound GPUs. Defaults to `false` (F32). Ignored
+    /// when [`Self::kv_cache_format`] is `Some`.
     pub f16_kv_cache: bool,
+    /// Explicit KV cache storage format (`F32`, `F16`, `Q4`, or `Hybrid`).
+    /// When `None`, falls back to `F16` if [`Self::f16_kv_cache`] is set,
+    /// otherwise `F32`.
+    pub kv_cache_format: Option<graph::KvCacheFormat>,
     /// Take the argmax on the GPU, so each step reads back the winning token
     /// id (4 bytes) rather than the logits of the whole vocabulary. Generation
     /// options must then satisfy [`GenerationOptions::is_greedy`], and
@@ -67,6 +72,7 @@ impl Default for GeneratorOptions {
             max_seq_len: 2048,
             prefill_block: 32,
             f16_kv_cache: false,
+            kv_cache_format: None,
             greedy: false,
         }
     }
@@ -187,6 +193,7 @@ impl Generator {
 
         let build_opts = graph::BuildOptions {
             f16_kv_cache: options.f16_kv_cache,
+            kv_cache_format: options.kv_cache_format,
             greedy: options.greedy,
         };
         let mut decode_graph = crate::Graph::new();

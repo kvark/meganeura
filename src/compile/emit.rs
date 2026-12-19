@@ -3148,15 +3148,15 @@ impl<'a> Compiler<'a> {
                 let dim = new_shape[1] as u32;
                 let max_seq = cache_shape[0] as u32;
                 let wf = WeightFormat::from_dtype(self.graph.node(node.inputs[1]).ty.dtype);
-                let work_items = if wf == WeightFormat::F16 {
-                    block_len * (dim / 2)
-                } else {
-                    block_len * dim
+                let (work_items, wg_size) = match wf {
+                    WeightFormat::F16 => (block_len * (dim / 2), 256),
+                    WeightFormat::Q4 => (block_len * (dim / 32), 64),
+                    _ => (block_len * dim, 256),
                 };
                 debug_assert_eq!(out_buf, cache);
                 self.plan.dispatches.push(Dispatch {
                     shader: ShaderEntry::CacheWritePrefix,
-                    workgroups: [work_items.div_ceil(256), 1, 1],
+                    workgroups: [work_items.div_ceil(wg_size), 1, 1],
                     input_buffers: vec![new_kv, cache, kv_pos_input, valid_len_input],
                     output_buffer: cache,
                     extra_outputs: vec![],

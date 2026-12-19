@@ -60,8 +60,11 @@ fn main(
     let scale = inverseSqrt(f32($HEAD_DIM));
     let q_base = query_row * params.num_heads * $HEAD_DIM + head * $HEAD_DIM;
 
+    var my_q: array<f32, MAX_VALUES_PER_THREAD>;
     var my_out: array<f32, MAX_VALUES_PER_THREAD>;
     for (var lane = 0u; lane < MAX_VALUES_PER_THREAD; lane++) {
+        let d = lane * 64u + tid;
+        my_q[lane] = select(0.0, src_a[q_base + d], d < $HEAD_DIM);
         my_out[lane] = 0.0;
     }
     var max_score = -1e30;
