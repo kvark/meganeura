@@ -3207,10 +3207,12 @@ pub fn fuse_matmul_argmax(plan: &mut ExecutionPlan) {
     let external = plan.externally_visible_buffers();
 
     // Maximum persistent/grid-stride workgroups for fused MatMul+ArgMaxInner.
-    // Keeps the downstream single-workgroup ArgMaxSplit merge pass to <= 2
-    // loads per lane (512 pairs = 4 KiB/row) while saturating both GPUs and
-    // amortizing RmsNorm + Q8_1 activation quantization across strided tiles.
-    const ARGMAX_MAX_PARTS: u32 = 512;
+    // Keeps the downstream single-workgroup ArgMaxSplit merge pass to <= 8
+    // loads per lane (2048 pairs = 16 KiB/row) while amortizing RmsNorm +
+    // Q8_1 activation quantization across strided tiles. 512 left too few
+    // workgroups for a Q6_K head on an 84-CU RX 7900 XT (greedy decode 10-13%
+    // slower than unfused); 1024-4096 all matched it there.
+    const ARGMAX_MAX_PARTS: u32 = 2048;
 
     struct SplitRewrite {
         gi: usize,
