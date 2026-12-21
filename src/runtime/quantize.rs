@@ -15,6 +15,7 @@ pub(super) fn encode_parameter(
 ) -> Vec<u8> {
     match format {
         WeightFormat::Q4 => quantize_q4_0(data, rows, cols),
+        WeightFormat::Q4Row => quantize_q4_row(data, rows, cols),
         WeightFormat::Q8 => quantize_q8_0(data, rows, cols),
         WeightFormat::F16 => data
             .iter()
@@ -136,6 +137,67 @@ pub fn dequantize_q4_0(buf: &[u8], rows: usize, cols: usize) -> Vec<f32> {
         }
     }
     out
+}
+
+/// Pack `[rows, cols]` f32 data as [`crate::graph::DType::Q4Row`]: blocks of
+/// 32 consecutive elements along each row, five `u32` words per block (the
+/// header, then four words of nibbles).
+///
+/// Follows `cache_write_prefix_q4_row.wgsl` step for step: the header is
+/// rounded to f16 first and the nibbles are taken against the rounded
+/// header, with ties to even. Rows written here and rows written by the GPU
+/// therefore decode alike.
+pub fn quantize_q4_row(data: &[f32], rows: usize, cols: usize) -> Vec<u8> {
+    assert_eq!(data.len(), rows * cols);
+    assert!(
+        cols.is_multiple_of(32),
+        "Q4Row requires cols to be a multiple of 32, got {cols}"
+    );
+    let mut buf = Vec::with_capacity(data.len() / 32 * 20);
+    for block in data.as_chunks::<32>().0 {
+        let (min, max) = block[1..]
+            .iter()
+            .fold((block[0], block[0]), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        let scale_bits = half::f16::from_f32(((max - min) / 15.0).clamp(0.0, 65504.0)).to_bits();
+        let min_bits = half::f16::from_f32(min.clamp(-65504.0, 65504.0)).to_bits();
+        let scale = half::f16::from_bits(scale_bits).to_f32();
+        let min = half::f16::from_bits(min_bits).to_f32();
+        let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        let header = u32::from(scale_bits) | (u32::from(min_bits) << 16);
+        buf.extend_from_slice(&header.to_le_bytes());
+        for word in block.as_chunks::<8>().0 {
+            let mut packed = 0u32;
+            for (e, &v) in word.iter().enumerate() {
+                let q = ((v - min) * inv_scale).round_ties_even().clamp(0.0, 15.0) as u32;
+                packed |= q << (e * 4);
+            }
+            buf.extend_from_slice(&packed.to_le_bytes());
+        }
+    }
+    buf
+}
+
+/// Widen [`crate::graph::DType::Q4Row`] words back to f32, 32 values per
+/// five words. `out` is the leading whole blocks of the tensor in row-major
+/// order.
+pub fn dequantize_q4_row(words: &[u32], out: &mut [f32]) {
+    assert!(
+        out.len().is_multiple_of(32) && words.len() >= out.len() / 32 * 5,
+        "Q4Row decodes whole 32-element blocks from five words each"
+    );
+    for (block, values) in words
+        .as_chunks::<5>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<32>().0)
+    {
+        let scale = half::f16::from_bits(block[0] as u16).to_f32();
+        let min = half::f16::from_bits((block[0] >> 16) as u16).to_f32();
+        for (e, value) in values.iter_mut().enumerate() {
+            let nibble = (block[1 + e / 8] >> ((e % 8) * 4)) & 0xF;
+            *value = nibble as f32 * scale + min;
+        }
+    }
 }
 
 /// Quantize f32 data to Q8_0 format (symmetric 8-bit, 32-element blocks).

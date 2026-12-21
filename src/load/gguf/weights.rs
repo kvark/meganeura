@@ -408,8 +408,8 @@ pub fn reset_caches(session: &mut Session, built: &graph::ModelGraph, config: &M
                     zeros_packed.resize(span * 2, 0);
                     session.set_parameter_packed(&name, &zeros_packed);
                 }
-                crate::graph::DType::Q4_0 => {
-                    // All-zero KV32 blocks encode scale=0.0, min=0.0, nibbles=0 -> 0.0.
+                crate::graph::DType::Q4Row => {
+                    // An all-zero block has scale 0, minimum 0 and nibbles 0: every value 0.
                     zeros_packed.resize((span / 32) * 20, 0);
                     session.set_parameter_packed(&name, &zeros_packed);
                 }

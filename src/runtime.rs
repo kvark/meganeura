@@ -6392,12 +6392,81 @@ fn scatter_packed_concat_columns(
             dest[dest_hdr + col_blocks * 16..dest_hdr + col_blocks * 16 + src_nib]
                 .copy_from_slice(&src[src_hdr..]);
         }
+        crate::compile::WeightFormat::Q4Row => {
+            panic!("Q4Row is a KV cache layout; no concatenated weight uses it")
+        }
     }
 }
 
 #[cfg(test)]
 mod q4_tests {
     use super::*;
+
+    /// The Q4Row layout, word for word: a header and four nibble words per
+    /// block, blocks along the row, and ties rounded to the even level.
+    #[test]
+    fn q4_row_packs_blocks_along_each_row() {
+        let (rows, cols) = (2, 64);
+        let mut data = Vec::new();
+        for block in 0..rows * cols / 32 {
+            for e in 0..32 {
+                data.push(match block {
+                    // Levels 0..=15 twice over a step of 0.5 from -2.
+                    0 => (e % 16) as f32 * 0.5 - 2.0,
+                    // Halfway between levels, bracketed by levels 0 and 15.
+                    1 => match e {
+                        0 => 1.0,
+                        31 => 4.75,
+                        _ => 1.0 + 0.25 * ((e % 15) as f32 + 0.5),
+                    },
+                    2 => 3.0,
+                    _ => -(e as f32),
+                });
+            }
+        }
+        let packed = quantize_q4_row(&data, rows, cols);
+        let words: &[u32] = bytemuck::cast_slice(&packed);
+        assert_eq!(words.len(), 4 * 5);
+        // f16 0.5 is 0x3800 and -2.0 is 0xC000: scale low, minimum high.
+        assert_eq!(
+            words[..5],
+            [
+                0xC000_3800,
+                0x7654_3210,
+                0xFEDC_BA98,
+                0x7654_3210,
+                0xFEDC_BA98
+            ]
+        );
+        // Level e % 15 + 0.5 goes to the even neighbour: 0, 2, 2, 4, 4, ...
+        let tie = |e: u32| (e % 15).div_ceil(2) * 2;
+        let ties: Vec<u32> = (0..4)
+            .map(|w| {
+                (0..8).fold(0, |word, n| {
+                    let e = w * 8 + n;
+                    let level = match e {
+                        0 => 0,
+                        31 => 15,
+                        _ => tie(e),
+                    };
+                    word | (level << (4 * n))
+                })
+            })
+            .collect();
+        // f16 0.25 is 0x3400 and 1.0 is 0x3C00.
+        assert_eq!(words[5], 0x3C00_3400);
+        assert_eq!(words[6..10], ties);
+        // A constant block has no step: every value is its minimum, 3.0.
+        assert_eq!(words[10..15], [0x4200_0000, 0, 0, 0, 0]);
+
+        let mut decoded = vec![0.0; rows * cols];
+        dequantize_q4_row(words, &mut decoded);
+        assert_eq!(decoded[..32], data[..32]);
+        assert_eq!(decoded[64..96], [3.0; 32]);
+        for (got, want) in decoded[96..].iter().zip(&data[96..]) {
+            assert!((got - want).abs() <= 0.51 * 31.0 / 15.0, "{got} for {want}");
+        }
+    }
 
     #[test]
     fn q4_roundtrip_identity() {

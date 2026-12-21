@@ -852,12 +852,20 @@ impl Session {
         {
             return Err(ReadNodeError::Aliased);
         }
-        let dtype = self
+        // A Q4Row cache is packed whether or not a dispatch has written it.
+        let declared = self
             .plan
-            .dispatches
-            .iter()
-            .find(|d| d.output_buffer == buf)
-            .map_or(crate::DType::F32, Self::dispatch_output_dtype);
+            .param_types
+            .get(&buf)
+            .map(|ty| ty.dtype)
+            .filter(|&dtype| dtype == crate::DType::Q4Row);
+        let dtype = declared.unwrap_or_else(|| {
+            self.plan
+                .dispatches
+                .iter()
+                .find(|d| d.output_buffer == buf)
+                .map_or(crate::DType::F32, Self::dispatch_output_dtype)
+        });
         let out = self.read_dispatch_output(buf, dtype, usize::MAX);
         Ok(out)
     }
@@ -870,8 +878,8 @@ impl Session {
             if d.weight_format == crate::compile::WeightFormat::F16 {
                 return crate::DType::F16;
             }
-            if d.weight_format == crate::compile::WeightFormat::Q4 {
-                return crate::DType::Q4_0;
+            if d.weight_format == crate::compile::WeightFormat::Q4Row {
+                return crate::DType::Q4Row;
             }
         }
         if d.pointwise_storage.f16_output {
@@ -891,6 +899,19 @@ impl Session {
 
     fn read_dispatch_output(&self, buf: BufferRef, dtype: crate::DType, limit: usize) -> Vec<f32> {
         let logical_bytes = self.plan.logical_buffer_bytes(buf);
+        if dtype == crate::DType::Q4Row {
+            // Whole blocks only: 32 values from every five words.
+            let blocks = (logical_bytes / 20).min(limit / 32);
+            let mut words = vec![0.0f32; blocks * 5];
+            self.read_raw_f32(
+                self.buffers[buf.0 as usize],
+                &mut words,
+                self.logical_host_visible(buf),
+            );
+            let mut out = vec![0.0; blocks * 32];
+            quantize::dequantize_q4_row(bytemuck::cast_slice(&words), &mut out);
+            return out;
+        }
         if !matches!(dtype, crate::DType::F16 | crate::DType::BF16) {
             let mut out = vec![0.0; (logical_bytes / 4).min(limit)];
             self.read_buffer(buf, &mut out);
@@ -1052,18 +1073,16 @@ impl Session {
             })) {
                 *dst = val;
             }
-        } else if dtype == crate::DType::Q4_0 {
+        } else if dtype == crate::DType::Q4Row {
             assert!(
                 out.len().is_multiple_of(32),
-                "read_output: Q4_0 view length {} must be a multiple of 32",
+                "read_output: Q4Row view length {} must be a multiple of 32",
                 out.len()
             );
-            let blocks = out.len() / 32;
-            let words = blocks * 5;
-            let bytes_needed = words * 4;
+            let words = out.len() / 32 * 5;
             assert!(
-                bytes_needed <= self.plan.buffers[buf_ref.0 as usize],
-                "read_output: Q4_0 view exceeds buffer capacity"
+                words * 4 <= self.plan.buffers[buf_ref.0 as usize],
+                "read_output: Q4Row view exceeds buffer capacity"
             );
             let mut raw = vec![0.0f32; words];
             self.read_raw_f32(
@@ -1071,18 +1090,7 @@ impl Session {
                 &mut raw,
                 self.logical_host_visible(buf_ref),
             );
-            for b in 0..blocks {
-                let hdr = raw[b * 5].to_bits();
-                let scale = half::f16::from_bits(hdr as u16).to_f32();
-                let min_v = half::f16::from_bits((hdr >> 16) as u16).to_f32();
-                for w in 0..4 {
-                    let packed = raw[b * 5 + 1 + w].to_bits();
-                    for j in 0..8 {
-                        let nib = ((packed >> (j * 4)) & 0xF) as f32;
-                        out[b * 32 + w * 8 + j] = nib * scale + min_v;
-                    }
-                }
-            }
+            quantize::dequantize_q4_row(bytemuck::cast_slice(&raw), out);
         } else {
             self.read_buffer(buf_ref, out);
         }
@@ -1136,7 +1144,8 @@ impl Session {
     ///
     /// Index 0 is the primary output (logits/loss). Higher indices are
     /// additional outputs (e.g. KV tensors from prefill). Packed F16/BF16
-    /// graph outputs are widened to `f32`.
+    /// graph outputs are widened to `f32`, and so is a
+    /// [`crate::DType::Q4Row`] cache, in whole 32-element blocks.
     pub fn read_output_by_index(&self, index: usize, out: &mut [f32]) {
         let buf_ref = self.plan.output_buffers[index];
         self.check_output_ready(buf_ref);
@@ -1162,7 +1171,7 @@ impl Session {
         let dtype = self.output_buffer_dtype(buf_ref);
         let read_bytes = if matches!(dtype, crate::DType::F16 | crate::DType::BF16) {
             out.len().div_ceil(2) * 4
-        } else if dtype == crate::DType::Q4_0 {
+        } else if dtype == crate::DType::Q4Row {
             out.len().div_ceil(32) * 20
         } else {
             std::mem::size_of_val(out)

@@ -52,12 +52,15 @@ pub struct GeneratorOptions {
     pub prefill_block: usize,
     /// Store KV caches as portable packed-u32 f16 (`pack2x16float` /
     /// `unpack2x16float`), halving KV cache VRAM and decode attention
-    /// bandwidth on bandwidth-bound GPUs. Defaults to `false` (F32). Ignored
-    /// when [`Self::kv_cache_format`] is `Some`.
+    /// bandwidth on bandwidth-bound GPUs. Defaults to `false` (F32). The
+    /// older spelling of `kv_cache_format: Some(KvCacheFormat::F16)`:
+    /// setting it together with any other [`Self::kv_cache_format`] is an
+    /// error.
     pub f16_kv_cache: bool,
-    /// Explicit KV cache storage format (`F32`, `F16`, `Q4`, or `Hybrid`).
-    /// When `None`, falls back to `F16` if [`Self::f16_kv_cache`] is set,
-    /// otherwise `F32`.
+    /// KV cache storage format (`F32`, `F16`, `Q4`, or `Hybrid`). `None`
+    /// leaves the choice to [`Self::f16_kv_cache`]: `F16` if that is set,
+    /// otherwise `F32`. `Q4` and `Hybrid` are lossy and their error depends
+    /// on the model; see [`graph::KvCacheFormat`] before choosing one.
     pub kv_cache_format: Option<graph::KvCacheFormat>,
     /// Take the argmax on the GPU, so each step reads back the winning token
     /// id (4 bytes) rather than the logits of the whole vocabulary. Generation

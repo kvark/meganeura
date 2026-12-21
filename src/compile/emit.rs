@@ -758,6 +758,22 @@ impl<'a> Compiler<'a> {
     pub(super) fn compile(&mut self) {
         // First pass: allocate buffers for all nodes
         for node in self.graph.nodes() {
+            // Only the cache ops decode the row-blocked Q4 layout. Any other
+            // reader would take the packed words for f32, or for the
+            // column-blocked layout of a Q4 matrix weight.
+            for (slot, &input) in node.inputs.iter().enumerate() {
+                let decodes = match node.op {
+                    Op::CacheWritePrefix => slot == 1,
+                    Op::CachedBlockAttention { .. } => slot == 1 || slot == 2,
+                    _ => false,
+                };
+                assert!(
+                    decodes || self.graph.node(input).ty.dtype != DType::Q4Row,
+                    "{:?} cannot read a Q4Row tensor (input {slot}): only the cache of \
+                     cache_write_prefix and the K/V caches of cached_block_attention do",
+                    node.op
+                );
+            }
             // Cache outputs must alias before allocating views of the result.
             if matches!(node.op, Op::CacheWrite | Op::CacheWritePrefix) {
                 let cache = self.get_buffer(node.inputs[1]);
@@ -3150,7 +3166,7 @@ impl<'a> Compiler<'a> {
                 let wf = WeightFormat::from_dtype(self.graph.node(node.inputs[1]).ty.dtype);
                 let (work_items, wg_size) = match wf {
                     WeightFormat::F16 => (block_len * (dim / 2), 256),
-                    WeightFormat::Q4 => (block_len * (dim / 32), 64),
+                    WeightFormat::Q4Row => (block_len * (dim / 32), 64),
                     _ => (block_len * dim, 256),
                 };
                 debug_assert_eq!(out_buf, cache);

@@ -1,13 +1,13 @@
-// Write a runtime-valid prefix of [block_len, dim] f32 into an asymmetric
-// 4-bit KV cache (`DType::Q4_0`, 20 bytes / 32 elements = 5 u32s per block)
-// at a dynamic row offset.
+// Write a runtime-valid prefix of [block_len, dim] f32 into a row-blocked
+// asymmetric 4-bit KV cache (`DType::Q4Row`) at a dynamic row offset.
 //
-// Each 32-element block along `dim` stores:
+// Each 32-element block along `dim` is five u32 words kept together:
 //   word[0]: pack2x16float(vec2<f32>(scale, min_val))
 //   word[1..5]: 32 unsigned 4-bit nibbles (8 per u32, element e at (e & 7) * 4)
 // Reconstruction: `f32(nibble) * scale + min_val`.
-// Uses core `pack2x16float` / `unpack2x16float` (no WGSL f16 extension),
-// cutting KV cache VRAM and bandwidth by 6.4x vs F32 (3.2x vs F16).
+// Uses core `pack2x16float` / `unpack2x16float` (no WGSL f16 extension).
+// The host encoder `quantize_q4_row` and the reference interpreter follow
+// this arithmetic step for step; change them together.
 
 struct Params {
     dim: u32,
