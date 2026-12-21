@@ -1268,9 +1268,10 @@ fn q8_embedding_gathers_exact_columns() {
     }
 }
 
-/// Shared `QuantizeQ8_1` and fused `RmsNormQuantizeQ8_1` produce the exact
-/// same quantized activation arithmetic as inline Q8_1 quantization across
-/// wide Q4_0, Q8 (grouped), K-quant GEMVs, sibling GEMVs, and `SmallBatchIntDot`.
+/// Shared `QuantizeQ8_1` and fused `RmsNormQuantizeQ8_1` activations keep wide
+/// Q4_0, Q8 (grouped) and K-quant GEMVs and `SmallBatchIntDot` inside the CPU
+/// model's rounding envelope. `prequant_q8_1_matches_inline_bitwise` compares
+/// them with the inline quantizer directly.
 #[test]
 fn prequant_q8_1_matches_inline_across_gemv_and_small_batch() {
     let add_param = |g: &mut Graph, format: Format, name: &str, shape: &[usize]| match format {
@@ -1415,6 +1416,340 @@ fn prequant_q8_1_matches_inline_across_gemv_and_small_batch() {
             if let Some(why) = within_envelope(&got[r * n..(r + 1) * n], &lo, &hi, scale * 2.0e-5) {
                 panic!("SmallBatchIntDot {format:?} row={r}: {why}");
             }
+        }
+    }
+}
+
+/// Exact-equality checks between the pre-quantized and the inline path, gated
+/// the way `schedule_reduction.rs` gates its own: CI sets
+/// `MEGANEURA_SKIP_BIT_EXACT=1` for adapters free to reassociate.
+fn skip_bit_exact() -> bool {
+    std::env::var("MEGANEURA_SKIP_BIT_EXACT").unwrap_or_default() == "1"
+}
+
+/// One product for [`prequant_q8_1_matches_inline_bitwise`]: `[m, k]` rows,
+/// optionally normalized, times a packed `[k, n]` weight, optionally plus a
+/// residual.
+#[derive(Clone, Copy, Debug)]
+struct PrequantCase {
+    format: Format,
+    m: usize,
+    k: usize,
+    n: usize,
+    norm: bool,
+    addend: bool,
+}
+
+/// Run `case` with the lowering pass (`debug == false`) or without any late
+/// fusion (`debug == true`: a plain RmsNorm, an f32 activation and the
+/// kernel's inline quantizer), checking the plan is the one meant. Returns
+/// the output with the product's kernel and workgroup count.
+fn run_prequant_case(
+    case: PrequantCase,
+    packed: &[u8],
+    debug: bool,
+) -> (Vec<f32>, (meganeura::compile::Kernel, [u32; 3])) {
+    let PrequantCase {
+        format,
+        m,
+        k,
+        n,
+        norm,
+        addend,
+    } = case;
+    let mut rng = crate::support::data::Pcg::new(977 + (m * 31 + k) as u32);
+    let mut x: Vec<f32> = (0..m * k)
+        .map(|_| ((rng.next_u32() % 4001) as f32 - 2000.0) * 0.0007)
+        .collect();
+    // An all-zero block has no scale: both paths must leave it at zero.
+    x[(m - 1) * k + 96..(m - 1) * k + 128].fill(0.0);
+    let gamma: Vec<f32> = (0..k).map(|i| 0.5 + (i % 11) as f32 * 0.1).collect();
+    let residual: Vec<f32> = (0..m * n)
+        .map(|i| ((i % 19) as f32 - 9.0) * 0.125)
+        .collect();
+
+    let mut g = Graph::new();
+    let input = g.input("x", &[m, k]);
+    let activation = if norm {
+        let weight = g.parameter("gamma", &[k]);
+        g.rms_norm(input, weight, 1e-5)
+    } else {
+        input
+    };
+    let w = match format {
+        Format::Q40 => g.parameter_q40("w", &[k, n]),
+        Format::Q8 => g.parameter_q8("w", &[k, n]),
+        Format::Q4K => g.parameter_q4k("w", &[k, n]),
+        other => unreachable!("{other:?} is not part of this test"),
+    };
+    let product = g.matmul(activation, w);
+    let output = if addend {
+        let d = g.input("d", &[m, n]);
+        g.add(product, d)
+    } else {
+        product
+    };
+    g.set_outputs(vec![output]);
+
+    let mut config = crate::support::gpu::inference_config();
+    config.options.quantized_activations = true;
+    config.runtime.debug = debug;
+    let (mut session, _) = meganeura::build(&g, config);
+    let plan = session.plan();
+    let count = |entry: ShaderEntry| plan.dispatches.iter().filter(|d| d.shader == entry).count();
+    let product = plan
+        .dispatches
+        .iter()
+        .find(|d| d.gemv_int_dot() || d.is_small_batch_int_dot())
+        .unwrap_or_else(|| panic!("{case:?}: no integer-dot product"));
+    assert_eq!(product.is_small_batch_int_dot(), m > 1, "{case:?}");
+    assert!(
+        product.gemv_rmsnorm.is_none() && !product.gemv_swiglu,
+        "{case:?}"
+    );
+    assert_eq!(product.prequant_a, !debug, "{case:?} debug={debug}");
+    let plain_norms = plan
+        .dispatches
+        .iter()
+        .filter(|d| d.reduction().is_some())
+        .count();
+    let (standalone, fused) = (
+        count(ShaderEntry::QuantizeQ8_1),
+        count(ShaderEntry::RmsNormQuantizeQ8_1),
+    );
+    if debug {
+        assert_eq!((standalone, fused), (0, 0), "{case:?}");
+        assert_eq!(plain_norms, usize::from(norm), "{case:?}");
+    } else {
+        // The fused kernel replaces the RmsNorm; without a norm one
+        // standalone quantizer feeds the product.
+        assert_eq!(
+            (standalone, fused),
+            (usize::from(!norm), usize::from(norm)),
+            "{case:?}"
+        );
+        assert_eq!(plain_norms, 0, "{case:?}");
+    }
+    let kernel = (product.kernel.clone(), product.workgroups);
+    session.set_input("x", &x);
+    if norm {
+        session.set_parameter("gamma", &gamma);
+    }
+    if addend {
+        session.set_input("d", &residual);
+    }
+    session.set_parameter_packed("w", packed);
+    session.step();
+    session.wait();
+    let output = session.read_output(m * n);
+    assert!(
+        output.iter().all(|v| v.is_finite()),
+        "{case:?} debug={debug}: non-finite output"
+    );
+    (output, kernel)
+}
+
+/// A pre-quantized activation gives the outputs the inline quantizer gives.
+///
+/// The reference is the same graph in a debug session, which runs no late
+/// fusion: the generated RmsNorm writes f32 and the product quantizes it
+/// inline, at the kernel shape of the session under test. Both paths paste
+/// one quantizer fragment, and `RmsNormQuantizeQ8_1` repeats the generated
+/// norm step for step, so a Q8_1 record should hold the inline kernel's own
+/// `(d8, s8, quants)`. What can still differ is where a compiler is free to
+/// contract a product into a sum, and that decides how each case is held:
+///
+/// - **Q8 weights with no norm: bit for bit.** A block term is
+///   `d * (d8 * f32(sumi))`, with nothing to cancel. Its one fusable step is
+///   the accumulation, which
+///   `grouped_q8_sharing_preserves_tails_norm_and_residual` already holds to
+///   the bit between two kernels.
+/// - **Q4_0 and Q4_K weights: within `PREQUANT_ULP_TOLERANCE` of the largest
+///   output.** Their block terms subtract, `d8 * f32(sumi) - 8 * s8` and
+///   `a * (d8 * f32(sumi)) - b * s8`, and a compiler may contract either
+///   product into the subtraction. Nothing makes it choose alike in two
+///   kernels that differ in everything before that line, and the difference
+///   then sits a few ulp below a cancelled term.
+/// - **Behind a norm, any weights: the same tolerance.** The generated
+///   RmsNorm and the fused kernel both compute `sum += v * v` and
+///   `sum * inv_k + eps`, and a driver contracts them differently in the two
+///   kernels: Mesa on an Arc B570 moves 80 of 384 Q8 outputs by 1.9e-7 of the
+///   largest (M = 4, K = 1536).
+///
+/// With `MEGANEURA_SKIP_BIT_EXACT=1` the adapter may also reassociate the
+/// quantizer or the norm's sum, which can move a value across a rounding
+/// boundary; every case is then held to `PREQUANT_REASSOCIATED_TOLERANCE`.
+///
+/// K is 1536 and 8448: neither is a power of two, so `1 / K` is inexact, and
+/// 8448 gives 264 blocks, which takes the standalone quantizer past one
+/// workgroup and the fused norm and the 256-lane kernels around their strided
+/// loops a second time.
+#[test]
+fn prequant_q8_1_matches_inline_bitwise() {
+    /// Bound on a contraction difference, relative to the largest output:
+    /// about 17 ulp of it, and far below one quant rounding the other way.
+    const PREQUANT_ULP_TOLERANCE: f32 = 2.0e-6;
+    /// Bound where the adapter may reassociate: a few quants per column
+    /// rounding the other way.
+    const PREQUANT_REASSOCIATED_TOLERANCE: f32 = 1.0e-3;
+
+    let case = |format, m, k, n, norm, addend| PrequantCase {
+        format,
+        m,
+        k,
+        n,
+        norm,
+        addend,
+    };
+    let formats = [Format::Q8, Format::Q40, Format::Q4K];
+    let mut cases = Vec::new();
+    for format in formats {
+        // A standalone quantizer ahead of a wide GEMV (grouped for Q8).
+        cases.push(case(format, 1, 1536, 4096, false, false));
+        cases.push(case(format, 1, 8448, 4096, false, false));
+        // A norm that does not fold into a fused-add GEMV: the fused
+        // quantizer ahead of the single-group kernels.
+        cases.push(case(format, 1, 8448, 64, true, true));
+    }
+    for format in [Format::Q8, Format::Q40] {
+        // A norm ahead of a head too wide to fold it.
+        cases.push(case(format, 1, 1536, 8192, true, false));
+        // SmallBatchIntDot behind the standalone and the fused quantizer.
+        cases.push(case(format, 4, 1536, 1024, false, false));
+        cases.push(case(format, 8, 8448, 1024, false, true));
+        for k in [1536, 8448] {
+            cases.push(case(format, 4, k, 96, true, false));
+            cases.push(case(format, 8, k, 96, true, true));
+        }
+    }
+
+    let exact = !skip_bit_exact();
+    for case in cases {
+        let (packed, _) = weight(case.format, case.k, case.n, 613);
+        let (got, kernel) = run_prequant_case(case, &packed, false);
+        let (want, inline_kernel) = run_prequant_case(case, &packed, true);
+        // One kernel shape in both runs, or the sums differ in order.
+        assert_eq!(kernel, inline_kernel, "{case:?}");
+        let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(scale > 0.0, "{case:?}: the reference is all zero");
+        let differing = got
+            .iter()
+            .zip(&want)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        let worst = max_abs_diff(&got, &want) / scale;
+        if differing != 0 {
+            eprintln!(
+                "{case:?}: {differing} of {} outputs differ from inline, at most {worst:e} of the largest",
+                got.len()
+            );
+        }
+        if exact && case.format == Format::Q8 && !case.norm {
+            assert_eq!(
+                differing, 0,
+                "{case:?}: pre-quantized Q8 outputs differ from inline, at most {worst:e} of the largest"
+            );
+        }
+        let tolerance = if exact {
+            PREQUANT_ULP_TOLERANCE
+        } else {
+            PREQUANT_REASSOCIATED_TOLERANCE
+        };
+        assert!(
+            worst <= tolerance,
+            "{case:?}: pre-quantized outputs are {worst:e} of the largest from inline (limit {tolerance:e})"
+        );
+    }
+}
+
+/// A GEMV the pass rewrote stays in the tuner, as its own class on its Q8_1
+/// buffer: every challenger is qualified against the incumbent on valid
+/// records, and the tuned plan still computes the product.
+#[test]
+fn prequant_q8_1_gemv_is_tuned_on_its_record_buffer() {
+    for format in [Format::Q8, Format::Q40, Format::Q4K] {
+        let (k, n) = (256usize, 4096usize);
+        let (packed, _) = weight(format, k, n, 431);
+        let a = activation(k);
+        let (_, lo, hi) = int_dot_reference(format, &a, &packed, k, n);
+        let scale = lo
+            .iter()
+            .chain(&hi)
+            .fold(0.0f32, |m, &v| m.max(v.abs()))
+            .max(1.0);
+
+        let mut g = Graph::new();
+        let x = g.input("x", &[1, k]);
+        let w = match format {
+            Format::Q40 => g.parameter_q40("w", &[k, n]),
+            Format::Q8 => g.parameter_q8("w", &[k, n]),
+            Format::Q4K => g.parameter_q4k("w", &[k, n]),
+            other => unreachable!("{other:?} is not part of this test"),
+        };
+        let y = g.matmul(x, w);
+        g.set_outputs(vec![y]);
+        let mut cfg = crate::support::gpu::inference_config();
+        cfg.options.quantized_activations = true;
+        let (mut session, _) = meganeura::build(&g, cfg);
+        let rewritten = |session: &Session| {
+            let plan = session.plan();
+            let quantizer = plan
+                .dispatches
+                .iter()
+                .find(|d| d.shader == ShaderEntry::QuantizeQ8_1)
+                .unwrap_or_else(|| panic!("{format:?}: no QuantizeQ8_1"));
+            let gemv = plan
+                .dispatches
+                .iter()
+                .find(|d| d.gemv_int_dot())
+                .unwrap_or_else(|| panic!("{format:?}: no integer-dot GEMV"));
+            assert!(gemv.prequant_a, "{format:?}");
+            assert_eq!(gemv.input_buffers[0], quantizer.output_buffer, "{format:?}");
+            gemv.kernel.clone()
+        };
+        let initial = rewritten(&session);
+        session.set_input("x", &a);
+        session.set_parameter_packed("w", &packed);
+
+        let report = session
+            .tune_with(meganeura::TuneOptions {
+                // A ceiling, not an expectation: CI shares the GPU among
+                // concurrent tests, and the checks need the class searched.
+                max_time: std::time::Duration::from_secs(60),
+                sample_pairs: 4,
+                dispatches_per_sample: 1,
+                ..crate::support::sequential_tuning()
+            })
+            .expect("pre-quantized GEMV tuning should succeed");
+        // The GEMV is the plan's one tunable dispatch; only the quantizer
+        // ahead of it is left out.
+        assert_eq!(report.eligible_classes, 1, "{format:?}: {report:?}");
+        assert_eq!(report.excluded_dispatches, 1, "{format:?}");
+        assert!(!report.time_budget_exhausted, "{format:?}");
+        assert!(!report.outcomes.is_empty(), "{format:?}");
+        for outcome in &report.outcomes {
+            assert!(outcome.class.gemv_prequant, "{format:?}: {outcome:?}");
+            assert_eq!(
+                outcome.class.binding_bytes[0],
+                k / 32 * 40,
+                "{format:?}: the class is sized for f32"
+            );
+            assert!(outcome.qualified, "{format:?}: {outcome:?}");
+        }
+        // Q8 has grouped challengers as well; each one was compiled with the
+        // pre-quantized path and agreed with the incumbent.
+        let grouped = report.outcomes.iter().any(|o| {
+            matches!(o.candidate, meganeura::MatmulTile::Gemv(shape) if shape.column_groups > 1)
+                || matches!(o.initial, meganeura::MatmulTile::Gemv(shape) if shape.column_groups > 1)
+        });
+        assert_eq!(grouped, format == Format::Q8, "{format:?}");
+
+        let tuned = rewritten(&session);
+        session.step();
+        session.wait();
+        let got = session.read_output(n);
+        if let Some(why) = within_envelope(&got, &lo, &hi, scale * 2.0e-5) {
+            panic!("{format:?} tuned from {initial:?} to {tuned:?}: {why}");
         }
     }
 }

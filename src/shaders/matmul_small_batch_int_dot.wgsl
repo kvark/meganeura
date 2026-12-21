@@ -8,6 +8,10 @@
 // quantization across 32 output columns. Each thread then loads its weight
 // block once into registers and reuses it across all M rows with scalar
 // register accumulators (`acc0..acc7`, no dynamic array indexing).
+//
+// With `prequant_a` the rows arrive as Q8_1 records (`quantize_q8_1.wgsl`):
+// each thread reads its block's record from `matrix_a`, and the quantization,
+// its workgroup memory and both barriers of a tile drop out.
 
 struct Params {
     m: u32,

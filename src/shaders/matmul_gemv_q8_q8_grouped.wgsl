@@ -2,6 +2,9 @@
 // Only the first contiguous lane group packs A. All groups reach the barriers,
 // including inactive output/K tails; each group reduces its own F32 dot sum.
 // The single-column-group kernel keeps its existing barrier-free quantizer.
+// With `prequant_a` the activation arrives as Q8_1 records: every lane loads
+// its block from `matrix_a`, and the packing, its workgroup memory and both
+// barriers drop out.
 struct Params {
     m: u32,
     n: u32,

@@ -1042,10 +1042,20 @@ pub fn generate_module(group: ShaderGroup, knobs: MatmulKnobs) -> ShaderModule {
             ShaderModule::new(include_str!("shaders/chunked_relative_attention.wgsl"))
         }
         ShaderGroup::PrefixLast => ShaderModule::new(include_str!("shaders/prefix_last.wgsl")),
-        ShaderGroup::QuantizeQ8_1 => ShaderModule::new(include_str!("shaders/quantize_q8_1.wgsl")),
-        ShaderGroup::RmsNormQuantizeQ8_1 => {
-            ShaderModule::new(include_str!("shaders/rmsnorm_quantize_q8_1.wgsl"))
-        }
+        ShaderGroup::QuantizeQ8_1 => ShaderModule::new(&preprocess(
+            include_str!("shaders/quantize_q8_1.wgsl"),
+            &[(
+                "$Q8_1_QUANTIZE_BLOCK",
+                &q8_1_quantize_block("src[abase + $I]", "dst[out_base + 2u + j] = word;", true),
+            )],
+        )),
+        ShaderGroup::RmsNormQuantizeQ8_1 => ShaderModule::new(&preprocess(
+            include_str!("shaders/rmsnorm_quantize_q8_1.wgsl"),
+            &[(
+                "$Q8_1_QUANTIZE_BLOCK",
+                &q8_1_quantize_block("vals[$I]", "dst[out_base + 2u + j] = word;", true),
+            )],
+        )),
         ShaderGroup::RoPEDynamic => ShaderModule::new(
             &include_str!("shaders/rope_dynamic.wgsl").replace("$PARAMS", ROPE_PARAMS_WGSL),
         ),
@@ -3118,6 +3128,80 @@ fn generate_gemv(
     }
 }
 
+/// The Q8_1 quantizer of one 32-element activation block: the only copy of the
+/// scale (`amax / 127`), its guarded reciprocal and the round-and-clamp, pasted
+/// into every kernel that quantizes, inline or standalone.
+///
+/// `elem` is the WGSL expression of block element `$I`, and `store_word`
+/// stores `word`, the packed int8s `4j..4j+3`. The fragment leaves `d8` in
+/// scope and, when `qsum` is set, the sum of the quants as `qsum` for the
+/// caller's `s8 = d8 * f32(qsum)`.
+fn q8_1_quantize_block(elem: &str, store_word: &str, qsum: bool) -> String {
+    let (qsum_decl, qsum_add) = if qsum {
+        ("        var qsum = 0;", "                qsum += q;")
+    } else {
+        ("", "")
+    };
+    preprocess(
+        include_str!("shaders/q8_1_quantize_block.wgsl"),
+        &[
+            ("$Q8_1_ELEM_I", &elem.replace("$I", "i")),
+            ("$Q8_1_ELEM_JB", &elem.replace("$I", "j * 4u + b")),
+            ("$Q8_1_STORE_WORD", store_word),
+            ("$Q8_1_QSUM_DECL", qsum_decl),
+            ("$Q8_1_QSUM_ADD", qsum_add),
+        ],
+    )
+}
+
+/// Whether the integer-dot GEMV kernel of `group` for `format` at `shape` has
+/// a path that reads its activation as pre-quantized Q8_1 records
+/// (`Dispatch::prequant_a`) instead of quantizing an f32 row inline.
+///
+/// This is the one list of such kernels. The lowering pass rewrites only the
+/// consumers it accepts, the tuner proposes only the shapes it accepts, and
+/// [`generate_module_gemv_int_dot`] refuses anything else. A template added
+/// without the path (a new grouped kernel, say) is absent here until it gains
+/// one, so its dispatches keep quantizing inline.
+pub(crate) fn gemv_int_dot_reads_q8_1(
+    group: ShaderGroup,
+    format: WeightFormat,
+    shape: GemvShape,
+) -> bool {
+    matches!(group, ShaderGroup::MatMulGemv | ShaderGroup::MatMulGemvAdd)
+        && match format {
+            // `matmul_gemv_q8_q8.wgsl` and `matmul_gemv_q8_q8_grouped.wgsl`.
+            WeightFormat::Q8 => true,
+            // `matmul_gemv_q40_q8.wgsl` and `matmul_gemv_qk_q8.wgsl`: the
+            // single-group templates only.
+            WeightFormat::Q40
+            | WeightFormat::Q4K
+            | WeightFormat::Q5K
+            | WeightFormat::Q6K
+            | WeightFormat::Q3K => shape.column_groups == 1,
+            _ => false,
+        }
+}
+
+/// The same for the small-batch integer-dot matmul, whose one template
+/// carries the path for both of its weight formats.
+pub(crate) fn small_batch_int_dot_reads_q8_1(group: ShaderGroup, format: WeightFormat) -> bool {
+    matches!(group, ShaderGroup::MatMul | ShaderGroup::MatMulAdd)
+        && matches!(format, WeightFormat::Q40 | WeightFormat::Q8)
+}
+
+/// Panic unless `template` declares its activation binding through
+/// `$MATRIX_A_TYPE` and loads blocks through one of `loads`. Substituting into
+/// a template without them changes nothing, and the kernel would then decode
+/// Q8_1 records as f32 or fail to parse.
+fn require_q8_1_placeholders(template: &str, loads: &[&str], kernel: &str) {
+    assert!(
+        template.contains("$MATRIX_A_TYPE") && loads.iter().any(|load| template.contains(load)),
+        "the {kernel} template has no pre-quantized Q8_1 placeholders \
+         ($MATRIX_A_TYPE and one of {loads:?})",
+    );
+}
+
 /// The Q8_1-activation, integer-dot GEMV at an explicit shape.
 ///
 /// The weight format selects the kernel: GGML Q4_0 feeds
@@ -3129,7 +3213,9 @@ fn generate_gemv(
 /// `packed_dot` selects the hardware `dot4I8Packed` (DP4A) intrinsic where
 /// the device reports `shader_integer_dot_product`; other devices run the
 /// exact scalar expansion of the same integer arithmetic. `norm` folds an
-/// RmsNorm prologue in, matching the non-integer fused form.
+/// RmsNorm prologue in, matching the non-integer fused form. `prequant` reads
+/// the activation as Q8_1 records where [`gemv_int_dot_reads_q8_1`] holds, and
+/// panics elsewhere.
 pub(crate) fn generate_module_gemv_int_dot(
     group: ShaderGroup,
     format: WeightFormat,
@@ -3139,6 +3225,12 @@ pub(crate) fn generate_module_gemv_int_dot(
     swiglu: bool,
     prequant: bool,
 ) -> ShaderModule {
+    assert!(
+        !prequant || gemv_int_dot_reads_q8_1(group, format, shape),
+        "no pre-quantized Q8_1 path for the {group:?} {format:?} integer-dot GEMV \
+         with {} column groups",
+        shape.column_groups,
+    );
     assert!(
         shape.column_groups == 1 || (format == WeightFormat::Q8 && !swiglu),
         "grouped integer-dot GEMV requires non-SwiGLU Q8 weights",
@@ -3208,43 +3300,15 @@ pub(crate) fn generate_module_gemv_int_dot(
     } else {
         ("", include_str!("shaders/matmul_gemv_int_dot_a.wgsl"), "")
     };
-    const INLINE_LOAD_A_S8: &str = r#"        // Quantize this block of the activation to Q8_1.
-        let abase = blk * 32u;
-        var amax = 0.0;
-        for (var i = 0u; i < 32u; i++) {
-            amax = max(amax, abs(a_val(abase + i)));
-        }
-        let d8 = amax / 127.0;
-        let inv = select(0.0, 1.0 / d8, amax > 0.0);
-        var u: array<u32, 8>;
-        var qsum = 0;
-        for (var j = 0u; j < 8u; j++) {
-            var word = 0u;
-            for (var b = 0u; b < 4u; b++) {
-                let q = clamp(i32(round(a_val(abase + j * 4u + b) * inv)), -127, 127);
-                qsum += q;
-                word |= (bitcast<u32>(q) & 0xFFu) << (b * 8u);
-            }
-            u[j] = word;
-        }
-        let s8 = d8 * f32(qsum);"#;
-    const INLINE_LOAD_A_NO_S8: &str = r#"        // Quantize this block of the activation to Q8_1.
-        let abase = blk * 32u;
-        var amax = 0.0;
-        for (var i = 0u; i < 32u; i++) {
-            amax = max(amax, abs(a_val(abase + i)));
-        }
-        let d8 = amax / 127.0;
-        let inv = select(0.0, 1.0 / d8, amax > 0.0);
-        var u: array<u32, 8>;
-        for (var j = 0u; j < 8u; j++) {
-            var word = 0u;
-            for (var b = 0u; b < 4u; b++) {
-                let q = clamp(i32(round(a_val(abase + j * 4u + b) * inv)), -127, 127);
-                word |= (bitcast<u32>(q) & 0xFFu) << (b * 8u);
-            }
-            u[j] = word;
-        }"#;
+    if prequant {
+        require_q8_1_placeholders(
+            base,
+            &["$LOAD_A_BLOCK", "$GROUPED_A_FETCH"],
+            "integer-dot GEMV",
+        );
+    }
+    // Only Q8 weights have no bias to remove, so only they skip `s8`.
+    let needs_s8 = format != WeightFormat::Q8;
     const PREQUANT_LOAD_A_S8: &str = r#"        let qbase = blk * 10u;
         let d8 = bitcast<f32>(matrix_a[qbase]);
         let s8 = bitcast<f32>(matrix_a[qbase + 1u]);
@@ -3261,26 +3325,6 @@ pub(crate) fn generate_module_gemv_int_dot(
     const GROUPED_SHARED_INLINE: &str = r#"var<workgroup> a_scale: array<f32, LANES>;
 // Consecutive packing lanes write consecutive words at each byte position.
 var<workgroup> a_quant: array<u32, 8u * LANES>;"#;
-    const GROUPED_LOAD_INLINE: &str = r#"        if column_group == 0u && blk < blocks {
-            // Preserve the inline Q8_1 quantizer's scale, reciprocal and RNE.
-            let abase = blk * 32u;
-            var amax = 0.0;
-            for (var i = 0u; i < 32u; i++) {
-                amax = max(amax, abs(a_val(abase + i)));
-            }
-            let d8 = amax / 127.0;
-            let inv = select(0.0, 1.0 / d8, amax > 0.0);
-            a_scale[lane] = d8;
-            for (var j = 0u; j < 8u; j++) {
-                var word = 0u;
-                for (var b = 0u; b < 4u; b++) {
-                    let q = clamp(i32(round(a_val(abase + j * 4u + b) * inv)), -127, 127);
-                    word |= (bitcast<u32>(q) & 0xFFu) << (b * 8u);
-                }
-                a_quant[j * LANES + lane] = word;
-            }
-        }
-        workgroupBarrier();"#;
     const GROUPED_FETCH_INLINE: &str = r#"            let d8 = a_scale[lane];
             var u: array<u32, 8>;
             for (var j = 0u; j < 8u; j++) {
@@ -3293,29 +3337,52 @@ var<workgroup> a_quant: array<u32, 8u * LANES>;"#;
                 u[j] = matrix_a[qbase + 2u + j];
             }"#;
     let matrix_a_type = if prequant { "u32" } else { "f32" };
-    let load_a_block = match (prequant, format) {
-        (true, WeightFormat::Q8) => PREQUANT_LOAD_A_NO_S8,
-        (true, _) => PREQUANT_LOAD_A_S8,
-        (false, WeightFormat::Q8) => INLINE_LOAD_A_NO_S8,
-        (false, _) => INLINE_LOAD_A_S8,
+    let load_a_block = if prequant {
+        if needs_s8 {
+            PREQUANT_LOAD_A_S8
+        } else {
+            PREQUANT_LOAD_A_NO_S8
+        }
+        .to_string()
+    } else {
+        format!(
+            "        let abase = blk * 32u;\n        var u: array<u32, 8>;\n{}{}",
+            q8_1_quantize_block("a_val(abase + $I)", "u[j] = word;", needs_s8),
+            if needs_s8 {
+                "        let s8 = d8 * f32(qsum);"
+            } else {
+                ""
+            },
+        )
     };
     let (grouped_shared, grouped_load, grouped_fetch, grouped_barrier) = if prequant {
-        ("", "", GROUPED_FETCH_PREQUANT, "")
+        ("", String::new(), GROUPED_FETCH_PREQUANT, "")
     } else {
         (
             GROUPED_SHARED_INLINE,
-            GROUPED_LOAD_INLINE,
+            // The first lane group quantizes the tile for every group.
+            format!(
+                "        if column_group == 0u && blk < blocks {{\n            \
+                 let abase = blk * 32u;\n{}            a_scale[lane] = d8;\n        }}\n        \
+                 workgroupBarrier();",
+                q8_1_quantize_block(
+                    "a_val(abase + $I)",
+                    "a_quant[j * LANES + lane] = word;",
+                    false,
+                ),
+            ),
             GROUPED_FETCH_INLINE,
-            "        workgroupBarrier();",
+            "        // All readers finish before the packing group overwrites the tile.\n        \
+             workgroupBarrier();",
         )
     };
     let source = preprocess(
         base,
         &[
             ("$MATRIX_A_TYPE", matrix_a_type),
-            ("$LOAD_A_BLOCK", load_a_block),
+            ("$LOAD_A_BLOCK", &load_a_block),
             ("$GROUPED_A_SHARED_DECL", grouped_shared),
-            ("$GROUPED_A_LOAD", grouped_load),
+            ("$GROUPED_A_LOAD", &grouped_load),
             ("$GROUPED_A_FETCH", grouped_fetch),
             ("$GROUPED_A_BARRIER", grouped_barrier),
             ("$PACKED_DOT_HELPER", dot_helpers),
@@ -3346,6 +3413,18 @@ pub(crate) fn generate_module_small_batch_int_dot(
     packed_dot: bool,
     prequant: bool,
 ) -> ShaderModule {
+    let template = include_str!("shaders/matmul_small_batch_int_dot.wgsl");
+    if prequant {
+        assert!(
+            small_batch_int_dot_reads_q8_1(group, format),
+            "no pre-quantized Q8_1 path for the {group:?} {format:?} small-batch integer-dot matmul",
+        );
+        require_q8_1_placeholders(
+            template,
+            &["$SB_BLOCK_ROW_DOT"],
+            "small-batch integer-dot matmul",
+        );
+    }
     let dot_helpers = if packed_dot {
         include_str!("shaders/matmul_gemv_int_dot_packed.wgsl")
     } else {
@@ -3395,9 +3474,7 @@ fn load_block(col: u32, blocks: u32, blk: u32) -> BlockW {
     let (
         weight_helpers,
         a_s8_decl,
-        s8_init,
-        s8_accum,
-        s8_store,
+        inline_s8_store,
         dot_fn,
         scale_term_inline,
         scale_term_prequant,
@@ -3408,8 +3485,6 @@ fn load_block(col: u32, blocks: u32, blk: u32) -> BlockW {
                 include_str!("shaders/matmul_gemv_q40_helpers.wgsl")
             ),
             "var<workgroup> a_s8: array<f32, MAX_M * LANES>;",
-            "            var qsum = 0;",
-            "                    qsum += q;",
             "            a_s8[slot] = d8 * f32(qsum);",
             "dot_q4_q8_packed",
             "a_d8[slot] * f32(sumi) - 8.0 * a_s8[slot]",
@@ -3417,8 +3492,6 @@ fn load_block(col: u32, blocks: u32, blk: u32) -> BlockW {
         ),
         WeightFormat::Q8 => (
             Q8_LOAD_BLOCK.to_string(),
-            "",
-            "",
             "",
             "",
             "dot_q8_q8_packed",
@@ -3447,30 +3520,18 @@ $A_S8_DECL"#;
     sumi += $DOT_FN(w.w6, matrix_a[qbase + 8u]) + $DOT_FN(w.w7, matrix_a[qbase + 9u]);
     return w.dw * ($SCALE_TERM);
 }"#;
-    const SB_TILE_QUANT_INLINE: &str = r#"        let q_blk = tile + q_lane;
-        if q_row < m && q_blk < blocks {
-            let abase = q_row * k + q_blk * 32u;
-            var amax = 0.0;
-            for (var i = 0u; i < 32u; i++) {
-                amax = max(amax, abs(matrix_a[abase + i]));
-            }
-            let d8 = amax / 127.0;
-            let inv = select(0.0, 1.0 / d8, amax > 0.0);
-            let slot = q_row * LANES + q_lane;
-$QUANT_S8_INIT
-            for (var j = 0u; j < 8u; j++) {
-                var word = 0u;
-                for (var b = 0u; b < 4u; b++) {
-                    let q = clamp(i32(round(matrix_a[abase + j * 4u + b] * inv)), -127, 127);
-$QUANT_S8_ACCUM
-                    word |= (bitcast<u32>(q) & 0xFFu) << (b * 8u);
-                }
-                a_q[slot * 8u + j] = word;
-            }
-            a_d8[slot] = d8;
-$QUANT_S8_STORE
-        }
-        workgroupBarrier();"#;
+    // The first `M * LANES` threads quantize the tile's blocks of every row.
+    let sb_tile_quant_inline = format!(
+        "        let q_blk = tile + q_lane;\n        if q_row < m && q_blk < blocks {{\n            \
+         let abase = q_row * k + q_blk * 32u;\n            \
+         let slot = q_row * LANES + q_lane;\n{}            a_d8[slot] = d8;\n{inline_s8_store}\n        \
+         }}\n        workgroupBarrier();",
+        q8_1_quantize_block(
+            "matrix_a[abase + $I]",
+            "a_q[slot * 8u + j] = word;",
+            format == WeightFormat::Q40,
+        ),
+    );
     let matrix_a_type = if prequant { "u32" } else { "f32" };
     let (sb_shared, sb_row_dot, sb_tile_quant, sb_tile_barrier, scale_term) = if prequant {
         ("", SB_BLOCK_ROW_DOT_PREQUANT, "", "", scale_term_prequant)
@@ -3478,13 +3539,13 @@ $QUANT_S8_STORE
         (
             SB_SHARED_INLINE,
             SB_BLOCK_ROW_DOT_INLINE,
-            SB_TILE_QUANT_INLINE,
+            sb_tile_quant_inline.as_str(),
             "        workgroupBarrier();",
             scale_term_inline,
         )
     };
     let source = preprocess(
-        include_str!("shaders/matmul_small_batch_int_dot.wgsl"),
+        template,
         &[
             ("$MATRIX_A_TYPE", matrix_a_type),
             ("$SB_A_SHARED_DECL", sb_shared),
@@ -3496,9 +3557,6 @@ $QUANT_S8_STORE
             ("$ADDEND_DECL", addend_decl),
             ("$ADDEND", addend),
             ("$A_S8_DECL", a_s8_decl),
-            ("$QUANT_S8_INIT", s8_init),
-            ("$QUANT_S8_ACCUM", s8_accum),
-            ("$QUANT_S8_STORE", s8_store),
             ("$DOT_FN", dot_fn),
             ("$SCALE_TERM", scale_term),
         ],
@@ -5741,6 +5799,11 @@ mod tests {
                         }
                         for packed_dot in [true, false] {
                             for (norm, prequant) in [(false, false), (true, false), (false, true)] {
+                                // Kernels without a pre-quantized path are
+                                // never asked for one.
+                                if prequant && !gemv_int_dot_reads_q8_1(group, format, shape) {
+                                    continue;
+                                }
                                 let module = generate_module_gemv_int_dot(
                                     group, format, shape, packed_dot, norm, false, prequant,
                                 );
@@ -5794,6 +5857,131 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every kernel [`gemv_int_dot_reads_q8_1`] lists validates with a Q8_1
+    /// activation binding and no quantizer of its own, and its inline form
+    /// pastes the shared quantizer exactly once.
+    #[test]
+    fn prequant_int_dot_gemv_kernels_read_records_and_do_not_quantize() {
+        let flags = naga::valid::ValidationFlags::all() ^ naga::valid::ValidationFlags::BINDINGS;
+        let caps = naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32;
+        let quantizer = "let d8 = amax / 127.0;";
+        let mut listed = 0;
+        for group in [ShaderGroup::MatMulGemv, ShaderGroup::MatMulGemvAdd] {
+            for format in [
+                WeightFormat::Q40,
+                WeightFormat::Q8,
+                WeightFormat::Q4K,
+                WeightFormat::Q5K,
+                WeightFormat::Q6K,
+                WeightFormat::Q3K,
+            ] {
+                for (threads, column_groups) in [(256, 1), (32, 1), (32, 4), (32, 8)] {
+                    let shape = GemvShape {
+                        threads,
+                        reduction: GemvReduction::Tree,
+                        bt_rows: 1,
+                        column_groups,
+                    };
+                    let reads = gemv_int_dot_reads_q8_1(group, format, shape);
+                    assert_eq!(
+                        reads,
+                        column_groups == 1 || format == WeightFormat::Q8,
+                        "{group:?} {format:?} {shape:?}"
+                    );
+                    if !reads {
+                        continue;
+                    }
+                    listed += 1;
+                    for prequant in [false, true] {
+                        let module = generate_module_gemv_int_dot(
+                            group, format, shape, true, false, false, prequant,
+                        );
+                        naga::valid::Validator::new(flags, caps)
+                            .validate(&module.module)
+                            .unwrap_or_else(|e| {
+                                panic!("{group:?} {format:?} {shape:?} prequant={prequant}: {e:#?}")
+                            });
+                        assert!(!module.source.contains('$'), "{format:?} {shape:?}");
+                        assert_eq!(
+                            module.source.matches(quantizer).count(),
+                            usize::from(!prequant),
+                            "{group:?} {format:?} {shape:?} prequant={prequant}"
+                        );
+                        assert_eq!(
+                            module.source.contains("var<storage> matrix_a: array<u32>;"),
+                            prequant,
+                            "{group:?} {format:?} {shape:?}"
+                        );
+                        assert_eq!(
+                            module.source.contains("bitcast<f32>(matrix_a[qbase])"),
+                            prequant,
+                            "{group:?} {format:?} {shape:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(listed, 2 * (4 + 5 * 2));
+        // No other kernel has the path.
+        let single = GemvShape::initial(ShaderGroup::MatMulGemv);
+        for (group, format) in [
+            (ShaderGroup::MatMulGemv, WeightFormat::F32),
+            (ShaderGroup::MatMulGemv, WeightFormat::F16),
+            (ShaderGroup::MatMulGemv, WeightFormat::Q4),
+            (ShaderGroup::MatMulGemvBT, WeightFormat::Q8),
+            (ShaderGroup::MatMul, WeightFormat::Q8),
+        ] {
+            assert!(!gemv_int_dot_reads_q8_1(group, format, single));
+        }
+        assert!(!small_batch_int_dot_reads_q8_1(
+            ShaderGroup::MatMul,
+            WeightFormat::Q4K
+        ));
+        assert!(!small_batch_int_dot_reads_q8_1(
+            ShaderGroup::MatMulGemv,
+            WeightFormat::Q8
+        ));
+    }
+
+    /// Asking a kernel outside the list for a pre-quantized activation fails
+    /// in code generation with the reason, before any WGSL is parsed.
+    #[test]
+    #[should_panic(expected = "no pre-quantized Q8_1 path")]
+    fn prequant_request_for_a_grouped_q40_gemv_panics() {
+        generate_module_gemv_int_dot(
+            ShaderGroup::MatMulGemv,
+            WeightFormat::Q40,
+            GemvShape {
+                threads: 32,
+                reduction: GemvReduction::Tree,
+                bt_rows: 1,
+                column_groups: 8,
+            },
+            true,
+            false,
+            false,
+            true,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "no pre-quantized Q8_1 path")]
+    fn prequant_request_for_a_kquant_small_batch_panics() {
+        generate_module_small_batch_int_dot(ShaderGroup::MatMul, WeightFormat::Q4K, true, true);
+    }
+
+    /// A listed kernel whose template lost its placeholders fails too: the
+    /// SwiGLU template stands in for one, having no pre-quantized path.
+    #[test]
+    #[should_panic(expected = "no pre-quantized Q8_1 placeholders")]
+    fn prequant_template_without_placeholders_panics() {
+        require_q8_1_placeholders(
+            include_str!("shaders/matmul_gemv_int_dot_swiglu.wgsl"),
+            &["$LOAD_A_BLOCK", "$GROUPED_A_FETCH"],
+            "SwiGLU integer-dot GEMV",
+        );
     }
 
     #[test]

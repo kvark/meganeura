@@ -2891,6 +2891,14 @@ fn fuse_reduction_chains(plan: &mut ExecutionPlan) {
     }
 }
 
+/// The factor the generated RmsNorm multiplies a row's sum of squares by.
+/// `RmsNormQuantizeQ8_1` takes the same f32 as a uniform, so the two kernels
+/// compute one mean; dividing by `f32(cols)` on the GPU would round another
+/// way when `cols` is not a power of two.
+pub(crate) fn rmsnorm_inv_cols(cols: u32) -> f32 {
+    1.0 / cols as f32
+}
+
 fn rmsnorm_kernel(cols: u32, eps: f32) -> ReductionKernel {
     use crate::schedule::{PointwiseDAG, Pw, ReduceOp, ReductionEpilogue, ReductionKernel};
 
@@ -2917,7 +2925,7 @@ fn rmsnorm_kernel(cols: u32, eps: f32) -> ReductionKernel {
     //   2 = sum_of_squares   (reduced scalar, always last)
     //
     // Computes: src * rsqrt(sum_sq * inv_cols + eps) * weight
-    let inv_cols = Pw::const_f32(1.0 / cols as f32);
+    let inv_cols = Pw::const_f32(rmsnorm_inv_cols(cols));
     let eps_c = Pw::const_f32(eps);
     let epilogue_dag = PointwiseDAG {
         n_inputs: 3,
@@ -3192,6 +3200,13 @@ const PREQUANT_GEMV_MIN_TOTAL_N: u32 = 4096;
 /// consumers sharing an activation buffer before inserting `QuantizeQ8_1`.
 const PREQUANT_SMALL_BATCH_MIN_TOTAL_N: u32 = 1024;
 
+/// `(m, n, k, small_batch)` of a dispatch the pass may hand a Q8_1 buffer.
+///
+/// The kernel the dispatch selects must have a pre-quantized path:
+/// [`crate::codegen::gemv_int_dot_reads_q8_1`] for a GEMV at its weight format
+/// and column grouping, `small_batch_int_dot_reads_q8_1` for the small-batch
+/// matmul. A consumer on any other kernel keeps reading f32 and quantizing
+/// inline, and so does one whose GEMV already folds a norm or a SwiGLU.
 fn is_prequant_eligible(d: &Dispatch) -> Option<(u32, u32, u32, bool)> {
     if d.prequant_a
         || d.gemv_rmsnorm.is_some()
@@ -3205,12 +3220,13 @@ fn is_prequant_eligible(d: &Dispatch) -> Option<(u32, u32, u32, bool)> {
     {
         return None;
     }
-    let small_batch = d.is_small_batch_int_dot();
+    let group = d.shader.shader_group();
+    let small_batch = d.is_small_batch_int_dot()
+        && crate::codegen::small_batch_int_dot_reads_q8_1(group, d.weight_format);
     let gemv = d.gemv_int_dot()
-        && matches!(
-            d.shader,
-            ShaderEntry::MatMulGemv | ShaderEntry::MatMulGemvAdd
-        );
+        && d.gemv_shape().is_some_and(|shape| {
+            crate::codegen::gemv_int_dot_reads_q8_1(group, d.weight_format, shape)
+        });
     if !small_batch && !gemv {
         return None;
     }
@@ -3233,6 +3249,14 @@ fn is_prequant_eligible(d: &Dispatch) -> Option<(u32, u32, u32, bool)> {
 /// `ShaderEntry::RmsNormQuantizeQ8_1` (zero extra dispatches or barriers).
 /// Otherwise a single `ShaderEntry::QuantizeQ8_1` dispatch is inserted before
 /// the first consumer whenever the combined output width crosses the threshold.
+///
+/// The pass runs after `fuse_rmsnorm_into_gemv` and `fuse_swiglu_into_gemv`
+/// and leaves their GEMVs alone, so in a pre-norm decoder it reaches what
+/// those folds decline: a wide Q4_0 or Q8 product behind a norm (a vocabulary
+/// head, a wide gate/up GEMV without the SwiGLU fold), fused-add GEMVs and
+/// small-batch matmuls. Only kernels with a pre-quantized path are rewritten
+/// (see `is_prequant_eligible`); any other reader of the buffer keeps the
+/// f32 values.
 pub fn prequantize_int_dot_activations(plan: &mut ExecutionPlan) {
     use std::collections::{BTreeMap, HashMap};
 
@@ -5337,6 +5361,126 @@ mod tests {
                 .iter()
                 .all(|d| d.shader != ShaderEntry::QuantizeQ8_1 && !d.prequant_a)
         );
+    }
+
+    /// A consumer whose kernel has no pre-quantized template keeps its f32
+    /// activation and its inline quantizer, whatever its siblings do. No
+    /// compile option selects a grouped Q4_0 integer-dot GEMV at this
+    /// revision, so the test installs the shape a later default would.
+    #[test]
+    fn prequantize_int_dot_activations_skips_kernels_without_a_q8_1_path() {
+        let compile_opts = CompileOptions {
+            quantized_activations: true,
+            ..CompileOptions::default()
+        };
+        let grouped = Kernel::Gemv {
+            shape: crate::codegen::GemvShape {
+                threads: 32,
+                reduction: crate::codegen::GemvReduction::Tree,
+                bt_rows: 1,
+                column_groups: 8,
+            },
+            integer_dot: true,
+        };
+        let gemvs = |plan: &ExecutionPlan| -> Vec<usize> {
+            (0..plan.dispatches.len())
+                .filter(|&i| plan.dispatches[i].gemv_int_dot())
+                .collect()
+        };
+
+        // Three Q4_0 siblings of one input: the grouped one is skipped and
+        // the other two, 4096 columns together, still share a quantizer.
+        let mut g = Graph::new();
+        let x = g.input("x", &[1, 512]);
+        let outputs = ["a", "b", "c"]
+            .map(|name| {
+                let w = g.parameter_q40(name, &[512, 2048]);
+                g.matmul(x, w)
+            })
+            .to_vec();
+        g.set_outputs(outputs);
+        let mut plan = compile_with_caps(&g, &compile_opts, crate::codegen::CoopCaps::default(), 0);
+        let before = gemvs(&plan);
+        assert_eq!(before.len(), 3);
+        let activation = plan.dispatches[before[0]].input_buffers[0];
+        plan.dispatches[before[1]].kernel = grouped.clone();
+        prequantize_int_dot_activations(&mut plan);
+        let after = gemvs(&plan);
+        let quantizers: Vec<_> = plan
+            .dispatches
+            .iter()
+            .filter(|d| d.shader == ShaderEntry::QuantizeQ8_1)
+            .collect();
+        assert_eq!(quantizers.len(), 1);
+        assert_eq!(quantizers[0].input_buffers, [activation]);
+        for (position, &i) in after.iter().enumerate() {
+            let d = &plan.dispatches[i];
+            assert_eq!(d.prequant_a, position != 1, "sibling {position}");
+            assert_eq!(
+                d.input_buffers[0],
+                if position == 1 {
+                    activation
+                } else {
+                    quantizers[0].output_buffer
+                },
+                "sibling {position}"
+            );
+        }
+
+        // Alone, the grouped consumer leaves the plan as it was, norm included.
+        let mut g = Graph::new();
+        let x = g.input("x", &[1, 576]);
+        let nw = g.parameter("nw", &[576]);
+        let h = g.rms_norm(x, nw, 1e-5);
+        let w = g.parameter_q40("w", &[576, 8192]);
+        let y = g.matmul(h, w);
+        g.set_outputs(vec![y]);
+        let mut plan = compile_with_caps(&g, &compile_opts, crate::codegen::CoopCaps::default(), 0);
+        fuse_rmsnorm_into_gemv(&mut plan);
+        let head = gemvs(&plan)[0];
+        plan.dispatches[head].kernel = grouped;
+        let untouched = plan.dispatches.clone();
+        prequantize_int_dot_activations(&mut plan);
+        assert_eq!(plan.dispatches.len(), untouched.len());
+        assert!(is_plain_rmsnorm(&plan.dispatches[0]));
+        assert!(!plan.dispatches[head].prequant_a);
+        assert_eq!(
+            plan.dispatches[head].input_buffers,
+            untouched[head].input_buffers
+        );
+    }
+
+    /// `RmsNormQuantizeQ8_1` multiplies by the reciprocal `bind_dispatch`
+    /// passes it. The generated RmsNorm it replaces carries its reciprocal as
+    /// a decimal literal; both must be the same f32, also where `1 / cols` is
+    /// inexact, and the fused kernel must not divide.
+    #[test]
+    fn fused_rmsnorm_quantizer_uses_the_generated_norms_reciprocal() {
+        for cols in [32u32, 96, 576, 1536, 2560, 8448, 12288] {
+            let eps = 1e-5f32;
+            let module = rmsnorm_kernel(cols, eps).lower_with_storage(Default::default());
+            let literals: Vec<u32> = module.module.entry_points[0]
+                .function
+                .expressions
+                .iter()
+                .filter_map(|(_, e)| match *e {
+                    naga::Expression::Literal(naga::Literal::F32(v)) => Some(v.to_bits()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                literals.contains(&rmsnorm_inv_cols(cols).to_bits()),
+                "cols={cols}: {literals:x?}"
+            );
+            assert!(literals.contains(&eps.to_bits()), "cols={cols}");
+        }
+        let fused = crate::codegen::generate_module(
+            crate::codegen::ShaderGroup::RmsNormQuantizeQ8_1,
+            crate::codegen::MatmulKnobs::default(),
+        )
+        .source;
+        assert!(fused.contains("red[0] * bitcast<f32>(params.inv_k_bits)"));
+        assert!(!fused.contains("/ f32(k)"));
     }
 
     /// `old = add(cache, relu(x))` beside `cache_write(row, cache, position)`,

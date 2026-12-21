@@ -53,7 +53,12 @@ pub struct TuneClass {
     /// `SwiGLUConcat` folded into this integer-dot GEMV (`output_n == n / 2`).
     #[serde(default)]
     pub gemv_swiglu: bool,
-    /// Input A is a pre-quantized Q8_1 `array<u32>` buffer rather than raw `f32`.
+    /// A holds pre-quantized Q8_1 records (ten words per 32-element block,
+    /// see `quantize_q8_1.wgsl`) instead of `f32`. Part of the key: the
+    /// binding has another size and other bytes, the kernel skips its inline
+    /// quantizer, and only the shapes
+    /// `crate::codegen::gemv_int_dot_reads_q8_1` lists are legal, so no
+    /// winner transfers to or from the inline class of the same extents.
     #[serde(default)]
     pub gemv_prequant: bool,
     /// The output holds K partitions that a following SumRows adds. Such a
@@ -770,6 +775,15 @@ impl MatmulTile {
                             crate::compile::WeightFormat::F32 | crate::compile::WeightFormat::F16
                         ) || (class.weight_format == crate::compile::WeightFormat::Q8
                             && class.gemv_int_dot))))
+                // Only the listed kernels read a pre-quantized A. Whatever
+                // groupings the clause above comes to allow, a class of Q8_1
+                // records keeps to the shapes that have the path.
+                || (class.gemv_prequant
+                    && !crate::codegen::gemv_int_dot_reads_q8_1(
+                        class.shader.shader_group(),
+                        class.weight_format,
+                        shape,
+                    ))
             {
                 return None;
             }
@@ -1045,6 +1059,15 @@ impl TuneClass {
         {
             return None;
         }
+        // Q8_1 records cover whole blocks of a plain integer-dot GEMV's row.
+        if dispatch.prequant_a
+            && !(dispatch.gemv_int_dot()
+                && dispatch.gemv_rmsnorm.is_none()
+                && !dispatch.gemv_swiglu
+                && k.is_multiple_of(32))
+        {
+            return None;
+        }
         let class = Self {
             shader,
             m,
@@ -1266,7 +1289,13 @@ impl TuneClass {
         } else {
             bytes(self.k, self.n)?
         };
-        let mut sizes = vec![bytes(self.m, self.k)?, b_bytes];
+        let a_bytes = if self.gemv_prequant {
+            // Ten words per 32-element block of each row.
+            bytes(self.m.checked_mul(self.k / 32)?, 10)?
+        } else {
+            bytes(self.m, self.k)?
+        };
+        let mut sizes = vec![a_bytes, b_bytes];
         if self.gemv_rmsnorm {
             sizes.push(bytes(self.m, self.k)?);
         }

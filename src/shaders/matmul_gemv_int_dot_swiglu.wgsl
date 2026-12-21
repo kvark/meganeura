@@ -55,25 +55,7 @@ $NORM_PROLOGUE
     loop {
         if blk >= blocks { break; }
 
-        let abase = blk * 32u;
-        var amax = 0.0;
-        for (var i = 0u; i < 32u; i++) {
-            amax = max(amax, abs(a_val(abase + i)));
-        }
-        let d8 = amax / 127.0;
-        let inv = select(0.0, 1.0 / d8, amax > 0.0);
-        var u: array<u32, 8>;
-        var qsum = 0;
-        for (var j = 0u; j < 8u; j++) {
-            var word = 0u;
-            for (var b = 0u; b < 4u; b++) {
-                let q = clamp(i32(round(a_val(abase + j * 4u + b) * inv)), -127, 127);
-                qsum += q;
-                word |= (bitcast<u32>(q) & 0xFFu) << (b * 8u);
-            }
-            u[j] = word;
-        }
-        let s8 = d8 * f32(qsum);
+$LOAD_A_BLOCK
 
         let col = col4 * 4u;
         for (var c = 0u; c < 4u; c++) {

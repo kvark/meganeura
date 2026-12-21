@@ -816,7 +816,7 @@ struct RmsNormQuantizeQ8_1Data {
     src: blade_graphics::BufferPiece,
     weight: blade_graphics::BufferPiece,
     dst: blade_graphics::BufferPiece,
-    params: MatMulParams, // m, k, eps_bits, _pad
+    params: MatMulParams, // m, k, eps_bits, bits of the f32 1 / k
 }
 
 // layer_norm: var src, src_b (weight), bias, dst, params

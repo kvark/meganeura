@@ -1,9 +1,12 @@
-// Quantize [M, K] f32 activations into compact Q8_1 blocks ([M, (K/32) * 10] u32).
+// Quantize [M, K] f32 activations into Q8_1 records ([M, (K/32) * 10] u32).
 // Each 32-element block stores 10 u32 words:
-//   word[0]    = bitcast<u32>(d8)          (f32 scale = amax / 127.0)
-//   word[1]    = bitcast<u32>(s8)          (f32 weighted sum = d8 * f32(sum(q)))
-//   word[2..10] = 8 packed i8x4 words      (signed int8 quants in [-127, 127])
-// Bit-for-bit identical to the inline Q8_1 quantizer in matmul_gemv_*_q8.wgsl.
+//   word[0]     = bitcast<u32>(d8)   (f32 scale, amax / 127.0)
+//   word[1]     = bitcast<u32>(s8)   (f32 d8 * f32(sum(q)), which removes the
+//                                     Q4_0 bias and the K-quant minimum)
+//   word[2..10] = 8 packed i8x4 words (int8 quants in [-127, 127])
+// The block arithmetic is `q8_1_quantize_block.wgsl`, the fragment the inline
+// quantizers of the integer-dot kernels paste as well, so a record holds the
+// values an inline kernel would compute from the same f32 block.
 struct Params {
     m: u32,
     k: u32,
@@ -15,6 +18,7 @@ var<storage> src: array<f32>;
 var<storage, read_write> dst: array<u32>;
 var<uniform> params: Params;
 
+// One block per thread. Dispatch: [ceil(K / 32 / 64), M, 1]
 @compute @workgroup_size(64)
 fn main(
     @builtin(workgroup_id) wgid: vec3<u32>,
@@ -29,24 +33,8 @@ fn main(
     }
 
     let abase = row * k + blk * 32u;
-    var amax = 0.0;
-    for (var i = 0u; i < 32u; i++) {
-        amax = max(amax, abs(src[abase + i]));
-    }
-    let d8 = amax / 127.0;
-    let inv = select(0.0, 1.0 / d8, amax > 0.0);
-
     let out_base = (row * blocks + blk) * 10u;
-    var qsum = 0;
-    for (var j = 0u; j < 8u; j++) {
-        var word = 0u;
-        for (var b = 0u; b < 4u; b++) {
-            let q = clamp(i32(round(src[abase + j * 4u + b] * inv)), -127, 127);
-            qsum += q;
-            word |= (bitcast<u32>(q) & 0xFFu) << (b * 8u);
-        }
-        dst[out_base + 2u + j] = word;
-    }
+$Q8_1_QUANTIZE_BLOCK
     dst[out_base] = bitcast<u32>(d8);
     dst[out_base + 1u] = bitcast<u32>(d8 * f32(qsum));
 }

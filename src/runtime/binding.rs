@@ -1113,8 +1113,10 @@ impl Session {
                         params: MatMulParams {
                             m: dispatch.params[0],
                             n: dispatch.params[1],
-                            k: dispatch.params[2],
-                            _pad: 0,
+                            k: dispatch.params[2], // eps_bits
+                            // The reciprocal the generated RmsNorm
+                            // multiplies its sum by.
+                            _pad: crate::compile::rmsnorm_inv_cols(dispatch.params[1]).to_bits(),
                         },
                     },
                 );

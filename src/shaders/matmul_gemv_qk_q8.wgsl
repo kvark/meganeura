@@ -32,6 +32,11 @@
 // RmsNorm-fused GEMV repeats its prologue, and for the same reason: the
 // activation is a few kilobytes that every workgroup is reading at once.
 //
+// A dispatch with `prequant_a` set binds Q8_1 records instead, written once
+// by `quantize_q8_1.wgsl` or `rmsnorm_quantize_q8_1.wgsl` for every reader of
+// the row. The block load then reads `d8`, `s8` and the quants from
+// `matrix_a`, and nothing is quantized here.
+//
 // When a source RmsNorm folds in, the prologue computes `inv_rms` from the
 // *unnormalized* row and `a_val` applies the scale on the way to the
 // quantizer, so the integer arithmetic sees exactly the row the unfused
