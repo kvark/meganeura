@@ -2769,10 +2769,13 @@ impl Pipelines {
         if let Some(shape) = dispatch.gemv_shape() {
             return Variant::Gemv(entry, dispatch.weight_format, shape, dispatch.gemv_argmax);
         }
-        if dispatch.gemv_argmax {
-            let shape = crate::codegen::GemvShape::initial(entry.shader_group());
-            return Variant::Gemv(entry, dispatch.weight_format, shape, true);
-        }
+        // `fuse_matmul_argmax` fuses only a GEMV that carries its shape, so
+        // the flag never reaches the shapeless pipelines below, which would
+        // write logits into its pair buffer.
+        assert!(
+            !dispatch.gemv_argmax,
+            "fused argmax on {entry:?} without a GEMV kernel shape"
+        );
         if dispatch.weight_format.uses_reduced_storage() {
             return Variant::Weight(entry, dispatch.weight_format);
         }

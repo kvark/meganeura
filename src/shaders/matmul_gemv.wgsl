@@ -126,9 +126,6 @@ var<storage> src: array<f32>;
 // @section guard
     if col4 >= n_v4 { return; }
 
-// @section bt_guard
-    if col >= params.n { return; }
-
 // @section norm_weight
 var<storage> norm_w: array<f32>;
 
@@ -142,10 +139,6 @@ var<workgroup> inv_rms: f32;
 // @section norm_end
     let rs = inv_rms;
     if col4 >= n_v4 { return; }
-
-// @section bt_norm_end
-    let rs = inv_rms;
-    if col >= params.n { return; }
 
 // @section tree_start
     reduce_buf[lid.x] = acc;

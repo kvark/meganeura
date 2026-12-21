@@ -954,6 +954,13 @@ impl TuneClass {
             || dispatch.pointwise().is_some()
             || dispatch.reduction().is_some()
             || dispatch.is_small_batch_int_dot()
+            // A fused-argmax head has no class, so `tune()` never races it:
+            // it keeps the GEMV shape it was compiled with, where the same
+            // head unfused would have its width, reduction, rows and column
+            // groups measured. Its workgroup count is the number of pairs
+            // the merge dispatch reads, and whether a fused kernel exists at
+            // all depends on the shape (`codegen::gemv_argmax_supported`),
+            // so a shape swap would have to redo the fusion.
             || dispatch.gemv_argmax
             || dispatch.input_buffers.len() != if addend { 3 } else { 2 }
             || dispatch.schedule_locked

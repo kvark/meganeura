@@ -10,7 +10,7 @@ use std::{io, path::Path};
 /// Increment whenever the serialized execution plan or build pipeline changes
 /// in a way that can make an older plan unsafe to reuse.
 // Version 55 adds `Dispatch::gemv_argmax` for fusing `ArgMaxSplit` chunk scans
-// directly into `MatMulGemv*` and `SmallBatchIntDot` epilogues.
+// directly into `MatMulGemv*` epilogues.
 // Version 54 stops folding an F16 embedding gather into a reduction, which
 // read the half table as f32 (older plans can carry that fold).
 // Version 53 splits argmax rows longer than 2048 columns across workgroups
