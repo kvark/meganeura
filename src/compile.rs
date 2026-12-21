@@ -205,9 +205,9 @@ pub struct CompileOptions {
     /// integer dot products:
     /// - `M = 1` K-split GEMVs against GGML Q4_0, Meganeura Q8, and GGML
     ///   K-quants (`Q4K`, `Q5K`, `Q6K`, `Q3K`).
-    /// - Small-batch (`M` in `2..=8`) plain `MatMul` / `FusedMatMulAdd`
-    ///   against GGML Q4_0 and Meganeura Q8 (`M >= 9` and K-quants at `M > 1`
-    ///   stay on the F32-activation tiled kernel).
+    /// - Small-batch (`M` in `2..=16`) plain `MatMul` / `FusedMatMulAdd`
+    ///   against GGML Q4_0 and Meganeura Q8 (`M >= 17` and K-quants at
+    ///   `M > 1` stay on the F32-activation tiled kernel).
     ///
     /// On by default: a model that ships quantized weights is being decoded
     /// quantized, so its activations join them (llama.cpp's Q8_1 policy),
@@ -1400,7 +1400,7 @@ pub enum Kernel {
         /// Precision policy, never enabled by measurement.
         integer_dot: bool,
     },
-    /// Small-batch (`M` in `2..=8`) Q8_1-activation integer-dot matmul against
+    /// Small-batch (`M` in `2..=16`) Q8_1-activation integer-dot matmul against
     /// GGML Q4_0 or Meganeura Q8 weights. Precision policy: selected when
     /// `quantized_activations` is enabled, never switched by measurement.
     SmallBatchIntDot,

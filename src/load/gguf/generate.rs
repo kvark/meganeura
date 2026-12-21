@@ -26,12 +26,38 @@
 //! sessions read them, and the K/V caches are literally the same buffers —
 //! so a prompt processed by the prefill session is already in the cache the
 //! decode session attends over, with no handoff between them.
+//!
+//! [`GeneratorOptions::speculative_draft_tokens`] adds a third session over
+//! the same buffers, which checks a block of drafted tokens in one step.
+//! That option is experimental and its output approximate; see its
+//! documentation for what it does and does not guarantee.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::Session;
 
+use super::speculative::{BREAK_EVEN_ACCEPTED, DraftBackoff, SpeculativeStats, SuffixDrafter};
 use super::{GgufError, GgufModel, arch::ModelConfig, graph, vocab::Vocab, weights};
+
+/// The most draft tokens one verify step checks. With the anchor token that
+/// is a block of 16 rows, the largest `SmallBatchIntDot` takes.
+const MAX_DRAFT_TOKENS: usize = 15;
+
+/// The largest share of a verify step's block-quantized product work (rows
+/// × columns × depth) that may run outside `SmallBatchIntDot` before the
+/// step is taken to be too slow to pay off.
+///
+/// Only that kernel reads block-quantized weights fast at a verify block's
+/// size, and it takes Q4_0 and Q8 alone. On an RX 7900 XT (the PR #477 test
+/// report) a verify step cost 2.1–3.6 decode steps with Q4_0 and Q8_0
+/// weights, and about 6.5 at any block size with Q4_K_M, whose products all
+/// take the scalar kernel; drafting was then slower in every case measured.
+/// A file is seldom pure, though: the Qwen3-0.6B Q4_0 of that report keeps
+/// 3 of its 167 projections in Q4_1, 2% of the work, on the scalar kernel.
+/// Taking the cost as linear between the two measurements, one sixteenth
+/// adds about a fifth of a decode step to a verify step.
+const MAX_SLOW_VERIFY_SHARE: f64 = 1.0 / 16.0;
 
 /// How to build the sessions.
 #[derive(Clone, Debug)]
@@ -59,11 +85,60 @@ pub struct GeneratorOptions {
     /// options must then satisfy [`GenerationOptions::is_greedy`], and
     /// [`Generator::feed`] has no logits to return. Defaults to `false`.
     pub greedy: bool,
-    /// Number of speculative draft tokens proposed per greedy decode step by
-    /// the zero-VRAM CPU [`super::SuffixDrafter`] (`0` disables speculative
-    /// decoding; clamped to `1..=15` so the verification batch `K + 1` stays
-    /// within `SmallBatchIntDot`'s `M <= 16` kernel). Output is bit-for-bit
-    /// identical to `M = 1` greedy decoding. Defaults to `0`.
+    /// Experimental speculative decoding: the most tokens to draft on the
+    /// CPU per step and check in one multi-token pass. `0`, the default,
+    /// turns it off. Values above 15 are clamped, so that the block of the
+    /// current token and its drafts stays within `SmallBatchIntDot`'s
+    /// `M <= 16`.
+    ///
+    /// [`super::SuffixDrafter`] proposes the tokens that followed the most
+    /// recent earlier occurrence of the current context, so this helps on
+    /// text that repeats itself (code, structured output, quotation) and
+    /// costs time on text that does not. A verify session, compiled for a
+    /// block of `drafts + 1` tokens over the decode session's weights and KV
+    /// caches, predicts the token after every position of that block in one
+    /// step. The drafts it agrees with are committed without a decode step
+    /// of their own.
+    ///
+    /// **The output is approximate.** What holds:
+    ///
+    /// - Every token a verify step commits (the accepted drafts and the
+    ///   token after them, which is the step's whole result when the first
+    ///   draft is rejected) is the verify graph's greedy choice given the
+    ///   tokens committed before it. Steps without a draft go through the
+    ///   decode session as usual.
+    /// - The KV cache is consistent with the committed tokens. The rows of
+    ///   rejected drafts lie at or past [`Generator::position`] and are
+    ///   overwritten before any step reads them.
+    ///
+    /// What does not:
+    ///
+    /// - Equality with the output of the same generator with drafts off.
+    ///   The verify graph computes the logits and the K/V rows with
+    ///   different kernels than single-token decode (block products and
+    ///   unfused norms where decode has K-split GEMVs with fused norms and
+    ///   split attention), so they differ in rounding, and a near-tie
+    ///   between the two likeliest tokens can fall the other way. From that
+    ///   token on the two outputs are different texts. On an RX 7900 XT
+    ///   this happened in 6 of 13 model × prompt cases, each time choosing
+    ///   a runner-up 0.002–0.08 standard deviations of the logits behind.
+    /// - A speed-up. One verify step costs about 2–4 decode steps, so it
+    ///   needs about two accepted drafts to pay off. Drafts shorter than
+    ///   that are not verified, and drafting is suspended for a growing
+    ///   number of steps while verify steps accept fewer;
+    ///   [`Generator::speculative_stats`] counts both.
+    ///
+    /// It applies to every greedy generation ([`GenerationOptions::is_greedy`])
+    /// through [`Generator::generate_tokens`], [`Generator::generate`] and
+    /// [`Generator::generate_streaming`], whether or not [`Self::greedy`] is
+    /// set; sampling decodes normally. The verify session costs compile
+    /// time and its own intermediate buffers. It is not built, and decoding
+    /// is the ordinary one, when its plan would run more than a sixteenth of
+    /// its block-quantized product work outside `SmallBatchIntDot` (K-quant
+    /// weights take the scalar product there, at about 6.5 decode steps per
+    /// verify step) or would store a shared parameter differently from the
+    /// decode session; [`Generator::speculative_draft_tokens`] then reports
+    /// 0.
     pub speculative_draft_tokens: usize,
 }
 
@@ -149,13 +224,18 @@ pub struct Generator {
     /// prompts go through the decode session a token at a time.
     prefill: Option<Session>,
     /// Multi-token greedy verification session for speculative decoding,
-    /// sharing all weights and KV caches with `decode`. Absent when
-    /// [`GeneratorOptions::speculative_draft_tokens`] is 0.
+    /// over the weights and KV caches of `decode`. Absent when
+    /// [`GeneratorOptions::speculative_draft_tokens`] is 0 or the session
+    /// could not pay off; see [`Self::build_verify`].
     verify: Option<Session>,
-    /// Block size (`draft_tokens + 1`, in `2..=16`) of `verify`.
+    /// Block size (`draft_tokens + 1`, in `2..=16`) of `verify`, 0 without.
     verify_block: usize,
     /// Cumulative speculative verification counters.
-    spec_stats: super::speculative::SpeculativeStats,
+    spec_stats: SpeculativeStats,
+    /// Proposes drafts from [`Self::history`], which it indexes as it grows.
+    drafter: SuffixDrafter,
+    /// Suspends drafting while verify steps are not paying for themselves.
+    backoff: DraftBackoff,
     /// The per-layer token-embedding table, kept for the per-step host
     /// gather on architectures that carry one.
     ple_table: Option<super::GgufTensor>,
@@ -163,10 +243,13 @@ pub struct Generator {
     prefill_block: usize,
     built: graph::ModelGraph,
     config: ModelConfig,
-    vocab: Option<Vocab>,
+    /// Shared, so that the streaming callback can decode while the
+    /// generation loop borrows the generator.
+    vocab: Option<Arc<Vocab>>,
     /// How much of the cache is populated — the next absolute position.
     position: usize,
-    /// Tokens seen since the last reset, for the repetition penalty.
+    /// Tokens seen since the last reset, for the repetition penalty and the
+    /// drafter.
     history: Vec<u32>,
     report: weights::LoadReport,
     /// Why [`Self::vocab`] is absent, when it is.
@@ -250,39 +333,28 @@ impl Generator {
             (decode, None, report)
         };
 
-        let verify_draft = options.speculative_draft_tokens.min(15);
-        let (verify, verify_block) = if verify_draft > 0 {
-            let vblock = verify_draft + 1;
-            let verify_opts = graph::BuildOptions {
-                f16_kv_cache: options.f16_kv_cache,
-                greedy: true,
-                verify_all_rows: true,
-            };
-            let mut verify_graph = crate::Graph::new();
-            let vbuilt = graph::build_with_options(
-                &mut verify_graph,
+        // A block wider than the cache could never be filled.
+        let draft_tokens = options
+            .speculative_draft_tokens
+            .min(MAX_DRAFT_TOKENS)
+            .min(options.max_seq_len - 1);
+        let verify = if draft_tokens > 0 {
+            Self::build_verify(
                 model,
                 &config,
-                vblock,
+                &mut decode,
+                draft_tokens + 1,
                 options.max_seq_len,
-                verify_opts,
-            )?;
-            verify_graph.set_outputs(vbuilt.outputs());
-            let mut cfg = crate::SessionConfig::inference_from_env_on(decode.context());
-            cfg.share_parameters_from = Some(&mut decode);
-            let mut verify_session = crate::build(&verify_graph, cfg).0;
-            for entry in &verify_session.plan().param_buffers {
-                let name = &entry.0;
-                if decode.has_parameter(name) && !verify_session.shares_parameter(&decode, name) {
-                    return Err(GgufError::BadMetadata(format!(
-                        "the verify and decode sessions store `{name}` differently"
-                    )));
-                }
-            }
-            weights::load_private(&mut verify_session, &decode, model, &config, &mut report)?;
-            (Some(verify_session), vblock)
+                build_opts,
+                &mut report,
+            )?
         } else {
-            (None, 0)
+            None
+        };
+        let verify_block = if verify.is_some() {
+            draft_tokens + 1
+        } else {
+            0
         };
 
         // A file may carry weights and no vocabulary, which is still
@@ -304,7 +376,7 @@ impl Generator {
         };
 
         let (vocab, vocab_error) = match Vocab::from_gguf(model) {
-            Ok(vocab) => (Some(vocab), None),
+            Ok(vocab) => (Some(Arc::new(vocab)), None),
             Err(e) => (None, Some(e.to_string())),
         };
 
@@ -312,7 +384,9 @@ impl Generator {
             prefill,
             verify,
             verify_block,
-            spec_stats: super::speculative::SpeculativeStats::default(),
+            spec_stats: SpeculativeStats::default(),
+            drafter: SuffixDrafter::default(),
+            backoff: DraftBackoff::default(),
             decode,
             prefill_block,
             built,
@@ -346,6 +420,79 @@ impl Generator {
         Ok((prefill, report))
     }
 
+    /// Build the session that checks a block of `block` tokens in one step,
+    /// over `decode`'s weights and KV caches, or `None` where speculative
+    /// decoding could not work or could not pay off.
+    ///
+    /// The graph is the decode graph at a wider block, except that it keeps
+    /// every row for the head and always ends in the argmax: output 0 is the
+    /// greedy token after each position. Every other build option is the
+    /// decode session's, so that the two store the caches identically.
+    fn build_verify(
+        model: &GgufModel,
+        config: &ModelConfig,
+        decode: &mut Session,
+        block: usize,
+        max_seq_len: usize,
+        decode_opts: graph::BuildOptions,
+        report: &mut weights::LoadReport,
+    ) -> Result<Option<Session>, GgufError> {
+        let verify_opts = graph::BuildOptions {
+            greedy: true,
+            verify_all_rows: true,
+            ..decode_opts
+        };
+        let mut g = crate::Graph::new();
+        let built =
+            graph::build_with_options(&mut g, model, config, block, max_seq_len, verify_opts)?;
+        g.set_outputs(built.outputs());
+        let mut cfg = crate::SessionConfig::inference_from_env_on(decode.context());
+
+        // The plan says which kernels the products would run on before a
+        // session and its buffers exist.
+        let plan = crate::train::plan(&g, &cfg);
+        let (mut slow, mut total) = (0.0, 0.0);
+        for dispatch in &plan.dispatches {
+            let Some(product) = dispatch.product() else {
+                continue;
+            };
+            if !dispatch.weight_format.is_quantized() {
+                continue;
+            }
+            let work = f64::from(product.m) * f64::from(product.n) * f64::from(product.k);
+            total += work;
+            if !dispatch.is_small_batch_int_dot() {
+                slow += work;
+            }
+        }
+        if slow > total * MAX_SLOW_VERIFY_SHARE {
+            log::info!(
+                "speculative decoding is off: {:.0}% of the block-quantized product work \
+                 in the {block}-token verify graph would run outside SmallBatchIntDot",
+                100.0 * slow / total
+            );
+            return Ok(None);
+        }
+
+        cfg.share_parameters_from = Some(&mut *decode);
+        let mut verify = crate::build(&g, cfg).0;
+        // The caches must be the decode session's own buffers, or a verify
+        // step would write rows that decode never sees. A weight stored
+        // twice would only cost memory, but nothing should make it so.
+        for entry in &verify.plan().param_buffers {
+            let name = &entry.0;
+            if decode.has_parameter(name) && !verify.shares_parameter(decode, name) {
+                log::warn!(
+                    "speculative decoding is off: the verify and decode sessions \
+                     store `{name}` differently"
+                );
+                return Ok(None);
+            }
+        }
+        weights::load_private(&mut verify, decode, model, config, report)?;
+        Ok(Some(verify))
+    }
+
     /// What the file said the model is.
     pub fn config(&self) -> &ModelConfig {
         &self.config
@@ -353,7 +500,7 @@ impl Generator {
 
     /// The tokenizer the file carried, if it carried one.
     pub fn vocab(&self) -> Option<&Vocab> {
-        self.vocab.as_ref()
+        self.vocab.as_deref()
     }
 
     /// What loading the weights actually did.
@@ -371,10 +518,18 @@ impl Generator {
         self.built.max_seq_len
     }
 
-    /// Cumulative speculative decoding counters (zero when speculative
-    /// decoding is disabled or no draft matched).
-    pub fn speculative_stats(&self) -> super::speculative::SpeculativeStats {
+    /// Cumulative speculative decoding counters since the last
+    /// [`Self::reset`] (zero when speculative decoding is off or no draft
+    /// matched).
+    pub fn speculative_stats(&self) -> SpeculativeStats {
         self.spec_stats
+    }
+
+    /// The most tokens one step drafts:
+    /// [`GeneratorOptions::speculative_draft_tokens`] as clamped, or 0 when
+    /// no verify session was built for this model.
+    pub fn speculative_draft_tokens(&self) -> usize {
+        self.verify_block.saturating_sub(1)
     }
 
     /// Forget the conversation: empty the cache and the history.
@@ -382,7 +537,9 @@ impl Generator {
         weights::reset_caches(&mut self.decode, &self.built, &self.config);
         self.position = 0;
         self.history.clear();
-        self.spec_stats = super::speculative::SpeculativeStats::default();
+        self.spec_stats = SpeculativeStats::default();
+        self.drafter.clear();
+        self.backoff = DraftBackoff::default();
     }
 
     /// Run `tokens` through the model, extending the cache, and return the
@@ -504,12 +661,9 @@ impl Generator {
         self.position += tokens.len();
     }
 
-    /// Run one multi-token greedy speculative verification step on
-    /// `[anchor, drafts...]`. Returns the target model's greedy prediction for
-    /// every position in the batch. Does **not** advance `self.position` or
-    /// `self.history`; the caller commits the accepted prefix so rejected KV
-    /// slots are rolled back in O(1) by advancing `self.position` only over
-    /// accepted tokens.
+    /// One step of the verify session on `[anchor, drafts...]`, starting at
+    /// the current position: the greedy token after each of them. Advances
+    /// neither `self.position` nor `self.history`.
     fn run_verify(&mut self, batch: &[u32]) -> Vec<u32> {
         let block = self.verify_block;
         debug_assert!(!batch.is_empty() && batch.len() <= block);
@@ -535,6 +689,153 @@ impl Generator {
         raw[..batch.len()].iter().map(|&v| v as u32).collect()
     }
 
+    /// Accepted drafts a verify step needs to pay for itself. A block too
+    /// narrow to hold that many is cheaper in proportion.
+    fn break_even(&self) -> usize {
+        BREAK_EVEN_ACCEPTED.min(self.verify_block.saturating_sub(1))
+    }
+
+    /// The draft to verify along with `anchor`, the token about to be
+    /// committed, when `budget` more tokens may follow it. Empty when the
+    /// step should be an ordinary decode step.
+    fn propose(&mut self, anchor: u32, budget: usize) -> Vec<u32> {
+        // A draft must fit the cache after the anchor, and must not run
+        // past the tokens still wanted.
+        let room = self.built.max_seq_len - self.position - 1;
+        let max_draft = (self.verify_block - 1).min(budget).min(room);
+        let break_even = self.break_even();
+        if max_draft < break_even {
+            return Vec::new();
+        }
+        if self.backoff.suspends_step() {
+            self.spec_stats.backoff_steps += 1;
+            return Vec::new();
+        }
+        let drafts = self.drafter.draft(&self.history, anchor, max_draft);
+        if drafts.is_empty() {
+            return drafts;
+        }
+        // The verify step runs every row of its block however few of them
+        // are drafts, so a draft that could not reach break-even even if
+        // all of it were accepted is not worth the step.
+        if drafts.len() < break_even {
+            self.spec_stats.short_drafts += 1;
+            return Vec::new();
+        }
+        drafts
+    }
+
+    /// Commit `anchor` and check `drafts` after it in one verify step.
+    ///
+    /// Returns the tokens that step settled, in order: the drafts it agreed
+    /// with, then its own choice for the token after them. The cache rows of
+    /// the agreed drafts are written but not committed: the caller advances
+    /// `self.position` over each as it emits it, which leaves the rows of
+    /// the rest (and of any agreed draft that is never emitted) past the
+    /// position, where the next step overwrites them.
+    fn verify_step(&mut self, anchor: u32, drafts: &[u32]) -> VecDeque<u32> {
+        let mut batch = Vec::with_capacity(1 + drafts.len());
+        batch.push(anchor);
+        batch.extend_from_slice(drafts);
+        let predicted = self.run_verify(&batch);
+        self.position += 1;
+        self.history.push(anchor);
+
+        // `predicted[i]` follows `batch[i]`, so it is what `drafts[i]`
+        // had to be. Past the first miss the rows saw a wrong prefix.
+        let accepted = drafts
+            .iter()
+            .zip(&predicted)
+            .take_while(|&(draft, predicted)| draft == predicted)
+            .count();
+        self.spec_stats.verify_steps += 1;
+        self.spec_stats.draft_tokens += drafts.len();
+        self.spec_stats.accepted_tokens += accepted;
+        if !self.backoff.record(accepted, self.break_even()) {
+            self.spec_stats.unprofitable_steps += 1;
+        }
+
+        let mut settled: VecDeque<u32> = drafts[..accepted].iter().copied().collect();
+        settled.push_back(predicted[accepted]);
+        settled
+    }
+
+    /// The generation loop: continue from `prompt`, handing each new token
+    /// to `emit` as it is chosen, until the token budget, an
+    /// end-of-generation token, a full cache, or `emit` returning `false`.
+    ///
+    /// Every token `emit` has seen is in the cache when this returns, unless
+    /// the cache was full, so a later call continues from what the caller
+    /// was shown whichever way the loop stopped.
+    fn generate_with(
+        &mut self,
+        prompt: &[u32],
+        options: &GenerationOptions,
+        emit: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<(), GgufError> {
+        let mut rng = Rng::new(options.seed);
+        let mut next = self.next_token(prompt, options, &mut rng)?;
+        let speculate = self.verify.is_some() && options.is_greedy();
+        // What a verify step has already settled to follow `next`. While it
+        // is not empty, `next` is a draft that step agreed with, and its
+        // cache row is already written at `self.position`.
+        let mut ahead: VecDeque<u32> = VecDeque::new();
+        let mut emitted = 0;
+
+        while emitted < options.max_tokens {
+            let ends = options.stop_at_end_of_generation
+                && self
+                    .vocab
+                    .as_ref()
+                    .is_some_and(|v| v.is_end_of_generation(next));
+            if ends {
+                break;
+            }
+            emitted += 1;
+            let wanted = emit(next);
+
+            if let Some(following) = ahead.pop_front() {
+                // An agreed draft: committing it is counting its row in.
+                self.position += 1;
+                self.history.push(next);
+                if !wanted {
+                    break;
+                }
+                next = following;
+                continue;
+            }
+            if self.position >= self.built.max_seq_len {
+                // The cache is full; stopping is the honest outcome, and
+                // the caller can see it from `position`.
+                break;
+            }
+            if !wanted {
+                // The caller has seen this token, so it is part of the
+                // sequence. Commit it before returning, or a continuation
+                // would resume from a shorter prefix than the one the
+                // caller was shown — and differ from the same output
+                // stopped by `max_tokens`.
+                self.advance(&[next])?;
+                break;
+            }
+
+            let drafts = if speculate {
+                self.propose(next, options.max_tokens - emitted)
+            } else {
+                Vec::new()
+            };
+            if drafts.is_empty() {
+                next = self.next_token(&[next], options, &mut rng)?;
+                continue;
+            }
+            ahead = self.verify_step(next, &drafts);
+            next = ahead
+                .pop_front()
+                .expect("a verify step settles at least the token after its anchor");
+        }
+        Ok(())
+    }
+
     /// Continue from `prompt`, returning the new tokens.
     ///
     /// The cache is *not* reset, so successive calls continue one
@@ -544,83 +845,11 @@ impl Generator {
         prompt: &[u32],
         options: &GenerationOptions,
     ) -> Result<Vec<u32>, GgufError> {
-        let mut rng = Rng::new(options.seed);
-        let mut next = self.next_token(prompt, options, &mut rng)?;
         let mut out = Vec::new();
-        let use_spec = self.verify.is_some() && options.is_greedy();
-
-        while out.len() < options.max_tokens {
-            let ends = options.stop_at_end_of_generation
-                && self
-                    .vocab
-                    .as_ref()
-                    .is_some_and(|v| v.is_end_of_generation(next));
-            if ends {
-                break;
-            }
-            out.push(next);
-            if self.position >= self.built.max_seq_len {
-                // The cache is full; stopping is the honest outcome, and
-                // the caller can see it from `position`.
-                break;
-            }
-            let remaining_out = options.max_tokens - out.len();
-            let room_after_anchor = self.built.max_seq_len - self.position - 1;
-            let max_draft = if use_spec && remaining_out > 0 && room_after_anchor > 0 {
-                (self.verify_block - 1)
-                    .min(remaining_out)
-                    .min(room_after_anchor)
-            } else {
-                0
-            };
-            let drafts = if max_draft > 0 {
-                super::speculative::SuffixDrafter::draft(&self.history, next, max_draft)
-            } else {
-                Vec::new()
-            };
-            if drafts.is_empty() {
-                next = self.next_token(&[next], options, &mut rng)?;
-                continue;
-            }
-
-            let mut batch = Vec::with_capacity(1 + drafts.len());
-            batch.push(next);
-            batch.extend_from_slice(&drafts);
-            let preds = self.run_verify(&batch);
-            self.spec_stats.verify_steps += 1;
-            self.spec_stats.draft_tokens += drafts.len();
-
-            // Commit the anchor token, whose KV entry is already written at `self.position`.
-            self.position += 1;
-            self.history.push(next);
-
-            let mut next_candidate = preds[0];
-            let mut stopped_eog = false;
-            for (i, &draft_tok) in drafts.iter().enumerate() {
-                if preds[i] != draft_tok {
-                    next_candidate = preds[i];
-                    break;
-                }
-                self.spec_stats.accepted_tokens += 1;
-                let draft_eog = options.stop_at_end_of_generation
-                    && self
-                        .vocab
-                        .as_ref()
-                        .is_some_and(|v| v.is_end_of_generation(draft_tok));
-                if draft_eog {
-                    stopped_eog = true;
-                    break;
-                }
-                out.push(draft_tok);
-                self.position += 1;
-                self.history.push(draft_tok);
-                next_candidate = preds[i + 1];
-            }
-            if stopped_eog {
-                break;
-            }
-            next = next_candidate;
-        }
+        self.generate_with(prompt, options, &mut |token| {
+            out.push(token);
+            true
+        })?;
         Ok(out)
     }
 
@@ -643,19 +872,22 @@ impl Generator {
 
     /// [`Self::generate`], handing each token's text to `on_token` as it
     /// arrives. Returning `false` stops generation.
+    ///
+    /// With speculative decoding the tokens one verify step settles arrive
+    /// in a burst, but still one call at a time.
     pub fn generate_streaming(
         &mut self,
         prompt: &str,
         options: &GenerationOptions,
         mut on_token: impl FnMut(&str) -> bool,
     ) -> Result<(), GgufError> {
-        let vocab = self.vocab.as_ref().ok_or_else(|| {
+        let vocab = Arc::clone(self.vocab.as_ref().ok_or_else(|| {
             GgufError::BadMetadata(format!(
                 "no usable tokenizer, so text generation needs generate_tokens \
                  instead ({})",
                 self.vocab_error.as_deref().unwrap_or("reason unrecorded")
             ))
-        })?;
+        })?);
         // Only a sequence that is actually starting gets the
         // vocabulary's BOS. A generator keeps its cache across calls, so
         // a second `generate` continues the first — and re-applying the
@@ -672,20 +904,13 @@ impl Generator {
             ));
         }
 
-        let mut rng = Rng::new(options.seed);
-        let mut next = self.next_token(&prompt_tokens, options, &mut rng)?;
         // Decoded a token at a time, a multi-byte character arrives in
         // pieces; buffering the bytes keeps the text whole.
         let mut emitted: Vec<u32> = Vec::new();
         let mut shown = 0usize;
-
-        for _ in 0..options.max_tokens {
-            let vocab = self.vocab.as_ref().expect("checked above");
-            if options.stop_at_end_of_generation && vocab.is_end_of_generation(next) {
-                break;
-            }
-            emitted.push(next);
-
+        let mut cancelled = false;
+        self.generate_with(&prompt_tokens, options, &mut |token| {
+            emitted.push(token);
             // Re-decode the whole run and show what has settled. A
             // character can straddle two tokens, so a replacement
             // character at the *end* may still complete when the next
@@ -696,31 +921,18 @@ impl Generator {
             let text = vocab.decode(&emitted);
             let ready = settled(&text);
             if ready > shown {
-                let piece = text[shown..ready].to_string();
+                cancelled = !on_token(&text[shown..ready]);
                 shown = ready;
-                if !on_token(&piece) {
-                    // The caller has seen this token, so it is part of
-                    // the sequence. Commit it before returning, or a
-                    // continuation would resume from a shorter prefix
-                    // than the one the caller was shown — and differ from
-                    // the same output stopped by `max_tokens`.
-                    if self.position < self.built.max_seq_len {
-                        self.advance(&[next])?;
-                    }
-                    return Ok(());
-                }
             }
-
-            if self.position >= self.built.max_seq_len {
-                break;
-            }
-            next = self.next_token(&[next], options, &mut rng)?;
+            !cancelled
+        })?;
+        if cancelled {
+            return Ok(());
         }
 
         // Whatever was held back waiting for a continuation that never
         // came is still output, so the text a caller assembles is the
         // whole of what was generated.
-        let vocab = self.vocab.as_ref().expect("checked above");
         let text = vocab.decode(&emitted);
         if text.len() > shown {
             on_token(&text[shown..]);
