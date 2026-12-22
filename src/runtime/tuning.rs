@@ -2347,17 +2347,27 @@ fn outputs_agree(reference: &[f32], actual: &[f32], scale: f64) -> bool {
 
 /// Agreement between alternatives that add the same products in another
 /// order, as different K partitions do. An element whose terms cancel can
-/// move by more than its own magnitude allows, so the bound follows the
-/// largest output instead.
+/// move by more than its own magnitude allows, so its bound follows the
+/// largest output instead. Cancellation is rare, though: the errors together
+/// stay within the sum of the bounds [`close`] puts on each element, so one
+/// large output cannot excuse errors in all the others.
 fn reordered_outputs_agree(reference: &[f32], actual: &[f32], scale: f64) -> bool {
-    let largest = reference
-        .iter()
-        .fold(0.0f64, |largest, &v| largest.max(f64::from(v).abs()));
+    let (mut largest, mut magnitude) = (0.0f64, 0.0);
+    for &v in reference {
+        let v = f64::from(v).abs();
+        largest = largest.max(v);
+        magnitude += v;
+    }
+    let (mut worst, mut total) = (0.0f64, 0.0);
+    for (&a, &b) in reference.iter().zip(actual) {
+        let error = (f64::from(a) - f64::from(b)).abs();
+        worst = worst.max(error);
+        total += error;
+    }
     reference.len() == actual.len()
-        && reference.iter().zip(actual).all(|(&a, &b)| {
-            b.is_finite()
-                && (f64::from(a) - f64::from(b)).abs() <= scale * 1.0e-5 + largest * 2.0e-4
-        })
+        && actual.iter().all(|v| v.is_finite())
+        && worst <= scale * 1.0e-5 + largest * 2.0e-4
+        && total <= reference.len() as f64 * scale * 1.0e-5 + magnitude * 2.0e-4
 }
 
 fn reference_dot(class: &TuneClass, inputs: &[Vec<f32>], row: usize, col: usize) -> f64 {
@@ -4191,6 +4201,12 @@ mod tests {
             1.0
         ));
         assert!(!reordered_outputs_agree(&reference, &[12.0, 3.0e-3], 1.0));
+        // One large output does not cover for every other one being off.
+        let mut reference = [1.0f32; 64];
+        reference[0] = 1.0e4;
+        let mut actual = reference.map(|v| v * 1.5);
+        actual[0] = reference[0];
+        assert!(!reordered_outputs_agree(&reference, &actual, 1.0));
     }
 
     #[test]

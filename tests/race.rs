@@ -3,8 +3,8 @@
 //! speed, so they run on any device.
 
 use meganeura::{
-    CoopPolicy, Graph, MachineProfile, Session, TuneCalibration, TuneDecision, TuneOptions,
-    TuneReport, TuneStrategy,
+    CoopPolicy, Graph, MachineProfile, MatmulTile, Session, TuneCalibration, TuneDecision,
+    TuneOptions, TuneReport, TuneStrategy,
 };
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -364,7 +364,19 @@ fn q4_gemv_variants_qualify_across_k_reduction_orders() {
             ..Default::default()
         })
         .unwrap();
-    assert!(!report.outcomes.is_empty(), "expected Q4 GEMV challengers");
+    // The time budget may leave challengers unmeasured, but not the 64-lane
+    // ones whose sums first showed the mismatch.
+    assert!(
+        report.outcomes.iter().any(|o| {
+            matches!(o.candidate, MatmulTile::Gemv(shape) if shape.threads == 64)
+                && matches!(
+                    o.decision,
+                    TuneDecision::FasterCandidate | TuneDecision::KeepBaseline
+                )
+        }),
+        "no 64-lane GEMV challenger qualified: {:#?}",
+        report.outcomes
+    );
     let invalid: Vec<_> = report
         .outcomes
         .iter()

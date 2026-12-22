@@ -194,7 +194,8 @@ The `harness_manifest::` checks read the checkout, so they run on the host.
 The runner forwards `RUST_*`, `MEGANEURA_*` and `ORACLE_*` variables, and
 copies `bench/results`, when present, to the device, so the opt-in PyTorch
 comparisons find their references. Runs from several checkouts take turns on
-a device through a lock file.
+a device through a lock file, and runs from one target directory take turns
+whatever the device.
 
 ## Check every op against its definition
 

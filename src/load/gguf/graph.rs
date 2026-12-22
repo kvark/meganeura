@@ -552,8 +552,9 @@ pub fn build_with_options(
     };
 
     if options.greedy {
-        // The softcap (`cap * tanh(x / cap)`, `cap > 0`) is strictly
-        // increasing, so the argmax is the same without it.
+        // The softcap (`cap * tanh(x / cap)`, `cap > 0`) never reverses two
+        // logits. It can only tie them, where `tanh` rounds to the same F32,
+        // and then this still picks the larger one.
         logits = g.argmax_inner(logits);
     } else if let Some(cap) = config.final_logit_softcap {
         logits = softcap(g, logits, cap);

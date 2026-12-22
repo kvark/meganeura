@@ -207,6 +207,8 @@ jobs:
       # builds the C code under `tokenizers` for Android.
       - name: Configure the NDK toolchain
         run: |
+          # The version moves with the runner image, so keep it in the log.
+          cat "$ANDROID_NDK_LATEST_HOME/source.properties"
           bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           {
             echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android29-clang"

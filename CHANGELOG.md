@@ -1,5 +1,10 @@
 # Unreleased
 
+- The tuner's check on kernels that add the same products in another order
+  also bounds the total error over all outputs. It used to compare each
+  output with the largest one alone, so a single large output could hide
+  errors in all the others.
+
 - Parameters live in device-local memory and are uploaded through one
   staging buffer kept for the session; they used to be host-visible. The
   NVIDIA driver serves only about 4.5 GB of host-visible VRAM on a 12 GB
