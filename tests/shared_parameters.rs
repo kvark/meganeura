@@ -74,6 +74,45 @@ fn construction_shares_available_parameters_and_allocates_the_rest() {
     assert_eq!(target.read_output(2), [8.0, 15.0]);
 }
 
+/// Under the default placement a parameter is device-local and an upload
+/// goes through the uploading session's own staging buffer into the one
+/// shared buffer. Either of two live sessions can update it, and both
+/// compute with the new value.
+#[test]
+fn either_live_session_updates_a_shared_parameter() {
+    let config = crate::support::gpu::inference_config();
+    // The default placement: nothing here asks for host-visible parameters.
+    if std::env::var_os("MEGANEURA_DEVICE_PARAMETERS").is_none() {
+        assert!(config.runtime.device_parameters.is_none());
+    }
+    let mut source = meganeura::build(&graph(2), config).0;
+    source.set_parameter("weight", &[2.0, 0.0, 0.0, 3.0]);
+
+    let mut config = crate::support::gpu::inference_config();
+    config.share_parameters_from = Some(&mut source);
+    let mut target = meganeura::build(&graph_with_bias(2), config).0;
+    assert!(target.shares_parameter(&source, "weight"));
+
+    let product = |session: &mut meganeura::Session| {
+        session.set_input("x", &[4.0, 5.0]);
+        session.step();
+        session.wait();
+        session.read_output(2)
+    };
+    assert_eq!(product(&mut target), [8.0, 15.0]);
+
+    target.set_parameter("weight", &[3.0, 0.0, 0.0, 4.0]);
+    assert_eq!(product(&mut source), [12.0, 20.0]);
+    assert_eq!(product(&mut target), [12.0, 20.0]);
+
+    source.set_parameter("weight", &[1.0, 0.0, 0.0, 2.0]);
+    assert_eq!(product(&mut target), [4.0, 10.0]);
+    assert_eq!(product(&mut source), [4.0, 10.0]);
+    let mut weights = [0.0; 4];
+    target.read_param("weight", &mut weights);
+    assert_eq!(weights, [1.0, 0.0, 0.0, 2.0]);
+}
+
 /// `loss = Σ (x · a) · weight` over two parameters, so `weight` sits at an
 /// offset in the training session's parameter arena.
 fn training_graph() -> Graph {

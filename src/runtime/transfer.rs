@@ -616,7 +616,7 @@ impl Session {
             let _ = wait_for_timed_encoder(&self.gpu, &sync, &mut encoder, self.gpu_timing);
         }
         self.gpu.destroy_command_encoder(&mut encoder);
-        if !self.reuse_upload_staging {
+        if self.release_upload_staging {
             self.gpu.destroy_buffer(cached.take().unwrap().buffer);
         }
     }
