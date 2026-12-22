@@ -49,6 +49,12 @@ fi
 work=$work/ios-host
 mkdir -p "$work"
 
+# One run per target tree at a time, whichever device it is for: they share
+# the project, the build products and the staged resources in `$work`.
+if [ "${BLADE_IOS_WORK_LOCK:-}" != "$work/lock" ]; then
+    BLADE_IOS_WORK_LOCK=$work/lock exec /usr/bin/lockf -k "$work/lock" "$0" "$executable" "$@"
+fi
+
 # The project has no sources: a build phase copies in the executable and the
 # resources, and Xcode signs the result.
 project=$work/Host.xcodeproj
