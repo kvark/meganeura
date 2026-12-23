@@ -12,29 +12,32 @@ struct Params {
 var<storage> matrix_a: array<f32>;
 $NORM_DECL
 var<storage> matrix_b: array<u32>;
-var<storage, read_write> matrix_c: array<vec4<f32>>;
+var<storage, read_write> matrix_c: array<$MATRIX_C_TYPE>;
 $ADDEND_DECL
 var<uniform> params: Params;
 const LANES: u32 = $LANESu;
 const GROUPS: u32 = $COLUMN_GROUPSu;
-var<workgroup> a_scale: array<f32, LANES>;
+var<workgroup> a_scale: array<f32, $A_CACHE_BLOCKS>;
 // Consecutive packing lanes write consecutive words at each byte position.
-var<workgroup> a_quant: array<u32, 8u * LANES>;
+var<workgroup> a_quant: array<u32, 8u * $A_CACHE_BLOCKS>;
 var<workgroup> reduce_buf: array<vec4<f32>, LANES * GROUPS>;
 
 $PACKED_DOT_HELPER
 $A_FN_DECL
+$ARGMAX_DECL
 
 @compute @workgroup_size(LANES * GROUPS)
-fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(num_workgroups) num_wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let column_group = lid.x / LANES;
     let lane = lid.x % LANES;
-    let col4 = wgid.x * GROUPS + column_group;
     let n_v4 = params.n / 4u;
     let k = params.k;
 $NORM_PROLOGUE
     let blocks = k / 32u;
+$ARGMAX_PREQUANT
+$ARGMAX_LOOP_BEGIN
     var acc = vec4<f32>(0.0);
+$ARGMAX_FAST_BRANCH
     var tile = 0u;
     loop {
         if tile >= blocks { break; }
@@ -79,8 +82,7 @@ $NORM_PROLOGUE
         workgroupBarrier();
         tile += LANES;
     }
+$ARGMAX_FAST_END
 $REDUCTION
-    if lane == 0u && col4 < n_v4 {
-        matrix_c[col4] = $TOTAL$ADDEND;
-    }
+$STORE_EPILOGUE
 }

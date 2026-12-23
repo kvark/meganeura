@@ -14,22 +14,22 @@ struct Params {
 var<storage> matrix_a: array<f32>;
 $NORM_WEIGHT
 var<storage> matrix_b: $B_STORAGE;
-var<storage, read_write> matrix_c: array<vec4<f32>>;
+var<storage, read_write> matrix_c: array<$MATRIX_C_TYPE>;
 $ADDEND_DECL
 var<uniform> params: Params;
 const LANES: u32 = $LANESu;
 const COLUMNS: u32 = $COLUMN_GROUPSu;
 $NORM_SCRATCH
+$ARGMAX_DECL
 var<workgroup> reduce_buf: array<vec4<f32>, LANES * COLUMNS>;
 $WEIGHT_HELPERS
 @compute @workgroup_size(LANES * COLUMNS)
-fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>$SUBGROUP_ARGS) {
-    let col4 = wgid.x * COLUMNS + lid.x % COLUMNS;
+fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(num_workgroups) num_wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>$SUBGROUP_ARGS) {
     let lane = lid.x / COLUMNS;
     let n_v4 = params.n / 4u;
-$EARLY_RETURN
     let k = params.k;
 $NORM_PROLOGUE
+$FWD_LOOP_BEGIN
     var acc = vec4<f32>(0.0);
     var kk = lane;
     loop {
@@ -40,9 +40,7 @@ $WEIGHT_LOAD
         kk += LANES;
     }
 $REDUCTION
-    if lane == 0u && col4 < n_v4 {
-        matrix_c[col4] = $TOTAL$ADDEND;
-    }
+$STORE_EPILOGUE
 }
 
 // @section transposed
@@ -60,16 +58,15 @@ $ADDEND_DECL
 var<uniform> params: Params;
 const LANES: u32 = $LANESu;
 $NORM_SCRATCH
+$ARGMAX_DECL
 var<workgroup> reduce_buf: array<$ACC_TYPE, LANES>;
 @compute @workgroup_size(LANES)
 fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>$SUBGROUP_ARGS) {
-    let col = $COL_EXPR;
     let lane = lid.x;
-$EARLY_RETURN
     let k_v4 = params.k / 4u;
-    let row_off = col * k_v4;
 $NORM_K
 $NORM_PROLOGUE
+$BT_LOOP_BEGIN
     var acc = $ACC_ZERO;
     var kk_v4 = lane;
     loop {
@@ -82,6 +79,7 @@ $REDUCTION
     if lane == 0u {
 $STORE
     }
+$BT_LOOP_END
 }
 
 // @section weight_load
@@ -128,9 +126,6 @@ var<storage> src: array<f32>;
 // @section guard
     if col4 >= n_v4 { return; }
 
-// @section bt_guard
-    if col >= params.n { return; }
-
 // @section norm_weight
 var<storage> norm_w: array<f32>;
 
@@ -144,10 +139,6 @@ var<workgroup> inv_rms: f32;
 // @section norm_end
     let rs = inv_rms;
     if col4 >= n_v4 { return; }
-
-// @section bt_norm_end
-    let rs = inv_rms;
-    if col >= params.n { return; }
 
 // @section tree_start
     reduce_buf[lid.x] = acc;

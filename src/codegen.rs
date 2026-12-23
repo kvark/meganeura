@@ -2906,7 +2906,7 @@ pub fn generate_module_gemv_rmsnorm(
         group,
         ShaderGroup::MatMulGemv | ShaderGroup::MatMulGemvBT
     ));
-    generate_gemv(group, format, shape, true)
+    generate_gemv(group, format, shape, true, false)
 }
 
 pub(crate) fn generate_module_gemv(
@@ -2914,7 +2914,203 @@ pub(crate) fn generate_module_gemv(
     format: WeightFormat,
     shape: GemvShape,
 ) -> ShaderModule {
-    generate_gemv(group, format, shape, false)
+    generate_gemv(group, format, shape, false, false)
+}
+
+pub(crate) fn generate_module_gemv_argmax(
+    group: ShaderGroup,
+    format: WeightFormat,
+    shape: GemvShape,
+    norm: bool,
+) -> ShaderModule {
+    generate_gemv(group, format, shape, norm, true)
+}
+
+/// Whether a GEMV of this form has a fused partial-argmax kernel: one whose
+/// template carries the `$ARGMAX_*` slots and writes `(value, column)` pairs
+/// instead of logits.
+///
+/// This is the one list both sides read. `fuse_matmul_argmax` fuses a head
+/// only when it answers `true`, and the generators refuse to build a fused
+/// kernel when it answers `false`. A form missing here keeps the two-pass
+/// argmax. Adding a GEMV template (a grouped Q4_0 or K-quant kernel, say)
+/// therefore changes nothing until its row is added below together with the
+/// slots in its source.
+///
+/// `integer_dot` selects the Q8_1-activation kernels of
+/// [`generate_module_gemv_int_dot`]; otherwise the form is the generic
+/// template of `generate_gemv`. `norm` is a folded RmsNorm prologue, which no
+/// fused-add kernel carries.
+pub(crate) fn gemv_argmax_supported(
+    group: ShaderGroup,
+    format: WeightFormat,
+    shape: GemvShape,
+    integer_dot: bool,
+    norm: bool,
+) -> bool {
+    let (transposed, add) = match group {
+        ShaderGroup::MatMulGemv => (false, false),
+        ShaderGroup::MatMulGemvAdd => (false, true),
+        ShaderGroup::MatMulGemvBT => (true, false),
+        ShaderGroup::MatMulGemvBTAdd => (true, true),
+        _ => return false,
+    };
+    if (norm && add) || !shape.valid_columns() {
+        return false;
+    }
+    let one_group = shape.column_groups == 1;
+    if integer_dot {
+        // `matmul_gemv_q8_q8.wgsl` and `matmul_gemv_q8_q8_grouped.wgsl` for
+        // Q8; `matmul_gemv_q40_q8.wgsl` and `matmul_gemv_qk_q8.wgsl` at one
+        // column group only.
+        !transposed
+            && match format {
+                WeightFormat::Q8 => true,
+                WeightFormat::Q40
+                | WeightFormat::Q4K
+                | WeightFormat::Q5K
+                | WeightFormat::Q6K
+                | WeightFormat::Q3K => one_group,
+                WeightFormat::F32 | WeightFormat::F16 | WeightFormat::Q4 => false,
+            }
+    } else {
+        // `matmul_gemv.wgsl`: the transposed section reads dense weights
+        // only and has no column groups; the forward section groups dense
+        // columns and decodes packed weights one group at a time.
+        match format {
+            WeightFormat::F32 | WeightFormat::F16 => true,
+            WeightFormat::Q4
+            | WeightFormat::Q8
+            | WeightFormat::Q40
+            | WeightFormat::Q4K
+            | WeightFormat::Q5K
+            | WeightFormat::Q6K
+            | WeightFormat::Q3K => !transposed && one_group,
+        }
+    }
+}
+
+/// Panic unless `template` carries every slot a fused-argmax GEMV fills.
+///
+/// `preprocess` leaves a template untouched where it lacks a key, so a
+/// template without these slots would come out as the plain logits kernel,
+/// writing `[1, N]` values into a buffer sized for `(value, column)` pairs.
+fn require_argmax_slots(template: &str, slots: &[&str], kernel: &dyn std::fmt::Debug) {
+    for slot in slots {
+        assert!(
+            template.contains(slot),
+            "fused argmax requested for GEMV {kernel:?}, whose template has no {slot} slot"
+        );
+    }
+}
+
+const ARGMAX_HELPERS_WGSL: &str = r#"
+const ARGMAX_NO_IDX: u32 = 0xffffffffu;
+
+fn argmax_is_nan(value: f32) -> bool {
+    return (bitcast<u32>(value) & 0x7fffffffu) > 0x7f800000u;
+}
+
+fn argmax_beats(val: f32, idx: u32, best_val: f32, best_idx: u32) -> bool {
+    return idx != ARGMAX_NO_IDX
+        && (best_idx == ARGMAX_NO_IDX || val > best_val || (val == best_val && idx < best_idx));
+}
+
+fn argmax_reduce_vec4(v: vec4<f32>, base_col: u32, n: u32) -> vec2<f32> {
+    var best_val = 0.0;
+    var best_idx = ARGMAX_NO_IDX;
+    for (var i = 0u; i < 4u; i++) {
+        let col = base_col + i;
+        if col < n {
+            let val = v[i];
+            if col == 0u && argmax_is_nan(val) {
+                best_val = bitcast<f32>(0x7f800000u);
+                best_idx = 0u;
+            } else if !argmax_is_nan(val) && argmax_beats(val, col, best_val, best_idx) {
+                best_val = val;
+                best_idx = col;
+            }
+        }
+    }
+    return vec2<f32>(best_val, select(f32(best_idx), -1.0, best_idx == ARGMAX_NO_IDX));
+}
+"#;
+
+fn gemv_argmax_epilogue(
+    grouped: bool,
+    group_expr: &str,
+    group_const: &str,
+) -> (String, String, String) {
+    if !grouped {
+        let loop_begin = r#"    var wg_best_val = 0.0;
+    var wg_best_idx = ARGMAX_NO_IDX;
+    var col4 = wgid.x;
+    loop {
+        if col4 >= n_v4 { break; }"#
+            .to_string();
+        let store = r#"    if lane == 0u {
+        let pair = argmax_reduce_vec4($TOTAL$ADDEND, col4 * 4u, params.n);
+        let pidx = select(u32(pair.y), ARGMAX_NO_IDX, pair.y < 0.0);
+        if argmax_beats(pair.x, pidx, wg_best_val, wg_best_idx) {
+            wg_best_val = pair.x;
+            wg_best_idx = pidx;
+        }
+    }
+    workgroupBarrier();
+    col4 += num_wg.x;
+    }
+    if lane == 0u {
+        matrix_c[2u * wgid.x] = wg_best_val;
+        matrix_c[2u * wgid.x + 1u] = select(f32(wg_best_idx), -1.0, wg_best_idx == ARGMAX_NO_IDX);
+    }"#
+        .to_string();
+        (ARGMAX_HELPERS_WGSL.to_string(), loop_begin, store)
+    } else {
+        let decl = format!(
+            "{ARGMAX_HELPERS_WGSL}\nvar<workgroup> argmax_vals: array<f32, {group_const}>;\nvar<workgroup> argmax_idxs: array<u32, {group_const}>;"
+        );
+        let loop_begin = format!(
+            r#"    var grp_best_val = 0.0;
+    var grp_best_idx = ARGMAX_NO_IDX;
+    let n_tiles = (n_v4 + {group_const} - 1u) / {group_const};
+    var col_tile = wgid.x;
+    loop {{
+        if col_tile >= n_tiles {{ break; }}
+        let col4 = col_tile * {group_const} + {group_expr};"#
+        );
+        let store = format!(
+            r#"    if lane == 0u && col4 < n_v4 {{
+        let pair = argmax_reduce_vec4($TOTAL$ADDEND, col4 * 4u, params.n);
+        let pidx = select(u32(pair.y), ARGMAX_NO_IDX, pair.y < 0.0);
+        if argmax_beats(pair.x, pidx, grp_best_val, grp_best_idx) {{
+            grp_best_val = pair.x;
+            grp_best_idx = pidx;
+        }}
+    }}
+    workgroupBarrier();
+    col_tile += num_wg.x;
+    }}
+    if lane == 0u {{
+        let g = {group_expr};
+        argmax_vals[g] = grp_best_val;
+        argmax_idxs[g] = grp_best_idx;
+    }}
+    workgroupBarrier();
+    if lid.x == 0u {{
+        var best_val = 0.0;
+        var best_idx = ARGMAX_NO_IDX;
+        for (var g = 0u; g < {group_const}; g++) {{
+            if argmax_beats(argmax_vals[g], argmax_idxs[g], best_val, best_idx) {{
+                best_val = argmax_vals[g];
+                best_idx = argmax_idxs[g];
+            }}
+        }}
+        matrix_c[2u * wgid.x] = best_val;
+        matrix_c[2u * wgid.x + 1u] = select(f32(best_idx), -1.0, best_idx == ARGMAX_NO_IDX);
+    }}"#
+        );
+        (decl, loop_begin, store)
+    }
 }
 
 fn generate_gemv(
@@ -2922,6 +3118,7 @@ fn generate_gemv(
     format: WeightFormat,
     shape: GemvShape,
     norm: bool,
+    argmax: bool,
 ) -> ShaderModule {
     let (transposed, add) = match group {
         ShaderGroup::MatMulGemv => (false, false),
@@ -2935,6 +3132,10 @@ fn generate_gemv(
         "no {format:?} variant for {group:?}; block-quantized weights cannot serve a transposed B"
     );
     let shape = shape.for_group(group);
+    assert!(
+        !argmax || gemv_argmax_supported(group, format, shape, false, norm),
+        "no fused argmax GEMV for {group:?} {format:?} {shape:?} norm={norm}"
+    );
     assert!(shape.column_groups == 1 || matches!(format, WeightFormat::F32 | WeightFormat::F16));
     let rows = shape.bt_rows;
     let fragment = |name| template_section(GEMV_TEMPLATE, name);
@@ -2980,12 +3181,27 @@ fn generate_gemv(
         ),
     };
     let (accumulate, store) = if rows == 1 {
+        let store = if argmax {
+            r#"        let val = $TOTAL$ADDEND;
+        if col < params.n {
+            if col == 0u && argmax_is_nan(val) {
+                wg_best_val = bitcast<f32>(0x7f800000u);
+                wg_best_idx = 0u;
+            } else if !argmax_is_nan(val) && argmax_beats(val, col, wg_best_val, wg_best_idx) {
+                wg_best_val = val;
+                wg_best_idx = col;
+            }
+        }"#
+            .replace("$ADDEND", &addend("col"))
+        } else {
+            preprocess(fragment("bt_store"), &[("$ADDEND", &addend("col"))])
+        };
         (
             preprocess(
                 fragment("bt_accumulate"),
                 &[("$B_VALUE", &load("row_off + kk_v4"))],
             ),
-            preprocess(fragment("bt_store"), &[("$ADDEND", &addend("col"))]),
+            store,
         )
     } else {
         let mut accumulate = String::new();
@@ -3006,7 +3222,25 @@ fn generate_gemv(
                 .map(|&(key, ref value)| (key, value.as_str()))
                 .collect();
             accumulate.push_str(&preprocess(fragment("bt_row_accumulate"), &vars));
-            store.push_str(&preprocess(fragment("bt_row_store"), &vars));
+            if argmax {
+                store.push_str(&format!(
+                    r#"        if col + {row}u < params.n {{
+            let c_i = col + {row}u;
+            let v_i = total.{component}{add_s};
+            if c_i == 0u && argmax_is_nan(v_i) {{
+                wg_best_val = bitcast<f32>(0x7f800000u);
+                wg_best_idx = 0u;
+            }} else if !argmax_is_nan(v_i) && argmax_beats(v_i, c_i, wg_best_val, wg_best_idx) {{
+                wg_best_val = v_i;
+                wg_best_idx = c_i;
+            }}
+        }}
+"#,
+                    add_s = addend(&index)
+                ));
+            } else {
+                store.push_str(&preprocess(fragment("bt_row_store"), &vars));
+            }
         }
         (accumulate, store)
     };
@@ -3022,14 +3256,7 @@ fn generate_gemv(
                 },
             )],
         );
-        format!(
-            "{prologue}{}",
-            if transposed {
-                fragment("bt_norm_end")
-            } else {
-                "let rs = inv_rms;"
-            }
-        )
+        format!("{prologue}let rs = inv_rms;")
     } else {
         String::new()
     };
@@ -3038,9 +3265,83 @@ fn generate_gemv(
     } else {
         format!("vec{rows}<f32>")
     };
+    let (matrix_c_type, argmax_decl, fwd_loop_begin, store_epilogue, bt_loop_begin, bt_loop_end) =
+        if argmax {
+            if transposed {
+                let bt_begin = format!(
+                    r#"    var wg_best_val = 0.0;
+    var wg_best_idx = ARGMAX_NO_IDX;
+    let n_tiles = (params.n + {rows}u - 1u) / {rows}u;
+    var bt_tile = wgid.x;
+    loop {{
+        if bt_tile >= n_tiles {{ break; }}
+        let col = bt_tile * {rows}u;
+        let row_off = col * k_v4;"#
+                );
+                let bt_end = r#"    workgroupBarrier();
+    bt_tile += grid.x;
+    }
+    if lane == 0u {
+        matrix_c[2u * wgid.x] = wg_best_val;
+        matrix_c[2u * wgid.x + 1u] = select(f32(wg_best_idx), -1.0, wg_best_idx == ARGMAX_NO_IDX);
+    }"#
+                .to_string();
+                (
+                    "f32",
+                    ARGMAX_HELPERS_WGSL.to_string(),
+                    String::new(),
+                    String::new(),
+                    bt_begin,
+                    bt_end,
+                )
+            } else {
+                let (decl, loop_begin, ep) =
+                    gemv_argmax_epilogue(shape.column_groups > 1, "lid.x % COLUMNS", "COLUMNS");
+                ("f32", decl, loop_begin, ep, String::new(), String::new())
+            }
+        } else {
+            let col_expr = if rows == 1 {
+                "wgid.x + grid.x * wgid.y".to_owned()
+            } else {
+                format!("(wgid.x + grid.x * wgid.y) * {rows}u")
+            };
+            let fwd_begin = "    let col4 = wgid.x * COLUMNS + lid.x % COLUMNS;".to_string();
+            let bt_begin = format!(
+                "    let col = {col_expr};\n    if col >= params.n {{ return; }}\n    let row_off = col * k_v4;"
+            );
+            (
+                "vec4<f32>",
+                String::new(),
+                fwd_begin,
+                "    if lane == 0u && col4 < n_v4 {\n        matrix_c[col4] = $TOTAL$ADDEND;\n    }"
+                    .to_string(),
+                bt_begin,
+                String::new(),
+            )
+        };
+    let template = fragment(if transposed { "transposed" } else { "forward" });
+    if argmax {
+        let slots: &[&str] = if transposed {
+            &["$ARGMAX_DECL", "$BT_LOOP_BEGIN", "$STORE", "$BT_LOOP_END"]
+        } else {
+            &[
+                "$MATRIX_C_TYPE",
+                "$ARGMAX_DECL",
+                "$FWD_LOOP_BEGIN",
+                "$STORE_EPILOGUE",
+            ]
+        };
+        require_argmax_slots(template, slots, &(group, format, shape));
+    }
     let source = preprocess(
-        fragment(if transposed { "transposed" } else { "forward" }),
+        template,
         &[
+            ("$MATRIX_C_TYPE", matrix_c_type),
+            ("$ARGMAX_DECL", &argmax_decl),
+            ("$FWD_LOOP_BEGIN", &fwd_loop_begin),
+            ("$BT_LOOP_BEGIN", &bt_loop_begin),
+            ("$BT_LOOP_END", &bt_loop_end),
+            ("$STORE_EPILOGUE", &store_epilogue),
             ("$ACCUMULATE", &accumulate),
             ("$STORE", &store),
             ("$WEIGHT_LOAD", &weight_load),
@@ -3063,14 +3364,6 @@ fn generate_gemv(
                 },
             ),
             ("$NORM_PROLOGUE", &norm_prologue),
-            (
-                "$EARLY_RETURN",
-                if transposed && !norm {
-                    fragment("bt_guard")
-                } else {
-                    ""
-                },
-            ),
             ("$A_LOAD", fragment(if norm { "bt_norm_a" } else { "bt_a" })),
             ("$A_SCALE", if norm { " * rs * norm_w[kk]" } else { "" }),
             ("$B_STORAGE", b_storage),
@@ -3085,14 +3378,6 @@ fn generate_gemv(
                 },
             ),
             ("$ADDEND", &addend("col4")),
-            (
-                "$COL_EXPR",
-                &if rows == 1 {
-                    "wgid.x + grid.x * wgid.y".to_owned()
-                } else {
-                    format!("(wgid.x + grid.x * wgid.y) * {rows}u")
-                },
-            ),
             ("$ACC_TYPE", &acc_type),
             (
                 "$ACC_ZERO",
@@ -3131,7 +3416,14 @@ pub(crate) fn generate_module_gemv_int_dot(
     packed_dot: bool,
     norm: bool,
     swiglu: bool,
+    argmax: bool,
 ) -> ShaderModule {
+    // First, so that a form without a fused kernel is named as such whatever
+    // the unfused kernel accepts.
+    assert!(
+        !argmax || (!swiglu && gemv_argmax_supported(group, format, shape, true, norm)),
+        "no fused argmax integer-dot GEMV for {group:?} {format:?} {shape:?} norm={norm} swiglu={swiglu}"
+    );
     assert!(
         shape.column_groups == 1 || (format == WeightFormat::Q8 && !swiglu),
         "grouped integer-dot GEMV requires non-SwiGLU Q8 weights",
@@ -3195,9 +3487,226 @@ pub(crate) fn generate_module_gemv_int_dot(
     } else {
         ("", include_str!("shaders/matmul_gemv_int_dot_a.wgsl"), "")
     };
+    let (
+        a_cache_blocks,
+        matrix_c_type,
+        argmax_decl,
+        argmax_prequant,
+        argmax_loop_begin,
+        argmax_fast_branch,
+        argmax_fast_end,
+        store_epilogue,
+    ) = if argmax {
+        let (decl, loop_begin, ep) =
+            gemv_argmax_epilogue(shape.column_groups > 1, "column_group", "GROUPS");
+        let (cache_blocks, prequant, fast_branch, fast_end) = if shape.column_groups > 1 {
+            // Grouped Q8: cache up to 64 Q8_1 blocks (K <= 2048) once per
+            // workgroup across all LANES * GROUPS threads before the grid-stride
+            // column loop, keeping SLM compact while eliminating per-tile A
+            // quantization and A-staging barriers.
+            //
+            // Above 64 blocks the template's own per-tile quantizer runs
+            // inside the column loop and indexes the same two arrays by
+            // lane, so they hold whichever is larger: 64 blocks or LANES
+            // (128 lanes at two column groups).
+            let pq = r#"    let cached_a = blocks <= 64u;
+    if cached_a {
+        var b_idx = lid.x;
+        loop {
+            if b_idx >= blocks { break; }
+            let abase = b_idx * 32u;
+            var amax = 0.0;
+            for (var i = 0u; i < 32u; i++) {
+                amax = max(amax, abs(a_val(abase + i)));
+            }
+            let d8 = amax / 127.0;
+            let inv = select(0.0, 1.0 / d8, amax > 0.0);
+            a_scale[b_idx] = d8;
+            for (var j = 0u; j < 8u; j++) {
+                var word = 0u;
+                for (var b = 0u; b < 4u; b++) {
+                    let q = clamp(i32(round(a_val(abase + j * 4u + b) * inv)), -127, 127);
+                    word |= (bitcast<u32>(q) & 0xFFu) << (b * 8u);
+                }
+                a_quant[j * 64u + b_idx] = word;
+            }
+            b_idx += LANES * GROUPS;
+        }
+        workgroupBarrier();
+    }"#
+            .to_string();
+            let fb = r#"    if cached_a {
+        if col4 < n_v4 {
+            let col = col4 * 4u;
+            var blk = lane;
+            loop {
+                if blk >= blocks { break; }
+                let d8 = a_scale[blk];
+                var u: array<u32, 8>;
+                for (var j = 0u; j < 8u; j++) {
+                    u[j] = a_quant[j * 64u + blk];
+                }
+                for (var c = 0u; c < 4u; c++) {
+                    let base = ((col + c) * blocks + blk) * 9u;
+                    var sumi = 0;
+                    for (var j = 0u; j < 8u; j++) {
+                        sumi += dot_q8_q8_packed(matrix_b[base + 1u + j], u[j]);
+                    }
+                    acc[c] += unpack2x16float(matrix_b[base] & 0xFFFFu).x * (d8 * f32(sumi));
+                }
+                blk += LANES;
+            }
+        }
+    } else {"#
+                .to_string();
+            (
+                format!("{}u", shape.threads.max(64)),
+                pq,
+                fb,
+                "    }".to_string(),
+            )
+        } else {
+            // Ungrouped Q4_0 / Q8 / K-quants: when blocks <= LANES (e.g. K <= 8192
+            // at LANES=256), each lane quantizes its single K-block ONCE into
+            // registers and reuses it across every grid-strided column tile!
+            let needs_s8 = format != WeightFormat::Q8;
+            let s8_decl = if needs_s8 {
+                "    var cached_s8 = 0.0;\n"
+            } else {
+                ""
+            };
+            let qsum_init = if needs_s8 {
+                "        var qsum = 0;\n"
+            } else {
+                ""
+            };
+            let qsum_acc = if needs_s8 {
+                "                qsum += q;\n"
+            } else {
+                ""
+            };
+            let s8_store = if needs_s8 {
+                "        cached_s8 = cached_d8 * f32(qsum);\n"
+            } else {
+                ""
+            };
+            let pq = format!(
+                r#"    let single_blk = blocks <= LANES;
+    var cached_u: array<u32, 8>;
+    var cached_d8 = 0.0;
+{s8_decl}    if single_blk && lane < blocks {{
+        let abase = lane * 32u;
+        var amax = 0.0;
+        for (var i = 0u; i < 32u; i++) {{
+            amax = max(amax, abs(a_val(abase + i)));
+        }}
+        cached_d8 = amax / 127.0;
+        let inv = select(0.0, 1.0 / cached_d8, amax > 0.0);
+{qsum_init}        for (var j = 0u; j < 8u; j++) {{
+            var word = 0u;
+            for (var b = 0u; b < 4u; b++) {{
+                let q = clamp(i32(round(a_val(abase + j * 4u + b) * inv)), -127, 127);
+{qsum_acc}                word |= (bitcast<u32>(q) & 0xFFu) << (b * 8u);
+            }}
+            cached_u[j] = word;
+        }}
+{s8_store}    }}"#
+            );
+            let inner_dot = match format {
+                WeightFormat::Q40 => {
+                    r#"            let byte_base = ((col + c) * blocks + lane) * 18u;
+            var sumi = 0;
+            for (var i = 0u; i < 4u; i++) {
+                let vi = q40_nibbles(byte_base, i);
+                sumi += dot_q4_q8_packed(vi & 0x0F0F0F0Fu, cached_u[i]);
+                sumi += dot_q4_q8_packed((vi >> 4u) & 0x0F0F0F0Fu, cached_u[4u + i]);
+            }
+            acc[c] += q40_scale(byte_base) * (cached_d8 * f32(sumi) - 8.0 * cached_s8);"#
+                        .to_string()
+                }
+                WeightFormat::Q8 => r#"            let base = ((col + c) * blocks + lane) * 9u;
+            var sumi = 0;
+            for (var j = 0u; j < 8u; j++) {
+                sumi += dot_q8_q8_packed(matrix_b[base + 1u + j], cached_u[j]);
+            }
+            acc[c] += unpack2x16float(matrix_b[base] & 0xFFFFu).x * (cached_d8 * f32(sumi));"#
+                    .to_string(),
+                _ => format!(
+                    "            acc[c] += {block_dot}(col + c, lane, &cached_u, cached_d8, cached_s8);"
+                ),
+            };
+            let fb = format!(
+                r#"    if single_blk {{
+        if lane < blocks {{
+            let col = col4 * 4u;
+            for (var c = 0u; c < 4u; c++) {{
+{inner_dot}
+            }}
+        }}
+    }} else {{"#
+            );
+            ("LANES".to_string(), pq, fb, "    }".to_string())
+        };
+        (
+            cache_blocks,
+            "f32",
+            decl,
+            prequant,
+            loop_begin,
+            fast_branch,
+            fast_end,
+            ep,
+        )
+    } else if shape.column_groups > 1 {
+        (
+            "LANES".to_string(),
+            "vec4<f32>",
+            String::new(),
+            String::new(),
+            "    let col4 = wgid.x * GROUPS + column_group;".to_string(),
+            String::new(),
+            String::new(),
+            "    if lane == 0u && col4 < n_v4 {\n        matrix_c[col4] = $TOTAL$ADDEND;\n    }"
+                .to_string(),
+        )
+    } else {
+        (
+            "LANES".to_string(),
+            "vec4<f32>",
+            String::new(),
+            String::new(),
+            "    let col4 = wgid.x;\n    if col4 >= n_v4 { return; }".to_string(),
+            String::new(),
+            String::new(),
+            "    if lane == 0u {\n        matrix_c[col4] = $TOTAL$ADDEND;\n    }".to_string(),
+        )
+    };
+    if argmax {
+        let mut slots = vec![
+            "$MATRIX_C_TYPE",
+            "$ARGMAX_DECL",
+            "$ARGMAX_PREQUANT",
+            "$ARGMAX_LOOP_BEGIN",
+            "$ARGMAX_FAST_BRANCH",
+            "$ARGMAX_FAST_END",
+            "$STORE_EPILOGUE",
+        ];
+        if shape.column_groups > 1 {
+            slots.push("$A_CACHE_BLOCKS");
+        }
+        require_argmax_slots(base, &slots, &(group, format, shape));
+    }
     let source = preprocess(
         base,
         &[
+            ("$A_CACHE_BLOCKS", &a_cache_blocks),
+            ("$MATRIX_C_TYPE", matrix_c_type),
+            ("$ARGMAX_DECL", &argmax_decl),
+            ("$ARGMAX_PREQUANT", &argmax_prequant),
+            ("$ARGMAX_LOOP_BEGIN", &argmax_loop_begin),
+            ("$ARGMAX_FAST_BRANCH", &argmax_fast_branch),
+            ("$ARGMAX_FAST_END", &argmax_fast_end),
+            ("$STORE_EPILOGUE", &store_epilogue),
             ("$PACKED_DOT_HELPER", dot_helpers),
             ("$A_FN_DECL", a_fn),
             ("$NORM_DECL", norm_decl),
@@ -5545,53 +6054,69 @@ mod tests {
                         }
                         for packed_dot in [true, false] {
                             for norm in [false, true] {
-                                let module = generate_module_gemv_int_dot(
-                                    group, format, shape, packed_dot, norm, false,
-                                );
-                                let caps = naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32
-                                    | match reduction {
-                                        GemvReduction::Tree => naga::valid::Capabilities::empty(),
-                                        GemvReduction::Subgroup => {
-                                            naga::valid::Capabilities::SUBGROUP
-                                        }
-                                    };
-                                let flags = naga::valid::ValidationFlags::all()
-                                    ^ naga::valid::ValidationFlags::BINDINGS;
-                                naga::valid::Validator::new(flags, caps)
-                                    .validate(&module.module)
-                                    .unwrap_or_else(|e| panic!("{group:?} {shape:?}: {e:#?}"));
-                                assert!(module.source.contains(helper_name));
-                                assert_eq!(
-                                    module.source.contains(dot_call),
-                                    packed_dot,
-                                    "{group:?} {format:?} {shape:?}: wrong packed-dot implementation"
-                                );
-                                assert_eq!(
-                                    module.source.contains("src[col4]"),
-                                    group == ShaderGroup::MatMulGemvAdd,
-                                    "{group:?} {shape:?}: wrong residual handling"
-                                );
-                                assert!(
-                                    module
-                                        .source
-                                        .contains(&format!("const LANES: u32 = {threads}u;")),
-                                    "{group:?} {format:?} {shape:?}: wrong width"
-                                );
-                                assert!(module.source.contains(if column_groups > 1 {
-                                    "tile += LANES;"
-                                } else {
-                                    "blk += LANES;"
-                                }));
-                                assert_eq!(
-                                    module.source.contains("subgroupAdd"),
-                                    reduction == GemvReduction::Subgroup,
-                                    "{group:?} {shape:?}: reduction mismatch"
-                                );
-                                assert_eq!(
-                                    module.source.contains("params.eps_bits"),
-                                    norm,
-                                    "{group:?} {format:?}: wrong norm prologue"
-                                );
+                                for argmax in [false, true] {
+                                    if argmax
+                                        && !gemv_argmax_supported(group, format, shape, true, norm)
+                                    {
+                                        continue;
+                                    }
+                                    let module = generate_module_gemv_int_dot(
+                                        group, format, shape, packed_dot, norm, false, argmax,
+                                    );
+                                    assert_eq!(
+                                        module.source.contains("matrix_c: array<f32>"),
+                                        argmax,
+                                        "{group:?} {format:?} {shape:?}: wrong output type"
+                                    );
+                                    let caps = naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32
+                                        | match reduction {
+                                            GemvReduction::Tree => {
+                                                naga::valid::Capabilities::empty()
+                                            }
+                                            GemvReduction::Subgroup => {
+                                                naga::valid::Capabilities::SUBGROUP
+                                            }
+                                        };
+                                    let flags = naga::valid::ValidationFlags::all()
+                                        ^ naga::valid::ValidationFlags::BINDINGS;
+                                    naga::valid::Validator::new(flags, caps)
+                                        .validate(&module.module)
+                                        .unwrap_or_else(|e| {
+                                            panic!("{group:?} {shape:?} argmax={argmax}: {e:#?}")
+                                        });
+                                    assert!(module.source.contains(helper_name));
+                                    assert_eq!(
+                                        module.source.contains(dot_call),
+                                        packed_dot,
+                                        "{group:?} {format:?} {shape:?}: wrong packed-dot implementation"
+                                    );
+                                    assert_eq!(
+                                        module.source.contains("src[col4]"),
+                                        group == ShaderGroup::MatMulGemvAdd,
+                                        "{group:?} {shape:?}: wrong residual handling"
+                                    );
+                                    assert!(
+                                        module
+                                            .source
+                                            .contains(&format!("const LANES: u32 = {threads}u;")),
+                                        "{group:?} {format:?} {shape:?}: wrong width"
+                                    );
+                                    assert!(module.source.contains(if column_groups > 1 {
+                                        "tile += LANES;"
+                                    } else {
+                                        "blk += LANES;"
+                                    }));
+                                    assert_eq!(
+                                        module.source.contains("subgroupAdd"),
+                                        reduction == GemvReduction::Subgroup,
+                                        "{group:?} {shape:?}: reduction mismatch"
+                                    );
+                                    assert_eq!(
+                                        module.source.contains("params.eps_bits"),
+                                        norm,
+                                        "{group:?} {format:?}: wrong norm prologue"
+                                    );
+                                }
                             }
                         }
                     }
@@ -5627,6 +6152,7 @@ mod tests {
                                 packed_dot,
                                 norm,
                                 true,
+                                false,
                             );
                             naga::valid::Validator::new(flags, caps)
                                 .validate(&module.module)
@@ -6105,6 +6631,240 @@ mod tests {
                 "{group:?}: small epilogue must not use 64-wide staging maps"
             );
         }
+    }
+
+    /// Every GEMV form `gemv_argmax_supported` lists generates a kernel that
+    /// validates, emits SPIR-V and writes pairs, at every shape the form can
+    /// take. `fuse_matmul_argmax` fuses exactly these forms.
+    #[test]
+    fn gemv_argmax_variants_validate() {
+        use crate::compile::WeightFormat;
+        let formats = [
+            WeightFormat::F32,
+            WeightFormat::F16,
+            WeightFormat::Q4,
+            WeightFormat::Q40,
+            WeightFormat::Q8,
+            WeightFormat::Q4K,
+            WeightFormat::Q5K,
+            WeightFormat::Q6K,
+            WeightFormat::Q3K,
+        ];
+        let mut listed = 0;
+        for group in [
+            ShaderGroup::MatMulGemv,
+            ShaderGroup::MatMulGemvAdd,
+            ShaderGroup::MatMulGemvBT,
+            ShaderGroup::MatMulGemvBTAdd,
+        ] {
+            let transposed = matches!(
+                group,
+                ShaderGroup::MatMulGemvBT | ShaderGroup::MatMulGemvBTAdd
+            );
+            let mut shapes = Vec::new();
+            for threads in GemvShape::WIDTHS {
+                for (reduction, column_groups) in [
+                    (GemvReduction::Tree, 1),
+                    (GemvReduction::Subgroup, 1),
+                    (GemvReduction::Tree, 2),
+                    (GemvReduction::Tree, 4),
+                    (GemvReduction::Tree, 8),
+                ] {
+                    for bt_rows in GemvShape::BT_ROWS {
+                        let shape = GemvShape {
+                            threads,
+                            reduction,
+                            bt_rows,
+                            column_groups,
+                        };
+                        // The other axis is fixed at one for each direction.
+                        let other = if transposed { column_groups } else { bt_rows };
+                        if shape.valid_columns() && other == 1 {
+                            shapes.push(shape);
+                        }
+                    }
+                }
+            }
+            for format in formats {
+                for &shape in &shapes {
+                    for integer_dot in [false, true] {
+                        for norm in [false, true] {
+                            if !gemv_argmax_supported(group, format, shape, integer_dot, norm) {
+                                continue;
+                            }
+                            listed += 1;
+                            let module = if integer_dot {
+                                generate_module_gemv_int_dot(
+                                    group, format, shape, true, norm, false, true,
+                                )
+                            } else {
+                                generate_module_gemv_argmax(group, format, shape, norm)
+                            };
+                            let what = format!(
+                                "{group:?} {format:?} {shape:?} int={integer_dot} norm={norm}"
+                            );
+                            assert!(
+                                module.source.contains("matrix_c: array<f32>")
+                                    && module.source.contains("matrix_c[2u * wgid.x + 1u]"),
+                                "{what}: does not write pairs"
+                            );
+                            let mut parsed = naga::front::wgsl::parse_str(&module.source)
+                                .unwrap_or_else(|e| panic!("{what}: {e}"));
+                            let caps = naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32
+                                | match shape.reduction {
+                                    GemvReduction::Tree => naga::valid::Capabilities::empty(),
+                                    GemvReduction::Subgroup => naga::valid::Capabilities::SUBGROUP,
+                                };
+                            validate_shader_for_test(&mut parsed, caps, (1, 3))
+                                .unwrap_or_else(|e| panic!("{what}: {e}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(listed > 0);
+    }
+
+    /// The fused grouped Q8 kernel's activation cache holds its 64 hoisted
+    /// blocks and also every lane of the per-tile quantizer that runs when K
+    /// exceeds them: 128 lanes at two column groups.
+    #[test]
+    fn grouped_q8_argmax_cache_covers_every_lane() {
+        use crate::compile::WeightFormat;
+        for (threads, column_groups, blocks) in
+            [(32, 4, 64), (32, 8, 64), (64, 4, 64), (128, 2, 128)]
+        {
+            let shape = GemvShape {
+                threads,
+                column_groups,
+                bt_rows: 1,
+                reduction: GemvReduction::Tree,
+            };
+            let source = generate_module_gemv_int_dot(
+                ShaderGroup::MatMulGemv,
+                WeightFormat::Q8,
+                shape,
+                true,
+                false,
+                false,
+                true,
+            )
+            .source;
+            assert!(blocks >= threads && blocks >= 64);
+            assert!(
+                source.contains(&format!("var<workgroup> a_scale: array<f32, {blocks}u>;")),
+                "{shape:?}"
+            );
+            assert!(
+                source.contains(&format!(
+                    "var<workgroup> a_quant: array<u32, 8u * {blocks}u>;"
+                )),
+                "{shape:?}"
+            );
+        }
+    }
+
+    /// A GEMV form outside the list has no fused kernel, and asking for one
+    /// fails loudly instead of emitting the plain logits kernel: the grouped
+    /// Q4_0 and K-quant integer-dot shapes, and a packed transposed B.
+    #[test]
+    fn gemv_argmax_refuses_unlisted_forms() {
+        use crate::compile::WeightFormat;
+        let grouped = GemvShape {
+            threads: 32,
+            column_groups: 8,
+            bt_rows: 1,
+            reduction: GemvReduction::Tree,
+        };
+        let one = GemvShape::initial(ShaderGroup::MatMulGemv);
+        for format in [
+            WeightFormat::Q40,
+            WeightFormat::Q4K,
+            WeightFormat::Q5K,
+            WeightFormat::Q6K,
+            WeightFormat::Q3K,
+        ] {
+            for group in [ShaderGroup::MatMulGemv, ShaderGroup::MatMulGemvAdd] {
+                assert!(gemv_argmax_supported(group, format, one, true, false));
+                assert!(!gemv_argmax_supported(group, format, grouped, true, false));
+                assert!(!gemv_argmax_supported(group, format, grouped, false, false));
+            }
+        }
+        assert!(gemv_argmax_supported(
+            ShaderGroup::MatMulGemv,
+            WeightFormat::Q8,
+            grouped,
+            true,
+            true
+        ));
+        // No fused kernel folds a norm into a fused add, reads packed weights
+        // through a transposed B, or belongs to another kernel family.
+        assert!(!gemv_argmax_supported(
+            ShaderGroup::MatMulGemvAdd,
+            WeightFormat::Q8,
+            one,
+            true,
+            true
+        ));
+        assert!(!gemv_argmax_supported(
+            ShaderGroup::MatMulGemvBT,
+            WeightFormat::Q8,
+            GemvShape::initial(ShaderGroup::MatMulGemvBT),
+            false,
+            false
+        ));
+        assert!(!gemv_argmax_supported(
+            ShaderGroup::MatMul,
+            WeightFormat::F32,
+            one,
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "no fused argmax integer-dot GEMV")]
+    fn grouped_q40_int_dot_argmax_panics() {
+        let _ = generate_module_gemv_int_dot(
+            ShaderGroup::MatMulGemv,
+            crate::compile::WeightFormat::Q40,
+            GemvShape {
+                threads: 32,
+                column_groups: 8,
+                bt_rows: 1,
+                reduction: GemvReduction::Tree,
+            },
+            true,
+            false,
+            false,
+            true,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "no fused argmax integer-dot GEMV")]
+    fn swiglu_int_dot_argmax_panics() {
+        let _ = generate_module_gemv_int_dot(
+            ShaderGroup::MatMulGemv,
+            crate::compile::WeightFormat::Q40,
+            GemvShape::initial(ShaderGroup::MatMulGemv),
+            true,
+            false,
+            true,
+            true,
+        );
+    }
+
+    /// A template that lacks a fused-argmax slot is caught by name. The
+    /// SwiGLU template stands in for any GEMV template written without them.
+    #[test]
+    #[should_panic(expected = "whose template has no $ARGMAX_LOOP_BEGIN slot")]
+    fn argmax_on_a_template_without_slots_panics() {
+        require_argmax_slots(
+            include_str!("shaders/matmul_gemv_int_dot_swiglu.wgsl"),
+            &["$ARGMAX_LOOP_BEGIN", "$STORE_EPILOGUE"],
+            &"swiglu",
+        );
     }
 }
 

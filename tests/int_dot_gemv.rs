@@ -1267,3 +1267,620 @@ fn q8_embedding_gathers_exact_columns() {
         }
     }
 }
+
+/// Weight storage of a greedy head under test.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HeadWeight {
+    F32,
+    F16,
+    Packed(Format),
+}
+
+/// One greedy head: `x[1, k]`, optionally through an RmsNorm, times a
+/// `[k, n]` weight (`[n, k]` when transposed), optionally plus a `[1, n]`
+/// bias, into an argmax over the `n` columns.
+#[derive(Clone, Copy, Debug)]
+struct ArgmaxHead {
+    k: usize,
+    n: usize,
+    weight: HeadWeight,
+    transposed: bool,
+    norm: bool,
+    bias: bool,
+    int_dot: bool,
+    shape: Option<meganeura::GemvShape>,
+}
+
+impl ArgmaxHead {
+    fn dense(k: usize, n: usize, weight: HeadWeight, transposed: bool) -> Self {
+        Self {
+            k,
+            n,
+            weight,
+            transposed,
+            norm: false,
+            bias: false,
+            int_dot: false,
+            shape: None,
+        }
+    }
+
+    fn int_dot(k: usize, n: usize, format: Format) -> Self {
+        Self {
+            int_dot: true,
+            ..Self::dense(k, n, HeadWeight::Packed(format), false)
+        }
+    }
+
+    fn norm(self) -> Self {
+        Self { norm: true, ..self }
+    }
+
+    fn bias(self) -> Self {
+        Self { bias: true, ..self }
+    }
+
+    /// Forward shape: `threads` lanes for each of `column_groups` vec4
+    /// column groups.
+    fn forward(self, threads: u32, column_groups: u32) -> Self {
+        Self {
+            shape: Some(meganeura::GemvShape {
+                threads,
+                column_groups,
+                bt_rows: 1,
+                reduction: meganeura::GemvReduction::Tree,
+            }),
+            ..self
+        }
+    }
+
+    /// Transposed shape: `bt_rows` weight rows per 32-lane workgroup.
+    fn rows(self, bt_rows: u32) -> Self {
+        Self {
+            shape: Some(meganeura::GemvShape {
+                threads: 32,
+                column_groups: 1,
+                bt_rows,
+                reduction: meganeura::GemvReduction::Tree,
+            }),
+            ..self
+        }
+    }
+
+    /// The head's session. Exposing the logits as an output keeps the
+    /// two-pass argmax, which is the reference; the token is the last output.
+    fn session(&self, expose_logits: bool) -> Session {
+        let (k, n) = (self.k, self.n);
+        let mut g = Graph::new();
+        let x = g.input("x", &[1, k]);
+        let act = if self.norm {
+            let nw = g.parameter("norm", &[k]);
+            g.rms_norm(x, nw, 1e-6)
+        } else {
+            x
+        };
+        let dims = if self.transposed { [n, k] } else { [k, n] };
+        let w = match self.weight {
+            HeadWeight::F32 => g.parameter("w", &dims),
+            HeadWeight::F16 => g.parameter_f16("w", &dims),
+            HeadWeight::Packed(Format::Q40) => g.parameter_q40("w", &dims),
+            HeadWeight::Packed(Format::Q8) => g.parameter_q8("w", &dims),
+            HeadWeight::Packed(Format::Q4K) => g.parameter_q4k("w", &dims),
+            HeadWeight::Packed(Format::Q5K) => g.parameter_q5k("w", &dims),
+            HeadWeight::Packed(Format::Q6K) => g.parameter_q6k("w", &dims),
+            HeadWeight::Packed(Format::Q3K) => g.parameter_q3k("w", &dims),
+        };
+        let product = if self.transposed {
+            g.matmul_bt(act, w)
+        } else {
+            g.matmul(act, w)
+        };
+        let logits = if self.bias {
+            let b = g.parameter("bias", &[1, n]);
+            g.add(product, b)
+        } else {
+            product
+        };
+        let tok = g.argmax_inner(logits);
+        g.set_outputs(if expose_logits {
+            vec![logits, tok]
+        } else {
+            vec![tok]
+        });
+        let mut cfg = crate::support::gpu::inference_config();
+        cfg.options.quantized_activations = self.int_dot;
+        cfg.options.gemv_shape = self.shape;
+        meganeura::build(&g, cfg).0
+    }
+
+    /// Output columns one workgroup's tile covers at `shape`.
+    fn tile_columns(&self, shape: meganeura::GemvShape) -> usize {
+        if self.transposed {
+            shape.bt_rows as usize
+        } else {
+            4 * shape.column_groups as usize
+        }
+    }
+}
+
+/// Parameter values of an [`ArgmaxHead`]. `columns` is the weight the kernel
+/// multiplies by, dequantized, as `[n][k]`: one row per output column.
+struct HeadData {
+    dense: Option<Vec<f32>>,
+    packed: Option<Vec<u8>>,
+    norm: Vec<f32>,
+    bias: Vec<f32>,
+    columns: Vec<Vec<f32>>,
+}
+
+impl HeadData {
+    fn random(head: &ArgmaxHead, seed: u32) -> Self {
+        let (k, n) = (head.k, head.n);
+        let norm = (0..k).map(|i| 0.5 + (i % 7) as f32 * 0.1).collect();
+        let mut rng = crate::support::data::Pcg::new(seed ^ 0x5bd1);
+        let bias = (0..n)
+            .map(|_| ((rng.next_u32() % 201) as f32 - 100.0) * 1e-3)
+            .collect();
+        let (dense, packed, columns) = match head.weight {
+            HeadWeight::Packed(format) => {
+                let (packed, reference) = weight(format, k, n, seed);
+                let columns = (0..n)
+                    .map(|c| (0..k).map(|i| reference[i * n + c]).collect())
+                    .collect();
+                (None, Some(packed), columns)
+            }
+            dense => {
+                let mut rng = crate::support::data::Pcg::new(seed);
+                let columns: Vec<Vec<f32>> = (0..n)
+                    .map(|_| {
+                        (0..k)
+                            .map(|_| ((rng.next_u32() % 2001) as f32 - 1000.0) * 0.01)
+                            .collect()
+                    })
+                    .collect();
+                let mut data = vec![0.0f32; k * n];
+                for (c, column) in columns.iter().enumerate() {
+                    for (i, &v) in column.iter().enumerate() {
+                        data[if head.transposed {
+                            c * k + i
+                        } else {
+                            i * n + c
+                        }] = v;
+                    }
+                }
+                if dense == HeadWeight::F16 {
+                    let bytes = data
+                        .iter()
+                        .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+                        .collect();
+                    (None, Some(bytes), columns)
+                } else {
+                    (Some(data), None, columns)
+                }
+            }
+        };
+        Self {
+            dense,
+            packed,
+            norm,
+            bias,
+            columns,
+        }
+    }
+
+    /// Dense F32 weights with every entry of column `c` at `value(c)`, so an
+    /// all-ones activation makes the logit exactly `k * value(c)`.
+    fn uniform_columns(head: &ArgmaxHead, value: impl Fn(usize) -> f32) -> Self {
+        assert_eq!(head.weight, HeadWeight::F32);
+        let (k, n) = (head.k, head.n);
+        let mut data = vec![0.0f32; k * n];
+        for c in 0..n {
+            for i in 0..k {
+                data[if head.transposed {
+                    c * k + i
+                } else {
+                    i * n + c
+                }] = value(c);
+            }
+        }
+        Self {
+            dense: Some(data),
+            packed: None,
+            norm: vec![1.0; k],
+            bias: vec![0.0; n],
+            columns: Vec::new(),
+        }
+    }
+
+    fn upload(&self, head: &ArgmaxHead, session: &mut Session) {
+        if let Some(ref dense) = self.dense {
+            session.set_parameter("w", dense);
+        }
+        if let Some(ref packed) = self.packed {
+            session.set_parameter_packed("w", packed);
+        }
+        if head.norm {
+            session.set_parameter("norm", &self.norm);
+        }
+        if head.bias {
+            session.set_parameter("bias", &self.bias);
+        }
+    }
+
+    /// An activation that points at column `c`: the column itself with its
+    /// mean removed, so that column's logit is the largest by a wide margin
+    /// whatever offset the weight format carries.
+    fn aimed_at(&self, c: usize) -> Vec<f32> {
+        let column = &self.columns[c];
+        let mean = column.iter().sum::<f32>() / column.len() as f32;
+        column.iter().map(|v| v - mean).collect()
+    }
+}
+
+/// The token a session picks for one activation row.
+fn head_token(session: &mut Session, x: &[f32]) -> u32 {
+    session.set_input("x", x);
+    session.step();
+    session.wait();
+    let mut token = [0.0f32];
+    let last = session.plan().output_buffers.len() - 1;
+    session.read_output_by_index(last, &mut token);
+    token[0] as u32
+}
+
+/// The fused GEMV of a head's session, with the merge dispatch reading
+/// exactly its pairs and no chunk scan left.
+fn fused_head_gemv(session: &Session) -> meganeura::compile::Dispatch {
+    let plan = session.plan();
+    let fused: Vec<_> = plan.dispatches.iter().filter(|d| d.gemv_argmax).collect();
+    assert_eq!(fused.len(), 1, "one fused head: {:#?}", plan.dispatches);
+    let splits: Vec<_> = plan
+        .dispatches
+        .iter()
+        .filter(|d| d.shader == ShaderEntry::ArgMaxSplit)
+        .collect();
+    assert_eq!(splits.len(), 1, "only the merge remains");
+    assert_eq!(splits[0].params[..3], [fused[0].workgroups[0], 0, 0]);
+    assert_eq!(splits[0].input_buffers, [fused[0].output_buffer]);
+    assert_eq!(fused[0].workgroups[1..], [1, 1]);
+    assert_eq!(
+        plan.buffers[fused[0].output_buffer.0 as usize],
+        fused[0].workgroups[0] as usize * 8
+    );
+    fused[0].clone()
+}
+
+/// Run `head` fused and with its logits exposed, on the same parameters and
+/// each of `rows`, and require the same token from both. Returns the tokens
+/// and the fused GEMV dispatch.
+fn assert_fused_head_matches(
+    head: &ArgmaxHead,
+    data: &HeadData,
+    rows: &[Vec<f32>],
+) -> (Vec<u32>, meganeura::compile::Dispatch) {
+    let mut fused = head.session(false);
+    let gemv = fused_head_gemv(&fused);
+    let mut reference = head.session(true);
+    let plan = reference.plan();
+    assert!(
+        plan.dispatches.iter().all(|d| !d.gemv_argmax),
+        "exposed logits must keep the two-pass argmax: {head:?}"
+    );
+    assert_eq!(
+        plan.dispatches
+            .iter()
+            .filter(|d| d.shader == ShaderEntry::ArgMaxSplit)
+            .count(),
+        2,
+        "{head:?}"
+    );
+    data.upload(head, &mut fused);
+    data.upload(head, &mut reference);
+    let mut tokens = Vec::new();
+    for (i, x) in rows.iter().enumerate() {
+        let want = head_token(&mut reference, x);
+        let got = head_token(&mut fused, x);
+        assert_eq!(got, want, "row {i} of {head:?}");
+        tokens.push(want);
+    }
+    (tokens, gemv)
+}
+
+/// Rows aimed at each of `targets`, which put the winner where the test
+/// wants it, then rows that favour no column. The winner of an unaimed row
+/// leads the runner-up by little, so an error in a part of the product (one
+/// activation block, say) moves it where an aimed row would not notice.
+fn aimed_rows(head: &ArgmaxHead, data: &HeadData, targets: &[usize]) -> Vec<Vec<f32>> {
+    let mut rows: Vec<_> = targets.iter().map(|&c| data.aimed_at(c)).collect();
+    rows.push(activation(head.k));
+    for seed in 0..8 {
+        rows.push(crate::support::data::pcg_inputs(
+            head.k,
+            977 * (seed + 1) + head.n as u32,
+        ));
+    }
+    rows
+}
+
+/// A fused GEMV + argmax head must pick the token the two-pass argmax picks
+/// from stored logits, for every GEMV form that has a fused kernel: dense
+/// `F32` and `F16`, forward and transposed, and packed `Q4_0`, `Q8` (one
+/// column group and several) and K-quants on the integer-dot and the
+/// F32-activation kernels, with a folded RmsNorm or a fused bias. These rows
+/// are longer than 2048 columns, so the argmax is split, and short enough
+/// that each fused workgroup covers one tile. A shorter row keeps its
+/// single-pass argmax and is not fused.
+#[test]
+fn fused_matmul_argmax_matches_unfused_across_formats() {
+    use Format::{Q3K, Q4K, Q5K, Q6K, Q8, Q40};
+    use HeadWeight::{F16, F32, Packed};
+    let heads = [
+        ArgmaxHead::dense(64, 2052, F32, false),
+        ArgmaxHead::dense(64, 2052, F32, false).forward(64, 4),
+        ArgmaxHead::dense(64, 2500, F32, false).norm(),
+        ArgmaxHead::dense(64, 2500, F32, false).bias(),
+        ArgmaxHead::dense(64, 4096, F16, false).forward(256, 1),
+        ArgmaxHead::dense(64, 2500, F16, false)
+            .forward(32, 8)
+            .norm(),
+        ArgmaxHead::dense(64, 2051, F32, true),
+        ArgmaxHead::dense(64, 2051, F32, true).norm(),
+        ArgmaxHead::dense(64, 2051, F32, true).bias(),
+        ArgmaxHead::dense(64, 4099, F16, true).rows(2),
+        ArgmaxHead::dense(64, 4099, F16, true).rows(4).norm(),
+        // The F32-activation decoders of the generic template.
+        ArgmaxHead::dense(128, 2400, Packed(Q40), false),
+        ArgmaxHead::dense(128, 2400, Packed(Q8), false).norm(),
+        ArgmaxHead::dense(256, 2400, Packed(Q6K), false),
+        // The integer-dot kernels. Below 8192 columns a norm folds into
+        // them, so the fused kernel hoists both it and the quantizer.
+        ArgmaxHead::int_dot(128, 2400, Q40),
+        ArgmaxHead::int_dot(128, 2400, Q40).norm(),
+        ArgmaxHead::int_dot(128, 2400, Q40).bias(),
+        ArgmaxHead::int_dot(128, 2400, Q8).forward(256, 1).norm(),
+        ArgmaxHead::int_dot(128, 2400, Q8).forward(256, 1).bias(),
+        ArgmaxHead::int_dot(128, 4100, Q8).norm(),
+        ArgmaxHead::int_dot(128, 2084, Q8).forward(32, 8),
+        ArgmaxHead::int_dot(128, 2084, Q8).forward(128, 2).bias(),
+        ArgmaxHead::int_dot(256, 2400, Q4K),
+        ArgmaxHead::int_dot(256, 2400, Q5K).bias(),
+        ArgmaxHead::int_dot(256, 2132, Q6K).norm(),
+        ArgmaxHead::int_dot(256, 2400, Q3K),
+    ];
+    for (i, head) in heads.iter().enumerate() {
+        let data = HeadData::random(head, 701 + i as u32);
+        let rows = aimed_rows(head, &data, &[0, 3, head.n / 2 + 1, head.n - 1]);
+        let (_, gemv) = assert_fused_head_matches(head, &data, &rows);
+        let entry = match (head.transposed, head.bias) {
+            (false, false) => ShaderEntry::MatMulGemv,
+            (false, true) => ShaderEntry::MatMulGemvAdd,
+            (true, false) => ShaderEntry::MatMulGemvBT,
+            (true, true) => ShaderEntry::MatMulGemvBTAdd,
+        };
+        assert_eq!(gemv.shader, entry, "{head:?}");
+        assert_eq!(gemv.gemv_int_dot(), head.int_dot, "{head:?}");
+        assert!(gemv.workgroups[0] <= 2048, "{head:?}");
+        if let Some(shape) = head.shape {
+            assert_eq!(gemv.gemv_shape(), Some(shape), "{head:?}");
+        }
+    }
+
+    // At most 2048 columns: one `Reduction(ArgMax)` dispatch, left alone.
+    for head in [
+        ArgmaxHead::dense(64, 500, F32, false),
+        ArgmaxHead::dense(64, 2048, F16, true),
+        ArgmaxHead::int_dot(128, 2048, Q8),
+        ArgmaxHead::int_dot(128, 516, Q40).norm(),
+    ] {
+        let session = head.session(false);
+        assert!(
+            session
+                .plan()
+                .dispatches
+                .iter()
+                .all(|d| !d.gemv_argmax && d.shader != ShaderEntry::ArgMaxSplit),
+            "{head:?}"
+        );
+    }
+}
+
+/// Fused heads with more tiles than the 2048-workgroup cap: every workgroup
+/// strides over several tiles and keeps the best of all of them. The tile
+/// counts are not multiples of the cap, so some workgroups run one pass more
+/// than others, and the last tile of each head is partly past the row's end.
+/// Tokens must match the two-pass argmax, with winners both in the first
+/// pass and in later ones.
+#[test]
+fn fused_matmul_argmax_strides_past_the_part_cap() {
+    use Format::{Q6K, Q8, Q40};
+    use HeadWeight::{F16, F32, Packed};
+    let heads = [
+        // 4097 tiles of one vec4 column.
+        ArgmaxHead::dense(64, 16_388, F16, false).forward(256, 1),
+        ArgmaxHead::dense(64, 16_388, F32, false)
+            .forward(256, 1)
+            .norm(),
+        ArgmaxHead::dense(64, 9000, F32, false)
+            .forward(32, 1)
+            .bias(),
+        // 2501 tiles of four vec4 columns; one column group in the last.
+        ArgmaxHead::dense(64, 40_004, F32, false).forward(64, 4),
+        // 5003 tiles of one weight row, and 2501 of four with three in the
+        // last.
+        ArgmaxHead::dense(64, 5003, F32, true).norm(),
+        ArgmaxHead::dense(64, 5003, F16, true).bias(),
+        ArgmaxHead::dense(64, 10_003, F16, true).rows(4),
+        // The F32-activation Q4_0 decoder.
+        ArgmaxHead::dense(128, 8212, Packed(Q40), false),
+        // Integer-dot kernels with the quantizer hoisted out of the loop.
+        ArgmaxHead::int_dot(128, 16_388, Q8).forward(256, 1),
+        ArgmaxHead::int_dot(128, 9000, Q8).forward(64, 1).bias(),
+        ArgmaxHead::int_dot(128, 40_004, Q8).norm(),
+        ArgmaxHead::int_dot(128, 16_420, Q8).forward(128, 2),
+        ArgmaxHead::int_dot(128, 16_388, Q40),
+        ArgmaxHead::int_dot(128, 8212, Q40).norm(),
+        ArgmaxHead::int_dot(256, 8212, Q6K).norm(),
+    ];
+    for (i, head) in heads.iter().enumerate() {
+        let data = HeadData::random(head, 1301 + i as u32);
+        let n = head.n;
+        let targets = [n - 1, 1, n - 5, n / 3, n - n / 7, 5];
+        let (tokens, gemv) =
+            assert_fused_head_matches(head, &data, &aimed_rows(head, &data, &targets));
+        assert_eq!(gemv.workgroups, [2048, 1, 1], "{head:?}");
+        let tile = head.tile_columns(gemv.gemv_shape().unwrap());
+        let first_pass = 2048 * tile;
+        assert!(n > first_pass && !n.div_ceil(tile).is_multiple_of(2048));
+        assert!(
+            tokens.iter().any(|&t| t as usize >= first_pass)
+                && tokens.iter().any(|&t| (t as usize) < first_pass),
+            "winners {tokens:?} must fall on both sides of column {first_pass}: {head:?}"
+        );
+    }
+}
+
+/// The integer-dot kernels hoist the activation quantizer out of the column
+/// loop only while it fits: K at most 32 blocks per lane for one column
+/// group, 2048 for grouped Q8. Longer rows quantize per tile inside the
+/// stride loop, the grouped kernel through workgroup memory indexed by lane.
+#[test]
+fn fused_matmul_argmax_quantizes_inside_the_stride_loop() {
+    use Format::{Q6K, Q8, Q40};
+    let heads = [
+        // 33 and 40 blocks over 32 lanes; 2053 tiles.
+        (ArgmaxHead::int_dot(1056, 8212, Q8).forward(32, 1), true),
+        (ArgmaxHead::int_dot(1056, 8212, Q40).forward(32, 1), true),
+        (ArgmaxHead::int_dot(1280, 8212, Q6K).forward(32, 1), true),
+        // 65 blocks: one more than the grouped Q8 cache holds, quantized by
+        // 128 lanes; 2053 tiles of two column groups.
+        (ArgmaxHead::int_dot(2080, 16_420, Q8).forward(128, 2), true),
+        // The default Q8 shape, four groups of 32 lanes, in one pass.
+        (ArgmaxHead::int_dot(2080, 8200, Q8), false),
+    ];
+    for (i, (head, strided)) in heads.iter().enumerate() {
+        let data = HeadData::random(head, 1901 + i as u32);
+        let n = head.n;
+        let targets = [n - 1, 1, n - 5, n / 3];
+        let (tokens, gemv) =
+            assert_fused_head_matches(head, &data, &aimed_rows(head, &data, &targets));
+        let shape = gemv.gemv_shape().unwrap();
+        let blocks = head.k as u32 / 32;
+        assert!(
+            blocks
+                > if shape.column_groups > 1 {
+                    64
+                } else {
+                    shape.threads
+                }
+        );
+        let first_pass = 2048 * head.tile_columns(shape);
+        if *strided {
+            assert_eq!(gemv.workgroups, [2048, 1, 1], "{head:?}");
+            assert!(
+                tokens.iter().any(|&t| t as usize >= first_pass)
+                    && tokens.iter().any(|&t| (t as usize) < first_pass),
+                "winners {tokens:?} must fall on both sides of column {first_pass}: {head:?}"
+            );
+        } else {
+            assert_eq!(shape.column_groups, 4, "{head:?}");
+            assert!(n <= first_pass);
+        }
+    }
+}
+
+/// Ties and NaNs where the fused head's parts are grid-strided, so a lower
+/// part does not mean a lower column: the lowest column of a tie must win
+/// across parts and across the passes of one part, a NaN in column 0 wins as
+/// it does in the reference, and any other NaN is skipped.
+#[test]
+fn fused_matmul_argmax_ties_and_nans_across_parts() {
+    use HeadWeight::F32;
+    let heads = [
+        ArgmaxHead::dense(32, 16_388, F32, false).forward(256, 1),
+        ArgmaxHead::dense(32, 40_004, F32, false).forward(64, 4),
+        ArgmaxHead::dense(32, 5003, F32, true),
+        ArgmaxHead::dense(32, 5003, F32, true).rows(2),
+    ];
+    for head in &heads {
+        let (k, n) = (head.k, head.n);
+        let mut fused = head.session(false);
+        let gemv = fused_head_gemv(&fused);
+        assert_eq!(gemv.workgroups, [2048, 1, 1], "{head:?}");
+        let mut reference = head.session(true);
+        let tile = head.tile_columns(gemv.gemv_shape().unwrap());
+        // Columns of the first pass; column `pass + c` is in the part of
+        // column `c`, one pass later.
+        let pass = 2048 * tile;
+        assert!(n > pass + 8 * tile);
+        let ones = vec![1.0f32; k];
+        let nan = f32::NAN;
+        // Every column is -1 except those in `special`; `x` is the
+        // activation and `want` the column both arms must pick.
+        let mut check = |name: &str, special: &[(usize, f32)], x: &[f32], want: usize| {
+            let value = |c: usize| {
+                special
+                    .iter()
+                    .find(|&&(column, _)| column == c)
+                    .map_or(-1.0, |&(_, v)| v)
+            };
+            let data = HeadData::uniform_columns(head, value);
+            data.upload(head, &mut fused);
+            data.upload(head, &mut reference);
+            let unfused = head_token(&mut reference, x);
+            let got = head_token(&mut fused, x);
+            assert_eq!(unfused as usize, want, "reference, {name}: {head:?}");
+            assert_eq!(got as usize, want, "fused, {name}: {head:?}");
+        };
+        check("all columns equal", &[], &ones, 0);
+        check(
+            "tie between a late column of a low part and an early column of a high part",
+            &[(100 * tile, 0.25), (pass + 6 * tile, 0.25)],
+            &ones,
+            100 * tile,
+        );
+        check(
+            "tie between two passes of one part",
+            &[(7 * tile + 1, 0.25), (pass + 7 * tile + 1, 0.25)],
+            &ones,
+            7 * tile + 1,
+        );
+        check(
+            "tie between neighbours in a later pass",
+            &[(pass + 3 * tile, 0.5), (pass + 3 * tile + 1, 0.5)],
+            &ones,
+            pass + 3 * tile,
+        );
+        check(
+            "the larger value in a later pass beats an earlier column",
+            &[(5, 0.25), (pass + 5, 0.5)],
+            &ones,
+            pass + 5,
+        );
+        check(
+            "NaN in column 0 wins over its own part's later pass and other parts",
+            &[(0, nan), (pass, 4.0), (pass + 1, 4.0), (9 * tile, 8.0)],
+            &ones,
+            0,
+        );
+        check(
+            "NaN in column 0 wins over +inf",
+            &[(0, nan), (pass + 2 * tile, f32::INFINITY)],
+            &ones,
+            0,
+        );
+        check(
+            "a NaN past column 0 is skipped in any pass",
+            &[
+                (2, nan),
+                (pass, nan),
+                (pass + 2 * tile, nan),
+                (pass + 4 * tile + 1, -0.5),
+            ],
+            &ones,
+            pass + 4 * tile + 1,
+        );
+        let mut nan_row = ones.clone();
+        nan_row[3] = nan;
+        check("every logit NaN", &[], &nan_row, 0);
+    }
+}

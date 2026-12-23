@@ -1316,6 +1316,13 @@ pub struct Dispatch {
     /// to `[1, half_n]`.
     #[serde(default)]
     pub gemv_swiglu: bool,
+    /// Fused workgroup-level argmax epilogue on `MatMulGemv*`: each of the
+    /// dispatch's workgroups writes one `(best_val, best_col)` pair, `[1,
+    /// parts, 2]` in all, for `ShaderEntry::ArgMaxSplit`'s merge dispatch
+    /// instead of storing `[1, N]` logits. Set only by `fuse_matmul_argmax`,
+    /// for the forms `codegen::gemv_argmax_supported` lists.
+    #[serde(default)]
+    pub gemv_argmax: bool,
     /// Multiplicative prologue applied during matmul A-tile staging.
     /// When present, the coop matmul fills `$A_TRANSFORM` and
     /// `$PROLOGUE_DECL` template variables from the prologue's factors.
@@ -1673,7 +1680,7 @@ impl ExecutionPlan {
                     e.inputs.iter().map(|i| i.1.clone()).collect::<Vec<_>>()
                 };
                 format!(
-                    "{:?} {:?} {:?} {:?} in={} extra={} epilogue={:?} prologue={:?} norm={:?} swiglu={} weights={:?} batch={} precision={:?}",
+                    "{:?} {:?} {:?} {:?} in={} extra={} epilogue={:?} prologue={:?} norm={:?} swiglu={} argmax={} weights={:?} batch={} precision={:?}",
                     d.shader,
                     d.kernel,
                     d.params,
@@ -1686,6 +1693,7 @@ impl ExecutionPlan {
                         .map(|p| p.factors.iter().map(|f| f.1.clone()).collect::<Vec<_>>()),
                     d.gemv_rmsnorm.as_ref().map(|n| n.eps_bits),
                     d.gemv_swiglu,
+                    d.gemv_argmax,
                     d.weight_format,
                     d.horizontal_batch,
                     (d.requires_full_precision, d.is_derivative),
@@ -1771,7 +1779,7 @@ impl ExecutionPlan {
             let produced = hash((
                 (structural_key(&d.shader), structural_key(&d.kernel)),
                 (&d.params, d.workgroups, reads),
-                (epilogue, prologue, norm, d.gemv_swiglu),
+                (epilogue, prologue, norm, d.gemv_swiglu, d.gemv_argmax),
                 structural_key(&d.weight_format),
                 (
                     d.horizontal_batch,
@@ -3163,6 +3171,225 @@ pub fn fuse_swiglu_into_gemv(plan: &mut ExecutionPlan) {
         plan.dispatches.remove(si);
     }
     log::info!("fuse_swiglu_into_gemv: folded {dropped} SwiGLUConcat dispatches into their GEMVs");
+}
+
+/// Fold the chunk scan of a split argmax into the `MatMulGemv*` that produces
+/// its row, where `crate::codegen::gemv_argmax_supported` lists a fused
+/// kernel for that GEMV's entry, weight format, shape and norm.
+///
+/// Each GEMV workgroup then reduces the columns it computes to one
+/// `(best_val, best_col)` pair and writes it where the chunk scan wrote its
+/// own, for the `ArgMaxSplit` merge dispatch that follows. The `[1, N]`
+/// logits are never stored and the chunk-scan dispatch goes away.
+///
+/// Only rows that already take the two-pass `ArgMaxSplit` (`N > 2048`) are
+/// rewritten. A shorter row keeps its single `Reduction(ArgMax)` dispatch:
+/// fusing it would trade that dispatch for a merge dispatch and save none.
+/// Every GEMV form without a fused kernel is left alone, as is a head whose
+/// logits something else reads.
+pub fn fuse_matmul_argmax(plan: &mut ExecutionPlan) {
+    use std::collections::{HashMap, HashSet};
+
+    let mut producer: HashMap<BufferRef, Vec<usize>> = HashMap::new();
+    let mut readers: HashMap<BufferRef, HashSet<usize>> = HashMap::new();
+    for (i, d) in plan.dispatches.iter().enumerate() {
+        producer.entry(d.output_buffer).or_default().push(i);
+        for &eo in &d.extra_outputs {
+            producer.entry(eo).or_default().push(i);
+        }
+        for &b in &d.input_buffers {
+            readers.entry(b).or_default().insert(i);
+        }
+        if let Some(ref rn) = d.gemv_rmsnorm {
+            readers.entry(rn.weight).or_default().insert(i);
+        }
+        if let Some(ref p) = d.matmul_prologue {
+            for &(b, _) in &p.factors {
+                readers.entry(b).or_default().insert(i);
+            }
+        }
+        if let Some(ref e) = d.matmul_epilogue {
+            for &(b, _) in &e.inputs {
+                readers.entry(b).or_default().insert(i);
+            }
+        }
+    }
+    let external = plan.externally_visible_buffers();
+
+    // Most workgroups a fused head launches; each takes a grid-strided share
+    // of the output columns and writes one pair, so this is also the most
+    // pairs the single-workgroup merge reads: 2048 pairs are 16 KiB a row,
+    // eight loads for each of its 256 lanes. Fewer workgroups amortize a
+    // hoisted RmsNorm and Q8_1 activation quantization over more columns,
+    // but 512 left too few for a Q6_K head on an 84-CU RX 7900 XT (greedy
+    // decode 10-13% slower than unfused); 1024-4096 all matched it there.
+    const ARGMAX_MAX_PARTS: u32 = 2048;
+
+    struct Rewrite {
+        gemv: usize,
+        chunk: usize,
+        merge: usize,
+        logits: BufferRef,
+        winners: BufferRef,
+        parts: u32,
+    }
+
+    let mut rewrites: Vec<Rewrite> = Vec::new();
+    let mut used_prods: HashSet<usize> = HashSet::new();
+
+    for (ci, consumer) in plan.dispatches.iter().enumerate() {
+        // The chunk scan of a split argmax; its merge has a zero chunk.
+        if consumer.shader != ShaderEntry::ArgMaxSplit
+            || consumer.params.get(2).copied().unwrap_or(0) == 0
+        {
+            continue;
+        }
+        let logits_buf = consumer.input_buffers[0];
+        if external.contains(&logits_buf) {
+            continue;
+        }
+        if readers
+            .get(&logits_buf)
+            .is_none_or(|rs| rs.len() != 1 || !rs.contains(&ci))
+        {
+            continue;
+        }
+        let Some(ps) = producer.get(&logits_buf) else {
+            continue;
+        };
+        if ps.len() != 1 {
+            continue;
+        }
+        let gi = ps[0];
+        if gi >= ci || used_prods.contains(&gi) {
+            continue;
+        }
+        let prod = &plan.dispatches[gi];
+        if prod.gemv_argmax
+            || prod.gemv_swiglu
+            || prod.matmul_prologue.is_some()
+            || prod.matmul_epilogue.is_some()
+            || prod.horizontal_batch >= 2
+            || prod.fusion_barrier
+            || prod.schedule_locked
+            || !prod.extra_outputs.is_empty()
+        {
+            continue;
+        }
+        if !matches!(
+            prod.shader,
+            ShaderEntry::MatMulGemv
+                | ShaderEntry::MatMulGemvAdd
+                | ShaderEntry::MatMulGemvBT
+                | ShaderEntry::MatMulGemvBTAdd
+        ) {
+            continue;
+        }
+        // The fused kernel is generated at the shape the dispatch carries.
+        // Whether one exists for this entry, weight format, column grouping
+        // and norm is the generator's to say: a form it does not list (a
+        // grouped Q4_0 or K-quant head, for one) keeps the two-pass argmax.
+        let Some(shape) = prod.gemv_shape() else {
+            continue;
+        };
+        if !crate::codegen::gemv_argmax_supported(
+            prod.shader.shader_group(),
+            prod.weight_format,
+            shape,
+            prod.gemv_int_dot(),
+            prod.gemv_rmsnorm.is_some(),
+        ) {
+            continue;
+        }
+        // A GEMV has one row; the fused kernels write row zero's pairs.
+        let Some((1, n, _k)) = prod.mnk() else {
+            continue;
+        };
+        let orig_parts = prod.workgroups[0].saturating_mul(prod.workgroups[1]);
+        if orig_parts == 0 {
+            continue;
+        }
+        let parts = orig_parts.min(ARGMAX_MAX_PARTS);
+
+        let winners = consumer.output_buffer;
+        if external.contains(&winners) {
+            continue;
+        }
+        let Some(merge_rs) = readers.get(&winners) else {
+            continue;
+        };
+        if merge_rs.len() != 1 {
+            continue;
+        }
+        let mi = *merge_rs.iter().next().unwrap();
+        if mi <= ci {
+            continue;
+        }
+        let merge = &plan.dispatches[mi];
+        if merge.shader != ShaderEntry::ArgMaxSplit
+            || merge.params.get(2).copied().unwrap_or(1) != 0
+            || merge.workgroups != [1, 1, 1]
+        {
+            continue;
+        }
+        if consumer.params.first().copied() != Some(n) {
+            continue;
+        }
+        if written_between(&plan.dispatches, winners, gi, ci) {
+            continue;
+        }
+        used_prods.insert(gi);
+        rewrites.push(Rewrite {
+            gemv: gi,
+            chunk: ci,
+            merge: mi,
+            logits: logits_buf,
+            winners,
+            parts,
+        });
+    }
+
+    if rewrites.is_empty() {
+        return;
+    }
+
+    for &Rewrite {
+        gemv,
+        chunk,
+        merge,
+        logits,
+        winners,
+        parts,
+    } in &rewrites
+    {
+        // One `(value, column)` pair of two words per workgroup. No dispatch
+        // writes or reads the logits buffer any more: `Session::read_node`
+        // reports its node as fused away, and one word keeps it from sizing
+        // the allocation that eliminated buffers share.
+        plan.set_buffer_bytes(winners, parts as usize * 8);
+        plan.set_buffer_bytes(logits, 4);
+        let (full_prec, is_deriv, origin) = {
+            let c = &plan.dispatches[chunk];
+            (c.requires_full_precision, c.is_derivative, c.origin.clone())
+        };
+        let prod = &mut plan.dispatches[gemv];
+        prod.workgroups = [parts, 1, 1];
+        prod.gemv_argmax = true;
+        prod.output_buffer = winners;
+        prod.requires_full_precision |= full_prec;
+        prod.is_derivative |= is_deriv;
+        prod.origin.extend(origin);
+        plan.dispatches[merge].params[0] = parts;
+    }
+    let fused = rewrites.len();
+    let mut drop_chunks: Vec<usize> = rewrites.iter().map(|r| r.chunk).collect();
+    drop_chunks.sort_unstable();
+    for ci in drop_chunks.into_iter().rev() {
+        plan.dispatches.remove(ci);
+    }
+    log::info!(
+        "fuse_matmul_argmax: folded {fused} ArgMaxSplit chunk scans into their MatMulGemv epilogues"
+    );
 }
 
 /// Whether a dispatch between positions `from` and `to` writes `buffer`.
@@ -6199,5 +6426,258 @@ mod tests {
             p_const.dataflow_digest(),
             "Fill and bit-identical uniform Constant must produce the same dataflow digest"
         );
+    }
+
+    /// `x[1, k] @ w[k, n]` into an argmax, compiled without the fusion pass.
+    /// Returns the plan and the logits node.
+    fn argmax_head(
+        k: usize,
+        n: usize,
+        weight: fn(&mut Graph, &str, &[usize]) -> NodeId,
+        expose_logits: bool,
+        options: &CompileOptions,
+    ) -> (ExecutionPlan, NodeId) {
+        let mut g = Graph::new();
+        let x = g.input("x", &[1, k]);
+        let w = weight(&mut g, "w", &[k, n]);
+        let logits = g.matmul(x, w);
+        let tok = g.argmax_inner(logits);
+        g.set_outputs(if expose_logits {
+            vec![logits, tok]
+        } else {
+            vec![tok]
+        });
+        (compile_with(&g, options), logits)
+    }
+
+    fn head_gemv(plan: &ExecutionPlan) -> &Dispatch {
+        plan.dispatches
+            .iter()
+            .find(|d| d.shader == ShaderEntry::MatMulGemv)
+            .expect("head GEMV")
+    }
+
+    #[test]
+    fn fuse_matmul_argmax_rewrites_head_and_skips_exposed_logits() {
+        let opts = CompileOptions {
+            quantized_activations: true,
+            ..CompileOptions::default()
+        };
+        let (mut plan, logits) = argmax_head(128, 4096, Graph::parameter_q8, false, &opts);
+        let logits_buf = head_gemv(&plan).output_buffer;
+        assert_eq!(
+            plan.node_buffers
+                .iter()
+                .find(|&&(node, _)| node == logits)
+                .map(|&(_, buffer)| buffer),
+            Some(logits_buf)
+        );
+        // As if target lowering had padded some buffer before this pass: the
+        // logical sizes are then tracked apart from the physical ones.
+        plan.logical_buffers = plan.buffers.clone();
+        fuse_matmul_argmax(&mut plan);
+        let gemv = head_gemv(&plan);
+        assert!(gemv.gemv_argmax, "head GEMV should fuse argmax epilogue");
+        assert_eq!(gemv.gemv_shape().unwrap().column_groups, 4);
+        // 1024 vec4 columns in groups of four, below the cap.
+        assert_eq!(gemv.workgroups, [256, 1, 1]);
+        let split_dispatches: Vec<_> = plan
+            .dispatches
+            .iter()
+            .filter(|d| d.shader == ShaderEntry::ArgMaxSplit)
+            .collect();
+        assert_eq!(
+            split_dispatches.len(),
+            1,
+            "chunk scan pass should be elided leaving only the merge pass"
+        );
+        assert_eq!(split_dispatches[0].params[2], 0, "remaining pass is merge");
+        assert_eq!(split_dispatches[0].params[0], gemv.workgroups[0]);
+        assert_eq!(split_dispatches[0].input_buffers, [gemv.output_buffer]);
+        assert_ne!(gemv.output_buffer, logits_buf);
+        for (buffer, bytes) in [(gemv.output_buffer, 256 * 8), (logits_buf, 4)] {
+            assert_eq!(plan.buffers[buffer.0 as usize], bytes);
+            assert_eq!(
+                plan.logical_buffer_bytes(buffer),
+                bytes,
+                "the logical size follows the resize"
+            );
+        }
+        // Nothing writes or reads the logits any more, which is what makes
+        // `Session::read_node` report their node as fused away.
+        assert!(plan.dispatches.iter().all(|d| {
+            d.output_buffer != logits_buf
+                && !d.extra_outputs.contains(&logits_buf)
+                && !d.input_buffers.contains(&logits_buf)
+        }));
+
+        // Exposing logits must prevent fusion so callers still read full logits.
+        let (mut exposed, _) = argmax_head(128, 4096, Graph::parameter_q8, true, &opts);
+        let before = exposed.clone();
+        fuse_matmul_argmax(&mut exposed);
+        assert!(exposed == before, "exposed logits keep the two-pass argmax");
+    }
+
+    /// A head with more workgroups than the cap launches 2048 of them, each
+    /// striding over its share of the columns, and the merge reads 2048
+    /// pairs: 16 KiB.
+    #[test]
+    fn fuse_matmul_argmax_caps_the_parts() {
+        let opts = CompileOptions {
+            quantized_activations: true,
+            ..CompileOptions::default()
+        };
+        for (n, weight, before, parts) in [
+            // One column group: a workgroup per vec4 column.
+            (
+                16_388,
+                Graph::parameter_q40 as fn(&mut Graph, &str, &[usize]) -> NodeId,
+                4097,
+                2048,
+            ),
+            (8192, Graph::parameter_q40, 2048, 2048),
+            (8188, Graph::parameter_q40, 2047, 2047),
+            // Four column groups.
+            (40_004, Graph::parameter_q8, 2501, 2048),
+        ] {
+            let (mut plan, _) = argmax_head(128, n, weight, false, &opts);
+            assert_eq!(head_gemv(&plan).workgroups, [before, 1, 1]);
+            fuse_matmul_argmax(&mut plan);
+            let gemv = head_gemv(&plan);
+            assert!(gemv.gemv_argmax, "n={n}");
+            assert_eq!(gemv.workgroups, [parts, 1, 1], "n={n}");
+            assert_eq!(
+                plan.buffers[gemv.output_buffer.0 as usize],
+                parts as usize * 8
+            );
+            let merge = plan
+                .dispatches
+                .iter()
+                .find(|d| d.shader == ShaderEntry::ArgMaxSplit)
+                .unwrap();
+            assert_eq!(merge.params, [parts, 0, 0, 0], "n={n}");
+        }
+    }
+
+    /// A row of at most 2048 columns takes one `Reduction(ArgMax)` dispatch.
+    /// Fusing it would replace that dispatch with a merge and save nothing,
+    /// so the pass leaves the plan as it found it.
+    #[test]
+    fn fuse_matmul_argmax_leaves_single_pass_argmax_alone() {
+        for quantized_activations in [false, true] {
+            let opts = CompileOptions {
+                quantized_activations,
+                ..CompileOptions::default()
+            };
+            for (n, weight) in [
+                (
+                    500,
+                    Graph::parameter as fn(&mut Graph, &str, &[usize]) -> NodeId,
+                ),
+                (2048, Graph::parameter),
+                (2048, Graph::parameter_q8),
+                (2048, Graph::parameter_q40),
+            ] {
+                let (mut plan, _) = argmax_head(128, n, weight, false, &opts);
+                assert!(
+                    plan.dispatches
+                        .iter()
+                        .all(|d| d.shader != ShaderEntry::ArgMaxSplit),
+                    "n={n}"
+                );
+                let before = plan.clone();
+                fuse_matmul_argmax(&mut plan);
+                assert!(plan == before, "n={n} must stay unfused");
+            }
+        }
+    }
+
+    /// Only a GEMV form with a fused kernel is rewritten. Q4_0 and the
+    /// K-quants have one at a single column group and none grouped, so a head
+    /// carrying a grouped shape keeps its logits and the two-pass argmax,
+    /// however the shape got there.
+    #[test]
+    fn fuse_matmul_argmax_skips_forms_without_a_fused_kernel() {
+        let grouped = crate::codegen::GemvShape {
+            threads: 32,
+            reduction: crate::codegen::GemvReduction::Tree,
+            bt_rows: 1,
+            column_groups: 8,
+        };
+        let n = 16_384;
+        for (k, weight) in [
+            (
+                128,
+                Graph::parameter_q40 as fn(&mut Graph, &str, &[usize]) -> NodeId,
+            ),
+            (256, Graph::parameter_q4k),
+            (256, Graph::parameter_q5k),
+            (256, Graph::parameter_q6k),
+            (256, Graph::parameter_q3k),
+        ] {
+            // The shape override, as the GPU tests set it. Whatever grouping
+            // compilation gives the head, it is fused exactly when that is
+            // one group.
+            for gemv_shape in [None, Some(grouped)] {
+                let opts = CompileOptions {
+                    quantized_activations: true,
+                    gemv_shape,
+                    ..CompileOptions::default()
+                };
+                let (mut plan, _) = argmax_head(k, n, weight, false, &opts);
+                let one_group = head_gemv(&plan).gemv_shape().unwrap().column_groups == 1;
+                let before = plan.clone();
+                fuse_matmul_argmax(&mut plan);
+                assert_eq!(head_gemv(&plan).gemv_argmax, one_group);
+                assert!(one_group || plan == before);
+            }
+
+            // The grouped integer-dot shape itself, set on the dispatch the
+            // way a grouped default would.
+            let opts = CompileOptions {
+                quantized_activations: true,
+                ..CompileOptions::default()
+            };
+            let (mut plan, _) = argmax_head(k, n, weight, false, &opts);
+            let head = plan
+                .dispatches
+                .iter_mut()
+                .find(|d| d.shader == ShaderEntry::MatMulGemv)
+                .unwrap();
+            assert!(head.gemv_int_dot());
+            head.kernel = Kernel::Gemv {
+                shape: grouped,
+                integer_dot: true,
+            };
+            head.workgroups = gemv_workgroups(n as u32, grouped);
+            let logits_buf = head.output_buffer;
+            let before = plan.clone();
+            fuse_matmul_argmax(&mut plan);
+            assert!(plan == before, "a grouped head must stay unfused");
+            let head = head_gemv(&plan);
+            assert!(!head.gemv_argmax);
+            assert_eq!(head.workgroups, [512, 1, 1]);
+            assert_eq!(plan.buffers[logits_buf.0 as usize], n * 4);
+            assert_eq!(
+                plan.dispatches
+                    .iter()
+                    .filter(|d| d.shader == ShaderEntry::ArgMaxSplit)
+                    .count(),
+                2,
+                "chunk scan and merge both stay"
+            );
+        }
+
+        // A dispatch without a GEMV kernel shape has no form to look up.
+        let opts = CompileOptions::default();
+        let (mut plan, _) = argmax_head(128, n, Graph::parameter, false, &opts);
+        plan.dispatches
+            .iter_mut()
+            .find(|d| d.shader == ShaderEntry::MatMulGemv)
+            .unwrap()
+            .kernel = Kernel::Default;
+        let before = plan.clone();
+        fuse_matmul_argmax(&mut plan);
+        assert!(plan == before);
     }
 }
