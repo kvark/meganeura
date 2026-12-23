@@ -238,8 +238,8 @@ impl Session {
                 let params = dense_params(dispatch);
                 if dispatch.is_small_batch_int_dot() {
                     assert!(
-                        params.m <= 8,
-                        "SmallBatchIntDot supports M <= 8, got {}",
+                        params.m <= 16,
+                        "SmallBatchIntDot supports M <= 16, got {}",
                         params.m
                     );
                 }
@@ -261,8 +261,8 @@ impl Session {
                 let params = dense_params(dispatch);
                 if dispatch.is_small_batch_int_dot() {
                     assert!(
-                        params.m <= 8,
-                        "SmallBatchIntDot supports M <= 8, got {}",
+                        params.m <= 16,
+                        "SmallBatchIntDot supports M <= 16, got {}",
                         params.m
                     );
                 }

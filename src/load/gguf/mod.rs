@@ -81,6 +81,7 @@ pub mod arch;
 pub(crate) mod fixture;
 pub mod generate;
 pub mod graph;
+pub mod speculative;
 pub mod vocab;
 pub mod weights;
 
@@ -95,6 +96,7 @@ use crate::graph::DType;
 pub use arch::{Architecture, ModelConfig};
 pub use generate::{GenerationOptions, Generator, GeneratorOptions};
 pub use graph::{BuildOptions, ModelGraph};
+pub use speculative::{SpeculativeStats, SuffixDrafter};
 pub use vocab::{TokenizerKind, Vocab};
 pub use weights::LoadReport;
 

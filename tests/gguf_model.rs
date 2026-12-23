@@ -16,7 +16,7 @@ use std::collections::HashMap;
 
 use meganeura::load::gguf::{
     GenerationOptions, Generator, GeneratorOptions, GgmlType, GgufModel, GgufTensor, GgufValue,
-    ModelConfig,
+    ModelConfig, SpeculativeStats,
 };
 
 const HIDDEN: usize = 64;
@@ -550,7 +550,11 @@ fn quantize_q4_0(values: &[f32]) -> Vec<u8> {
 
 /// The same model with every 2-D weight stored as Q4_0 instead of f32.
 fn tiny_llama_q4_0() -> GgufModel {
-    let mut model = tiny_llama();
+    q4_0(tiny_llama())
+}
+
+/// `model` with every 2-D weight but the embedding table stored as Q4_0.
+fn q4_0(mut model: GgufModel) -> GgufModel {
     let names: Vec<String> = model.tensors.keys().cloned().collect();
     for name in names {
         let tensor = &model.tensors[&name];
@@ -1342,4 +1346,607 @@ fn greedy_generator_matches_host_argmax() {
     };
     assert!(greedy.generate_tokens(&[0], &sampled).is_err());
     assert!(greedy.feed(&[0]).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Speculative decoding
+//
+// The ramp-weight fixture above settles into repeating one token, where a
+// suffix draft is a single token and never worth a verify step, and it has
+// near-ties (two logits 3e-5 standard deviations apart after `[0, 1, 2, 3]`)
+// that the verify graph may break either way. These tests need a model whose
+// greedy continuation is known in advance and decided by a wide margin, so
+// that what they assert about tokens holds on every GPU, and they compare
+// logits within a tolerance wherever the cache contents are in question.
+// ---------------------------------------------------------------------------
+
+/// One entry of a 64 × 64 Hadamard matrix, whose rows are orthogonal.
+fn hadamard(row: usize, col: usize) -> f32 {
+    if (row & col).count_ones().is_multiple_of(2) {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
+fn f32_tensor(dims: Vec<usize>, values: &[f32]) -> GgufTensor {
+    let bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    GgufTensor::new(dims, GgmlType::F32, bytes)
+}
+
+/// `tiny_llama` taught to count: after token `t` comes `t + 1`, wrapping at
+/// the vocabulary.
+///
+/// Token `t` embeds as a Hadamard row, and an untied head scores that row
+/// about 64 for token `t + 1` and about 0 for every other. The layers keep
+/// their ramp weights. What they add to the residual stream is small beside
+/// the embedding: enough to move the logits with the context, so that a
+/// wrong cache row shows in them, and far too little to change the winner.
+fn counting_llama() -> GgufModel {
+    assert_eq!(HIDDEN, 64);
+    let mut model = tiny_llama();
+    let row_of = |token: usize| token + 1;
+    let table: Vec<f32> = (0..VOCAB)
+        .flat_map(|t| (0..HIDDEN).map(move |h| 0.25 * hadamard(row_of(t), h)))
+        .collect();
+    let head: Vec<f32> = (0..VOCAB)
+        .flat_map(|next| {
+            let token = (next + VOCAB - 1) % VOCAB;
+            (0..HIDDEN).map(move |h| hadamard(row_of(token), h))
+        })
+        .collect();
+    let mut set = |name: &str, tensor: GgufTensor| {
+        model.tensors.insert(name.to_string(), tensor);
+    };
+    set("token_embd.weight", f32_tensor(vec![HIDDEN, VOCAB], &table));
+    set(
+        "output_norm.weight",
+        f32_tensor(vec![HIDDEN], &[1.0; HIDDEN]),
+    );
+    set("output.weight", f32_tensor(vec![HIDDEN, VOCAB], &head));
+    model
+}
+
+/// `len` tokens counting up from `first`, as [`counting_llama`] generates.
+fn count_from(first: u32, len: usize) -> Vec<u32> {
+    (0..len as u32)
+        .map(|i| (first + i) % VOCAB as u32)
+        .collect()
+}
+
+/// Greedy generation of `max_tokens` tokens, whatever they are.
+fn greedy_run(max_tokens: usize) -> GenerationOptions {
+    GenerationOptions {
+        max_tokens,
+        stop_at_end_of_generation: false,
+        ..Default::default()
+    }
+}
+
+/// How far apart two generators' logits may be when their caches hold the
+/// same tokens written by different kernels. `CACHE_ROW_TOLERANCE` in
+/// [`close`]'s terms; one wrong row moves them much further, which
+/// [`assert_caches_agree`] checks each time.
+const CACHE_ROW_TOLERANCE: f32 = 5.0e-3;
+
+/// Check that `generator`'s cache holds exactly `tokens`, by feeding one
+/// more token to it and to a fresh generator that was fed `tokens` directly.
+/// Both generators must return logits, so neither is `greedy`.
+fn assert_caches_agree(
+    label: &str,
+    model: &GgufModel,
+    options: &GeneratorOptions,
+    generator: &mut Generator,
+    tokens: &[u32],
+) {
+    assert_eq!(generator.position(), tokens.len(), "{label}: position");
+    let plain = GeneratorOptions {
+        speculative_draft_tokens: 0,
+        ..options.clone()
+    };
+    let probe = 17;
+    let replay = |tokens: &[u32]| {
+        let mut fresh = Generator::with_options(model, &plain).unwrap();
+        fresh.feed(tokens).unwrap();
+        fresh.feed(&[probe]).unwrap()
+    };
+    let got = generator.feed(&[probe]).unwrap();
+    let want = replay(tokens);
+    assert!(
+        close(&got, &want, CACHE_ROW_TOLERANCE),
+        "{label}: the cache does not hold the committed tokens:\n got={:?}\n want={:?}",
+        &got[..6],
+        &want[..6],
+    );
+    // The comparison has to be able to fail: one different token in the
+    // middle of the cache must take the logits out of tolerance.
+    let mut altered = tokens.to_vec();
+    let middle = altered.len() / 2;
+    altered[middle] = (altered[middle] + 5) % VOCAB as u32;
+    assert!(
+        !close(&replay(&altered), &want, CACHE_ROW_TOLERANCE),
+        "{label}: the logits do not tell one cache row from another"
+    );
+}
+
+/// A prompt on which the first draft is wrong from its first token, the
+/// second is right for three tokens of five, and the rest are right.
+fn prompt_with_a_decoy() -> Vec<u32> {
+    // A run the generation will reach and can copy from.
+    let mut prompt = count_from(10, 15);
+    // `3, 4` followed by something other than 5: the generation starts
+    // with `3 -> 4`, so this is the first match, and it is wrong.
+    prompt.extend([3, 4, 7, 7]);
+    // A second run that is right up to 12 and then is not.
+    prompt.extend([6, 7, 8, 9, 10, 11, 12, 30, 30, 30]);
+    prompt.extend([20, 3]);
+    prompt
+}
+
+/// Rejected, partly accepted and fully accepted drafts in one run, then a
+/// continuation, against the same generator without drafts.
+fn check_rollback(label: &str, model: &GgufModel, f16_kv_cache: bool) {
+    let options = |drafts: usize| GeneratorOptions {
+        max_seq_len: 96,
+        prefill_block: 4,
+        f16_kv_cache,
+        speculative_draft_tokens: drafts,
+        ..Default::default()
+    };
+    let mut plain = Generator::with_options(model, &options(0)).unwrap();
+    let mut spec = Generator::with_options(model, &options(5)).unwrap();
+    assert_eq!(plain.speculative_draft_tokens(), 0);
+    assert_eq!(spec.speculative_draft_tokens(), 5);
+
+    let prompt = prompt_with_a_decoy();
+    let want = plain.generate_tokens(&prompt, &greedy_run(22)).unwrap();
+    assert_eq!(want, count_from(4, 22), "{label}: the fixture counts");
+    let got = spec.generate_tokens(&prompt, &greedy_run(22)).unwrap();
+    assert_eq!(got, want, "{label}: tokens");
+    assert_eq!(spec.position(), plain.position(), "{label}: position");
+    // `4` is verified with the decoy `7, 7, 6, 7, 8`, which is rejected
+    // whole; that suspends drafting for the four steps to `9`. There
+    // `10, 11, 12, 30, 30` is right for three tokens, and from `13` and
+    // `19` the first run supplies five right ones each.
+    assert_eq!(
+        spec.speculative_stats(),
+        SpeculativeStats {
+            verify_steps: 4,
+            draft_tokens: 20,
+            accepted_tokens: 13,
+            unprofitable_steps: 1,
+            backoff_steps: 4,
+            short_drafts: 0,
+        },
+        "{label}"
+    );
+    assert_eq!(plain.speculative_stats(), SpeculativeStats::default());
+
+    // A second turn continues from a cache in which rejected drafts left
+    // rows behind.
+    let want_more = plain.generate_tokens(&[4, 5], &greedy_run(8)).unwrap();
+    let got_more = spec.generate_tokens(&[4, 5], &greedy_run(8)).unwrap();
+    assert_eq!(want_more, count_from(6, 8), "{label}: the fixture counts");
+    assert_eq!(got_more, want_more, "{label}: continuation");
+    assert!(spec.speculative_stats().accepted_tokens > 13, "{label}");
+
+    let mut tokens = prompt;
+    tokens.extend(&got);
+    tokens.extend([4, 5]);
+    tokens.extend(&got_more);
+    assert_caches_agree(label, model, &options(5), &mut spec, &tokens);
+}
+
+/// What this checks is narrower than equality with plain greedy decoding,
+/// which speculative decoding does not promise: on a model whose every
+/// choice has a wide margin the two agree, and the cache holds the
+/// committed tokens after drafts were rejected.
+#[test]
+fn speculative_decode_rolls_back_rejected_drafts_and_agrees_with_plain_greedy_on_wide_margins() {
+    check_rollback("f32", &counting_llama(), false);
+    check_rollback("q4_0", &q4_0(counting_llama()), false);
+}
+
+#[test]
+fn speculative_decode_rolls_back_in_an_f16_kv_cache() {
+    check_rollback("f32, f16 cache", &counting_llama(), true);
+    check_rollback("q4_0, f16 cache", &q4_0(counting_llama()), true);
+}
+
+/// Fifteen drafts and the anchor make the 16-row block, which for Q4_0
+/// weights is the wide `SmallBatchIntDot` variant in every projection and
+/// in the head. Both through a generator that returns logits, whose cache
+/// can be checked, and through a greedy one, whose decode session ends in
+/// the GPU argmax as the verify session does.
+#[test]
+fn fifteen_accepted_drafts_fill_the_widest_verify_block() {
+    for (label, model, greedy) in [
+        ("f32", counting_llama(), false),
+        ("q4_0", q4_0(counting_llama()), false),
+        ("q4_0, greedy", q4_0(counting_llama()), true),
+    ] {
+        let options = |drafts: usize| GeneratorOptions {
+            max_seq_len: 160,
+            prefill_block: 4,
+            greedy,
+            speculative_draft_tokens: drafts,
+            ..Default::default()
+        };
+        let mut plain = Generator::with_options(&model, &options(0)).unwrap();
+        // More than a block holds is clamped.
+        let mut spec = Generator::with_options(&model, &options(40)).unwrap();
+        assert_eq!(spec.speculative_draft_tokens(), 15, "{label}");
+
+        // One lap of the vocabulary and the start of the next: every draft
+        // is a copy of the lap before.
+        let prompt = count_from(0, 40);
+        let want = plain.generate_tokens(&prompt, &greedy_run(64)).unwrap();
+        assert_eq!(want, count_from(8, 64), "{label}: the fixture counts");
+        let got = spec.generate_tokens(&prompt, &greedy_run(64)).unwrap();
+        assert_eq!(got, want, "{label}: tokens");
+        assert_eq!(spec.position(), plain.position(), "{label}: position");
+        // Each verify step yields 16 tokens, until the budget leaves 15.
+        assert_eq!(
+            spec.speculative_stats(),
+            SpeculativeStats {
+                verify_steps: 4,
+                draft_tokens: 60,
+                accepted_tokens: 60,
+                ..Default::default()
+            },
+            "{label}"
+        );
+
+        let want_more = plain.generate_tokens(&[9, 10], &greedy_run(20)).unwrap();
+        let got_more = spec.generate_tokens(&[9, 10], &greedy_run(20)).unwrap();
+        assert_eq!(got_more, want_more, "{label}: continuation");
+        if !greedy {
+            let mut tokens = prompt;
+            tokens.extend(&got);
+            tokens.extend([9, 10]);
+            tokens.extend(&got_more);
+            assert_caches_agree(label, &model, &options(15), &mut spec, &tokens);
+        }
+    }
+}
+
+/// The verify pass agrees with a draft that is the end-of-generation token
+/// and with the drafts after it. Generation must stop in front of it as it
+/// does without drafts, and none of those rows may count as cache.
+#[test]
+fn an_end_of_generation_token_among_accepted_drafts_ends_the_run() {
+    let mut model = counting_llama();
+    model.metadata.insert(
+        "tokenizer.ggml.eos_token_id".to_string(),
+        GgufValue::U32(20),
+    );
+    let options = |drafts: usize| GeneratorOptions {
+        max_seq_len: 96,
+        prefill_block: 4,
+        speculative_draft_tokens: drafts,
+        ..Default::default()
+    };
+    let mut plain = Generator::with_options(&model, &options(0)).unwrap();
+    let mut spec = Generator::with_options(&model, &options(5)).unwrap();
+    let stopping = GenerationOptions {
+        max_tokens: 32,
+        ..Default::default()
+    };
+
+    let prompt = count_from(0, 42);
+    let want = plain.generate_tokens(&prompt, &stopping).unwrap();
+    assert_eq!(want, count_from(10, 10), "the fixture counts up to 20");
+    let got = spec.generate_tokens(&prompt, &stopping).unwrap();
+    assert_eq!(got, want);
+    // `10` takes `11..=15` with it, and `16` takes `17..=21`: the stop is
+    // the fourth draft of five that were all accepted.
+    assert_eq!(
+        spec.speculative_stats(),
+        SpeculativeStats {
+            verify_steps: 2,
+            draft_tokens: 10,
+            accepted_tokens: 10,
+            ..Default::default()
+        }
+    );
+
+    let mut tokens = prompt;
+    tokens.extend(&got);
+    assert_caches_agree("eog", &model, &options(5), &mut spec, &tokens);
+}
+
+/// The cache runs out while there is still a draft to take: the draft is
+/// cut to the room there is, and the run ends as it does without drafts,
+/// with one last token that has no row.
+#[test]
+fn a_draft_is_cut_to_the_room_left_in_the_cache() {
+    let model = q4_0(counting_llama());
+    let options = |drafts: usize| GeneratorOptions {
+        max_seq_len: 48,
+        prefill_block: 4,
+        greedy: true,
+        speculative_draft_tokens: drafts,
+        ..Default::default()
+    };
+    let mut plain = Generator::with_options(&model, &options(0)).unwrap();
+    let mut spec = Generator::with_options(&model, &options(15)).unwrap();
+
+    // Eight rows are free: the anchor and seven drafts of a possible 15.
+    let prompt = count_from(0, 40);
+    let want = plain.generate_tokens(&prompt, &greedy_run(1000)).unwrap();
+    assert_eq!(want, count_from(8, 9), "the fixture counts to a full cache");
+    assert_eq!(
+        spec.generate_tokens(&prompt, &greedy_run(1000)).unwrap(),
+        want
+    );
+    assert_eq!(spec.position(), 48);
+    assert_eq!(plain.position(), 48);
+    assert_eq!(
+        spec.speculative_stats(),
+        SpeculativeStats {
+            verify_steps: 1,
+            draft_tokens: 7,
+            accepted_tokens: 7,
+            ..Default::default()
+        }
+    );
+
+    // Two rows are free: one draft could fit, which is not worth a step.
+    plain.reset();
+    spec.reset();
+    let prompt = count_from(0, 46);
+    let want = plain.generate_tokens(&prompt, &greedy_run(1000)).unwrap();
+    assert_eq!(want, count_from(14, 3));
+    assert_eq!(
+        spec.generate_tokens(&prompt, &greedy_run(1000)).unwrap(),
+        want
+    );
+    assert_eq!(spec.position(), 48);
+    assert_eq!(spec.speculative_stats(), SpeculativeStats::default());
+}
+
+/// Drafts that keep failing are tried less and less often, and drafting
+/// picks up again once a probe succeeds.
+#[test]
+fn drafting_backs_off_from_decoys_and_resumes_when_a_probe_pays() {
+    let model = counting_llama();
+    let options = |drafts: usize| GeneratorOptions {
+        max_seq_len: 256,
+        prefill_block: 4,
+        greedy: true,
+        speculative_draft_tokens: drafts,
+        ..Default::default()
+    };
+    let mut plain = Generator::with_options(&model, &options(0)).unwrap();
+    let mut spec = Generator::with_options(&model, &options(5)).unwrap();
+
+    // Every counting pair `t, t + 1` once, followed by a token that is not
+    // `t + 2`: whenever the drafter is asked, it has a wrong answer.
+    let vocab = VOCAB as u32;
+    let prompt: Vec<u32> = (0..vocab)
+        .flat_map(|t| [t, (t + 1) % vocab, (t + 9) % vocab])
+        .collect();
+    let want = plain.generate_tokens(&prompt, &greedy_run(64)).unwrap();
+    assert_eq!(want, count_from(9, 64), "the fixture counts");
+    assert_eq!(
+        spec.generate_tokens(&prompt, &greedy_run(64)).unwrap(),
+        want
+    );
+    // Four probes in 64 tokens, each rejected at its first draft, with
+    // suspensions of 4, 8 and 16 steps and then 30 of 32: the last two
+    // tokens of the budget leave no room for a draft, suspended or not.
+    assert_eq!(
+        spec.speculative_stats(),
+        SpeculativeStats {
+            verify_steps: 4,
+            draft_tokens: 20,
+            accepted_tokens: 0,
+            unprofitable_steps: 4,
+            backoff_steps: 58,
+            short_drafts: 0,
+        }
+    );
+
+    // By now the generated text holds two laps of right answers, which are
+    // more recent and match a longer suffix than the decoys do.
+    let want_more = plain.generate_tokens(&[9], &greedy_run(40)).unwrap();
+    assert_eq!(
+        spec.generate_tokens(&[9], &greedy_run(40)).unwrap(),
+        want_more
+    );
+    let stats = spec.speculative_stats();
+    assert_eq!(stats.unprofitable_steps, 4, "{stats:?}");
+    assert_eq!(stats.backoff_steps, 60, "{stats:?}");
+    assert!(stats.accepted_tokens >= 30, "{stats:?}");
+}
+
+/// The verify session is greedy by construction. Options that sample, or
+/// that penalize repeats, must not go through it: the generator decodes as
+/// one without drafts does.
+#[test]
+fn a_generator_with_drafts_decodes_normally_when_the_options_are_not_greedy() {
+    let model = tiny_llama();
+    let options = |drafts: usize| GeneratorOptions {
+        max_seq_len: 64,
+        prefill_block: 4,
+        speculative_draft_tokens: drafts,
+        ..Default::default()
+    };
+    let mut plain = Generator::with_options(&model, &options(0)).unwrap();
+    let mut spec = Generator::with_options(&model, &options(5)).unwrap();
+    assert_eq!(spec.speculative_draft_tokens(), 5);
+
+    // Repetitive, so that the drafter would have something to propose.
+    let prompt = [1u32, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4];
+    let sampled = GenerationOptions {
+        temperature: 0.8,
+        seed: 7,
+        ..greedy_run(24)
+    };
+    let penalized = GenerationOptions {
+        repeat_penalty: 1.3,
+        ..greedy_run(24)
+    };
+    for (label, generation) in [("sampled", sampled), ("penalized", penalized)] {
+        assert!(!generation.is_greedy());
+        plain.reset();
+        spec.reset();
+        let want = plain.generate_tokens(&prompt, &generation).unwrap();
+        let got = spec.generate_tokens(&prompt, &generation).unwrap();
+        assert_eq!(got, want, "{label}");
+        assert_eq!(spec.position(), plain.position(), "{label}");
+        assert_eq!(
+            spec.speculative_stats(),
+            SpeculativeStats::default(),
+            "{label}"
+        );
+    }
+}
+
+/// `generate` and `generate_streaming` run the loop `generate_tokens`
+/// does, so they draft too, and the tokens of one verify step still reach
+/// the callback one at a time. Stopping the stream inside an accepted run
+/// commits what was shown and nothing after it.
+#[test]
+fn the_text_api_drafts_and_streams_accepted_tokens_one_by_one() {
+    let model = counting_llama();
+    let options = |drafts: usize| GeneratorOptions {
+        max_seq_len: 96,
+        prefill_block: 4,
+        speculative_draft_tokens: drafts,
+        ..Default::default()
+    };
+    // Token `t` is the letter `t` places after `a`, so counting spells the
+    // alphabet; the text stays inside it.
+    let prompt = "abcdefghijklmnopabcd";
+    let generation = greedy_run(12);
+    let accepted_two_runs = SpeculativeStats {
+        verify_steps: 2,
+        draft_tokens: 10,
+        accepted_tokens: 10,
+        ..Default::default()
+    };
+
+    let mut spec = Generator::with_options(&model, &options(5)).unwrap();
+    assert_eq!(spec.generate(prompt, &generation).unwrap(), "efghijklmnop");
+    assert_eq!(spec.speculative_stats(), accepted_two_runs);
+    assert_eq!(spec.position(), prompt.len() + 12);
+
+    spec.reset();
+    let mut pieces: Vec<String> = Vec::new();
+    spec.generate_streaming(prompt, &generation, |piece| {
+        pieces.push(piece.to_string());
+        true
+    })
+    .unwrap();
+    assert_eq!(
+        pieces,
+        ["e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p"]
+    );
+    assert_eq!(spec.speculative_stats(), accepted_two_runs);
+
+    // `e` is verified with `fghij`, all of them accepted; the caller stops
+    // at `g`. `h`, `i` and `j` have rows in the cache that must not count.
+    spec.reset();
+    let mut seen = String::new();
+    spec.generate_streaming(prompt, &generation, |piece| {
+        seen.push_str(piece);
+        seen.len() < 3
+    })
+    .unwrap();
+    assert_eq!(seen, "efg");
+    assert_eq!(spec.speculative_stats().accepted_tokens, 5);
+    let vocab = spec.vocab().unwrap();
+    let mut tokens = vocab.encode(prompt);
+    tokens.extend(vocab.encode_plain("efg"));
+    assert_caches_agree("cancelled", &model, &options(5), &mut spec, &tokens);
+}
+
+/// `tiny_llama` with a feed-forward 256 wide, the block length of a
+/// K-quant, and its down projections stored as Q4_K. All-zero blocks are
+/// valid Q4_K and decode to zero weights.
+fn tiny_llama_with_q4_k() -> GgufModel {
+    const WIDE: usize = 256;
+    let mut model = tiny_llama();
+    model.metadata.insert(
+        "llama.feed_forward_length".to_string(),
+        GgufValue::U32(WIDE as u32),
+    );
+    for layer in 0..LAYERS {
+        let mut set = |name: &str, tensor: GgufTensor| {
+            model.tensors.insert(format!("blk.{layer}.{name}"), tensor);
+        };
+        set("ffn_gate.weight", tensor(vec![HIDDEN, WIDE], 40 + layer));
+        set("ffn_up.weight", tensor(vec![HIDDEN, WIDE], 50 + layer));
+        set(
+            "ffn_down.weight",
+            GgufTensor::new(vec![WIDE, HIDDEN], GgmlType::Q4K, vec![0; HIDDEN * 144]),
+        );
+    }
+    model
+}
+
+/// No small-batch kernel reads K-quant weights, so a verify step over them
+/// would cost more than the decode steps it usually replaces. The generator
+/// must come up without the verify session and decode as usual.
+#[test]
+fn k_quant_weights_turn_speculative_decoding_off() {
+    let model = tiny_llama_with_q4_k();
+    let options = |drafts: usize| GeneratorOptions {
+        max_seq_len: 64,
+        prefill_block: 4,
+        greedy: true,
+        speculative_draft_tokens: drafts,
+        ..Default::default()
+    };
+    let mut plain = Generator::with_options(&model, &options(0)).unwrap();
+    let mut spec = Generator::with_options(&model, &options(5)).unwrap();
+    assert_eq!(spec.speculative_draft_tokens(), 0);
+
+    let prompt = [1u32, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4];
+    let want = plain.generate_tokens(&prompt, &greedy_run(24)).unwrap();
+    assert_eq!(
+        spec.generate_tokens(&prompt, &greedy_run(24)).unwrap(),
+        want
+    );
+    assert_eq!(spec.speculative_stats(), SpeculativeStats::default());
+}
+
+/// A Q4_0 file often keeps a few tensors in Q4_1, which the small-batch
+/// kernel does not read either. A small share of the work on the scalar
+/// kernel must not turn drafting off for the whole model.
+#[test]
+fn a_few_q4_1_tensors_leave_speculative_decoding_on() {
+    let mut model = q4_0(counting_llama());
+    // One key projection of 14: under 3% of the quantized product work.
+    // All-zero Q4_1 blocks (two f16s and 16 nibble bytes) are zero weights.
+    model.tensors.insert(
+        "blk.0.attn_k.weight".to_string(),
+        GgufTensor::new(
+            vec![HIDDEN, KV_DIM],
+            GgmlType::Q4_1,
+            vec![0; HIDDEN / 32 * KV_DIM * 20],
+        ),
+    );
+    let options = |drafts: usize| GeneratorOptions {
+        max_seq_len: 96,
+        prefill_block: 4,
+        greedy: true,
+        speculative_draft_tokens: drafts,
+        ..Default::default()
+    };
+    let mut plain = Generator::with_options(&model, &options(0)).unwrap();
+    let mut spec = Generator::with_options(&model, &options(5)).unwrap();
+    assert_eq!(spec.speculative_draft_tokens(), 5);
+
+    let prompt = count_from(0, 40);
+    let want = plain.generate_tokens(&prompt, &greedy_run(24)).unwrap();
+    assert_eq!(want, count_from(8, 24), "the fixture counts");
+    assert_eq!(
+        spec.generate_tokens(&prompt, &greedy_run(24)).unwrap(),
+        want
+    );
+    let stats = spec.speculative_stats();
+    assert_eq!(stats.accepted_tokens, stats.draft_tokens, "{stats:?}");
+    assert!(stats.accepted_tokens >= 15, "{stats:?}");
 }

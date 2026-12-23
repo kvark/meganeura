@@ -1039,12 +1039,20 @@ impl<'a> Compiler<'a> {
             (Layout::TransposedBAdd, false) => ShaderEntry::FusedMatMulBTAdd,
             (Layout::TransposedBAdd, true) => ShaderEntry::MatMulGemvBTAdd,
         };
-        // Small-batch (M in 2..=8) Q8_1-activation integer-dot path for GGML
+        // Small-batch (M in 2..=16) Q8_1-activation integer-dot path for GGML
         // Q4_0 and Meganeura Q8 weights: quantizes all M activation rows once
         // per 32-column tile in workgroup memory and reuses each loaded weight
         // block across all M rows.
+        //
+        // This is the default for every such product, not only for those of
+        // a speculative verify graph. With `quantized_activations` on, as it
+        // is by default, a plain Q4_0 or Q8 product of 9 to 16 rows (a
+        // prefill block of that many tokens, say) used to take the tiled
+        // kernel with exact f32 activations and enter the tuner. It now
+        // rounds its activations to 8 bits per 32-element block, and
+        // measurement never switches it, as was already so for M in 2..=8.
         let small_batch_int_dot = plain
-            && (2..=8).contains(&m)
+            && (2..=16).contains(&m)
             && self.options.quantized_activations
             && matches!(wf, WeightFormat::Q40 | WeightFormat::Q8)
             && k.is_multiple_of(32);

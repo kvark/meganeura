@@ -3217,13 +3217,15 @@ pub(crate) fn generate_module_gemv_int_dot(
     }
 }
 
-/// Generate the small-batch (`M` in `2..=8`) Q8_1-activation integer-dot
+/// Generate the small-batch (`M` in `2..=16`) Q8_1-activation integer-dot
 /// matmul for GGML Q4_0 or Meganeura Q8 weights, optionally fusing a residual
-/// addend (`ShaderGroup::MatMulAdd`).
+/// addend (`ShaderGroup::MatMulAdd`). `wide_rows` selects the `M` in `9..=16`
+/// variant (`MAX_M = 16`); `false` keeps the compact `M` in `2..=8` variant.
 pub(crate) fn generate_module_small_batch_int_dot(
     group: ShaderGroup,
     format: WeightFormat,
     packed_dot: bool,
+    wide_rows: bool,
 ) -> ShaderModule {
     let dot_helpers = if packed_dot {
         include_str!("shaders/matmul_gemv_int_dot_packed.wgsl")
@@ -3296,9 +3298,30 @@ fn load_block(col: u32, blocks: u32, blk: u32) -> BlockW {
         ),
         _ => panic!("no small-batch int-dot variant for {format:?}"),
     };
+    let (max_m, acc_extra_decl, acc_extra_step, acc_extra_store) = if wide_rows {
+        let mut decl = String::new();
+        let mut step = String::new();
+        let mut store = String::new();
+        for r in 8..16u32 {
+            decl.push_str(&format!("    var acc{r} = 0.0;\n"));
+            step.push_str(&format!(
+                "            if m > {r}u {{ acc{r} += block_row_dot(w, lane, {r}u); }}\n"
+            ));
+            store.push_str(&format!(
+                "    if m > {r}u {{ reduce_and_store_row(tid, lane, col, n, {r}u, acc{r}); }}\n"
+            ));
+        }
+        ("16", decl, step, store)
+    } else {
+        ("8", String::new(), String::new(), String::new())
+    };
     let source = preprocess(
         include_str!("shaders/matmul_small_batch_int_dot.wgsl"),
         &[
+            ("$MAX_M", max_m),
+            ("$ACC_EXTRA_DECL", &acc_extra_decl),
+            ("$ACC_EXTRA_STEP", &acc_extra_step),
+            ("$ACC_EXTRA_STORE", &acc_extra_store),
             ("$PACKED_DOT_HELPER", dot_helpers),
             ("$WEIGHT_HELPERS", &weight_helpers),
             ("$ADDEND_DECL", addend_decl),
@@ -5651,22 +5674,28 @@ mod tests {
         for group in [ShaderGroup::MatMul, ShaderGroup::MatMulAdd] {
             for format in [WeightFormat::Q40, WeightFormat::Q8] {
                 for packed_dot in [true, false] {
-                    let module = generate_module_small_batch_int_dot(group, format, packed_dot);
-                    naga::valid::Validator::new(flags, caps)
-                        .validate(&module.module)
-                        .unwrap_or_else(|e| {
-                            panic!("{group:?} {format:?} packed={packed_dot}: {e:#?}")
-                        });
-                    assert_eq!(
-                        module.source.contains("dot4I8Packed("),
-                        packed_dot,
-                        "{group:?} {format:?}: packed-dot mismatch"
-                    );
-                    assert_eq!(
-                        module.source.contains("src[r * n + col]"),
-                        group == ShaderGroup::MatMulAdd,
-                        "{group:?} {format:?}: residual add mismatch"
-                    );
+                    for wide_rows in [false, true] {
+                        let module = generate_module_small_batch_int_dot(
+                            group, format, packed_dot, wide_rows,
+                        );
+                        naga::valid::Validator::new(flags, caps)
+                            .validate(&module.module)
+                            .unwrap_or_else(|e| {
+                                panic!(
+                                    "{group:?} {format:?} packed={packed_dot} wide={wide_rows}: {e:#?}"
+                                )
+                            });
+                        assert_eq!(
+                            module.source.contains("dot4I8Packed("),
+                            packed_dot,
+                            "{group:?} {format:?}: packed-dot mismatch"
+                        );
+                        assert_eq!(
+                            module.source.contains("src[r * n + col]"),
+                            group == ShaderGroup::MatMulAdd,
+                            "{group:?} {format:?}: residual add mismatch"
+                        );
+                    }
                 }
             }
         }

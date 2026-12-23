@@ -1,4 +1,4 @@
-// Small-batch (M in 2..=8) Q8_1-activation integer-dot matmul against GGML
+// Small-batch (M in 2..=16) Q8_1-activation integer-dot matmul against GGML
 // Q4_0 or Meganeura Q8 weights.
 //
 // Each 256-thread workgroup covers COLS=32 output columns with LANES=8 K-block
@@ -24,7 +24,7 @@ var<uniform> params: Params;
 
 const LANES: u32 = 8u;
 const COLS: u32 = 32u;
-const MAX_M: u32 = 8u;
+const MAX_M: u32 = $MAX_Mu;
 
 var<workgroup> a_q: array<u32, MAX_M * LANES * 8u>;
 var<workgroup> a_d8: array<f32, MAX_M * LANES>;
@@ -96,6 +96,7 @@ fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) li
     var acc5 = 0.0;
     var acc6 = 0.0;
     var acc7 = 0.0;
+$ACC_EXTRA_DECL
 
     var tile = 0u;
     loop {
@@ -136,6 +137,7 @@ $QUANT_S8_STORE
             if m > 5u { acc5 += block_row_dot(w, lane, 5u); }
             if m > 6u { acc6 += block_row_dot(w, lane, 6u); }
             if m > 7u { acc7 += block_row_dot(w, lane, 7u); }
+$ACC_EXTRA_STEP
         }
         workgroupBarrier();
         tile += LANES;
@@ -149,4 +151,5 @@ $QUANT_S8_STORE
     if m > 5u { reduce_and_store_row(tid, lane, col, n, 5u, acc5); }
     if m > 6u { reduce_and_store_row(tid, lane, col, n, 6u, acc6); }
     if m > 7u { reduce_and_store_row(tid, lane, col, n, 7u, acc7); }
+$ACC_EXTRA_STORE
 }
