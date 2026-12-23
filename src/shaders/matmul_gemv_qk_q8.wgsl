@@ -32,6 +32,11 @@
 // RmsNorm-fused GEMV repeats its prologue, and for the same reason: the
 // activation is a few kilobytes that every workgroup is reading at once.
 //
+// A dispatch with `prequant_a` set binds Q8_1 records instead, written once
+// by `quantize_q8_1.wgsl` or `rmsnorm_quantize_q8_1.wgsl` for every reader of
+// the row. The block load then reads `d8`, `s8` and the quants from
+// `matrix_a`, and nothing is quantized here.
+//
 // When a source RmsNorm folds in, the prologue computes `inv_rms` from the
 // *unnormalized* row and `a_val` applies the scale on the way to the
 // quantizer, so the integer arithmetic sees exactly the row the unfused
@@ -44,7 +49,7 @@ struct Params {
     eps_bits: u32,
 }
 
-var<storage> matrix_a: array<f32>;
+var<storage> matrix_a: array<$MATRIX_A_TYPE>;
 $NORM_DECL
 var<storage> matrix_b: array<u32>;
 var<storage, read_write> matrix_c: array<vec4<f32>>;
@@ -95,32 +100,7 @@ $NORM_PROLOGUE
     loop {
         if blk >= blocks { break; }
 
-        // Quantize this block of the activation to Q8_1.
-        let abase = blk * 32u;
-        var amax = 0.0;
-        for (var i = 0u; i < 32u; i++) {
-            amax = max(amax, abs(a_val(abase + i)));
-        }
-        let d8 = amax / 127.0;
-        // An all-zero block has no scale; leave it at zero rather than
-        // dividing by it, which would put NaN into every column.
-        let inv = select(0.0, 1.0 / d8, amax > 0.0);
-        var u: array<u32, 8>;
-        var qsum = 0;
-        for (var j = 0u; j < 8u; j++) {
-            var word = 0u;
-            for (var b = 0u; b < 4u; b++) {
-                // With finite input this cannot exceed 127 — every value
-                // is at most `amax` and the divisor is `amax / 127` — so the
-                // clamp is a guard on the float-to-int conversion for a row
-                // carrying an infinity or a NaN, not a rounding case.
-                let q = clamp(i32(round(a_val(abase + j * 4u + b) * inv)), -127, 127);
-                qsum += q;
-                word |= (bitcast<u32>(q) & 0xFFu) << (b * 8u);
-            }
-            u[j] = word;
-        }
-        let s8 = d8 * f32(qsum);
+$LOAD_A_BLOCK
 
         // Four columns share the quantized block.
         let col = col4 * 4u;

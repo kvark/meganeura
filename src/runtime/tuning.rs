@@ -532,6 +532,7 @@ pub(super) fn tile_module(
                 knobs.integer_dot,
                 dispatch.gemv_rmsnorm.is_some(),
                 dispatch.gemv_swiglu,
+                dispatch.prequant_a,
             );
         }
         if dispatch.gemv_rmsnorm.is_some() {
@@ -1675,6 +1676,38 @@ fn class_inputs(
     } else {
         update_input_pattern(inputs, logical_sizes, pattern);
     }
+    if class.key.gemv_prequant {
+        inputs[0] = q8_1_input(&class.key, pattern, sizes[0]);
+    }
+}
+
+/// A of a pre-quantized class: the f32 operand of the inline class for
+/// `pattern`, quantized into the Q8_1 records the kernel reads (`d8`, `s8`
+/// and eight words of packed int8s per 32-element block; see
+/// `quantize_q8_1.wgsl` and its `q8_1_quantize_block.wgsl`), as words sized
+/// to the scratch buffer. Raw f32 words there would be decoded as arbitrary
+/// scales and quants.
+fn q8_1_input(class: &TuneClass, pattern: u32, bytes: usize) -> Vec<f32> {
+    let elements = class.m as usize * class.k as usize;
+    let scale = pattern_scale(pattern, 0);
+    let mut words = vec![0u32; bytes / 4];
+    let (records, _) = words.as_chunks_mut::<10>();
+    for (block, record) in records.iter_mut().take(elements / 32).enumerate() {
+        let values: [f32; 32] =
+            std::array::from_fn(|i| test_input_value(block * 32 + i, 0) * scale);
+        let amax = values.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let d8 = amax / 127.0;
+        let inv = if amax > 0.0 { 1.0 / d8 } else { 0.0 };
+        let mut qsum = 0i32;
+        for (i, value) in values.iter().enumerate() {
+            let q = ((value * inv).round_ties_even() as i32).clamp(-127, 127);
+            qsum += q;
+            record[2 + i / 4] |= u32::from(q as i8 as u8) << (8 * (i % 4));
+        }
+        record[0] = d8.to_bits();
+        record[1] = (d8 * qsum as f32).to_bits();
+    }
+    words.into_iter().map(f32::from_bits).collect()
 }
 
 /// Whether `output` qualifies on input `pattern`: it reproduces the qualified
@@ -3830,7 +3863,7 @@ mod tests {
         ));
         assert!(matches!(
             tile_variant(&dispatch, MatmulTile::Gemv(shape), &bg::Capabilities::default()),
-            Variant::GemvIntDot(_, format, selected, false) if format == crate::compile::WeightFormat::Q40 && selected == shape
+            Variant::GemvIntDot(_, format, selected, false, _) if format == crate::compile::WeightFormat::Q40 && selected == shape
         ));
         assert!(
             tile_module(
@@ -3860,6 +3893,120 @@ mod tests {
         );
         assert_ne!(a, b, "the two kernels would coalesce into one class");
         assert!(!a.gemv_int_dot && b.gemv_int_dot);
+    }
+
+    /// A pre-quantized GEMV is its own class, sized for its Q8_1 buffer, and
+    /// its scratch activation holds valid records of the values the inline
+    /// class is given: a scale, the quants that scale rounds them to, and
+    /// their weighted sum.
+    #[test]
+    fn prequantized_gemv_classes_fit_and_fill_q8_1_records() {
+        use crate::compile::WeightFormat;
+        let (k, n) = (96u32, 4096u32);
+        for format in [WeightFormat::Q8, WeightFormat::Q40] {
+            let inline = Dispatch {
+                shader: ShaderEntry::MatMulGemv,
+                params: vec![1, k, n, 0],
+                workgroups: [n / 4, 1, 1],
+                weight_format: format,
+                kernel: crate::compile::Kernel::Gemv {
+                    shape: crate::codegen::GemvShape::initial(
+                        crate::codegen::ShaderGroup::MatMulGemv,
+                    ),
+                    integer_dot: true,
+                },
+                input_buffers: vec![BufferRef(0), BufferRef(1)],
+                output_buffer: BufferRef(2),
+                ..Default::default()
+            };
+            let prequant = Dispatch {
+                prequant_a: true,
+                ..inline.clone()
+            };
+            let mut a = TuneClass::from_dispatch(&inline, None).expect("inline class");
+            let mut b = TuneClass::from_dispatch(&prequant, None).expect("pre-quantized class");
+            assert!(!a.gemv_prequant && b.gemv_prequant);
+            // The packed weight's bytes come from the plan.
+            let weight = 4096usize * 108;
+            let records = (k / 32 * 40) as usize;
+            a.binding_bytes = vec![k as usize * 4, weight, n as usize * 4];
+            b.binding_bytes = vec![records, weight, n as usize * 4];
+            assert_ne!(a, b, "the classes would share a winner and a memo entry");
+            assert_eq!(a.buffer_sizes().unwrap()[0], k as usize * 4);
+            assert_eq!(b.buffer_sizes().unwrap(), b.binding_bytes);
+            let initial = MatmulTile::selected(&prequant, None).unwrap();
+            assert!(initial.fits(&a) && initial.fits(&b));
+            // Neither class passes for the other's activation buffer.
+            let mut swapped = b.clone();
+            swapped.binding_bytes[0] = records - 4;
+            assert!(!initial.fits(&swapped));
+
+            let challengers = b.challengers(initial, None, &[]);
+            assert!(!challengers.is_empty());
+            for &tile in &challengers {
+                let MatmulTile::Gemv(shape) = tile else {
+                    panic!("{tile:?}");
+                };
+                assert!(crate::codegen::gemv_int_dot_reads_q8_1(
+                    crate::codegen::ShaderGroup::MatMulGemv,
+                    format,
+                    shape,
+                ));
+                assert!(matches!(
+                    tile_variant(&prequant, tile, &bg::Capabilities::default()),
+                    Variant::GemvIntDot(_, _, selected, false, true) if selected == shape
+                ));
+            }
+            assert_eq!(
+                challengers
+                    .iter()
+                    .any(|tile| matches!(tile, MatmulTile::Gemv(s) if s.column_groups > 1)),
+                format == WeightFormat::Q8
+            );
+
+            let class = SearchClass {
+                key: b.clone(),
+                initial,
+                members: vec![0],
+                reductions: Vec::new(),
+                challengers,
+                input_b_copies: 1,
+            };
+            let sizes = b.buffer_sizes().unwrap();
+            let mut inputs = Vec::new();
+            // The order a comparison asks in: the second call rewrites in place.
+            for pattern in [1, 0] {
+                class_inputs(&mut inputs, &class, &sizes, &sizes, pattern);
+                assert_eq!(inputs.len(), 2);
+                assert_eq!(inputs[0].len(), records / 4);
+                let words: Vec<u32> = inputs[0].iter().map(|v| v.to_bits()).collect();
+                for (block, record) in words.as_chunks::<10>().0.iter().enumerate() {
+                    let values: Vec<f32> = (0..32)
+                        .map(|i| test_input_value(block * 32 + i, 0) * pattern_scale(pattern, 0))
+                        .collect();
+                    let amax = values.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                    let d8 = f32::from_bits(record[0]);
+                    assert!(
+                        d8 > 0.0 && d8 == amax / 127.0,
+                        "pattern {pattern} block {block}"
+                    );
+                    let quants: Vec<i32> = (0..32)
+                        .map(|i| i32::from((record[2 + i / 4] >> (8 * (i % 4))) as u8 as i8))
+                        .collect();
+                    assert_eq!(quants.iter().map(|q| q.abs()).max(), Some(127));
+                    for (value, &q) in values.iter().zip(&quants) {
+                        assert!(
+                            (value - d8 * q as f32).abs() <= d8 * 0.5001,
+                            "pattern {pattern} block {block}: {value} as {q} * {d8}"
+                        );
+                    }
+                    assert_eq!(
+                        f32::from_bits(record[1]),
+                        d8 * quants.iter().sum::<i32>() as f32
+                    );
+                }
+            }
+        }
     }
 
     /// The grad-weight reference gathers along K; check it against a scatter

@@ -8,6 +8,10 @@
 // quantization across 32 output columns. Each thread then loads its weight
 // block once into registers and reuses it across all M rows with scalar
 // register accumulators (`acc0..acc7`, no dynamic array indexing).
+//
+// With `prequant_a` the rows arrive as Q8_1 records (`quantize_q8_1.wgsl`):
+// each thread reads its block's record from `matrix_a`, and the quantization,
+// its workgroup memory and both barriers of a tile drop out.
 
 struct Params {
     m: u32,
@@ -16,7 +20,7 @@ struct Params {
     _pad: u32,
 }
 
-var<storage> matrix_a: array<f32>;
+var<storage> matrix_a: array<$MATRIX_A_TYPE>;
 var<storage> matrix_b: array<u32>;
 var<storage, read_write> matrix_c: array<f32>;
 $ADDEND_DECL
@@ -26,9 +30,7 @@ const LANES: u32 = 8u;
 const COLS: u32 = 32u;
 const MAX_M: u32 = 8u;
 
-var<workgroup> a_q: array<u32, MAX_M * LANES * 8u>;
-var<workgroup> a_d8: array<f32, MAX_M * LANES>;
-$A_S8_DECL
+$SB_A_SHARED_DECL
 var<workgroup> red: array<f32, COLS * LANES>;
 
 $PACKED_DOT_HELPER
@@ -47,15 +49,7 @@ struct BlockW {
 
 $WEIGHT_HELPERS
 
-fn block_row_dot(w: BlockW, lane: u32, r: u32) -> f32 {
-    let slot = r * LANES + lane;
-    let base_q = slot * 8u;
-    var sumi = $DOT_FN(w.w0, a_q[base_q + 0u]) + $DOT_FN(w.w1, a_q[base_q + 1u]);
-    sumi += $DOT_FN(w.w2, a_q[base_q + 2u]) + $DOT_FN(w.w3, a_q[base_q + 3u]);
-    sumi += $DOT_FN(w.w4, a_q[base_q + 4u]) + $DOT_FN(w.w5, a_q[base_q + 5u]);
-    sumi += $DOT_FN(w.w6, a_q[base_q + 6u]) + $DOT_FN(w.w7, a_q[base_q + 7u]);
-    return w.dw * ($SCALE_TERM);
-}
+$SB_BLOCK_ROW_DOT
 
 fn reduce_and_store_row(tid: u32, lane: u32, col: u32, n: u32, r: u32, val: f32) {
     red[tid] = val;
@@ -100,44 +94,20 @@ fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) li
     var tile = 0u;
     loop {
         if tile >= blocks { break; }
-        let q_blk = tile + q_lane;
-        if q_row < m && q_blk < blocks {
-            let abase = q_row * k + q_blk * 32u;
-            var amax = 0.0;
-            for (var i = 0u; i < 32u; i++) {
-                amax = max(amax, abs(matrix_a[abase + i]));
-            }
-            let d8 = amax / 127.0;
-            let inv = select(0.0, 1.0 / d8, amax > 0.0);
-            let slot = q_row * LANES + q_lane;
-$QUANT_S8_INIT
-            for (var j = 0u; j < 8u; j++) {
-                var word = 0u;
-                for (var b = 0u; b < 4u; b++) {
-                    let q = clamp(i32(round(matrix_a[abase + j * 4u + b] * inv)), -127, 127);
-$QUANT_S8_ACCUM
-                    word |= (bitcast<u32>(q) & 0xFFu) << (b * 8u);
-                }
-                a_q[slot * 8u + j] = word;
-            }
-            a_d8[slot] = d8;
-$QUANT_S8_STORE
-        }
-        workgroupBarrier();
-
+$SB_TILE_QUANT
         let blk = tile + lane;
         if col < n && blk < blocks {
             let w = load_block(col, blocks, blk);
-            acc0 += block_row_dot(w, lane, 0u);
-            if m > 1u { acc1 += block_row_dot(w, lane, 1u); }
-            if m > 2u { acc2 += block_row_dot(w, lane, 2u); }
-            if m > 3u { acc3 += block_row_dot(w, lane, 3u); }
-            if m > 4u { acc4 += block_row_dot(w, lane, 4u); }
-            if m > 5u { acc5 += block_row_dot(w, lane, 5u); }
-            if m > 6u { acc6 += block_row_dot(w, lane, 6u); }
-            if m > 7u { acc7 += block_row_dot(w, lane, 7u); }
+            acc0 += block_row_dot(w, lane, blk, blocks, 0u);
+            if m > 1u { acc1 += block_row_dot(w, lane, blk, blocks, 1u); }
+            if m > 2u { acc2 += block_row_dot(w, lane, blk, blocks, 2u); }
+            if m > 3u { acc3 += block_row_dot(w, lane, blk, blocks, 3u); }
+            if m > 4u { acc4 += block_row_dot(w, lane, blk, blocks, 4u); }
+            if m > 5u { acc5 += block_row_dot(w, lane, blk, blocks, 5u); }
+            if m > 6u { acc6 += block_row_dot(w, lane, blk, blocks, 6u); }
+            if m > 7u { acc7 += block_row_dot(w, lane, blk, blocks, 7u); }
         }
-        workgroupBarrier();
+$SB_TILE_BARRIER
         tile += LANES;
     }
 

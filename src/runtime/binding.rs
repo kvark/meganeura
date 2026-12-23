@@ -11,11 +11,11 @@ use super::{
     MatMulData, MatMulParams, MatMulPrologue2Data, MatMulRmsNormData, MatMulRmsNormParams,
     MaxPool2dData, MaxPool2dGradData, MaxPool2dParams, MulPerChannelData, MulPerChannelParams,
     MultiHeadAttnData, MultiHeadAttnGradData, MultiHeadAttnGradKVData, PrefixLastData,
-    ReductionParams, ReductionPass1Data, ReductionPass2RowData, RmsNormAddData, RmsNormData,
-    RoPEData, RoPEDynamicData, RoPEDynamicFactorsData, RoPEParams, ScatterAddAtomicData,
-    ScatterAddData, ScatterAddParams, Session, SoftmaxParams, TernaryData, TransposeData,
-    TransposeParams, UnaryData, UnaryParams, WinogradInputData, WinogradOutputAddData,
-    WinogradOutputData, WinogradWeightData, reduction_is_dynamic,
+    QuantizeQ8_1Data, ReductionParams, ReductionPass1Data, ReductionPass2RowData, RmsNormAddData,
+    RmsNormData, RmsNormQuantizeQ8_1Data, RoPEData, RoPEDynamicData, RoPEDynamicFactorsData,
+    RoPEParams, ScatterAddAtomicData, ScatterAddData, ScatterAddParams, Session, SoftmaxParams,
+    TernaryData, TransposeData, TransposeParams, UnaryData, UnaryParams, WinogradInputData,
+    WinogradOutputAddData, WinogradOutputData, WinogradWeightData, reduction_is_dynamic,
 };
 use crate::compile::{
     BufferRef, CachedBlockAttentionParams, Dispatch, DispatchParams, ShaderEntry,
@@ -1084,6 +1084,39 @@ impl Session {
                             n: dispatch.params[1],
                             k: 0,
                             _pad: 0,
+                        },
+                    },
+                );
+            }
+            ShaderEntry::QuantizeQ8_1 => {
+                pc.bind(
+                    0,
+                    &QuantizeQ8_1Data {
+                        src: buf(dispatch.input_buffers[0]),
+                        dst: buf(dispatch.output_buffer),
+                        params: MatMulParams {
+                            m: dispatch.params[0],
+                            n: dispatch.params[1],
+                            k: 0,
+                            _pad: 0,
+                        },
+                    },
+                );
+            }
+            ShaderEntry::RmsNormQuantizeQ8_1 => {
+                pc.bind(
+                    0,
+                    &RmsNormQuantizeQ8_1Data {
+                        src: buf(dispatch.input_buffers[0]),
+                        weight: buf(dispatch.input_buffers[1]),
+                        dst: buf(dispatch.output_buffer),
+                        params: MatMulParams {
+                            m: dispatch.params[0],
+                            n: dispatch.params[1],
+                            k: dispatch.params[2], // eps_bits
+                            // The reciprocal the generated RmsNorm
+                            // multiplies its sum by.
+                            _pad: crate::compile::rmsnorm_inv_cols(dispatch.params[1]).to_bits(),
                         },
                     },
                 );
