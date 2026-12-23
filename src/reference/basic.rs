@@ -796,6 +796,8 @@ pub(super) fn eval(node: &Node, ins: &[&Tensor]) -> Result<Vec<f64>, Error> {
                 for (d, &s) in dst.iter_mut().zip(&new_kv.data[..count * dim]) {
                     *d = super::round_f16(s.clamp(-65504.0, 65504.0));
                 }
+            } else if node.ty.dtype == crate::graph::DType::Q4Row {
+                dst.copy_from_slice(&super::round_q4_row(&new_kv.data[..count * dim]));
             } else {
                 dst.copy_from_slice(&new_kv.data[..count * dim]);
             }

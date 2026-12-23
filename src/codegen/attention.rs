@@ -158,14 +158,19 @@ pub fn generate_attention_module(head_dim: u32) -> ShaderModule {
 }
 
 pub fn generate_module_block_attention() -> ShaderModule {
-    generate_cached_attention_module(ShaderGroup::CachedBlockAttention, None, false)
+    generate_cached_attention_module(
+        ShaderGroup::CachedBlockAttention,
+        None,
+        crate::compile::WeightFormat::F32,
+    )
 }
 
 pub(crate) fn generate_cached_attention_module(
     group: ShaderGroup,
     head_dim: Option<u32>,
-    f16_kv: bool,
+    kv_format: crate::compile::WeightFormat,
 ) -> ShaderModule {
+    use crate::compile::WeightFormat;
     let template = match group {
         ShaderGroup::CachedBlockAttention => include_str!("../shaders/cached_block_attention.wgsl"),
         ShaderGroup::CachedBlockAttentionSplit => {
@@ -179,8 +184,15 @@ pub(crate) fn generate_cached_attention_module(
     let (dimension, values) = match head_dim {
         Some(hd) => {
             assert!((1..=512).contains(&hd));
-            if f16_kv {
-                assert!(hd.is_multiple_of(2), "F16 KV requires even head_dim");
+            match kv_format {
+                WeightFormat::F16 => assert!(hd.is_multiple_of(2), "F16 KV requires even head_dim"),
+                WeightFormat::Q4Row => {
+                    assert!(
+                        hd.is_multiple_of(32),
+                        "Q4Row KV requires head_dim % 32 == 0"
+                    )
+                }
+                _ => {}
             }
             (format!("{hd}u"), hd.div_ceil(64))
         }
@@ -189,21 +201,29 @@ pub(crate) fn generate_cached_attention_module(
     // Keep all 64 workgroup lanes active (including at head_dim = 64 on
     // Wave64 GPUs): each lane owns one scalar d = lane * 64 + tid with
     // coalesced Q loads and output stores, while adjacent lanes share the
-    // packed u32 K/V word at d >> 1 and pick their half via (d & 1u).
-    let (kv_storage, kv_stride, k_dot, v_step) = if f16_kv {
-        (
+    // packed u32 K/V word: at d >> 1 for F16, picking their half via
+    // (d & 1u), or within the five-word block at d >> 5 for Q4Row (see
+    // `DType::Q4Row`), picking their nibble via (d & 31u).
+    let (kv_storage, kv_stride, k_dot, v_step) = match kv_format {
+        WeightFormat::F16 => (
             "u32",
             format!("({dimension} / 2u)"),
             "let kp = unpack2x16float(src_b[k_base + (d >> 1u)]); partial += src_a[q_base + d] * select(kp.x, kp.y, (d & 1u) != 0u);",
             "let vp = unpack2x16float(bias[v_base + (d >> 1u)]); my_out[lane] = my_out[lane] * correction + weight * select(vp.x, vp.y, (d & 1u) != 0u);",
-        )
-    } else {
-        (
+        ),
+        WeightFormat::Q4Row => (
+            "u32",
+            format!("(({dimension} / 32u) * 5u)"),
+            "let k_blk = k_base + (d >> 5u) * 5u; let k_sm = unpack2x16float(src_b[k_blk]); let k_w = src_b[k_blk + 1u + ((d & 31u) >> 3u)]; partial += src_a[q_base + d] * (f32((k_w >> ((d & 7u) * 4u)) & 0xFu) * k_sm.x + k_sm.y);",
+            "let v_blk = v_base + (d >> 5u) * 5u; let v_sm = unpack2x16float(bias[v_blk]); let v_w = bias[v_blk + 1u + ((d & 31u) >> 3u)]; my_out[lane] = my_out[lane] * correction + weight * (f32((v_w >> ((d & 7u) * 4u)) & 0xFu) * v_sm.x + v_sm.y);",
+        ),
+        WeightFormat::F32 => (
             "f32",
             dimension.clone(),
             "partial += src_a[q_base + d] * src_b[k_base + d];",
             "my_out[lane] = my_out[lane] * correction + weight * bias[v_base + d];",
-        )
+        ),
+        other => panic!("cached attention has no {other:?} K/V decoder"),
     };
     ShaderModule::new(&preprocess(
         template,

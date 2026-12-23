@@ -107,17 +107,72 @@ impl ModelGraph {
     }
 }
 
+/// Storage format for KV cache tensors in [`build_with_options`].
+///
+/// `Q4` and `Hybrid` are lossy, and how lossy depends on the model. A test
+/// at 256 tokens of context moved the first-token logits of Qwen3-0.6B by
+/// 3 to 5 of their standard deviations under `Q4` and changed the chosen
+/// token on some prompts, where SmolLM2-135M moved by 0.5 to 1.4 and kept
+/// its token, and `F16` stayed under 0.05 on both. What these formats buy
+/// is memory. They did not make decoding faster at 2K of context on an
+/// RX 7900 XT. Compare a model's output with `F32` before relying on them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KvCacheFormat {
+    /// Full-precision 32-bit float (4.0 bytes/element).
+    #[default]
+    F32,
+    /// Portable packed-u32 f16 via `pack2x16float` / `unpack2x16float`
+    /// (2.0 bytes/element, 2x VRAM reduction).
+    F16,
+    /// Asymmetric 4-bit quantization in blocks of 32 along each head
+    /// ([`crate::graph::DType::Q4Row`], 20 bytes per block = 0.625
+    /// bytes/element: 6.4x smaller than F32, 3.2x smaller than F16).
+    /// Requires `head_dim % 32 == 0`.
+    ///
+    /// Lossy: sixteen levels per block for keys and values alike. The
+    /// error depends on the model, see [`KvCacheFormat`].
+    Q4,
+    /// `Q4` for layers that attend over the full context
+    /// (`window_size == 0`) and `F16` for sliding-window layers.
+    ///
+    /// Lossy in its `Q4` layers, as [`KvCacheFormat::Q4`] is; a model with
+    /// no sliding-window layer gets `Q4` throughout.
+    Hybrid,
+}
+
 /// Options for [`build_with_options`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BuildOptions {
     /// Store KV caches as portable packed-u32 f16 (`pack2x16float` /
-    /// `unpack2x16float`). Defaults to `false` (F32).
+    /// `unpack2x16float`). Defaults to `false` (F32). The older spelling of
+    /// `kv_cache_format: Some(KvCacheFormat::F16)`: setting it together
+    /// with any other [`Self::kv_cache_format`] is an error.
     pub f16_kv_cache: bool,
+    /// KV cache storage format (`F32`, `F16`, `Q4`, or `Hybrid`). `None`
+    /// leaves the choice to [`Self::f16_kv_cache`]: `F16` if that is set,
+    /// otherwise `F32`.
+    pub kv_cache_format: Option<KvCacheFormat>,
     /// End the graph in `argmax_inner`, so output 0 is `[1, 1]` holding the
     /// winning token id (as `f32`) rather than `[1, vocab_size]` logits. A
     /// greedy decoder then reads 4 bytes back per step, not the whole
     /// vocabulary. Defaults to `false`.
     pub greedy: bool,
+}
+
+impl BuildOptions {
+    /// The KV cache format these options ask for, or an error if
+    /// [`Self::f16_kv_cache`] and [`Self::kv_cache_format`] name different
+    /// ones.
+    pub fn effective_kv_format(&self) -> Result<KvCacheFormat, GgufError> {
+        match (self.kv_cache_format, self.f16_kv_cache) {
+            (None, false) => Ok(KvCacheFormat::F32),
+            (None | Some(KvCacheFormat::F16), true) => Ok(KvCacheFormat::F16),
+            (Some(format), false) => Ok(format),
+            (Some(format), true) => Err(GgufError::BadMetadata(format!(
+                "f16_kv_cache asks for F16 KV caches and kv_cache_format for {format:?}; set one"
+            ))),
+        }
+    }
 }
 
 /// Build the decoder `config` describes into `g`.
@@ -155,7 +210,7 @@ pub fn build_with_options(
     max_seq_len: usize,
     options: BuildOptions,
 ) -> Result<ModelGraph, GgufError> {
-    let f16_kv_cache = options.f16_kv_cache;
+    let kv_format = options.effective_kv_format()?;
     check_expressible(model, config)?;
     if block_size == 0 {
         return Err(GgufError::BadMetadata("block_size must be > 0".into()));
@@ -163,14 +218,34 @@ pub fn build_with_options(
     if max_seq_len == 0 {
         return Err(GgufError::BadMetadata("max_seq_len must be > 0".into()));
     }
-    if f16_kv_cache {
-        for layer in 0..config.num_layers {
-            let head_dim = config.head_dim_at(layer);
-            if !head_dim.is_multiple_of(2) {
+    let layer_kv_dtype = |layer: usize| -> crate::graph::DType {
+        match kv_format {
+            KvCacheFormat::F32 => crate::graph::DType::F32,
+            KvCacheFormat::F16 => crate::graph::DType::F16,
+            KvCacheFormat::Q4 => crate::graph::DType::Q4Row,
+            KvCacheFormat::Hybrid => {
+                if config.layer_is_windowed(layer) {
+                    crate::graph::DType::F16
+                } else {
+                    crate::graph::DType::Q4Row
+                }
+            }
+        }
+    };
+    for layer in 0..config.num_layers {
+        let head_dim = config.head_dim_at(layer);
+        match layer_kv_dtype(layer) {
+            crate::graph::DType::F16 if !head_dim.is_multiple_of(2) => {
                 return Err(GgufError::BadMetadata(format!(
-                    "f16_kv_cache requires even head_dim, got {head_dim} at layer {layer}"
+                    "f16 KV cache requires even head_dim, got {head_dim} at layer {layer}"
                 )));
             }
+            crate::graph::DType::Q4Row if !head_dim.is_multiple_of(32) => {
+                return Err(GgufError::BadMetadata(format!(
+                    "q4 KV cache requires head_dim multiple of 32, got {head_dim} at layer {layer}"
+                )));
+            }
+            _ => {}
         }
     }
 
@@ -386,15 +461,24 @@ pub fn build_with_options(
                 }
                 None => g.rope_dynamic_offset(k, layer_theta, position, head_dim),
             };
-            let k_cache = if f16_kv_cache {
-                g.parameter_f16(&ModelGraph::k_cache_name(layer), &[max_seq_len, kv_dim])
-            } else {
-                g.parameter(&ModelGraph::k_cache_name(layer), &[max_seq_len, kv_dim])
+            let kv_dtype = layer_kv_dtype(layer);
+            let k_cache = match kv_dtype {
+                crate::graph::DType::F16 => {
+                    g.parameter_f16(&ModelGraph::k_cache_name(layer), &[max_seq_len, kv_dim])
+                }
+                crate::graph::DType::Q4Row => {
+                    g.parameter_q4_row(&ModelGraph::k_cache_name(layer), &[max_seq_len, kv_dim])
+                }
+                _ => g.parameter(&ModelGraph::k_cache_name(layer), &[max_seq_len, kv_dim]),
             };
-            let v_cache = if f16_kv_cache {
-                g.parameter_f16(&ModelGraph::v_cache_name(layer), &[max_seq_len, kv_dim])
-            } else {
-                g.parameter(&ModelGraph::v_cache_name(layer), &[max_seq_len, kv_dim])
+            let v_cache = match kv_dtype {
+                crate::graph::DType::F16 => {
+                    g.parameter_f16(&ModelGraph::v_cache_name(layer), &[max_seq_len, kv_dim])
+                }
+                crate::graph::DType::Q4Row => {
+                    g.parameter_q4_row(&ModelGraph::v_cache_name(layer), &[max_seq_len, kv_dim])
+                }
+                _ => g.parameter(&ModelGraph::v_cache_name(layer), &[max_seq_len, kv_dim]),
             };
             // Only the valid rows enter the cache, and attention must read
             // the *written* caches: with no data dependency the scheduler

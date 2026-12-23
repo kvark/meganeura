@@ -20,6 +20,11 @@ pub enum DType {
     /// Each block: 1 f16 scale + 1 f16 min (4 bytes) + 16 packed nibble bytes = 20 bytes.
     /// The `Q4_0` variant name is retained for API compatibility; unlike the
     /// GGML Q4_0 format, this representation stores a per-block minimum.
+    ///
+    /// This is the layout of a matrix weight: blocks run down `shape[0]`,
+    /// one column at a time, and every block's header is stored before any
+    /// nibble. A KV cache keeps the same blocks along its rows instead, as
+    /// [`DType::Q4Row`].
     Q4_0,
     /// Q8_0: symmetric 8-bit quantization, 32-element blocks.
     /// Each block: 1 f16 scale (padded to u32) + 32 int8 values (8 u32s) = 36 bytes.
@@ -104,6 +109,28 @@ pub enum DType {
     Q3K,
     /// Native BF16 storage; arithmetic is widened to F32 except cooperative products.
     BF16,
+    /// Asymmetric 4-bit blocks laid along each row of a `[rows, cols]`
+    /// tensor, the storage of a quantized KV cache.
+    ///
+    /// A row is `cols / 32` blocks of 32 consecutive elements, and a block
+    /// is five `u32` words kept together: a header with an f16 `scale` in
+    /// its low half and an f16 `min` in its high half, then four words of
+    /// nibbles, element `e` of the block in bits `4 * (e % 8)` of word
+    /// `1 + e / 8`. Value is `nibble * scale + min`, and block `b` of row
+    /// `r` starts at word `(r * (cols / 32) + b) * 5`. Each row stands
+    /// alone, which is what lets `cache_write_prefix` append rows without
+    /// reading the rest of the cache back.
+    ///
+    /// The arithmetic and the 20 bytes per block are those of
+    /// [`DType::Q4_0`], but the layout is not: `Q4_0` runs its blocks down
+    /// `shape[0]`, one column at a time, and stores every header before any
+    /// nibble. Neither can be read as the other, so a matrix product
+    /// refuses `Q4Row`, and `cache_write_prefix` and
+    /// `cached_block_attention` refuse `Q4_0`.
+    ///
+    /// Create one with [`Graph::parameter_q4_row`]. `set_parameter` encodes
+    /// `f32` rows into it on the host, with the rounding of the GPU writer.
+    Q4Row,
 }
 
 impl DType {
@@ -112,7 +139,7 @@ impl DType {
     pub const fn block_geometry(self) -> Option<(usize, usize)> {
         match self {
             DType::Q8_0 => Some((32, 36)),
-            DType::Q4_0 => Some((32, 20)),
+            DType::Q4_0 | DType::Q4Row => Some((32, 20)),
             DType::Q40 => Some((32, 18)),
             DType::Q4K => Some((256, 144)),
             DType::Q5K => Some((256, 176)),
@@ -129,6 +156,7 @@ impl DType {
             DType::F16 | DType::BF16 => 2,
             DType::U32 => 4,
             DType::Q4_0
+            | DType::Q4Row
             | DType::Q8_0
             | DType::Q40
             | DType::Q4K
@@ -1431,6 +1459,30 @@ impl Graph {
     /// symmetric GGML Q4_0 wire format.
     pub fn parameter_q4(&mut self, name: &str, shape: &[usize]) -> NodeId {
         let ty = TensorType::new(shape.to_vec(), DType::Q4_0);
+        self.add_node(
+            Op::Parameter {
+                name: name.to_string(),
+            },
+            vec![],
+            ty,
+        )
+    }
+
+    /// Create a `[rows, cols]` parameter stored as asymmetric 4-bit blocks
+    /// along each row ([`DType::Q4Row`], 5 bits/element), the quantized form
+    /// of a KV cache.
+    ///
+    /// `cols` must be a multiple of 32, the block size. Only
+    /// [`Graph::cache_write_prefix`] and [`Graph::cached_block_attention`]
+    /// read or write this storage. [`Graph::parameter_q4`] is the matrix
+    /// weight format, with a different layout.
+    #[track_caller]
+    pub fn parameter_q4_row(&mut self, name: &str, shape: &[usize]) -> NodeId {
+        assert!(
+            shape.len() == 2 && shape[1].is_multiple_of(32),
+            "Q4Row needs [rows, cols] with cols a multiple of 32, got {shape:?}"
+        );
+        let ty = TensorType::new(shape.to_vec(), DType::Q4Row);
         self.add_node(
             Op::Parameter {
                 name: name.to_string(),
@@ -3346,14 +3398,20 @@ impl Graph {
         }
         let ty = self.node(cache).ty.clone();
         assert!(
-            matches!(ty.dtype, DType::F32 | DType::F16),
-            "cache_write_prefix supports F32 or F16 caches, got {:?}",
+            matches!(ty.dtype, DType::F32 | DType::F16 | DType::Q4Row),
+            "cache_write_prefix supports F32, F16, or Q4Row caches, got {:?}",
             ty.dtype
         );
         if ty.dtype == DType::F16 {
             assert!(
                 c_shape[1].is_multiple_of(2),
                 "F16 KV cache requires even dim, got {}",
+                c_shape[1]
+            );
+        } else if ty.dtype == DType::Q4Row {
+            assert!(
+                c_shape[1].is_multiple_of(32),
+                "Q4Row KV cache requires dim multiple of 32, got {}",
                 c_shape[1]
             );
         }
@@ -3471,13 +3529,18 @@ impl Graph {
         let v_dtype = self.node(v_cache).ty.dtype;
         assert_eq!(k_dtype, v_dtype, "K/V cache dtypes must match");
         assert!(
-            matches!(k_dtype, DType::F32 | DType::F16),
-            "cached_block_attention supports F32 or F16 caches, got {k_dtype:?}"
+            matches!(k_dtype, DType::F32 | DType::F16 | DType::Q4Row),
+            "cached_block_attention supports F32, F16, or Q4Row caches, got {k_dtype:?}"
         );
         if k_dtype == DType::F16 {
             assert!(
                 head_dim.is_multiple_of(2),
                 "F16 KV cache requires even head_dim, got {head_dim}"
+            );
+        } else if k_dtype == DType::Q4Row {
+            assert!(
+                head_dim.is_multiple_of(32),
+                "Q4Row KV cache requires head_dim multiple of 32, got {head_dim}"
             );
         }
         for (name, input) in [("kv_pos", kv_pos), ("valid_len", valid_len)] {
@@ -3991,6 +4054,7 @@ mod tests {
         use super::{DType, TensorType};
         for (dtype, block, one, two) in [
             (DType::Q4_0, 32, 20, 40),
+            (DType::Q4Row, 32, 20, 40),
             (DType::Q8_0, 32, 36, 72),
             (DType::Q40, 32, 20, 36),
             (DType::Q4K, 256, 144, 288),

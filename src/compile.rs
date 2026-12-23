@@ -43,6 +43,10 @@ pub enum WeightFormat {
     /// Distinct from [`WeightFormat::Q4`], which is Meganeura's own
     /// asymmetric packing at half a bit per weight more.
     Q40,
+    /// Asymmetric 4-bit blocks along each row, the quantized KV cache
+    /// layout. Only the cache write and cached block attention read it; no
+    /// matrix product does. See [`crate::graph::DType::Q4Row`].
+    Q4Row,
 }
 
 impl WeightFormat {
@@ -57,6 +61,7 @@ impl WeightFormat {
             Self::Q40 => Some(DType::Q40),
             Self::F32 => Some(DType::F32),
             Self::F16 => Some(DType::F16),
+            Self::Q4Row => Some(DType::Q4Row),
             Self::Q4 | Self::Q8 => None,
         }
     }
@@ -64,7 +69,14 @@ impl WeightFormat {
     pub fn is_quantized(self) -> bool {
         matches!(
             self,
-            Self::Q4 | Self::Q8 | Self::Q40 | Self::Q4K | Self::Q6K | Self::Q5K | Self::Q3K
+            Self::Q4
+                | Self::Q8
+                | Self::Q40
+                | Self::Q4K
+                | Self::Q6K
+                | Self::Q5K
+                | Self::Q3K
+                | Self::Q4Row
         )
     }
 
@@ -81,6 +93,7 @@ impl WeightFormat {
         match dtype {
             DType::F16 => Self::F16,
             DType::Q4_0 => Self::Q4,
+            DType::Q4Row => Self::Q4Row,
             DType::Q8_0 => Self::Q8,
             DType::Q40 => Self::Q40,
             DType::Q4K => Self::Q4K,
@@ -5964,6 +5977,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A Q4Row cache and a Q4 matrix weight hold their blocks differently,
+    /// so each is refused where the other belongs.
+    #[test]
+    #[should_panic(expected = "MatMul cannot read a Q4Row tensor (input 1)")]
+    fn q4_row_is_refused_as_a_matrix_weight() {
+        let mut g = Graph::new();
+        let x = g.input("x", &[1, 32]);
+        let w = g.parameter_q4_row("w", &[32, 32]);
+        let y = g.matmul(x, w);
+        g.set_outputs(vec![y]);
+        compile(&g);
+    }
+
+    #[test]
+    #[should_panic(expected = "cache_write_prefix supports F32, F16, or Q4Row caches, got Q4_0")]
+    fn q4_matrix_weights_are_refused_as_a_cache() {
+        let mut g = Graph::new();
+        let new = g.input("new", &[1, 32]);
+        let cache = g.parameter_q4("cache", &[32, 32]);
+        let position = g.input_u32("position", &[1]);
+        let valid = g.input_u32("valid", &[1]);
+        g.cache_write_prefix(new, cache, position, valid);
     }
 
     #[test]

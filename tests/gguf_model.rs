@@ -1343,3 +1343,792 @@ fn greedy_generator_matches_host_argmax() {
     assert!(greedy.generate_tokens(&[0], &sampled).is_err());
     assert!(greedy.feed(&[0]).is_err());
 }
+
+#[test]
+fn q4_kv_cache_compresses_buffer_6_4x_and_matches_f32_across_gqa_and_splits() {
+    use meganeura::Graph;
+    use meganeura::compile::{CompileOptions, ShaderEntry, WeightFormat};
+    use meganeura::train::{Mode, SessionConfig};
+
+    for &(heads, kv_heads, head_dim, window_size) in &[
+        (9u32, 3u32, 64u32, 0u32), // GQA=3 (q_group=3), SmolLM2 shape
+        (16, 2, 128, 0),           // GQA=8 (q_group=4), Qwen 3B shape
+        (4, 2, 96, 48),            // GQA=2 (q_group=2), non-pow2 head_dim + window
+        (4, 4, 256, 0),            // MHA (q_group=1), wide head_dim
+    ] {
+        let (max_seq, block, steps) = (96usize, 4usize, 16usize);
+        let q_dim = (heads * head_dim) as usize;
+        let kv_dim = (kv_heads * head_dim) as usize;
+
+        let build = |q4: bool, splits: u32| {
+            let mut g = Graph::new();
+            let q = g.input("q", &[block, q_dim]);
+            let k = g.input("k", &[block, kv_dim]);
+            let v = g.input("v", &[block, kv_dim]);
+            let pos = g.input_u32("pos", &[1]);
+            let valid = g.input_u32("valid", &[1]);
+            let kc = if q4 {
+                g.parameter_q4_row("k_cache", &[max_seq, kv_dim])
+            } else {
+                g.parameter("k_cache", &[max_seq, kv_dim])
+            };
+            let vc = if q4 {
+                g.parameter_q4_row("v_cache", &[max_seq, kv_dim])
+            } else {
+                g.parameter("v_cache", &[max_seq, kv_dim])
+            };
+            let kw = g.cache_write_prefix(k, kc, pos, valid);
+            let vw = g.cache_write_prefix(v, vc, pos, valid);
+            let out = g.cached_block_attention(
+                q,
+                kw,
+                vw,
+                pos,
+                valid,
+                heads,
+                kv_heads,
+                head_dim,
+                window_size,
+            );
+            g.set_outputs(vec![out, kw, vw]);
+            let (mut session, _) = meganeura::build(
+                &g,
+                SessionConfig {
+                    mode: Mode::Inference,
+                    options: CompileOptions {
+                        cached_attention_splits: Some(splits),
+                        ..CompileOptions::from_env()
+                    },
+                    ..Default::default()
+                },
+            );
+            let plan = session.plan();
+            let k_ref = plan
+                .param_buffers
+                .iter()
+                .find(|(name, _)| name == "k_cache")
+                .unwrap()
+                .1;
+            let k_bytes = plan.buffers[k_ref.0 as usize];
+            let expected_wf = if q4 {
+                WeightFormat::Q4Row
+            } else {
+                WeightFormat::F32
+            };
+            assert!(plan.dispatches.iter().any(|d| {
+                d.shader == ShaderEntry::CacheWritePrefix && d.weight_format == expected_wf
+            }));
+            let attn_shader = if splits > 1 {
+                ShaderEntry::CachedBlockAttentionSplit
+            } else {
+                ShaderEntry::CachedBlockAttention
+            };
+            assert!(
+                plan.dispatches
+                    .iter()
+                    .any(|d| d.shader == attn_shader && d.weight_format == expected_wf)
+            );
+            if q4 {
+                let zeros = vec![0u8; (max_seq * kv_dim / 32) * 20];
+                session.set_parameter_packed("k_cache", &zeros);
+                session.set_parameter_packed("v_cache", &zeros);
+            } else {
+                session.set_parameter("k_cache", &vec![0.0; max_seq * kv_dim]);
+                session.set_parameter("v_cache", &vec![0.0; max_seq * kv_dim]);
+            }
+            (session, k_bytes)
+        };
+
+        let q_data: Vec<f32> = (0..block * q_dim)
+            .map(|i| ((i * 17 % 97) as f32 - 48.0) * 0.02)
+            .collect();
+        let k_steps: Vec<Vec<f32>> = (0..steps)
+            .map(|s| {
+                (0..block * kv_dim)
+                    .map(|i| (((i * 23 + s * 13) % 89) as f32 - 44.0) * 0.02)
+                    .collect()
+            })
+            .collect();
+        let v_steps: Vec<Vec<f32>> = (0..steps)
+            .map(|s| {
+                (0..block * kv_dim)
+                    .map(|i| (((i * 31 + s * 7) % 83) as f32 - 41.0) * 0.02)
+                    .collect()
+            })
+            .collect();
+
+        for splits in [1u32, 4] {
+            let (mut s32, bytes32) = build(false, splits);
+            let (mut s4, bytes4) = build(true, splits);
+            assert_eq!(
+                bytes4 * 32,
+                bytes32 * 5,
+                "Q4 KV cache must be 5/32 (6.4x smaller) of F32"
+            );
+
+            for s in [&mut s32, &mut s4] {
+                for step in 0..steps {
+                    s.set_input("q", &q_data);
+                    s.set_input("k", &k_steps[step]);
+                    s.set_input("v", &v_steps[step]);
+                    s.set_input_u32("pos", &[(step * block) as u32]);
+                    s.set_input_u32("valid", &[block as u32]);
+                    s.step();
+                    s.wait();
+                }
+            }
+            let out32 = s32.read_output(block * q_dim);
+            let out4 = s4.read_output(block * q_dim);
+            assert!(out4.iter().all(|v| v.is_finite()));
+            // A bound on what sixteen levels per block cost against F32 on
+            // these inputs, and nothing more: the outputs are small, so a
+            // wrong decode can pass it. Whether the kernels decode what the
+            // writer stored is `q4_row_cached_block_attention_matches_the_reference`.
+            assert!(
+                close(&out4, &out32, 6.0e-2),
+                "heads={heads} kv={kv_heads} hd={head_dim} win={window_size} splits={splits}: Q4 KV attention drifted too far from F32"
+            );
+
+            // Reading a Q4Row cache back widens it, to within the
+            // quantization step of what F32 holds.
+            let mut k32_out = vec![0.0f32; max_seq * kv_dim];
+            let mut k4_out = vec![0.0f32; max_seq * kv_dim];
+            s32.read_output_by_index(1, &mut k32_out);
+            s4.read_output_by_index(1, &mut k4_out);
+            assert!(
+                close(&k4_out, &k32_out, 8.0e-2),
+                "read_output_by_index on Q4 K cache drifted from F32"
+            );
+        }
+    }
+}
+
+/// A llama with `head_dim` 32, the smallest a Q4 KV cache takes, and two
+/// query heads per key head.
+fn head_dim_32_llama() -> GgufModel {
+    let (hidden, layers, heads, kv_heads, ffn, vocab) =
+        (128usize, 2usize, 4u32, 2u32, 256usize, 32usize);
+    let head_dim = hidden / heads as usize;
+    let kv_dim = kv_heads as usize * head_dim;
+    let mut metadata: HashMap<String, GgufValue> = HashMap::new();
+    metadata.insert(
+        "general.architecture".into(),
+        GgufValue::String("llama".into()),
+    );
+    metadata.insert(
+        "llama.embedding_length".into(),
+        GgufValue::U32(hidden as u32),
+    );
+    metadata.insert("llama.block_count".into(), GgufValue::U32(layers as u32));
+    metadata.insert("llama.attention.head_count".into(), GgufValue::U32(heads));
+    metadata.insert(
+        "llama.attention.head_count_kv".into(),
+        GgufValue::U32(kv_heads),
+    );
+    metadata.insert(
+        "llama.feed_forward_length".into(),
+        GgufValue::U32(ffn as u32),
+    );
+    metadata.insert(
+        "llama.attention.layer_norm_rms_epsilon".into(),
+        GgufValue::F32(1.0e-5),
+    );
+    metadata.insert("llama.rope.freq_base".into(), GgufValue::F32(10_000.0));
+    metadata.insert("llama.context_length".into(), GgufValue::U32(512));
+    let tokens: Vec<GgufValue> = (0..vocab)
+        .map(|i| GgufValue::String(((FIRST_BYTE + i as u8) as char).to_string()))
+        .collect();
+    metadata.insert("tokenizer.ggml.tokens".into(), GgufValue::Array(tokens));
+    let mut tensors = HashMap::new();
+    tensors.insert("token_embd.weight".into(), tensor(vec![hidden, vocab], 1));
+    tensors.insert("output_norm.weight".into(), tensor(vec![hidden], 2));
+    tensors.insert("output.weight".into(), tensor(vec![hidden, vocab], 3));
+    for l in 0..layers {
+        let s = 10 + l * 20;
+        tensors.insert(format!("blk.{l}.attn_norm.weight"), tensor(vec![hidden], s));
+        tensors.insert(
+            format!("blk.{l}.attn_q.weight"),
+            tensor(vec![hidden, hidden], s + 1),
+        );
+        tensors.insert(
+            format!("blk.{l}.attn_k.weight"),
+            tensor(vec![hidden, kv_dim], s + 2),
+        );
+        tensors.insert(
+            format!("blk.{l}.attn_v.weight"),
+            tensor(vec![hidden, kv_dim], s + 3),
+        );
+        tensors.insert(
+            format!("blk.{l}.attn_output.weight"),
+            tensor(vec![hidden, hidden], s + 4),
+        );
+        tensors.insert(
+            format!("blk.{l}.ffn_norm.weight"),
+            tensor(vec![hidden], s + 5),
+        );
+        tensors.insert(
+            format!("blk.{l}.ffn_gate.weight"),
+            tensor(vec![hidden, ffn], s + 6),
+        );
+        tensors.insert(
+            format!("blk.{l}.ffn_up.weight"),
+            tensor(vec![hidden, ffn], s + 7),
+        );
+        tensors.insert(
+            format!("blk.{l}.ffn_down.weight"),
+            tensor(vec![ffn, hidden], s + 8),
+        );
+    }
+    GgufModel { metadata, tensors }
+}
+
+/// The same model with unstructured weights: matrices uniform in
+/// `±sqrt(3 / K)`, so a projection keeps the scale of its input, and norm
+/// gains in `[0.5, 1.5]`. With the ramps the other tests use, removing the
+/// window of [`windowed`] moves the logits by 3.6% of their standard
+/// deviation, against 11% here, too little to tell which keys attention
+/// read.
+fn randomized(model: &GgufModel, seed: u64) -> GgufModel {
+    let mut rng = meganeura::reference::Rng::new(seed);
+    let mut names: Vec<&String> = model.tensors.keys().collect();
+    names.sort();
+    let mut tensors = HashMap::new();
+    for name in names {
+        let dims = model.tensors[name].dims.clone();
+        let (lo, hi) = match dims.len() {
+            1 => (0.5, 1.5),
+            _ => {
+                let bound = (3.0 / dims[0] as f32).sqrt();
+                (-bound, bound)
+            }
+        };
+        let data: Vec<u8> = (0..dims.iter().product::<usize>())
+            .flat_map(|_| rng.uniform(lo, hi).to_le_bytes())
+            .collect();
+        tensors.insert(name.clone(), GgufTensor::new(dims, GgmlType::F32, data));
+    }
+    GgufModel {
+        metadata: model.metadata.clone(),
+        tensors,
+    }
+}
+
+/// [`head_dim_32_llama`] as a Gemma 2 whose even layers attend through a
+/// sliding window of `window` keys and whose odd layers see everything.
+fn windowed(model: &GgufModel, window: usize) -> (GgufModel, ModelConfig) {
+    let mut config = ModelConfig::from_gguf(model).unwrap();
+    config.sliding_window = Some(window);
+    config.sliding_window_pattern = 2;
+    config.architecture = meganeura::load::gguf::Architecture::Gemma2;
+    let mut model = model.clone();
+    for layer in 0..config.num_layers {
+        for (name, salt) in [("post_attention_norm", 200), ("post_ffw_norm", 210)] {
+            model.tensors.insert(
+                format!("blk.{layer}.{name}.weight"),
+                tensor(vec![config.hidden_size], salt + layer),
+            );
+        }
+    }
+    (model, config)
+}
+
+#[test]
+fn q4_and_hybrid_kv_cache_generator_runs_and_resets_cleanly() {
+    use meganeura::load::gguf::KvCacheFormat;
+
+    let model = head_dim_32_llama();
+
+    for fmt in [KvCacheFormat::Q4, KvCacheFormat::Hybrid] {
+        let mut gen_f32 = Generator::with_options(
+            &model,
+            &GeneratorOptions {
+                max_seq_len: 32,
+                prefill_block: 4,
+                kv_cache_format: Some(KvCacheFormat::F32),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut gen_q = Generator::with_options(
+            &model,
+            &GeneratorOptions {
+                max_seq_len: 32,
+                prefill_block: 4,
+                kv_cache_format: Some(fmt),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let logits32 = gen_f32.feed(&[0, 1, 2, 3, 4]).unwrap();
+        let logits_q = gen_q.feed(&[0, 1, 2, 3, 4]).unwrap();
+        assert!(logits_q.iter().all(|v| v.is_finite()));
+        assert!(
+            close(&logits_q, &logits32, 0.25),
+            "{fmt:?}: logits drifted too far from F32"
+        );
+
+        // Resetting caches must leave a clean, repeatable state.
+        gen_q.reset();
+        let logits_again = gen_q.feed(&[0, 1, 2, 3, 4]).unwrap();
+        assert_eq!(
+            logits_again, logits_q,
+            "{fmt:?}: reset did not reproduce logits"
+        );
+    }
+}
+
+/// The standard deviation of `values`.
+fn spread(values: &[f32]) -> f32 {
+    let mean = values.iter().sum::<f32>() / values.len() as f32;
+    (values.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / values.len() as f32).sqrt()
+}
+
+fn max_difference(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f32::max)
+}
+
+#[test]
+fn hybrid_kv_cache_runs_a_windowed_layer_in_f16_and_matches_f32() {
+    use meganeura::compile::{ShaderEntry, WeightFormat};
+    use meganeura::load::gguf::{BuildOptions, KvCacheFormat, graph::build_with_options};
+    use meganeura::reference::gpu;
+
+    // Layer 0 attends through a window of six keys; layer 1 sees them all.
+    let (max_seq, window) = (32, 6);
+    let (model, config) = windowed(&randomized(&head_dim_32_llama(), 7), window);
+    assert!(config.layer_is_windowed(0) && !config.layer_is_windowed(1));
+
+    // The plan stores the windowed layer's keys in F16 and the global
+    // layer's in Q4Row, and each attention reads the storage of its layer.
+    let mut graph = meganeura::Graph::new();
+    let built = build_with_options(
+        &mut graph,
+        &model,
+        &config,
+        1,
+        max_seq,
+        BuildOptions {
+            kv_cache_format: Some(KvCacheFormat::Hybrid),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    graph.set_outputs(built.outputs());
+    let plan = gpu::plan(&graph, &gpu::Options::default(), meganeura::Mode::Inference);
+    let attention: Vec<_> = plan
+        .dispatches
+        .iter()
+        .filter(|d| {
+            matches!(
+                d.shader,
+                ShaderEntry::CachedBlockAttention | ShaderEntry::CachedBlockAttentionSplit
+            )
+        })
+        // The first parameter word is the window, 0 for a global layer.
+        .map(|d| (d.params[0] as usize, d.weight_format))
+        .collect();
+    assert_eq!(
+        attention,
+        [(window, WeightFormat::F16), (0, WeightFormat::Q4Row)]
+    );
+    let writes = |format| {
+        plan.dispatches
+            .iter()
+            .filter(|d| d.shader == ShaderEntry::CacheWritePrefix && d.weight_format == format)
+            .count()
+    };
+    assert_eq!(
+        (writes(WeightFormat::F16), writes(WeightFormat::Q4Row)),
+        (2, 2)
+    );
+
+    // Twenty tokens: a prefill of four-token blocks, then single-token
+    // decode steps, all past the point where the window drops keys.
+    let prompt: Vec<u32> = (0..20).map(|i| (i * 7 + 3) % 32).collect();
+    let generator = |config: &ModelConfig, format| {
+        Generator::with_config(
+            &model,
+            config.clone(),
+            &GeneratorOptions {
+                max_seq_len: max_seq,
+                prefill_block: 4,
+                kv_cache_format: Some(format),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let logits = |generator: &mut Generator| {
+        generator.feed(&prompt[..17]).unwrap();
+        let mut last = Vec::new();
+        for &token in &prompt[17..] {
+            last = generator.feed(&[token]).unwrap();
+        }
+        last
+    };
+    let exact = logits(&mut generator(&config, KvCacheFormat::F32));
+    let mut hybrid_generator = generator(&config, KvCacheFormat::Hybrid);
+    let hybrid = logits(&mut hybrid_generator);
+
+    // Hybrid stays within 5% of the logits' standard deviation of F32. The
+    // sixteen levels of the global layer's cache set that figure: on
+    // lavapipe Hybrid is 1.7% away here, Q4 in both layers 2.1%, and F16 in
+    // both 0.004%. The bound is loose enough for another device's rounding
+    // and tight enough that attention reading the wrong keys fails it:
+    // dropping the window alone moves the logits by more than twice as much.
+    let tolerance = 0.05 * spread(&exact);
+    let error = max_difference(&hybrid, &exact);
+    assert!(
+        error <= tolerance,
+        "Hybrid is {error} from F32, over {tolerance}"
+    );
+    let mut unwindowed = config.clone();
+    unwindowed.sliding_window = None;
+    let no_window = logits(&mut generator(&unwindowed, KvCacheFormat::F32));
+    let window_effect = max_difference(&no_window, &exact);
+    assert!(
+        window_effect > 2.0 * tolerance,
+        "the window moves the logits by only {window_effect}: this model cannot show a wrong one"
+    );
+
+    // Clearing a mix of F16 and Q4Row caches leaves nothing behind.
+    hybrid_generator.reset();
+    assert_eq!(logits(&mut hybrid_generator), hybrid);
+}
+
+/// Values a Q4Row cache stores without any dependence on how a device
+/// rounds, and what it stores for them.
+///
+/// Each block of 32 has a minimum `i / 64` and a step `j / 128`, both exact
+/// in f16, one element on level 0 and one on level 15. The others sit
+/// within 0.3 of a level, far from where rounding could go either way,
+/// except in every fourth block: its step is a power of two and half of its
+/// elements lie exactly halfway between two levels, where WGSL `round`
+/// takes the even one. A stored value `min + step * level` is exact in f32
+/// however the product and sum are contracted.
+fn q4_row_lattice(count: usize, seed: u64) -> (Vec<f32>, Vec<f32>) {
+    let mut rng = meganeura::reference::Rng::new(seed);
+    let (mut values, mut stored) = (Vec::with_capacity(count), Vec::with_capacity(count));
+    for block in 0..count / 32 {
+        let ties = block % 4 == 3;
+        let min = -(rng.below(129) as f32) / 64.0;
+        let step = if ties {
+            [0.125, 0.25][rng.below(2) as usize]
+        } else {
+            (8 + rng.below(25)) as f32 / 128.0
+        };
+        let lowest = rng.below(32);
+        let highest = (lowest + 1 + rng.below(31)) % 32;
+        for element in 0..32 {
+            let level = if element == lowest {
+                0.0
+            } else if element == highest {
+                15.0
+            } else if ties && element % 2 == 0 {
+                rng.below(15) as f32 + 0.5
+            } else {
+                (rng.below(15) as f32 + rng.uniform(-0.3, 0.3)).max(0.0)
+            };
+            values.push(min + step * level);
+            stored.push(min + step * level.round_ties_even());
+        }
+    }
+    (values, stored)
+}
+
+/// Decode Q4Row words as `DType::Q4Row` documents the layout, apart from
+/// the crate's own decoder.
+fn decode_q4_row(words: &[u32], rows: usize, cols: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(rows * cols);
+    for row in 0..rows {
+        for col in 0..cols {
+            let block = (row * (cols / 32) + col / 32) * 5;
+            let scale = half::f16::from_bits(words[block] as u16).to_f32();
+            let min = half::f16::from_bits((words[block] >> 16) as u16).to_f32();
+            let element = col % 32;
+            let nibble = (words[block + 1 + element / 8] >> (4 * (element % 8))) & 0xF;
+            out.push(nibble as f32 * scale + min);
+        }
+    }
+    out
+}
+
+#[test]
+fn q4_row_cache_round_trips_host_uploads_and_gpu_writes() {
+    use meganeura::reference::gpu;
+    use meganeura::runtime::{dequantize_q4_row, quantize_q4_row};
+
+    // Three blocks per row, so a block index is not a shift of the row's.
+    let (max_seq, block, dim) = (12usize, 4usize, 96usize);
+    let (position, valid) = (5usize, 3usize);
+    let mut g = meganeura::Graph::new();
+    let new = g.input("new", &[block, dim]);
+    let cache = g.parameter_q4_row("cache", &[max_seq, dim]);
+    let pos = g.input_u32("pos", &[1]);
+    let valid_len = g.input_u32("valid", &[1]);
+    let written = g.cache_write_prefix(new, cache, pos, valid_len);
+    g.set_outputs(vec![written]);
+    let mut config = meganeura::SessionConfig::from_env();
+    config.mode = meganeura::Mode::Inference;
+    config.gpu = Some(gpu::shared_context());
+    let (mut session, _) = meganeura::build(&g, config);
+    let buffer = session.param_buffer("cache").unwrap();
+    let raw = |session: &meganeura::Session| {
+        let mut words = vec![0.0f32; max_seq * dim / 32 * 5];
+        session.read_buffer(buffer, &mut words);
+        words.iter().map(|w| w.to_bits()).collect::<Vec<u32>>()
+    };
+
+    // `set_parameter` takes f32 rows and stores them in the cache's layout.
+    let (host, host_stored) = q4_row_lattice(max_seq * dim, 11);
+    session.set_parameter("cache", &host);
+    let uploaded = raw(&session);
+    assert_eq!(
+        bytemuck::cast_slice::<u32, u8>(&uploaded),
+        quantize_q4_row(&host, max_seq, dim)
+    );
+    assert_eq!(decode_q4_row(&uploaded, max_seq, dim), host_stored);
+
+    // Two rows the writer must store exactly, a third of arbitrary values
+    // with one constant block, and a fourth past the valid prefix.
+    let (lattice, lattice_stored) = q4_row_lattice(2 * dim, 12);
+    let mut rng = meganeura::reference::Rng::new(13);
+    let mut rows = lattice.clone();
+    rows.extend((0..2 * dim).map(|i| if i < 32 { 0.75 } else { rng.uniform(-3.0, 3.0) }));
+    session.set_input("new", &rows);
+    session.set_input_u32("pos", &[position as u32]);
+    session.set_input_u32("valid", &[valid as u32]);
+    session.step();
+    session.wait();
+
+    let words = raw(&session);
+    let row_words = dim / 32 * 5;
+    // The writer and the host encoder agree byte for byte.
+    assert_eq!(
+        bytemuck::cast_slice::<u32, u8>(&words[position * row_words..(position + 2) * row_words]),
+        quantize_q4_row(&lattice, 2, dim)
+    );
+    let mut got = vec![0.0f32; max_seq * dim];
+    session.read_output_by_index(0, &mut got);
+    assert_eq!(got, decode_q4_row(&words, max_seq, dim));
+    let mut decoded = vec![0.0f32; max_seq * dim];
+    dequantize_q4_row(&words, &mut decoded);
+    assert_eq!(got, decoded);
+    for row in 0..max_seq {
+        let got = &got[row * dim..(row + 1) * dim];
+        if row < position || row >= position + valid {
+            // Untouched, the row past the valid prefix included.
+            assert_eq!(got, &host_stored[row * dim..(row + 1) * dim], "row {row}");
+        } else if row < position + 2 {
+            let from = (row - position) * dim;
+            assert_eq!(got, &lattice_stored[from..from + dim], "row {row}");
+        } else {
+            // Arbitrary values land within half a step, plus what rounding
+            // the block's minimum and step to f16 can add.
+            let source = &rows[2 * dim..3 * dim];
+            assert_eq!(got[..32], [0.75; 32]);
+            for (got, source) in got.chunks(32).zip(source.chunks(32)) {
+                let min = source.iter().copied().fold(f32::INFINITY, f32::min);
+                let max = source.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let allowed = 0.51 * (max - min) / 15.0 + 2e-3 * min.abs().max(max.abs());
+                for (g, s) in got.iter().zip(source) {
+                    assert!((g - s).abs() <= allowed, "{g} for {s}, allowed {allowed}");
+                }
+            }
+        }
+    }
+
+    // Every way of reading the cache widens it alike.
+    assert_eq!(session.read_node(written).unwrap(), got);
+    assert_eq!(session.read_node(cache).unwrap(), got);
+    let mut waited = vec![0.0f32; max_seq * dim];
+    session.wait_read_output(0, &mut waited);
+    assert_eq!(waited, got);
+}
+
+#[test]
+fn q4_row_cached_block_attention_matches_the_reference() {
+    use meganeura::compile::ShaderEntry;
+    use meganeura::reference::{self, Feeds, Tensor, Tolerance, gpu};
+
+    // The caches hold rows the host uploaded below `kv_pos` and rows the
+    // GPU writes from there, all on `q4_row_lattice`, so the device and the
+    // reference hold the same keys and values exactly and differ only in
+    // the f32 arithmetic of attention itself: sums of up to 256 products in
+    // another order, and the device's `exp`. An element's error scale here
+    // is 4 to 12 for outputs up to 1, so 2e-5 of it allows about 1e-4. That
+    // is a tenth of what the oracle suite gives F32 attention, 200 times
+    // the 1e-7 lavapipe needs, and under a thousandth of what any of the
+    // wrong decodings below costs.
+    let tolerance = Tolerance {
+        rtol: 2e-5,
+        ..Tolerance::default()
+    };
+    type Case = (usize, usize, u32, u32, u32, u32, u32, u32, Option<u32>);
+    let cases: &[Case] = &[
+        // block, max_seq, heads, kv_heads, head_dim, window, kv_pos, valid, splits
+        (4, 48, 2, 2, 64, 0, 20, 4, None),
+        (1, 100, 2, 2, 64, 0, 90, 1, None),  // four splits
+        (4, 48, 4, 2, 128, 0, 20, 4, None),  // two queries per key head
+        (1, 100, 4, 2, 128, 0, 77, 1, None), // the same, split
+        (4, 40, 2, 1, 256, 0, 12, 3, None),  // one row past the valid prefix
+        (1, 80, 2, 2, 256, 0, 70, 1, None),
+        (3, 96, 6, 2, 64, 37, 50, 3, Some(4)), // three per key head, window, forced split
+        (2, 40, 2, 1, 96, 5, 30, 2, None),     // three blocks per head
+    ];
+    for (n, &(block, max_seq, heads, kv_heads, head_dim, window, kv_pos, valid, splits)) in
+        cases.iter().enumerate()
+    {
+        let label = format!(
+            "block={block} max_seq={max_seq} heads={heads}/{kv_heads} head_dim={head_dim} \
+             window={window} kv_pos={kv_pos} valid={valid} splits={splits:?}"
+        );
+        let q_width = (heads * head_dim) as usize;
+        let kv_width = (kv_heads * head_dim) as usize;
+        let mut g = meganeura::Graph::new();
+        let q = g.input("q", &[block, q_width]);
+        let k = g.input("k", &[block, kv_width]);
+        let v = g.input("v", &[block, kv_width]);
+        let pos = g.input_u32("pos", &[1]);
+        let valid_len = g.input_u32("valid", &[1]);
+        let k_cache = g.parameter_q4_row("k_cache", &[max_seq, kv_width]);
+        let v_cache = g.parameter_q4_row("v_cache", &[max_seq, kv_width]);
+        let k_written = g.cache_write_prefix(k, k_cache, pos, valid_len);
+        let v_written = g.cache_write_prefix(v, v_cache, pos, valid_len);
+        let out = g.cached_block_attention(
+            q, k_written, v_written, pos, valid_len, heads, kv_heads, head_dim, window,
+        );
+        g.set_outputs(vec![out, k_written, v_written]);
+
+        let seed = 900 + 10 * n as u64;
+        let mut feeds = Feeds::new();
+        feeds.set_u32("pos", &[kv_pos]).set_u32("valid", &[valid]);
+        for (i, (name, rows)) in [
+            ("k", block),
+            ("v", block),
+            ("k_cache", max_seq),
+            ("v_cache", max_seq),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            feeds.set(name, &q4_row_lattice(rows * kv_width, seed + i as u64).0);
+        }
+        feeds.fill_random(&g, seed + 4, 1.5);
+
+        let mut options = gpu::Options {
+            tolerance,
+            ..Default::default()
+        };
+        options.compile.cached_attention_splits = splits;
+        let report = gpu::check_inference(&g, &feeds, &options).unwrap();
+        let split = splits.unwrap_or(if block == 1 && max_seq > 64 { 2 } else { 1 }) > 1;
+        let kernel = if split {
+            ShaderEntry::CachedBlockAttentionSplit
+        } else {
+            ShaderEntry::CachedBlockAttention
+        };
+        assert!(
+            report.shaders.contains(&kernel),
+            "{label}: {:?}",
+            report.shaders
+        );
+        report.assert_passed(&label);
+
+        // The same comparison must fail for a key cache decoded wrongly.
+        // Each of these is the reference with only its keys disturbed.
+        let values = reference::evaluate(&g, &feeds).unwrap();
+        let scales = reference::error_scales(&g, &values).unwrap();
+        let keys = &values[k_written as usize];
+        type Disturb = fn(usize, usize) -> Option<usize>;
+        let disturbances: [(&str, Disturb); 3] = [
+            ("zeroed keys", |_, _| None),
+            // Nibbles of a word in the opposite order.
+            ("reversed nibbles", |col, _| Some(col ^ 7)),
+            // Every block read one block late.
+            ("shifted blocks", |col, width| Some((col + 32) % width)),
+        ];
+        for (what, source) in disturbances {
+            let data = (0..keys.len())
+                .map(|i| {
+                    let (row, col) = (i / kv_width, i % kv_width);
+                    source(col, kv_width).map_or(0.0, |col| keys.data[row * kv_width + col])
+                })
+                .collect();
+            let disturbed = Tensor::new(keys.shape.clone(), data);
+            let inputs = [
+                &values[q as usize],
+                &disturbed,
+                &values[v_written as usize],
+                &values[pos as usize],
+                &values[valid_len as usize],
+            ];
+            let got = reference::eval_node(&g, g.node(out), &inputs, &feeds).unwrap();
+            let miss = reference::check_f64(
+                &got.data,
+                &values[out as usize].data,
+                &scales[out as usize],
+                tolerance,
+            )
+            .expect_err(&format!("{label}: {what} pass the comparison"));
+            let error = (miss.got - miss.want).abs();
+            assert!(
+                error > 1000.0 * miss.allowed,
+                "{label}: {what} are only {error} away, allowed {}",
+                miss.allowed
+            );
+        }
+    }
+}
+
+#[test]
+fn contradictory_kv_cache_options_are_an_error() {
+    use meganeura::load::gguf::{BuildOptions, KvCacheFormat};
+
+    let format = |f16_kv_cache, kv_cache_format| {
+        BuildOptions {
+            f16_kv_cache,
+            kv_cache_format,
+            ..Default::default()
+        }
+        .effective_kv_format()
+    };
+    assert_eq!(format(false, None).unwrap(), KvCacheFormat::F32);
+    assert_eq!(format(true, None).unwrap(), KvCacheFormat::F16);
+    assert_eq!(
+        format(true, Some(KvCacheFormat::F16)).unwrap(),
+        KvCacheFormat::F16
+    );
+    for other in [KvCacheFormat::F32, KvCacheFormat::Q4, KvCacheFormat::Hybrid] {
+        assert_eq!(format(false, Some(other)).unwrap(), other);
+        assert!(format(true, Some(other)).is_err(), "{other:?}");
+    }
+
+    // The generator reports it, where it used to build F32 caches.
+    let refused = |options: GeneratorOptions| {
+        Generator::with_options(&tiny_llama(), &options)
+            .err()
+            .map(|e| e.to_string())
+    };
+    let error = refused(GeneratorOptions {
+        max_seq_len: 32,
+        f16_kv_cache: true,
+        kv_cache_format: Some(KvCacheFormat::F32),
+        ..Default::default()
+    })
+    .expect("F32 with f16_kv_cache should be refused");
+    assert!(error.contains("kv_cache_format"), "{error}");
+    // A head of 16 has no whole 32-element block.
+    let error = refused(GeneratorOptions {
+        max_seq_len: 32,
+        kv_cache_format: Some(KvCacheFormat::Q4),
+        ..Default::default()
+    })
+    .expect("Q4 with head_dim 16 should be refused");
+    assert!(error.contains("multiple of 32"), "{error}");
+}

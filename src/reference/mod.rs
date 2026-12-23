@@ -96,9 +96,10 @@ impl std::error::Error for Error {}
 
 /// Values for the graph's named inputs and parameters.
 ///
-/// Values are rounded to the precision the GPU receives (`f32`, or `f16`
-/// for half-precision parameters) when they are fed, so the reference and
-/// the device start from bit-identical operands.
+/// Values are rounded to the precision the GPU receives (`f32`, `f16` for
+/// half-precision parameters, or sixteen levels per block for
+/// [`DType::Q4Row`] caches) when they are fed, so the reference and the
+/// device start from bit-identical operands.
 #[derive(Clone, Debug, Default)]
 pub struct Feeds {
     values: HashMap<String, Vec<f64>>,
@@ -203,6 +204,32 @@ fn round_f16(v: f64) -> f64 {
     f64::from(half::f16::from_f64(v).to_f64() as f32)
 }
 
+/// The values a [`DType::Q4Row`] tensor holds after `values` are stored in
+/// it: each block of 32 consecutive elements becomes sixteen levels between
+/// its minimum and maximum.
+///
+/// The steps and their order are those of `cache_write_prefix_q4_row.wgsl`,
+/// in `f32` as the shader computes them: the step and the minimum round to
+/// f16 first, the levels are taken against the rounded pair, and a value
+/// halfway between two levels goes to the even one, as WGSL `round` does.
+fn round_q4_row(values: &[f64]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(values.len());
+    for block in values.as_chunks::<32>().0 {
+        let block = block.map(|v| v as f32);
+        let (min, max) = block[1..]
+            .iter()
+            .fold((block[0], block[0]), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        let scale = half::f16::from_f32(((max - min) / 15.0).clamp(0.0, 65504.0)).to_f32();
+        let min = half::f16::from_f32(min.clamp(-65504.0, 65504.0)).to_f32();
+        let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        out.extend(block.iter().map(|&v| {
+            let level = ((v - min) * inv_scale).round_ties_even().clamp(0.0, 15.0);
+            f64::from(level * scale + min)
+        }));
+    }
+    out
+}
+
 /// Evaluate every node of `graph`. The result is indexed by node id.
 pub fn evaluate(graph: &Graph, feeds: &Feeds) -> Result<Vec<Tensor>, Error> {
     let mut values: Vec<Tensor> = Vec::with_capacity(graph.nodes().len());
@@ -244,6 +271,8 @@ fn leaf(node: &Node, name: &str, feeds: &Feeds) -> Result<Vec<f64>, Error> {
             .iter()
             .map(|&v| f64::from(half::bf16::from_f32(v as f32).to_f32()))
             .collect()),
+        // `set_parameter` quantizes these on upload, as it rounds F16.
+        DType::Q4Row => Ok(round_q4_row(data)),
         other => Err(Error::Unsupported {
             node: node.id,
             reason: format!("{other:?} parameters are packed; feed their dequantized values"),
