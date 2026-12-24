@@ -41,6 +41,7 @@ pub(super) const ENCODER_SCRATCH_BYTES: usize = 1 << 20;
 pub struct KernelMemo {
     scope: Option<MemoScope>,
     progress: HashMap<MemoKey, Vec<KernelProgress>>,
+    dirty: bool,
 }
 
 // Bump when kernel generation, qualification or decision semantics change,
@@ -141,6 +142,12 @@ impl KernelMemo {
         self.progress.is_empty()
     }
 
+    /// Whether new or expanded kernel decisions have been recorded since the
+    /// memo was created or loaded.
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
     /// Best recorded progress entry whose winner is still admissible for `class`.
     fn find_progress(&self, key: &MemoKey, class: &SearchClass) -> Option<&KernelProgress> {
         self.progress
@@ -174,12 +181,16 @@ impl KernelMemo {
             record_decided(&mut updated.decided, tile);
         }
         if let Some(existing) = entries.iter_mut().find(|p| p.selected == updated.selected) {
-            for &tile in &existing.decided {
-                record_decided(&mut updated.decided, tile);
+            let before = existing.decided.len();
+            for &tile in &updated.decided {
+                record_decided(&mut existing.decided, tile);
             }
-            *existing = updated;
+            if existing.decided.len() != before {
+                self.dirty = true;
+            }
         } else {
             entries.push(updated);
+            self.dirty = true;
         }
     }
 
@@ -201,12 +212,14 @@ impl KernelMemo {
             return Ok(Self {
                 scope: header.scope,
                 progress: HashMap::new(),
+                dirty: false,
             });
         }
         let file: MemoFile = serde_json::from_slice(&bytes)?;
         Ok(Self {
             scope: file.scope,
             progress: file.progress.into_iter().collect(),
+            dirty: false,
         })
     }
 
@@ -218,6 +231,11 @@ impl KernelMemo {
         static NEXT_SAVE: AtomicU64 = AtomicU64::new(0);
 
         let path = path.as_ref();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
         let file = MemoFile {
             scope: self.scope.clone(),
             progress: self
@@ -1063,7 +1081,49 @@ impl Session {
         }
     }
 
-    pub(crate) fn tune_with_memo(
+    /// Load a persisted [`KernelMemo`] from `path` (if present), run
+    /// [`Self::tune_with_memo`], and write the file back only if new or
+    /// expanded decisions were recorded.
+    ///
+    /// A missing file starts an empty memo; other load errors are logged and
+    /// fall back to an empty memo. Concurrent writers are independent and the
+    /// last save wins, so skipping clean saves avoids rewriting unchanged files.
+    pub fn tune_with_memo_file(
+        &mut self,
+        options: TuneOptions,
+        path: &std::path::Path,
+    ) -> Result<TuneReport, TuneError> {
+        let mut memo = match KernelMemo::load(path) {
+            Ok(m) => {
+                log::info!(
+                    "loaded kernel memo ({} classes) from {}",
+                    m.len(),
+                    path.display()
+                );
+                m
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => KernelMemo::default(),
+            Err(e) => {
+                log::warn!(
+                    "failed to load kernel memo from {}: {e}; starting fresh",
+                    path.display()
+                );
+                KernelMemo::default()
+            }
+        };
+        let report = self.tune_with_memo(options, Some(&mut memo))?;
+        if memo.is_dirty() {
+            if let Err(e) = memo.save(path) {
+                log::warn!("failed to save kernel memo to {}: {e}", path.display());
+            }
+        }
+        Ok(report)
+    }
+
+    /// [`Self::tune_with`] backed by a reusable [`KernelMemo`]: recorded
+    /// winners replay immediately without re-probing, and newly decided
+    /// classes are appended to `memo` for persistence via [`KernelMemo::save`].
+    pub fn tune_with_memo(
         &mut self,
         options: TuneOptions,
         mut memo: Option<&mut KernelMemo>,

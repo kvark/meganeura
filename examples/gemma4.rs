@@ -81,6 +81,11 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .and_then(|s| s.parse().ok())
         .unwrap_or(256);
+    let cache_dir: Option<PathBuf> = args
+        .iter()
+        .position(|a| a == "--cache-dir")
+        .and_then(|i| args.get(i + 1))
+        .map(PathBuf::from);
 
     if do_profile && std::env::var_os("MEGANEURA_GPU_TIMING").is_none() {
         eprintln!("--profile needs MEGANEURA_GPU_TIMING=1 before process start");
@@ -114,7 +119,16 @@ fn main() {
     });
 
     println!("compiling...");
+    let greedy_tag = if greedy { "_greedy" } else { "" };
+    let f32_tag = if f32_activations { "_f32act" } else { "" };
+    let plan_cache = cache_dir
+        .as_ref()
+        .map(|dir| dir.join(format!("gemma4_ctx{max_seq}{greedy_tag}{f32_tag}.ron")));
     let mut session_config = meganeura::SessionConfig::inference_from_env();
+    let do_tune = do_tune || session_config.tune;
+    // Route both `--tune` and `MEGANEURA_TUNE` through the single tuning call
+    // below so the CLI options and `kernel_memo.json` always apply once.
+    session_config.tune = false;
     if f32_activations {
         session_config.options.quantized_activations = false;
     }
@@ -123,6 +137,7 @@ fn main() {
         &graph,
         meganeura::train::SessionConfig {
             mode: meganeura::train::Mode::Inference,
+            cache: plan_cache.as_deref(),
             ..session_config
         },
     );
@@ -167,12 +182,19 @@ fn main() {
             max_classes: 32,
             ..Default::default()
         };
-        match session.tune_with(options) {
+        let memo_path = cache_dir.as_ref().map(|dir| dir.join("kernel_memo.json"));
+        let result = if let Some(ref p) = memo_path {
+            session.tune_with_memo_file(options, p)
+        } else {
+            session.tune_with(options)
+        };
+        match result {
             Ok(report) => {
                 println!(
-                    "tune: visited {}/{} classes, {} outcomes, {} excluded, elapsed {:?}",
+                    "tune: visited {}/{} classes, {} reused, {} outcomes, {} excluded, elapsed {:?}",
                     report.visited_classes,
                     report.eligible_classes,
+                    report.reused_classes.len(),
                     report.outcomes.len(),
                     report.excluded_dispatches,
                     report.elapsed
