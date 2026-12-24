@@ -838,8 +838,12 @@ pub enum Op {
 
     /// Write a runtime-valid prefix of `[block, dim]` into a cache beginning
     /// at `kv_pos`. Inputs: `[new_kv, cache, kv_pos, valid_len]`.
+    /// When `ring` is true, rows wrap modulo the cache depth so a sliding-window
+    /// cache only allocates `window + block - 1` rows instead of `max_seq_len`.
     /// This is the batched counterpart of [`Op::CacheWrite`].
-    CacheWritePrefix,
+    CacheWritePrefix {
+        ring: bool,
+    },
 
     // Every query attends to the same causally populated cache prefix.
     // inputs: [q, k_cache, v_cache, kv_pos_input]
@@ -860,6 +864,8 @@ pub enum Op {
         head_dim: u32,
         /// Zero for full attention, otherwise the inclusive causal window.
         window_size: u32,
+        /// When true, `k_cache`/`v_cache` are ring-indexed modulo their row count.
+        ring: bool,
     },
 
     /// Causal chunked self-attention with Transformer-XL relative keys.
@@ -3361,6 +3367,32 @@ impl Graph {
         kv_pos: NodeId,
         valid_len: NodeId,
     ) -> NodeId {
+        self.cache_write_prefix_impl(new_kv, cache, kv_pos, valid_len, false)
+    }
+
+    /// Ring-buffered variant of [`Self::cache_write_prefix`]: row `i` writes
+    /// into slot `(kv_pos + i) % cache_rows` so sliding-window layers need
+    /// only `window_size + block_len - 1` cache rows rather than `max_seq_len`.
+    #[track_caller]
+    pub fn cache_write_prefix_ring(
+        &mut self,
+        new_kv: NodeId,
+        cache: NodeId,
+        kv_pos: NodeId,
+        valid_len: NodeId,
+    ) -> NodeId {
+        self.cache_write_prefix_impl(new_kv, cache, kv_pos, valid_len, true)
+    }
+
+    #[track_caller]
+    fn cache_write_prefix_impl(
+        &mut self,
+        new_kv: NodeId,
+        cache: NodeId,
+        kv_pos: NodeId,
+        valid_len: NodeId,
+        ring: bool,
+    ) -> NodeId {
         assert_eq!(
             self.node(new_kv).ty.dtype,
             DType::F32,
@@ -3371,6 +3403,14 @@ impl Graph {
         assert_eq!(nk_shape.len(), 2, "new_kv must be 2D");
         assert_eq!(c_shape.len(), 2, "cache must be 2D");
         assert_eq!(nk_shape[1], c_shape[1], "dim must match");
+        if ring {
+            assert!(
+                c_shape[0] >= nk_shape[0] && c_shape[0] > 0,
+                "ring cache rows ({}) must cover block_len ({})",
+                c_shape[0],
+                nk_shape[0]
+            );
+        }
         for (name, input) in [("kv_pos", kv_pos), ("valid_len", valid_len)] {
             let ty = &self.node(input).ty;
             assert_eq!(ty.dtype, DType::U32, "{name} must be U32");
@@ -3390,7 +3430,7 @@ impl Graph {
             );
         }
         self.add_node(
-            Op::CacheWritePrefix,
+            Op::CacheWritePrefix { ring },
             vec![new_kv, cache, kv_pos, valid_len],
             ty,
         )
@@ -3462,6 +3502,7 @@ impl Graph {
     /// position `kv_pos + i`, so chunks compose exactly with single-token
     /// decoding.
     #[track_caller]
+    #[allow(clippy::too_many_arguments)]
     pub fn cached_block_attention(
         &mut self,
         q: NodeId,
@@ -3473,6 +3514,67 @@ impl Graph {
         num_kv_heads: u32,
         head_dim: u32,
         window_size: u32,
+    ) -> NodeId {
+        self.cached_block_attention_impl(
+            q,
+            k_cache,
+            v_cache,
+            kv_pos,
+            valid_len,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            window_size,
+            false,
+        )
+    }
+
+    /// Ring-buffered variant of [`Self::cached_block_attention`]: logical key
+    /// `pos` is stored at slot `pos % cache_rows`. Requires `window_size > 0`
+    /// and `cache_rows >= window_size + block_len - 1` so an in-place block
+    /// write never overwrites a key still live for query row 0.
+    #[track_caller]
+    #[allow(clippy::too_many_arguments)]
+    pub fn cached_block_attention_ring(
+        &mut self,
+        q: NodeId,
+        k_cache: NodeId,
+        v_cache: NodeId,
+        kv_pos: NodeId,
+        valid_len: NodeId,
+        num_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        window_size: u32,
+    ) -> NodeId {
+        self.cached_block_attention_impl(
+            q,
+            k_cache,
+            v_cache,
+            kv_pos,
+            valid_len,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            window_size,
+            true,
+        )
+    }
+
+    #[track_caller]
+    #[allow(clippy::too_many_arguments)]
+    fn cached_block_attention_impl(
+        &mut self,
+        q: NodeId,
+        k_cache: NodeId,
+        v_cache: NodeId,
+        kv_pos: NodeId,
+        valid_len: NodeId,
+        num_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        window_size: u32,
+        ring: bool,
     ) -> NodeId {
         assert!(
             head_dim <= 512,
@@ -3499,6 +3601,18 @@ impl Graph {
             (num_kv_heads * head_dim) as usize,
             "cache dim mismatch"
         );
+        if ring {
+            assert!(
+                window_size > 0,
+                "ring cached attention requires window_size > 0"
+            );
+            let min_rows = window_size as usize + q_shape[0].saturating_sub(1);
+            assert!(
+                k_shape[0] >= min_rows,
+                "ring cache rows ({}) must be at least window_size + block_len - 1 ({min_rows})",
+                k_shape[0]
+            );
+        }
         let k_dtype = self.node(k_cache).ty.dtype;
         let v_dtype = self.node(v_cache).ty.dtype;
         assert_eq!(k_dtype, v_dtype, "K/V cache dtypes must match");
@@ -3524,6 +3638,7 @@ impl Graph {
                 num_kv_heads,
                 head_dim,
                 window_size,
+                ring,
             },
             vec![q, k_cache, v_cache, kv_pos, valid_len],
             ty,

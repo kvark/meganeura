@@ -341,7 +341,7 @@ pub fn eval_node(
         | Op::ToBF16
         | Op::FromBF16
         | Op::CacheWrite
-        | Op::CacheWritePrefix
+        | Op::CacheWritePrefix { .. }
         | Op::PrefixLast
         | Op::MulPerChannel { .. }
         | Op::AddPerChannel { .. }

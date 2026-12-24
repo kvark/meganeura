@@ -778,26 +778,30 @@ pub(super) fn eval(node: &Node, ins: &[&Tensor]) -> Result<Vec<f64>, Error> {
             f64::from(half::bf16::from_f32(v as f32).to_f32())
         }),
         Op::FromBF16 => arg(0)?.data.clone(),
-        Op::CacheWrite | Op::CacheWritePrefix => {
+        Op::CacheWrite | Op::CacheWritePrefix { .. } => {
             let (new_kv, cache, pos) = (arg(0)?, arg(1)?, arg(2)?);
             let (rows, dim) = rows_cols(cache);
             let pos = pos.index(0);
-            let count = if matches!(node.op, Op::CacheWrite) {
-                1
-            } else {
-                arg(3)?.index(0)
+            let (count, ring) = match node.op {
+                Op::CacheWrite => (1, false),
+                Op::CacheWritePrefix { ring } => (arg(3)?.index(0), ring),
+                _ => unreachable!(),
             };
-            if count > new_kv.len() / dim || pos + count > rows {
+            if count > new_kv.len() / dim || (!ring && pos + count > rows) {
                 return Err(invalid(node, "cache write runs past the cache"));
             }
             let mut out = cache.data.clone();
-            let dst = &mut out[pos * dim..(pos + count) * dim];
-            if node.ty.dtype == crate::graph::DType::F16 {
-                for (d, &s) in dst.iter_mut().zip(&new_kv.data[..count * dim]) {
-                    *d = super::round_f16(s.clamp(-65504.0, 65504.0));
+            for r in 0..count {
+                let slot = if ring { (pos + r) % rows } else { pos + r };
+                let dst = &mut out[slot * dim..(slot + 1) * dim];
+                let src = &new_kv.data[r * dim..(r + 1) * dim];
+                if node.ty.dtype == crate::graph::DType::F16 {
+                    for (d, &s) in dst.iter_mut().zip(src) {
+                        *d = super::round_f16(s.clamp(-65504.0, 65504.0));
+                    }
+                } else {
+                    dst.copy_from_slice(src);
                 }
-            } else {
-                dst.copy_from_slice(&new_kv.data[..count * dim]);
             }
             out
         }

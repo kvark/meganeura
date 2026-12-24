@@ -78,7 +78,7 @@ params!(CachedBlockAttentionParams {
     block_len: u32,
     max_seq: u32,
     splits: u32,
-    _pad: u32,
+    ring: u32,
 });
 
 params!(WinogradInputParams {
@@ -161,7 +161,7 @@ mod tests {
             block_len: 5,
             max_seq: 6,
             splits: 7,
-            _pad: 0,
+            ring: 0,
         });
     }
 }
