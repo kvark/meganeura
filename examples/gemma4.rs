@@ -81,6 +81,11 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .and_then(|s| s.parse().ok())
         .unwrap_or(256);
+    let cache_dir: Option<PathBuf> = args
+        .iter()
+        .position(|a| a == "--cache-dir")
+        .and_then(|i| args.get(i + 1))
+        .map(PathBuf::from);
 
     if do_profile && std::env::var_os("MEGANEURA_GPU_TIMING").is_none() {
         eprintln!("--profile needs MEGANEURA_GPU_TIMING=1 before process start");
@@ -114,6 +119,9 @@ fn main() {
     });
 
     println!("compiling...");
+    let plan_cache = cache_dir
+        .as_ref()
+        .map(|dir| dir.join(format!("gemma4_ctx{max_seq}.ron")));
     let mut session_config = meganeura::SessionConfig::inference_from_env();
     if f32_activations {
         session_config.options.quantized_activations = false;
@@ -123,6 +131,7 @@ fn main() {
         &graph,
         meganeura::train::SessionConfig {
             mode: meganeura::train::Mode::Inference,
+            cache: plan_cache.as_deref(),
             ..session_config
         },
     );
@@ -167,16 +176,32 @@ fn main() {
             max_classes: 32,
             ..Default::default()
         };
-        match session.tune_with(options) {
+        let memo_path = cache_dir.as_ref().map(|dir| dir.join("kernel_memo.json"));
+        let mut memo = memo_path
+            .as_ref()
+            .and_then(|p| meganeura::runtime::KernelMemo::load(p).ok())
+            .unwrap_or_default();
+        let result = if memo_path.is_some() {
+            session.tune_with_memo(options, Some(&mut memo))
+        } else {
+            session.tune_with(options)
+        };
+        match result {
             Ok(report) => {
                 println!(
-                    "tune: visited {}/{} classes, {} outcomes, {} excluded, elapsed {:?}",
+                    "tune: visited {}/{} classes, {} reused, {} outcomes, {} excluded, elapsed {:?}",
                     report.visited_classes,
                     report.eligible_classes,
+                    report.reused_classes.len(),
                     report.outcomes.len(),
                     report.excluded_dispatches,
                     report.elapsed
                 );
+                if let Some(ref p) = memo_path {
+                    if let Err(e) = memo.save(p) {
+                        eprintln!("failed to save kernel memo to {}: {e}", p.display());
+                    }
+                }
             }
             Err(e) => eprintln!("tune skipped: {e}"),
         }

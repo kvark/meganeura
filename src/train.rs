@@ -261,6 +261,11 @@ pub struct SessionConfig<'a> {
     /// matches the semantic graph, mode, compiler configuration, and target
     /// GPU capabilities, or save it there after compiling.
     pub cache: Option<&'a Path>,
+    /// When set alongside `tune: true`, load a persisted [`runtime::KernelMemo`]
+    /// from this path before tuning and save any newly decided kernel classes
+    /// back afterwards, so subsequent runs replay tuned kernels without
+    /// re-probing.
+    pub kernel_memo: Option<&'a Path>,
     /// Skip the post-autodiff full-graph optimization pass. Useful for
     /// debugging gradient flow through aggressively-fused ops. Training
     /// mode only.
@@ -321,6 +326,7 @@ pub fn build(forward_graph: &Graph, cfg: SessionConfig<'_>) -> (Session, optimiz
         options.fuse_dispatches = false;
     }
     let cache_path = cfg.cache;
+    let kernel_memo_path = cfg.kernel_memo;
     let skip_full_optimize = cfg.skip_full_optimize;
     log::info!("building {:?} session", mode);
     log::info!("forward graph:\n{}", forward_graph);
@@ -357,6 +363,7 @@ pub fn build(forward_graph: &Graph, cfg: SessionConfig<'_>) -> (Session, optimiz
                     cfg.runtime.clone(),
                     share_parameters_from.take(),
                     cfg.tune,
+                    kernel_memo_path,
                 );
                 return (session, optimize::OptimizeReport::empty());
             }
@@ -392,6 +399,7 @@ pub fn build(forward_graph: &Graph, cfg: SessionConfig<'_>) -> (Session, optimiz
         cfg.runtime.clone(),
         share_parameters_from,
         cfg.tune,
+        kernel_memo_path,
     );
     (session, report)
 }
@@ -549,11 +557,48 @@ fn make_session(
     opts: runtime::SessionOptions,
     share_parameters_from: Option<&mut Session>,
     tune: bool,
+    kernel_memo_path: Option<&Path>,
 ) -> Session {
     let mut session = Session::with_context_opts_sharing(plan, gpu, opts, share_parameters_from);
     if tune {
         let _span = tracing::info_span!("tune").entered();
-        session.tune();
+        if let Some(memo_path) = kernel_memo_path {
+            let mut memo = match runtime::KernelMemo::load(memo_path) {
+                Ok(m) => {
+                    log::info!(
+                        "loaded kernel memo ({} classes) from {}",
+                        m.len(),
+                        memo_path.display()
+                    );
+                    m
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    runtime::KernelMemo::default()
+                }
+                Err(e) => {
+                    log::warn!(
+                        "failed to load kernel memo from {}: {e}; starting fresh",
+                        memo_path.display()
+                    );
+                    runtime::KernelMemo::default()
+                }
+            };
+            match session.tune_with_memo(crate::tune::TuneOptions::default(), Some(&mut memo)) {
+                Ok(report) => {
+                    log::info!(
+                        "session tune (memo): reused {} classes, probed {} outcomes",
+                        report.reused_classes.len(),
+                        report.outcomes.len()
+                    );
+                    if let Err(e) = memo.save(memo_path) {
+                        log::warn!("failed to save kernel memo to {}: {e}", memo_path.display());
+                    }
+                }
+                Err(e) => log::warn!("session tune skipped: {e}"),
+            }
+        } else {
+            session.tune();
+        }
     }
     session
 }

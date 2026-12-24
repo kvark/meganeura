@@ -1432,3 +1432,52 @@ fn greedy_generator_matches_host_argmax() {
     assert!(greedy.generate_tokens(&[0], &sampled).is_err());
     assert!(greedy.feed(&[0]).is_err());
 }
+
+/// `GeneratorOptions::cache_dir` persists weight-stripped prefill and decode
+/// plans plus `kernel_memo.json` on cold start, and warm-loads them with
+/// identical logits and generated tokens on subsequent runs.
+#[test]
+fn generator_cache_dir_persists_plans_and_kernel_memo_across_runs() {
+    let model = tiny_llama();
+    let dir = std::env::temp_dir().join(format!(
+        "meganeura_gen_cache_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let opts = GeneratorOptions {
+        max_seq_len: 32,
+        prefill_block: 4,
+        cache_dir: Some(dir.clone()),
+        tune: true,
+        ..Default::default()
+    };
+    let prompt = [0u32, 1, 2, 3, 4, 5];
+    let gen_opts = GenerationOptions {
+        max_tokens: 8,
+        temperature: 0.0,
+        repeat_penalty: 1.0,
+        stop_at_end_of_generation: false,
+        ..Default::default()
+    };
+
+    // Cold build: compiles, tunes, and populates cache_dir.
+    let mut cold = Generator::with_options(&model, &opts).expect("cold build");
+    let prefill_cache = dir.join("prefill_b4_ctx32.ron");
+    let decode_cache = dir.join("decode_ctx32.ron");
+    let memo_cache = dir.join("kernel_memo.json");
+    assert!(prefill_cache.is_file(), "prefill plan cache missing");
+    assert!(decode_cache.is_file(), "decode plan cache missing");
+    assert!(memo_cache.is_file(), "kernel memo cache missing");
+    let cold_tokens = cold.generate_tokens(&prompt, &gen_opts).unwrap();
+    drop(cold);
+
+    // Warm build: reuses both cached plans and replays the persisted KernelMemo.
+    let mut warm = Generator::with_options(&model, &opts).expect("warm build");
+    let warm_tokens = warm.generate_tokens(&prompt, &gen_opts).unwrap();
+    assert_eq!(cold_tokens, warm_tokens);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

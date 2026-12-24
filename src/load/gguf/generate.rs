@@ -59,6 +59,17 @@ pub struct GeneratorOptions {
     /// options must then satisfy [`GenerationOptions::is_greedy`], and
     /// [`Generator::feed`] has no logits to return. Defaults to `false`.
     pub greedy: bool,
+    /// Optional directory for persisting weight-stripped compiled prefill and
+    /// decode [`ExecutionPlan`](crate::compile::ExecutionPlan)s and a shared
+    /// [`KernelMemo`](crate::runtime::KernelMemo) across process restarts.
+    /// Plans are automatically invalidated if the model, options, driver, or
+    /// engine version changes. Defaults to `None`.
+    pub cache_dir: Option<std::path::PathBuf>,
+    /// Run bounded kernel auto-tuning on the prefill and decode sessions at
+    /// construction. When [`Self::cache_dir`] is also set, decisions persist
+    /// in `<cache_dir>/kernel_memo.json` and replay without re-probing on
+    /// subsequent loads. Defaults to `false`.
+    pub tune: bool,
 }
 
 impl Default for GeneratorOptions {
@@ -68,6 +79,8 @@ impl Default for GeneratorOptions {
             prefill_block: 32,
             f16_kv_cache: false,
             greedy: false,
+            cache_dir: None,
+            tune: false,
         }
     }
 }
@@ -199,6 +212,20 @@ impl Generator {
             build_opts,
         )?;
         decode_graph.set_outputs(built.outputs());
+        let decode_cache = options
+            .cache_dir
+            .as_ref()
+            .map(|dir| dir.join(format!("decode_ctx{}.ron", options.max_seq_len)));
+        let prefill_cache = options.cache_dir.as_ref().map(|dir| {
+            dir.join(format!(
+                "prefill_b{}_ctx{}.ron",
+                prefill_block, options.max_seq_len
+            ))
+        });
+        let memo_path = options
+            .cache_dir
+            .as_ref()
+            .map(|dir| dir.join("kernel_memo.json"));
         let (decode, prefill, report) = if prefill_block > 1 {
             let (mut prefill, mut report) = Self::build_prefill(
                 model,
@@ -206,9 +233,15 @@ impl Generator {
                 prefill_block,
                 options.max_seq_len,
                 build_opts,
+                prefill_cache.as_deref(),
+                memo_path.as_deref(),
+                options.tune,
             )?;
             let mut cfg = crate::SessionConfig::inference_from_env_on(prefill.context());
             cfg.share_parameters_from = Some(&mut prefill);
+            cfg.cache = decode_cache.as_deref();
+            cfg.kernel_memo = memo_path.as_deref();
+            cfg.tune |= options.tune;
             let mut decode = crate::build(&decode_graph, cfg).0;
             // Every parameter the two have in common must be one buffer: the
             // weights so they are stored once, and the caches so a prompt the
@@ -228,7 +261,11 @@ impl Generator {
             weights::reset_caches(&mut decode, &built, &config);
             (decode, Some(prefill), report)
         } else {
-            let mut decode = crate::build(&decode_graph, session_config()).0;
+            let mut cfg = session_config();
+            cfg.cache = decode_cache.as_deref();
+            cfg.kernel_memo = memo_path.as_deref();
+            cfg.tune |= options.tune;
+            let mut decode = crate::build(&decode_graph, cfg).0;
             let report = weights::load(&mut decode, model, &config)?;
             weights::reset_caches(&mut decode, &built, &config);
             (decode, None, report)
@@ -281,12 +318,19 @@ impl Generator {
         block: usize,
         max_seq_len: usize,
         build_opts: graph::BuildOptions,
+        cache: Option<&std::path::Path>,
+        kernel_memo: Option<&std::path::Path>,
+        tune: bool,
     ) -> Result<(Session, weights::LoadReport), GgufError> {
         let mut g = crate::Graph::new();
         let built =
             graph::build_with_options(&mut g, model, config, block, max_seq_len, build_opts)?;
         g.set_outputs(built.outputs());
-        let mut prefill = crate::build(&g, session_config()).0;
+        let mut cfg = session_config();
+        cfg.cache = cache;
+        cfg.kernel_memo = kernel_memo;
+        cfg.tune |= tune;
+        let mut prefill = crate::build(&g, cfg).0;
         let report = weights::load(&mut prefill, model, config)?;
         weights::reset_caches(&mut prefill, &built, config);
         Ok((prefill, report))
