@@ -8,6 +8,13 @@ impl Session {
         self.plan.param_buffers.iter().any(|entry| entry.0 == name)
     }
 
+    /// Whether parameter `name` is placed in device-local VRAM (`Some(true)`),
+    /// host-mapped `Memory::Shared` (`Some(false)`), or absent (`None`).
+    pub fn is_param_device_local(&self, name: &str) -> Option<bool> {
+        let buf = self.param_buffer(name)?;
+        Some(!self.logical_host_visible(buf))
+    }
+
     /// Whether the plan has an input with this name.
     pub fn has_input(&self, name: &str) -> bool {
         self.plan.input_buffers.iter().any(|entry| entry.0 == name)

@@ -304,3 +304,132 @@ fn measured_construction_refuses_a_donor() {
     let error = result.err().expect("a donor must be refused");
     assert!(error.contains("share_parameters_from"), "{error}");
 }
+
+/// Build a small transformer-like block with two large read-only weights
+/// (`w0`, `w1`), a small bias (`bias`), and mutable KV caches (`k_cache`,
+/// `v_cache`) updated via `cache_write_prefix` + `cached_block_attention`.
+fn spillover_graph() -> Graph {
+    let mut g = Graph::new();
+    let dim = 128usize;
+    let x = g.input("x", &[1, dim]);
+    let pos = g.input_u32("pos", &[1]);
+    let valid = g.input_u32("valid", &[1]);
+    let w0 = g.parameter("w0", &[dim, dim]);
+    let w1 = g.parameter("w1", &[dim, dim]);
+    let bias = g.parameter("bias", &[1, dim]);
+    let k_cache = g.parameter("k_cache", &[16, dim]);
+    let v_cache = g.parameter("v_cache", &[16, dim]);
+
+    let h0 = g.matmul(x, w0);
+    let h1 = g.add(h0, bias);
+    let kw = g.cache_write_prefix(h1, k_cache, pos, valid);
+    let vw = g.cache_write_prefix(h1, v_cache, pos, valid);
+    let attn = g.cached_block_attention(h1, kw, vw, pos, valid, 4, 4, 32, 0);
+    let out = g.matmul(attn, w1);
+    g.set_outputs(vec![out, kw, vw]);
+    g
+}
+
+#[test]
+fn vram_spillover_pins_kv_cache_and_small_weights_while_spilling_large_weights() {
+    let g = spillover_graph();
+    let dim = 128usize;
+    let x: Vec<f32> = (0..dim).map(|i| ((i % 19) as f32 - 9.0) * 0.05).collect();
+    let w0: Vec<f32> = (0..dim * dim)
+        .map(|i| (((i * 13) % 37) as f32 - 18.0) * 0.01)
+        .collect();
+    let w1: Vec<f32> = (0..dim * dim)
+        .map(|i| (((i * 29 + 5) % 41) as f32 - 20.0) * 0.01)
+        .collect();
+    let bias: Vec<f32> = (0..dim).map(|i| (i as f32) * 0.002).collect();
+
+    let run = |s: &mut meganeura::Session| -> Vec<f32> {
+        s.set_parameter("w0", &w0);
+        s.set_parameter("w1", &w1);
+        s.set_parameter("bias", &bias);
+        s.set_parameter("k_cache", &vec![0.0; 16 * dim]);
+        s.set_parameter("v_cache", &vec![0.0; 16 * dim]);
+        let mut last = Vec::new();
+        for step in 0..3u32 {
+            s.set_input("x", &x);
+            s.set_input_u32("pos", &[step]);
+            s.set_input_u32("valid", &[1]);
+            s.step();
+            s.wait();
+            last = s.read_output(dim);
+        }
+        last
+    };
+
+    // Baseline: all parameters in VRAM (skip placement assertions if env forces host-visible).
+    let mut base_cfg = crate::support::gpu::inference_config();
+    base_cfg.runtime.device_parameters = None;
+    base_cfg.runtime.no_device_local = false;
+    let mut base = meganeura::build(&g, base_cfg).0;
+    let want = run(&mut base);
+    assert_eq!(base.is_param_device_local("w0"), Some(true));
+    assert_eq!(base.is_param_device_local("w1"), Some(true));
+    assert_eq!(base.is_param_device_local("k_cache"), Some(true));
+    assert_eq!(base.is_param_device_local("v_cache"), Some(true));
+
+    // Tight limit: fits KV caches + activations + bias + w0 (~90 KiB), forces w1 (later layer) to spill.
+    let mut partial_cfg = crate::support::gpu::inference_config();
+    partial_cfg.runtime.device_parameters = None;
+    partial_cfg.runtime.no_device_local = false;
+    partial_cfg.runtime.spill_weights_to_host = true;
+    partial_cfg.runtime.device_memory_limit_bytes = Some(100_000);
+    let mut partial = meganeura::build(&g, partial_cfg).0;
+    assert_eq!(partial.is_param_device_local("w1"), Some(false));
+    assert_eq!(partial.is_param_device_local("w0"), Some(true));
+    assert_eq!(partial.is_param_device_local("bias"), Some(true));
+    assert_eq!(partial.is_param_device_local("k_cache"), Some(true));
+    assert_eq!(partial.is_param_device_local("v_cache"), Some(true));
+    assert!(partial.memory_summary().device_local_bytes <= 100_000);
+    let got_partial = run(&mut partial);
+    let max_diff = want
+        .iter()
+        .zip(&got_partial)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_diff < 1e-5, "partial spillover mismatch: {max_diff}");
+
+    // Very tight limit: spills BOTH w0 and w1, but still pins KV caches in VRAM.
+    let mut tight_cfg = crate::support::gpu::inference_config();
+    tight_cfg.runtime.device_parameters = None;
+    tight_cfg.runtime.no_device_local = false;
+    tight_cfg.runtime.spill_weights_to_host = true;
+    tight_cfg.runtime.device_memory_limit_bytes = Some(40_000);
+    let mut tight = meganeura::build(&g, tight_cfg).0;
+    assert_eq!(tight.is_param_device_local("w0"), Some(false));
+    assert_eq!(tight.is_param_device_local("w1"), Some(false));
+    assert_eq!(tight.is_param_device_local("k_cache"), Some(true));
+    assert_eq!(tight.is_param_device_local("v_cache"), Some(true));
+    let got_tight = run(&mut tight);
+    let max_diff = want
+        .iter()
+        .zip(&got_tight)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_diff < 1e-5, "full spillover mismatch: {max_diff}");
+
+    // Sharing parameters from a spilled donor preserves mixed VRAM + host placement.
+    let mut shared_cfg = crate::support::gpu::inference_config();
+    shared_cfg.share_parameters_from = Some(&mut partial);
+    let mut consumer = meganeura::build(&g, shared_cfg).0;
+    assert!(consumer.shares_parameter(&partial, "w1"));
+    assert!(consumer.shares_parameter(&partial, "k_cache"));
+    assert_eq!(consumer.is_param_device_local("w1"), Some(false));
+    assert_eq!(consumer.is_param_device_local("k_cache"), Some(true));
+    consumer.set_input("x", &x);
+    consumer.set_input_u32("pos", &[2]);
+    consumer.set_input_u32("valid", &[1]);
+    consumer.step();
+    consumer.wait();
+    let got_shared = consumer.read_output(dim);
+    let max_diff = want
+        .iter()
+        .zip(&got_shared)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_diff < 1e-5, "shared spillover mismatch: {max_diff}");
+}

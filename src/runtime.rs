@@ -177,6 +177,110 @@ fn ensure_device_memory_budget(gpu: &Gpu, requested: usize, allocation: &str) {
     );
 }
 
+/// Move eligible immutable read-only parameter allocations from device-local
+/// VRAM to host-mapped `Memory::Shared` until device-local allocations fit
+/// within `vram_limit`.
+///
+/// Mutable parameters (such as KV caches written by `CacheWrite`/`CacheWritePrefix`),
+/// trained parameters (`param_grad_pairs` and parameter arenas), donated
+/// allocations, and step-local activations remain pinned in VRAM. Among
+/// eligible read-only weights, largest buffers spill first (tie-broken by
+/// later first dispatch use) so hot small weights and early layers stay
+/// resident in VRAM.
+fn spill_overflow_weights(
+    plan: &ExecutionPlan,
+    alias: &mut crate::memplan::AliasPlan,
+    parameter_memory: &mut [Option<blade_graphics::Memory>],
+    provided_physical: &[Option<Arc<PhysicalBuffer>>],
+    extra_device_bytes: usize,
+    vram_limit: u64,
+) -> (usize, usize) {
+    let mut device_bytes = extra_device_bytes as u64;
+    for (phys, &size) in alias.sizes.iter().enumerate() {
+        if provided_physical[phys].is_none() && alias.device_local[phys] {
+            device_bytes = device_bytes.saturating_add(size.max(4) as u64);
+        }
+    }
+    if device_bytes <= vram_limit {
+        return (0, 0);
+    }
+
+    let mut pinned_logical = std::collections::HashSet::new();
+    for d in &plan.dispatches {
+        pinned_logical.insert(d.output_buffer);
+        for &b in &d.extra_outputs {
+            pinned_logical.insert(b);
+        }
+    }
+    for &(param, _) in &plan.param_grad_pairs {
+        pinned_logical.insert(param);
+    }
+    let arena_physical: std::collections::HashSet<usize> =
+        alias.arena.iter().map(|chunk| chunk.params).collect();
+
+    let mut first_use: std::collections::HashMap<BufferRef, usize> =
+        std::collections::HashMap::new();
+    for (di, d) in plan.dispatches.iter().enumerate() {
+        for &b in &d.input_buffers {
+            first_use.entry(b).or_insert(di);
+        }
+    }
+
+    let mut seen_phys = std::collections::HashSet::new();
+    let mut candidates: Vec<(usize, usize, usize)> = Vec::new();
+    for buf in plan
+        .param_buffers
+        .iter()
+        .map(|entry| entry.1)
+        .chain(plan.derived_params.iter().map(|entry| entry.0))
+    {
+        if pinned_logical.contains(&buf) {
+            continue;
+        }
+        let phys = alias.map[buf.0 as usize];
+        if provided_physical[phys].is_some()
+            || !alias.device_local[phys]
+            || arena_physical.contains(&phys)
+            || !seen_phys.insert(phys)
+        {
+            continue;
+        }
+        // Only spill dedicated unaliased parameter allocations.
+        let unaliased = alias
+            .map
+            .iter()
+            .enumerate()
+            .all(|(i, &p)| p != phys || i == buf.0 as usize);
+        if !unaliased {
+            continue;
+        }
+        let use_order = first_use.get(&buf).copied().unwrap_or(usize::MAX);
+        candidates.push((alias.sizes[phys], use_order, phys));
+    }
+
+    // Spill largest read-only weights first, then later-used layers first.
+    candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+
+    let mut spilled_count = 0usize;
+    let mut spilled_bytes = 0usize;
+    for (size, _, phys) in candidates {
+        if device_bytes <= vram_limit {
+            break;
+        }
+        alias.device_local[phys] = false;
+        parameter_memory[phys] = None;
+        let bytes = size.max(4);
+        device_bytes = device_bytes.saturating_sub(bytes as u64);
+        spilled_count += 1;
+        spilled_bytes += bytes;
+    }
+    (spilled_count, spilled_bytes)
+}
+
 // scatter_add: var indices (u32), src, dst, params
 #[derive(blade_macros::ShaderData)]
 struct ScatterAddData {
@@ -3518,6 +3622,16 @@ pub struct SessionOptions {
     /// which the GPU reads over PCIe. Gemma 4 E4B's packed gate/up weights
     /// landed there and took 6x longer per decode token.
     pub device_parameters: Option<blade_graphics::Memory>,
+    /// Automatically spill overflow read-only parameter allocations to
+    /// host-mapped `Memory::Shared` when device-local allocations would exceed
+    /// the VRAM budget (or [`Self::device_memory_limit_bytes`]). KV caches
+    /// (parameters written by dispatches), step-local activations, and
+    /// trained parameters remain pinned in VRAM.
+    pub spill_weights_to_host: bool,
+    /// Optional explicit cap in bytes on device-local session allocations when
+    /// [`Self::spill_weights_to_host`] is enabled; `None` uses the GPU's
+    /// reported safe remaining VRAM budget.
+    pub device_memory_limit_bytes: Option<u64>,
     /// Directory to write every WGSL shader the session's pipeline layer
     /// compiles into, up front and during tuning. Debug hook: each file
     /// names the shader (or its entry point) and a content hash. Nothing
@@ -4387,6 +4501,33 @@ impl Session {
         if provided_parameters != 0 {
             log::info!("reused {provided_parameters} parameter allocations from donor session");
         }
+        let extra_device_bytes = usize::from(!plan.param_grad_pairs.is_empty()) * 4;
+        if opts.spill_weights_to_host {
+            let stats = gpu.memory_stats();
+            let hw_remaining = if stats.budget == 0 {
+                u64::MAX
+            } else {
+                safe_device_memory_remaining(stats.usage, stats.budget)
+            };
+            let vram_limit = opts
+                .device_memory_limit_bytes
+                .map_or(hw_remaining, |cap| cap.min(hw_remaining));
+            let (spilled_count, spilled_bytes) = spill_overflow_weights(
+                &plan,
+                &mut alias,
+                &mut parameter_memory,
+                &provided_physical,
+                extra_device_bytes,
+                vram_limit,
+            );
+            if spilled_count > 0 {
+                log::info!(
+                    "VRAM spillover: moved {spilled_count} read-only weights ({:.1} MB) to host-mapped memory (limit {:.1} MB); KV caches and activations remain pinned in VRAM",
+                    spilled_bytes as f64 / 1e6,
+                    vram_limit as f64 / 1e6,
+                );
+            }
+        }
         let alias = alias;
         let optimizer_chunks = optimizer::chunks(&plan, &alias);
         // Debug aid: dump dispatch order, declared accesses, and the
@@ -4436,9 +4577,30 @@ impl Session {
             })
             .expect("session allocation size overflow");
         let planned_allocation_bytes = physical_allocation_bytes
-            .checked_add(usize::from(!plan.param_grad_pairs.is_empty()) * 4)
+            .checked_add(extra_device_bytes)
             .expect("session allocation size overflow");
-        ensure_device_memory_budget(&gpu, planned_allocation_bytes, "session buffers");
+        let device_allocation_bytes = alias
+            .sizes
+            .iter()
+            .zip(&alias.device_local)
+            .zip(&provided_physical)
+            .try_fold(extra_device_bytes, |sum, ((&size, &device), provided)| {
+                sum.checked_add(if device && provided.is_none() {
+                    size.max(4)
+                } else {
+                    0
+                })
+            })
+            .expect("session device allocation size overflow");
+        if opts.spill_weights_to_host {
+            ensure_device_memory_budget(
+                &gpu,
+                device_allocation_bytes,
+                "session device-local buffers",
+            );
+        } else {
+            ensure_device_memory_budget(&gpu, planned_allocation_bytes, "session buffers");
+        }
         drop(memory_plan_span);
         let parameter_allocations = {
             let mut allocations = vec![false; alias.sizes.len()];

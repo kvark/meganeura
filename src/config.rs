@@ -178,6 +178,8 @@ registry! {
     DEVICE_PARAMETERS: "MEGANEURA_DEVICE_PARAMETERS", Text, Diagnostic,
         "Placement of unaliased parameter buffers: 1 → device-transient (default), \
          device-buddy → device, 0 → host-visible.";
+    SPILL_WEIGHTS: "MEGANEURA_SPILL_WEIGHTS", Bool, Diagnostic,
+        "Automatically spill overflow read-only weights to host-mapped Memory::Shared when device-local VRAM budget is tight, keeping KV caches and activations pinned in VRAM.";
     REUSE_UPLOAD: "MEGANEURA_REUSE_UPLOAD", Bool, Diagnostic,
         "Set to 0 to release the upload staging buffer after every \
          device-local upload instead of keeping one per session.";
@@ -379,6 +381,8 @@ impl SessionOptions {
                     None
                 }
             },
+            spill_weights_to_host: SPILL_WEIGHTS.bool_or(false),
+            device_memory_limit_bytes: None,
             wgsl_dump_dir: DUMP_WGSL.text(),
             prepare_outputs: Vec::new(),
         }
