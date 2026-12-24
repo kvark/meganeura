@@ -1432,3 +1432,249 @@ fn greedy_generator_matches_host_argmax() {
     assert!(greedy.generate_tokens(&[0], &sampled).is_err());
     assert!(greedy.feed(&[0]).is_err());
 }
+
+/// Build a synthetic Gemma 4 MoE (`26B-A4B`-shaped) GGUF model with no PLE
+/// (`per_layer_embed_size = 0`), shared dense MLP + sparse top-k MoE experts,
+/// optional per-expert `ffn_down_exps.scale`, and either fused `ffn_gate_up_exps`
+/// or separate `ffn_gate_exps` + `ffn_up_exps`.
+fn tiny_gemma4_moe(fused_gate_up: bool, quantize_experts_q40: bool) -> GgufModel {
+    let mut model = tiny_llama();
+    let n_expert = 8usize;
+    let n_used = 2usize;
+    let ffn_exp = 32usize;
+    model.metadata.insert(
+        "general.architecture".into(),
+        GgufValue::String("gemma4".into()),
+    );
+    model
+        .metadata
+        .insert("gemma4.block_count".into(), GgufValue::U32(LAYERS as u32));
+    model.metadata.insert(
+        "gemma4.embedding_length".into(),
+        GgufValue::U32(HIDDEN as u32),
+    );
+    model
+        .metadata
+        .insert("gemma4.attention.head_count".into(), GgufValue::U32(HEADS));
+    model.metadata.insert(
+        "gemma4.attention.head_count_kv".into(),
+        GgufValue::U32(KV_HEADS),
+    );
+    model.metadata.insert(
+        "gemma4.attention.key_length".into(),
+        GgufValue::U32(HEAD_DIM as u32),
+    );
+    model.metadata.insert(
+        "gemma4.attention.key_length_swa".into(),
+        GgufValue::U32(HEAD_DIM as u32),
+    );
+    model
+        .metadata
+        .insert("gemma4.attention.sliding_window".into(), GgufValue::U32(16));
+    model.metadata.insert(
+        "gemma4.attention.sliding_window_pattern".into(),
+        GgufValue::Array(vec![GgufValue::Bool(true), GgufValue::Bool(false)]),
+    );
+    model.metadata.insert(
+        "gemma4.attention.shared_kv_layers".into(),
+        GgufValue::U32(0),
+    );
+    model.metadata.insert(
+        "gemma4.feed_forward_length".into(),
+        GgufValue::Array(vec![GgufValue::U32(FFN as u32), GgufValue::U32(FFN as u32)]),
+    );
+    model.metadata.insert(
+        "gemma4.expert_count".into(),
+        GgufValue::U32(n_expert as u32),
+    );
+    model.metadata.insert(
+        "gemma4.expert_used_count".into(),
+        GgufValue::U32(n_used as u32),
+    );
+    model.metadata.insert(
+        "gemma4.expert_feed_forward_length".into(),
+        GgufValue::U32(ffn_exp as u32),
+    );
+    model.metadata.insert(
+        "gemma4.attention.layer_norm_rms_epsilon".into(),
+        GgufValue::F32(1e-6),
+    );
+    model
+        .metadata
+        .insert("gemma4.rope.freq_base".into(), GgufValue::F32(10_000.0));
+    model
+        .metadata
+        .insert("gemma4.rope.freq_base_swa".into(), GgufValue::F32(10_000.0));
+
+    model.tensors.insert(
+        "rope_freqs.weight".into(),
+        GgufTensor::new(
+            vec![HEAD_DIM / 2],
+            GgmlType::F32,
+            (0..HEAD_DIM / 2)
+                .flat_map(|_| 1.0f32.to_le_bytes())
+                .collect(),
+        ),
+    );
+
+    let make_expert = |dims: Vec<usize>, salt: usize| -> GgufTensor {
+        let count: usize = dims.iter().product();
+        if !quantize_experts_q40 {
+            return GgufTensor::new(dims, GgmlType::F32, ramp(count, salt));
+        }
+        // Pack GGML Q4_0 blocks (18 bytes per 32 elements: f16 d + 16 split nibbles).
+        let vals: Vec<f32> = (0..count)
+            .map(|i| (((i * 37 + salt * 101) % 211) as f32 / 211.0 - 0.5) * 0.25)
+            .collect();
+        let mut bytes = Vec::with_capacity((count / 32) * 18);
+        for block in vals.as_chunks::<32>().0 {
+            let amax = block.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+            let d = if amax == 0.0 { 0.0 } else { amax / 7.0 };
+            let inv = if d == 0.0 { 0.0 } else { 1.0 / d };
+            bytes.extend_from_slice(&half::f16::from_f32(d).to_le_bytes());
+            for j in 0..16 {
+                let lo = ((block[j] * inv).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
+                let hi = ((block[j + 16] * inv).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
+                bytes.push((lo & 0xF) | ((hi & 0xF) << 4));
+            }
+        }
+        GgufTensor::new(dims, GgmlType::Q4_0, bytes)
+    };
+
+    for l in 0..LAYERS {
+        model.tensors.insert(
+            format!("blk.{l}.attn_q_norm.weight"),
+            tensor(vec![HEAD_DIM], 310 + l),
+        );
+        model.tensors.insert(
+            format!("blk.{l}.attn_k_norm.weight"),
+            tensor(vec![HEAD_DIM], 320 + l),
+        );
+        model.tensors.insert(
+            format!("blk.{l}.post_attention_norm.weight"),
+            tensor(vec![HIDDEN], 330 + l),
+        );
+        model.tensors.insert(
+            format!("blk.{l}.post_ffw_norm.weight"),
+            tensor(vec![HIDDEN], 340 + l),
+        );
+        model.tensors.insert(
+            format!("blk.{l}.pre_ffw_norm_2.weight"),
+            tensor(vec![HIDDEN], 350 + l),
+        );
+        model.tensors.insert(
+            format!("blk.{l}.post_ffw_norm_1.weight"),
+            tensor(vec![HIDDEN], 360 + l),
+        );
+        model.tensors.insert(
+            format!("blk.{l}.post_ffw_norm_2.weight"),
+            tensor(vec![HIDDEN], 370 + l),
+        );
+        model.tensors.insert(
+            format!("blk.{l}.ffn_gate_inp.weight"),
+            tensor(vec![HIDDEN, n_expert], 380 + l),
+        );
+        model.tensors.insert(
+            format!("blk.{l}.ffn_gate_inp.scale"),
+            tensor(vec![HIDDEN], 390 + l),
+        );
+        model.tensors.insert(
+            format!("blk.{l}.ffn_down_exps.scale"),
+            tensor(vec![n_expert], 400 + l),
+        );
+        if fused_gate_up {
+            model.tensors.insert(
+                format!("blk.{l}.ffn_gate_up_exps.weight"),
+                make_expert(vec![HIDDEN, ffn_exp * 2, n_expert], 410 + l),
+            );
+        } else {
+            model.tensors.insert(
+                format!("blk.{l}.ffn_gate_exps.weight"),
+                make_expert(vec![HIDDEN, ffn_exp, n_expert], 420 + l),
+            );
+            model.tensors.insert(
+                format!("blk.{l}.ffn_up_exps.weight"),
+                make_expert(vec![HIDDEN, ffn_exp, n_expert], 430 + l),
+            );
+        }
+        model.tensors.insert(
+            format!("blk.{l}.ffn_down_exps.weight"),
+            make_expert(vec![ffn_exp, HIDDEN, n_expert], 440 + l),
+        );
+    }
+    model
+}
+
+/// Gemma 4 MoE (`26B-A4B`) runs end-to-end through `Generator` with both fused
+/// `ffn_gate_up_exps` (F32 and GGML Q4_0) and separate `ffn_gate_exps` +
+/// `ffn_up_exps`, with chunked prefill agreeing with token-by-token execution.
+#[test]
+fn gemma4_moe_generator_matches_single_token_across_fused_separate_and_q40() {
+    for (fused_gate_up, q40) in [(true, false), (false, false), (true, true)] {
+        let model = tiny_gemma4_moe(fused_gate_up, q40);
+        let mut chunked = Generator::with_options(
+            &model,
+            &GeneratorOptions {
+                max_seq_len: 32,
+                prefill_block: 4,
+                ..Default::default()
+            },
+        )
+        .expect("chunked gemma4 moe generator");
+        let mut single = Generator::with_options(
+            &model,
+            &GeneratorOptions {
+                max_seq_len: 32,
+                prefill_block: 1,
+                ..Default::default()
+            },
+        )
+        .expect("single-token gemma4 moe generator");
+
+        let prompt = [0u32, 3, 7, 11, 15, 2, 9];
+        let logits_chunked = chunked.feed(&prompt).unwrap();
+        let mut logits_single = Vec::new();
+        for &tok in &prompt {
+            logits_single = single.feed(&[tok]).unwrap();
+        }
+        let max_diff = logits_chunked
+            .iter()
+            .zip(&logits_single)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-4,
+            "gemma4 moe (fused={fused_gate_up}, q40={q40}): max_diff={max_diff}"
+        );
+
+        let gen_opts = GenerationOptions {
+            max_tokens: 6,
+            temperature: 0.0,
+            repeat_penalty: 1.0,
+            stop_at_end_of_generation: false,
+            ..Default::default()
+        };
+        let mut g1 = Generator::with_options(
+            &model,
+            &GeneratorOptions {
+                max_seq_len: 32,
+                prefill_block: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut g2 = Generator::with_options(
+            &model,
+            &GeneratorOptions {
+                max_seq_len: 32,
+                prefill_block: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            g1.generate_tokens(&prompt, &gen_opts).unwrap(),
+            g2.generate_tokens(&prompt, &gen_opts).unwrap()
+        );
+    }
+}

@@ -881,6 +881,32 @@ pub enum Op {
     /// tensor. Inputs: `[input, valid_len]`.
     PrefixLast,
 
+    /// Select top-`k` largest column indices per row of `[rows, cols]` f32,
+    /// producing `[rows, k]` u32 indices (descending, lower-index tie-break).
+    TopKIndices {
+        k: u32,
+    },
+
+    /// Gather routing probabilities `probs[t, ids[t, s]]` for `[T, E]` probs
+    /// and `[T, k]` u32 ids, optionally renormalizing each row to sum to 1.
+    MoeGatherWeights {
+        normalize: bool,
+    },
+
+    /// Indexed expert matmul (`mul_mat_id`): for each active `(token, slot)`
+    /// pair in `ids: [T, S]`, multiplies `x` against expert `e = ids[t, s]`'s
+    /// slice of `w: [E * N, K]`, producing `[T * S, N]` f32.
+    IndexedMatMul {
+        num_experts: u32,
+        per_slot_input: bool,
+    },
+
+    /// Weighted reduction over active expert outputs:
+    /// `out[t, d] = sum_{s=0..S-1} weights[t, s] * expert_out[t * S + s, d]`.
+    MoeCombine {
+        num_active: u32,
+    },
+
     /// Softmax attention with an additive bias for every head, query row
     /// and key: `softmax(scale · q·k + bias) · v`, causally masked when
     /// `causal`. Inputs `[q, k, v, bias]`: q `[rows, heads · dim]`, k and v
@@ -3702,6 +3728,111 @@ impl Graph {
             Op::PrefixLast,
             vec![input, valid_len],
             TensorType::f32(vec![1, input_shape[1]]),
+        )
+    }
+
+    /// Select the `k` largest column indices per row of `scores: [T, E]` f32,
+    /// returning `[T, k]` u32 indices.
+    #[track_caller]
+    pub fn top_k_indices(&mut self, scores: NodeId, k: u32) -> NodeId {
+        assert_eq!(self.node(scores).ty.dtype, DType::F32);
+        let shape = &self.node(scores).ty.shape;
+        assert_eq!(shape.len(), 2, "top_k_indices expects a 2D [T, E] tensor");
+        assert!(
+            k > 0 && k <= 32 && (k as usize) <= shape[1],
+            "top_k_indices requires 1 <= k <= min(32, E), got k={k} E={}",
+            shape[1]
+        );
+        let ty = TensorType::new(vec![shape[0], k as usize], DType::U32);
+        self.add_node(Op::TopKIndices { k }, vec![scores], ty)
+    }
+
+    /// Gather `probs[t, ids[t, s]]` for `probs: [T, E]` f32 and `ids: [T, k]`
+    /// u32, optionally renormalizing each row so its `k` weights sum to 1.
+    #[track_caller]
+    pub fn moe_gather_weights(&mut self, probs: NodeId, ids: NodeId, normalize: bool) -> NodeId {
+        assert_eq!(self.node(probs).ty.dtype, DType::F32);
+        assert_eq!(self.node(ids).ty.dtype, DType::U32);
+        let p_shape = &self.node(probs).ty.shape;
+        let i_shape = &self.node(ids).ty.shape;
+        assert_eq!(p_shape.len(), 2, "probs must be 2D [T, E]");
+        assert_eq!(i_shape.len(), 2, "ids must be 2D [T, k]");
+        assert_eq!(p_shape[0], i_shape[0], "batch rows T must match");
+        let ty = TensorType::f32(vec![i_shape[0], i_shape[1]]);
+        self.add_node(Op::MoeGatherWeights { normalize }, vec![probs, ids], ty)
+    }
+
+    /// Indexed expert matrix multiply (`mul_mat_id`).
+    ///
+    /// `w` holds `num_experts` stacked `[N, K]` matrices as `[num_experts * N, K]`
+    /// (in F32, F16, or any supported block-quantized format), `ids` has shape
+    /// `[T, S]` u32, and `x` has shape `[T, K]` when `!per_slot_input` or
+    /// `[T * S, K]` when `per_slot_input`. Produces `[T * S, N]` f32.
+    #[track_caller]
+    pub fn indexed_matmul(
+        &mut self,
+        x: NodeId,
+        w: NodeId,
+        ids: NodeId,
+        num_experts: u32,
+        per_slot_input: bool,
+    ) -> NodeId {
+        assert_eq!(self.node(x).ty.dtype, DType::F32);
+        assert_eq!(self.node(ids).ty.dtype, DType::U32);
+        assert!(num_experts > 0, "indexed_matmul needs num_experts > 0");
+        let x_shape = &self.node(x).ty.shape;
+        let w_ty = &self.node(w).ty;
+        let w_shape = &w_ty.shape;
+        let i_shape = &self.node(ids).ty.shape;
+        assert_eq!(x_shape.len(), 2, "x must be 2D");
+        assert_eq!(w_shape.len(), 2, "w must be 2D");
+        assert_eq!(i_shape.len(), 2, "ids must be 2D [T, S]");
+        let t = i_shape[0];
+        let s = i_shape[1];
+        let expected_x_rows = if per_slot_input { t * s } else { t };
+        assert_eq!(x_shape[0], expected_x_rows, "x row count mismatch");
+        let (n_total, k_dim) = if w_ty.dtype.block_geometry().is_some() {
+            (w_shape[1], w_shape[0])
+        } else {
+            (w_shape[0], w_shape[1])
+        };
+        assert_eq!(x_shape[1], k_dim, "K dimension mismatch");
+        assert!(
+            n_total.is_multiple_of(num_experts as usize),
+            "w output rows ({n_total}) must be a multiple of num_experts ({num_experts})"
+        );
+        let n_expert = n_total / num_experts as usize;
+        let ty = TensorType::f32(vec![t * s, n_expert]);
+        self.add_node(
+            Op::IndexedMatMul {
+                num_experts,
+                per_slot_input,
+            },
+            vec![x, w, ids],
+            ty,
+        )
+    }
+
+    /// Combine active expert outputs `expert_out: [T * S, H]` using routing
+    /// weights `weights: [T, S]`, producing `[T, H]` f32.
+    #[track_caller]
+    pub fn moe_combine(&mut self, expert_out: NodeId, weights: NodeId) -> NodeId {
+        assert_eq!(self.node(expert_out).ty.dtype, DType::F32);
+        assert_eq!(self.node(weights).ty.dtype, DType::F32);
+        let e_shape = &self.node(expert_out).ty.shape;
+        let w_shape = &self.node(weights).ty.shape;
+        assert_eq!(e_shape.len(), 2, "expert_out must be 2D [T * S, H]");
+        assert_eq!(w_shape.len(), 2, "weights must be 2D [T, S]");
+        let t = w_shape[0];
+        let s = w_shape[1];
+        assert_eq!(e_shape[0], t * s, "expert_out rows must equal T * S");
+        let ty = TensorType::f32(vec![t, e_shape[1]]);
+        self.add_node(
+            Op::MoeCombine {
+                num_active: s as u32,
+            },
+            vec![expert_out, weights],
+            ty,
         )
     }
 

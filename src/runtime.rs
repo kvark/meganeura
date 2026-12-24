@@ -804,6 +804,38 @@ struct PrefixLastData {
     params: MatMulParams, // cols, rows, _pad0, _pad1
 }
 
+#[derive(blade_macros::ShaderData)]
+struct TopKIndicesData {
+    src: blade_graphics::BufferPiece,
+    dst: blade_graphics::BufferPiece,
+    params: MatMulParams, // m, n, k, _pad
+}
+
+#[derive(blade_macros::ShaderData)]
+struct MoeGatherWeightsData {
+    probs: blade_graphics::BufferPiece,
+    ids: blade_graphics::BufferPiece,
+    dst: blade_graphics::BufferPiece,
+    params: MatMulParams, // m, n, k, normalize
+}
+
+#[derive(blade_macros::ShaderData)]
+struct IndexedMatMulData {
+    matrix_a: blade_graphics::BufferPiece,
+    matrix_b: blade_graphics::BufferPiece,
+    ids: blade_graphics::BufferPiece,
+    matrix_c: blade_graphics::BufferPiece,
+    params: crate::compile::IndexedMatMulParams,
+}
+
+#[derive(blade_macros::ShaderData)]
+struct MoeCombineData {
+    expert_out: blade_graphics::BufferPiece,
+    weights: blade_graphics::BufferPiece,
+    dst: blade_graphics::BufferPiece,
+    params: MatMulParams, // m, n, k, _pad
+}
+
 // layer_norm: var src, src_b (weight), bias, dst, params
 #[derive(blade_macros::ShaderData)]
 struct LayerNormData {
@@ -3165,6 +3197,10 @@ pub fn shader_data_layout(entry: &ShaderEntry) -> blade_graphics::ShaderDataLayo
         ShaderEntry::CachedBlockAttentionCombine => CachedBlockAttentionCombineData::layout(),
         ShaderEntry::ChunkedRelativeAttention => ChunkedRelativeAttentionData::layout(),
         ShaderEntry::PrefixLast => PrefixLastData::layout(),
+        ShaderEntry::TopKIndices => TopKIndicesData::layout(),
+        ShaderEntry::MoeGatherWeights => MoeGatherWeightsData::layout(),
+        ShaderEntry::IndexedMatMul => IndexedMatMulData::layout(),
+        ShaderEntry::MoeCombine => MoeCombineData::layout(),
         ShaderEntry::MaxPool2d => MaxPool2dData::layout(),
         ShaderEntry::MaxPool2dGrad => MaxPool2dGradData::layout(),
         ShaderEntry::GlobalAvgPool => GlobalAvgPoolData::layout(),

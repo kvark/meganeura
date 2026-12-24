@@ -814,6 +814,10 @@ pub enum ShaderGroup {
     CachedBlockAttention,
     ChunkedRelativeAttention,
     PrefixLast,
+    TopKIndices,
+    MoeGatherWeights,
+    IndexedMatMul,
+    MoeCombine,
     RoPEDynamic,
     MaxPool2d,
     MaxPool2dGrad,
@@ -1040,6 +1044,12 @@ pub fn generate_module(group: ShaderGroup, knobs: MatmulKnobs) -> ShaderModule {
             ShaderModule::new(include_str!("shaders/chunked_relative_attention.wgsl"))
         }
         ShaderGroup::PrefixLast => ShaderModule::new(include_str!("shaders/prefix_last.wgsl")),
+        ShaderGroup::TopKIndices => ShaderModule::new(include_str!("shaders/top_k_indices.wgsl")),
+        ShaderGroup::MoeGatherWeights => {
+            ShaderModule::new(include_str!("shaders/moe_gather_weights.wgsl"))
+        }
+        ShaderGroup::IndexedMatMul => generate_module_indexed_matmul(WeightFormat::F32),
+        ShaderGroup::MoeCombine => ShaderModule::new(include_str!("shaders/moe_combine.wgsl")),
         ShaderGroup::RoPEDynamic => ShaderModule::new(
             &include_str!("shaders/rope_dynamic.wgsl").replace("$PARAMS", ROPE_PARAMS_WGSL),
         ),
@@ -2813,6 +2823,7 @@ pub fn generate_module_weighted(
         ShaderGroup::CacheWritePrefix if format == WeightFormat::F16 => {
             ShaderModule::new(include_str!("shaders/cache_write_prefix_f16.wgsl"))
         }
+        ShaderGroup::IndexedMatMul => generate_module_indexed_matmul(format),
         // Every block-packed format takes the same K-split GEMV with its
         // own decoder substituted, so the format picks the helper rather
         // than the arm.
@@ -2883,6 +2894,40 @@ fn specialize_gemv(source: &str, shape: GemvShape, lane_stride: u32) -> String {
             ),
         ],
     )
+}
+
+/// Generate an indexed expert matmul (`mul_mat_id`) shader specialized to `format`.
+fn generate_module_indexed_matmul(format: WeightFormat) -> ShaderModule {
+    let (b_storage, helpers, b_load) = if format == WeightFormat::F32 {
+        (
+            "array<f32>",
+            String::new(),
+            "let b = matrix_b[b_row * params.k + kk];".to_string(),
+        )
+    } else if format == WeightFormat::F16 {
+        (
+            "array<u32>",
+            F16_DECODE_FN.to_string(),
+            "let flat = b_row * params.k + kk; let pair = decode_f16_pair(matrix_b[flat / 2u]); let b = select(pair.x, pair.y, (flat & 1u) != 0u);".to_string(),
+        )
+    } else if let Some((h, call)) = packed_decoder(format) {
+        (
+            "array<u32>",
+            format!("{F16_DECODE_FN}{h}"),
+            format!("let b = {call}(kk, b_row);"),
+        )
+    } else {
+        panic!("unsupported WeightFormat {format:?} for IndexedMatMul");
+    };
+    let source = preprocess(
+        include_str!("shaders/indexed_matmul.wgsl"),
+        &[
+            ("$B_STORAGE", b_storage),
+            ("$WEIGHT_HELPERS", &helpers),
+            ("$B_LOAD", &b_load),
+        ],
+    );
+    ShaderModule::new(&source)
 }
 
 /// Helpers and scalar load function for a block-packed B format.
@@ -4987,6 +5032,12 @@ mod tests {
                     vec!["src_a", "src_b", "bias", "relative_k", "dst", "params"]
                 }
                 ShaderEntry::PrefixLast => vec!["src", "valid_len_buf", "dst", "params"],
+                ShaderEntry::TopKIndices => vec!["src", "dst", "params"],
+                ShaderEntry::MoeGatherWeights => vec!["probs", "ids", "dst", "params"],
+                ShaderEntry::IndexedMatMul => {
+                    vec!["matrix_a", "matrix_b", "ids", "matrix_c", "params"]
+                }
+                ShaderEntry::MoeCombine => vec!["expert_out", "weights", "dst", "params"],
                 ShaderEntry::GroupNorm | ShaderEntry::GroupNormSilu => {
                     vec!["src", "src_b", "bias", "dst", "params"]
                 }
@@ -5161,6 +5212,10 @@ mod tests {
             ShaderEntry::CachedBlockAttentionCombine,
             ShaderEntry::ChunkedRelativeAttention,
             ShaderEntry::PrefixLast,
+            ShaderEntry::TopKIndices,
+            ShaderEntry::MoeGatherWeights,
+            ShaderEntry::IndexedMatMul,
+            ShaderEntry::MoeCombine,
             ShaderEntry::RoPEDynamic,
             ShaderEntry::RoPEDynamicFactors,
             ShaderEntry::RoPEPositions,
@@ -5200,6 +5255,9 @@ mod tests {
                 | ShaderEntry::CachedBlockAttentionSplit
                 | ShaderEntry::CachedBlockAttentionCombine => {
                     assert_params_layout::<CachedBlockAttentionParams>(&sm.module);
+                }
+                ShaderEntry::IndexedMatMul => {
+                    assert_params_layout::<crate::compile::IndexedMatMulParams>(&sm.module);
                 }
                 ShaderEntry::WinogradInputTransform => {
                     assert_params_layout::<WinogradInputParams>(&sm.module)
@@ -6130,4 +6188,32 @@ pub(crate) fn validate_shader_for_test(
     .map_err(|e| format!("{e:?}"))?;
     assert!(!words.is_empty());
     Ok(())
+}
+
+#[cfg(test)]
+mod moe_tests {
+    use super::*;
+
+    #[test]
+    fn indexed_matmul_all_weight_formats_validate() {
+        for format in [
+            WeightFormat::F32,
+            WeightFormat::F16,
+            WeightFormat::Q4,
+            WeightFormat::Q8,
+            WeightFormat::Q40,
+            WeightFormat::Q4K,
+            WeightFormat::Q6K,
+            WeightFormat::Q5K,
+            WeightFormat::Q3K,
+        ] {
+            let mut sm = generate_module_indexed_matmul(format);
+            validate_shader_for_test(
+                &mut sm.module,
+                naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+                (1, 1),
+            )
+            .unwrap_or_else(|e| panic!("IndexedMatMul {format:?} validation failed: {e}"));
+        }
+    }
 }

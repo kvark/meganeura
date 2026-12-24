@@ -863,7 +863,9 @@ impl Session {
     }
 
     fn dispatch_output_dtype(d: &crate::compile::Dispatch) -> crate::DType {
-        if d.shader == crate::compile::ShaderEntry::MaxPool2dGrad && d.params.get(10) == Some(&0) {
+        if (d.shader == crate::compile::ShaderEntry::MaxPool2dGrad && d.params.get(10) == Some(&0))
+            || d.shader == crate::compile::ShaderEntry::TopKIndices
+        {
             return crate::DType::U32;
         }
         if d.shader == crate::compile::ShaderEntry::CacheWritePrefix

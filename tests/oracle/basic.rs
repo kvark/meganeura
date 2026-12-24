@@ -657,6 +657,25 @@ fn cache_writes_and_prefix_selection() {
             f.set_u32("valid", &[6]);
         },
     );
+    case(
+        "moe_routing_and_indexed_matmul",
+        |g| {
+            let (t, e, k_act, h, f_exp) = (4usize, 16usize, 4usize, 32usize, 16usize);
+            let x = g.input("x", &[t, h]);
+            let logits = g.input("logits", &[t, e]);
+            let w_gu = g.parameter("w_gu", &[e * 2 * f_exp, h]);
+            let w_down = g.parameter("w_down", &[e * h, f_exp]);
+            let probs = g.softmax(logits);
+            let ids = g.top_k_indices(probs, k_act as u32);
+            let weights = g.moe_gather_weights(probs, ids, true);
+            let gu = g.indexed_matmul(x, w_gu, ids, e as u32, false);
+            let act = g.geglu_concat(gu);
+            let down = g.indexed_matmul(act, w_down, ids, e as u32, true);
+            let combined = g.moe_combine(down, weights);
+            vec![combined, weights]
+        },
+        |_| {},
+    );
 }
 
 #[test]

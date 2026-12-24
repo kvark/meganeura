@@ -813,6 +813,101 @@ pub(super) fn eval(node: &Node, ins: &[&Tensor]) -> Result<Vec<f64>, Error> {
             }
             x.data[(valid - 1) * dim..valid * dim].to_vec()
         }
+        Op::TopKIndices { k } => {
+            let scores = arg(0)?;
+            let (rows, cols) = rows_cols(scores);
+            let k = k as usize;
+            let mut out = Vec::with_capacity(rows * k);
+            for r in 0..rows {
+                let mut order: Vec<usize> = (0..cols).collect();
+                order.sort_by(|&a, &b| {
+                    let va = scores.data[r * cols + a];
+                    let vb = scores.data[r * cols + b];
+                    vb.total_cmp(&va).then_with(|| a.cmp(&b))
+                });
+                for &idx in order.iter().take(k) {
+                    out.push(idx as f64);
+                }
+            }
+            out
+        }
+        Op::MoeGatherWeights { normalize } => {
+            let (probs, ids) = (arg(0)?, arg(1)?);
+            let (rows, experts) = rows_cols(probs);
+            let (_, k) = rows_cols(ids);
+            let mut out = vec![0.0; rows * k];
+            for r in 0..rows {
+                let mut sum = 0.0;
+                for s in 0..k {
+                    let e = ids.index(r * k + s);
+                    if e >= experts {
+                        return Err(invalid(
+                            node,
+                            format!("expert id {e} out of range {experts}"),
+                        ));
+                    }
+                    let w = probs.data[r * experts + e];
+                    out[r * k + s] = w;
+                    sum += w;
+                }
+                if normalize {
+                    let denom = sum.max(6.103515625e-5);
+                    for s in 0..k {
+                        out[r * k + s] /= denom;
+                    }
+                }
+            }
+            out
+        }
+        Op::IndexedMatMul {
+            num_experts,
+            per_slot_input,
+        } => {
+            let (x, w, ids) = (arg(0)?, arg(1)?, arg(2)?);
+            let (t, s) = rows_cols(ids);
+            let k = x.shape[1];
+            let (w_r, w_c) = rows_cols(w);
+            let n_total = if w_c == k { w_r } else { w_c };
+            let e_count = num_experts as usize;
+            let n_expert = n_total / e_count;
+            let mut out = vec![0.0; t * s * n_expert];
+            for ts in 0..t * s {
+                let a_row = if per_slot_input { ts } else { ts / s };
+                let e = ids.index(ts);
+                if e >= e_count {
+                    return Err(invalid(
+                        node,
+                        format!("expert id {e} out of range {e_count}"),
+                    ));
+                }
+                let a_slice = &x.data[a_row * k..(a_row + 1) * k];
+                for col in 0..n_expert {
+                    let b_row = e * n_expert + col;
+                    let b_slice = &w.data[b_row * k..(b_row + 1) * k];
+                    let dot: f64 = a_slice.iter().zip(b_slice).map(|(a, b)| a * b).sum();
+                    out[ts * n_expert + col] = dot;
+                }
+            }
+            out
+        }
+        Op::MoeCombine { num_active } => {
+            let (expert_out, weights) = (arg(0)?, arg(1)?);
+            let (t, s) = rows_cols(weights);
+            let (_, h) = rows_cols(expert_out);
+            debug_assert_eq!(s, num_active as usize);
+            let mut out = vec![0.0; t * h];
+            for row in 0..t {
+                for slot in 0..s {
+                    let w = weights.data[row * s + slot];
+                    let src = &expert_out.data[(row * s + slot) * h..(row * s + slot + 1) * h];
+                    let dst = &mut out[row * h..(row + 1) * h];
+                    for (d, &v) in dst.iter_mut().zip(src) {
+                        *d += w * v;
+                    }
+                }
+            }
+            out
+        }
         Op::MulPerChannel { channels, spatial } => {
             // dst[n,c,s] = src[n,c,s] · gate[n,c]
             let (src, gate) = (arg(0)?, arg(1)?);

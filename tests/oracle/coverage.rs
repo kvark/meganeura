@@ -167,6 +167,10 @@ const TABLE: &[(&str, Coverage)] = &[
         Covered(".biased_cached_attention("),
     ),
     ("PrefixLast", Covered(".prefix_last(")),
+    ("TopKIndices", Covered(".top_k_indices(")),
+    ("MoeGatherWeights", Covered(".moe_gather_weights(")),
+    ("IndexedMatMul", Covered(".indexed_matmul(")),
+    ("MoeCombine", Covered(".moe_combine(")),
     (
         "Nop",
         Exempt("a dead node left by fusion; it has no value to compare"),
