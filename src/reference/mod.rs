@@ -292,7 +292,7 @@ pub fn eval_node(
         | Op::SumRows
         | Op::SumInner
         | Op::MaxInner
-        | Op::ArgMaxInner
+        | Op::TopK { .. }
         | Op::BroadcastInner { .. }
         | Op::NormalizeInnerSum { .. }
         | Op::NormalizeInnerSumGrad { .. }

@@ -238,7 +238,7 @@ impl Generator {
         // usable through the token-level API — but keep *why* it has none,
         // so "no tokenizer" is not reported for a tokenizer this loader
         // simply does not implement.
-        let ple_table = if config.architecture.uses_per_layer_embeddings() {
+        let ple_table = if config.has_per_layer_embeddings() {
             Some(
                 model
                     .tensors

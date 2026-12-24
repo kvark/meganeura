@@ -42,7 +42,7 @@ fn step(
     session.set_input_u32("token_ids", &[token]);
     session.set_input_u32("position", &[position]);
     session.set_input_u32("valid", &[1]);
-    if config.architecture.uses_per_layer_embeddings() {
+    if config.has_per_layer_embeddings() {
         let ple = gguf::weights::gather_per_layer_embeddings(
             gguf.tensors
                 .get("per_layer_token_embd.weight")

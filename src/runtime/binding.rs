@@ -7,19 +7,19 @@ use super::{
     Conv2dData, Conv2dDwData, Conv2dDwParams, Conv2dGradInputData, Conv2dGradWeightData,
     Conv2dParams, CrossEntropyData, DynPointwiseData, DynReductionData, EmbeddingData, FourBufData,
     FusedMatMulAddData, GlobalAvgPoolData, GlobalAvgPoolParams, GroupNormApplyData, GroupNormData,
-    GroupNormGradData, GroupNormParams, GroupNormStatsData, HorizMatMulData, LayerNormData,
-    MatMulData, MatMulParams, MatMulPrologue2Data, MatMulRmsNormData, MatMulRmsNormParams,
-    MaxPool2dData, MaxPool2dGradData, MaxPool2dParams, MulPerChannelData, MulPerChannelParams,
-    MultiHeadAttnData, MultiHeadAttnGradData, MultiHeadAttnGradKVData, PrefixLastData,
-    ReductionParams, ReductionPass1Data, ReductionPass2RowData, RmsNormAddData, RmsNormData,
-    RoPEData, RoPEDynamicData, RoPEDynamicFactorsData, RoPEParams, ScatterAddAtomicData,
-    ScatterAddData, ScatterAddParams, Session, SoftmaxParams, TernaryData, TransposeData,
-    TransposeParams, UnaryData, UnaryParams, WinogradInputData, WinogradOutputAddData,
-    WinogradOutputData, WinogradWeightData, reduction_is_dynamic,
+    GroupNormGradData, GroupNormParams, GroupNormStatsData, HorizMatMulData, IndexedMatMulData,
+    LayerNormData, MatMulData, MatMulParams, MatMulPrologue2Data, MatMulRmsNormData,
+    MatMulRmsNormParams, MaxPool2dData, MaxPool2dGradData, MaxPool2dParams, MulPerChannelData,
+    MulPerChannelParams, MultiHeadAttnData, MultiHeadAttnGradData, MultiHeadAttnGradKVData,
+    PrefixLastData, ReductionParams, ReductionPass1Data, ReductionPass2RowData, RmsNormAddData,
+    RmsNormData, RoPEData, RoPEDynamicData, RoPEDynamicFactorsData, RoPEParams,
+    ScatterAddAtomicData, ScatterAddData, ScatterAddParams, Session, SoftmaxParams, TernaryData,
+    TopKData, TransposeData, TransposeParams, UnaryData, UnaryParams, WinogradInputData,
+    WinogradOutputAddData, WinogradOutputData, WinogradWeightData, reduction_is_dynamic,
 };
 use crate::compile::{
-    BufferRef, CachedBlockAttentionParams, Dispatch, DispatchParams, ShaderEntry,
-    WinogradInputParams, WinogradOutputParams, WinogradWeightParams,
+    BufferRef, CachedBlockAttentionParams, Dispatch, DispatchParams, IndexedMatMulParams,
+    ShaderEntry, WinogradInputParams, WinogradOutputParams, WinogradWeightParams,
 };
 use crate::kernels::attention_grad::{AttentionGrad, Part as AttentionGradPart};
 
@@ -1108,6 +1108,34 @@ impl Session {
                             k: 0,
                             _pad: 0,
                         },
+                    },
+                );
+            }
+            ShaderEntry::TopK => {
+                pc.bind(
+                    0,
+                    &TopKData {
+                        src: buf(dispatch.input_buffers[0]),
+                        dst: buf(dispatch.output_buffer),
+                        params: MatMulParams {
+                            m: dispatch.params[0],
+                            n: dispatch.params[1],
+                            k: dispatch.params[2],
+                            _pad: dispatch.params[3],
+                        },
+                    },
+                );
+            }
+            ShaderEntry::IndexedMatMul => {
+                pc.bind(
+                    0,
+                    &IndexedMatMulData {
+                        matrix_a: buf(dispatch.input_buffers[0]),
+                        matrix_b: buf(dispatch.input_buffers[1]),
+                        ids: buf(dispatch.input_buffers[2]),
+                        matrix_c: buf(dispatch.output_buffer),
+                        params: IndexedMatMulParams::from_words(&dispatch.params)
+                            .expect("indexed matmul parameter layout"),
                     },
                 );
             }

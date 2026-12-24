@@ -750,7 +750,7 @@ fn differentiate_impl(forward: &Graph, bf16_gradients: bool) -> Graph {
             | Op::Constant { .. }
             | Op::Fill { .. }
             | Op::Greater
-            | Op::ArgMaxInner
+            | Op::TopK { .. }
             | Op::StopGradient => {}
             Op::Nop => {}
             Op::Identity => {
@@ -1144,6 +1144,10 @@ fn differentiate_impl(forward: &Graph, bf16_gradients: bool) -> Graph {
             | Op::BiasedAttention { .. }
             | Op::BiasedCachedAttention { .. }
             | Op::PrefixLast
+            | Op::MatMul {
+                batch: MatMulBatch::Indexed { .. },
+                ..
+            }
             | Op::RoPEPositions { .. }
             | Op::AxialRoPE { .. }
             | Op::BlockCausalAttention { .. }

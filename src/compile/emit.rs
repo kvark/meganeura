@@ -1291,7 +1291,7 @@ impl<'a> Compiler<'a> {
                         node.ty.shape[2],
                         a_ty.shape[2],
                     ),
-                    (MatMulBatch::Plain, _, _) => unreachable!(),
+                    (MatMulBatch::Plain | MatMulBatch::Indexed { .. }, _, _) => unreachable!(),
                 };
                 let [m, n, k, groups] = [m, n, k, groups].map(|d| u32::try_from(d).unwrap());
                 assert!(
@@ -1550,7 +1550,48 @@ impl<'a> Compiler<'a> {
                 );
             }
 
-            Op::ArgMaxInner => {
+            Op::MatMul {
+                batch: crate::graph::MatMulBatch::Indexed { slices, per_slot_a },
+                ..
+            } => {
+                let x = self.get_buffer(node.inputs[0]);
+                let w = self.get_buffer(node.inputs[1]);
+                let ids = self.get_buffer(node.inputs[2]);
+                let w_ty = &self.graph.node(node.inputs[1]).ty;
+                let i_shape = &self.graph.node(node.inputs[2]).ty.shape;
+                let t = i_shape[0] as u32;
+                let num_active = i_shape[1] as u32;
+                let m = t * num_active;
+                let (n_total, k) = if w_ty.dtype.block_geometry().is_some() {
+                    (w_ty.shape[1] as u32, w_ty.shape[0] as u32)
+                } else {
+                    (w_ty.shape[0] as u32, w_ty.shape[1] as u32)
+                };
+                let n_expert = n_total / slices;
+                let wf = WeightFormat::from_dtype(w_ty.dtype);
+                let params = crate::compile::IndexedMatMulParams {
+                    m,
+                    n: n_total,
+                    k,
+                    n_expert,
+                    num_active,
+                    per_slot_input: u32::from(per_slot_a),
+                    _pad1: 0,
+                    _pad2: 0,
+                };
+                self.plan.dispatches.push(Dispatch {
+                    shader: ShaderEntry::IndexedMatMul,
+                    workgroups: [n_expert.div_ceil(4), m, 1],
+                    input_buffers: vec![x, w, ids],
+                    output_buffer: out_buf,
+                    extra_outputs: vec![],
+                    params: params.to_words(),
+                    weight_format: wf,
+                    ..Default::default()
+                });
+            }
+
+            Op::TopK { k: 1 } => {
                 let input = self.get_buffer(node.inputs[0]);
                 let in_shape = &self.graph.node(node.inputs[0]).ty.shape;
                 let (rows, cols) = (in_shape[0] as u32, in_shape[1] as u32);
@@ -1572,6 +1613,22 @@ impl<'a> Compiler<'a> {
                         rows_per_workgroup,
                     );
                 }
+            }
+
+            Op::TopK { k } => {
+                let scores = self.get_buffer(node.inputs[0]);
+                let shape = &self.graph.node(node.inputs[0]).ty.shape;
+                let rows = shape[0] as u32;
+                let cols = shape[1] as u32;
+                self.plan.dispatches.push(Dispatch {
+                    shader: ShaderEntry::TopK,
+                    workgroups: [rows, 1, 1],
+                    input_buffers: vec![scores],
+                    output_buffer: out_buf,
+                    extra_outputs: vec![],
+                    params: vec![rows, cols, k, 0],
+                    ..Default::default()
+                });
             }
 
             Op::BroadcastInner { inner } => {

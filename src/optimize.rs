@@ -789,6 +789,7 @@ fn named_constructor(op: &Op) -> Option<&'static str> {
             (MatMulBatch::Blocked { .. }, MatMulTranspose::None, true) => "BlockMatMulAdd",
             (MatMulBatch::Blocked { .. }, MatMulTranspose::A, true) => "BlockMatMulATAdd",
             (MatMulBatch::Blocked { .. }, MatMulTranspose::B, true) => "BlockMatMulBTAdd",
+            (MatMulBatch::Indexed { .. }, _, _) => return None,
         },
         Op::Add => "Add",
         Op::Mul => "Mul",
@@ -1446,6 +1447,7 @@ impl Stamper<'_> {
                         let (a, b) = (rank2(inputs[0])?, rank3(inputs[1])?);
                         TensorType::f32(vec![a[0], groups * b[1]])
                     }
+                    (MatMulBatch::Indexed { .. }, _) => unreachable!(),
                 }
             };
             (

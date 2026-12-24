@@ -391,6 +391,14 @@ pub struct ModelConfig {
     /// `{arch}.embedding_length_per_layer_input`. 0 when the architecture
     /// carries none.
     pub per_layer_embed_size: usize,
+    /// Total MoE experts per layer (`{arch}.expert_count`), or 0 for dense models.
+    pub expert_count: usize,
+    /// Active MoE experts selected per token (`{arch}.expert_used_count`), or 0.
+    pub expert_used_count: usize,
+    /// Per-expert feed-forward intermediate width (`{arch}.expert_feed_forward_length`), or 0.
+    pub expert_feed_forward_length: usize,
+    /// Per-layer expert feed-forward widths when spelled as an array.
+    layer_expert_ffn_sizes: Option<Vec<usize>>,
     /// Per-layer window decisions the file spells out as a bool array
     /// (Gemma4's `attention.sliding_window_pattern`); `None` falls back to
     /// the [`Self::sliding_window_pattern`] rule.
@@ -608,6 +616,33 @@ impl ModelConfig {
         }
         let per_layer_embed_size =
             opt_usize(model, "embedding_length_per_layer_input")?.unwrap_or(0);
+        let expert_count = opt_usize(model, "expert_count")?.unwrap_or(0);
+        let expert_used_count = opt_usize(model, "expert_used_count")?.unwrap_or(0);
+        let (expert_feed_forward_length, layer_expert_ffn_sizes) = if let Some(items) =
+            opt_array(model, "expert_feed_forward_length")?
+        {
+            if items.len() != num_layers {
+                return Err(GgufError::BadMetadata(format!(
+                    "expert_feed_forward_length holds {} entries, block_count is {num_layers}",
+                    items.len()
+                )));
+            }
+            let mut sizes = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                let size = item.as_u64().ok_or_else(|| {
+                        GgufError::BadMetadata(format!(
+                            "expert_feed_forward_length entry {index} is not an unsigned integer: {item:?}"
+                        ))
+                    })? as usize;
+                sizes.push(size);
+            }
+            (sizes.first().copied().unwrap_or(0), Some(sizes))
+        } else {
+            (
+                opt_usize(model, "expert_feed_forward_length")?.unwrap_or(0),
+                None,
+            )
+        };
 
         let rope_scaling = RopeScaling::from_gguf(model)?;
         let rope_dim = opt_u32(model, "rope.dimension_count")?.unwrap_or(head_dim);
@@ -714,6 +749,10 @@ impl ModelConfig {
             head_dim_swa,
             shared_kv_layers,
             per_layer_embed_size,
+            expert_count,
+            expert_used_count,
+            expert_feed_forward_length,
+            layer_expert_ffn_sizes,
             layer_window_flags,
             layer_ffn_sizes,
             layer_kv_heads,
@@ -758,6 +797,26 @@ impl ModelConfig {
     /// on layer `index`.
     pub fn kv_dim_at(&self, index: usize) -> usize {
         self.num_kv_heads_at(index) as usize * self.head_dim_at(index) as usize
+    }
+
+    /// Whether this model carries per-layer token embeddings (Gemma 4 E2B/E4B).
+    /// Gemma 4 12B, 26B-A4B, and 31B set `embedding_length_per_layer_input = 0`.
+    pub fn has_per_layer_embeddings(&self) -> bool {
+        self.architecture.uses_per_layer_embeddings() && self.per_layer_embed_size > 0
+    }
+
+    /// Whether this model is a Mixture-of-Experts architecture.
+    pub fn is_moe(&self) -> bool {
+        self.expert_count > 0 && self.expert_used_count > 0
+    }
+
+    /// Per-expert feed-forward width on layer `index`.
+    pub fn expert_ffn_size_at(&self, index: usize) -> usize {
+        self.layer_expert_ffn_sizes
+            .as_deref()
+            .and_then(|sizes| sizes.get(index))
+            .copied()
+            .unwrap_or(self.expert_feed_forward_length)
     }
 
     /// Number of K/V heads on layer `index`.

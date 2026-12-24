@@ -61,7 +61,7 @@
 
 use crate::graph::{DType, Graph, NodeId};
 
-use super::arch::ModelConfig;
+use super::arch::{Architecture, ModelConfig};
 use super::{GgmlType, GgufError, GgufModel};
 
 /// The graph's interface: what to read out, and what the caller must set.
@@ -220,14 +220,8 @@ pub fn build_with_options(
     // Token-major rows: row (t, l) is token t's layer-l PLE row, which is
     // what a one-hot matmul over the row axis selects from later.
     let ple_rows = config.num_layers * block_size;
-    let ple = if arch.uses_per_layer_embeddings() {
+    let ple = if config.has_per_layer_embeddings() {
         let ple_size = config.per_layer_embed_size;
-        if ple_size == 0 {
-            return Err(GgufError::BadMetadata(
-                "the architecture carries per-layer embeddings but embedding_length_per_layer_input is absent or zero"
-                    .to_string(),
-            ));
-        }
         let table = require_tensor(model, "per_layer_token_embd.weight")?;
         let expected_ple_width = config.num_layers * ple_size;
         if table.dims.as_slice() != [expected_ple_width, config.vocab_size] {
@@ -473,6 +467,15 @@ pub fn build_with_options(
             let ffn_out = feed_forward(g, model, config, &p, attn_in, block_size)?;
             let both = g.add(attn_out, ffn_out);
             x = g.add(x, both);
+        } else if arch == Architecture::Gemma4
+            && config.is_moe()
+            && model
+                .tensors
+                .contains_key(&format!("{p}.ffn_gate_inp.weight"))
+        {
+            x = g.add(x, attn_out);
+            let ffn_out = gemma4_moe_feed_forward(g, model, config, &p, layer, x, block_size, eps)?;
+            x = g.add(x, ffn_out);
         } else {
             x = g.add(x, attn_out);
             let ffn_in = norm(g, model, config, &format!("{p}.ffn_norm"), x, eps)?;
@@ -700,31 +703,46 @@ fn check_expressible(model: &GgufModel, config: &ModelConfig) -> Result<(), Gguf
             config.architecture
         )));
     }
-    for key in ["expert_count", "expert_used_count"] {
-        if let Some(value) = model.arch_key(key) {
-            let count = value.as_u64().ok_or_else(|| {
-                GgufError::BadMetadata(format!("{key} is not an unsigned integer: {value:?}"))
-            })?;
-            if count > 0 {
-                return Err(GgufError::UnsupportedArchitecture(format!(
-                    "{}: MoE metadata `{key} = {count}` has no graph path",
-                    config.architecture
-                )));
+    let supports_moe = config.architecture == Architecture::Gemma4 && config.is_moe();
+    if supports_moe {
+        if config.expert_used_count > config.expert_count || config.expert_used_count > 32 {
+            return Err(GgufError::BadMetadata(format!(
+                "expert_used_count {} is invalid for expert_count {} (max top-k is 32)",
+                config.expert_used_count, config.expert_count
+            )));
+        }
+        if config.expert_ffn_size_at(0) == 0 {
+            return Err(GgufError::BadMetadata(
+                "Gemma4 MoE requires expert_feed_forward_length > 0".into(),
+            ));
+        }
+    } else {
+        for key in ["expert_count", "expert_used_count"] {
+            if let Some(value) = model.arch_key(key) {
+                let count = value.as_u64().ok_or_else(|| {
+                    GgufError::BadMetadata(format!("{key} is not an unsigned integer: {value:?}"))
+                })?;
+                if count > 0 {
+                    return Err(GgufError::UnsupportedArchitecture(format!(
+                        "{}: MoE metadata `{key} = {count}` has no graph path",
+                        config.architecture
+                    )));
+                }
             }
         }
-    }
-    if let Some(name) = model.tensors.keys().find(|name| {
-        name.contains(".experts.")
-            || name.contains("ffn_gate_inp")
-            || name.contains("ffn_gate_exps")
-            || name.contains("ffn_up_exps")
-            || name.contains("ffn_down_exps")
-            || name.contains("ffn_gate_up_exps")
-    }) {
-        return Err(GgufError::UnsupportedArchitecture(format!(
-            "{}: expert tensor `{name}` has no graph path",
-            config.architecture
-        )));
+        if let Some(name) = model.tensors.keys().find(|name| {
+            name.contains(".experts.")
+                || name.contains("ffn_gate_inp")
+                || name.contains("ffn_gate_exps")
+                || name.contains("ffn_up_exps")
+                || name.contains("ffn_down_exps")
+                || name.contains("ffn_gate_up_exps")
+        }) {
+            return Err(GgufError::UnsupportedArchitecture(format!(
+                "{}: expert tensor `{name}` has no graph path",
+                config.architecture
+            )));
+        }
     }
     Ok(())
 }
@@ -820,6 +838,191 @@ fn feed_forward(
     let mut out = project(g, hidden_act, w_down);
     out = optional_bias(g, model, &format!("{prefix}.ffn_down.bias"), out, hidden)?;
     Ok(out)
+}
+
+/// Declare a 3-D `[K, N, E]` GGUF expert weight stack as `[E * N, K]` in the
+/// tensor's own dtype for [`Graph::indexed_matmul`].
+fn expert_projection(
+    g: &mut Graph,
+    model: &GgufModel,
+    name: &str,
+    k: usize,
+    n: usize,
+    num_experts: usize,
+) -> Result<NodeId, GgufError> {
+    let tensor = require_tensor(model, name)?;
+    if tensor.dims.as_slice() != [k, n, num_experts] {
+        return Err(GgufError::BadShape(format!(
+            "`{name}` has shape {:?}, expected GGUF dimensions [{k}, {n}, {num_experts}]",
+            tensor.dims
+        )));
+    }
+    let dtype = weight_dtype(tensor)?;
+    if let Some((block, _)) = dtype.block_geometry()
+        && !k.is_multiple_of(block)
+    {
+        return Err(GgufError::BadShape(format!(
+            "`{name}` has K={k} which is not a multiple of {dtype:?}'s {block}-element block"
+        )));
+    }
+    let shape = if dtype.block_geometry().is_some() {
+        [k, num_experts * n]
+    } else {
+        [num_experts * n, k]
+    };
+    Ok(parameter_of(g, name, &shape, dtype))
+}
+
+/// Gemma 4 parallel dense-shared + sparse-MoE feed-forward block (`26B-A4B`).
+///
+/// Mirrors `llama.cpp`'s `gemma4.cpp`:
+/// - Shared dense GeGLU branch: `post_ffw_norm_1(ffn(ffn_norm(x)))`
+/// - Router on `x`: `softmax((rms_norm(x, ffn_gate_inp.scale, eps) / sqrt(H)) @ ffn_gate_inp.weight)`
+/// - Top-k selection + row renormalization (multiplied by optional `ffn_down_exps.scale`)
+/// - Sparse GeGLU branch: `post_ffw_norm_2(moe_combine(down_exps(geglu(gate_up_exps(pre_ffw_norm_2(x)))), weights))`
+/// - Combined output: `post_ffw_norm(cur_mlp + cur_moe)`
+#[allow(clippy::too_many_arguments)]
+fn gemma4_moe_feed_forward(
+    g: &mut Graph,
+    model: &GgufModel,
+    config: &ModelConfig,
+    prefix: &str,
+    layer: usize,
+    x: NodeId,
+    block_size: usize,
+    eps: f32,
+) -> Result<NodeId, GgufError> {
+    let hidden = config.hidden_size;
+    let n_expert = config.expert_count;
+    let n_used = config.expert_used_count;
+    let n_ff_exp = config.expert_ffn_size_at(layer);
+
+    // 1. Shared dense MLP branch.
+    let mlp_in = norm(g, model, config, &format!("{prefix}.ffn_norm"), x, eps)?;
+    let mut cur_mlp = feed_forward(g, model, config, prefix, mlp_in, block_size)?;
+    cur_mlp = norm(
+        g,
+        model,
+        config,
+        &format!("{prefix}.post_ffw_norm_1"),
+        cur_mlp,
+        eps,
+    )?;
+
+    // 2. Router operates on `x` (attn_out).
+    let r_scale_name = format!("{prefix}.ffn_gate_inp.scale");
+    check_vector(&r_scale_name, require_tensor(model, &r_scale_name)?, hidden)?;
+    let r_scale = g.parameter(&r_scale_name, &[hidden]);
+    let r = g.rms_norm(x, r_scale, eps);
+    let r = g.scale(r, 1.0 / (hidden as f32).sqrt());
+    let w_router = projection(
+        g,
+        model,
+        config,
+        &format!("{prefix}.ffn_gate_inp.weight"),
+        &[hidden, n_expert],
+    )?;
+    let router_logits = project(g, r, w_router);
+    let router_probs = g.softmax(router_logits);
+    let expert_ids_f32 = g.top_k(router_probs, n_used as u32);
+    let expert_ids = g.to_u32(expert_ids_f32);
+
+    // Gather `router_probs[t, expert_ids[t, s]]` via `Embedding` on the
+    // flattened `[T * E, 1]` probability table, then normalize each row using
+    // `max(sum, 2^-14)`.
+    let flat_probs = g.reshape(router_probs, &[block_size * n_expert, 1]);
+    let flat_prob_ids = if block_size == 1 {
+        g.reshape(expert_ids, &[n_used])
+    } else {
+        let offsets: Vec<f32> = (0..block_size)
+            .flat_map(|t| std::iter::repeat_n((t * n_expert) as f32, n_used))
+            .collect();
+        let row_offsets = g.constant(offsets, &[block_size, n_used]);
+        let flat_f32 = g.add(expert_ids_f32, row_offsets);
+        let flat_u32 = g.to_u32(flat_f32);
+        g.reshape(flat_u32, &[block_size * n_used])
+    };
+    let gathered_probs = g.embedding(flat_prob_ids, flat_probs);
+    let gathered_probs = g.reshape(gathered_probs, &[block_size, n_used]);
+    let mut expert_weights = g.normalize_inner_sum(gathered_probs, 1.0 / 16384.0);
+
+    let down_scale_name = format!("{prefix}.ffn_down_exps.scale");
+    if let Some(scale_tensor) = model.tensors.get(&down_scale_name) {
+        check_vector(&down_scale_name, scale_tensor, n_expert)?;
+        let scale_param = g.parameter(&down_scale_name, &[n_expert, 1]);
+        let flat_ids = g.reshape(expert_ids, &[block_size * n_used]);
+        let gathered = g.embedding(flat_ids, scale_param);
+        let gathered = g.reshape(gathered, &[block_size, n_used]);
+        expert_weights = g.mul(expert_weights, gathered);
+    }
+
+    // 3. Sparse MoE GeGLU branch.
+    let moe_in = norm(
+        g,
+        model,
+        config,
+        &format!("{prefix}.pre_ffw_norm_2"),
+        x,
+        eps,
+    )?;
+    let gate_up_name = format!("{prefix}.ffn_gate_up_exps.weight");
+    let act = if model.tensors.contains_key(&gate_up_name) {
+        let w_gu = expert_projection(g, model, &gate_up_name, hidden, 2 * n_ff_exp, n_expert)?;
+        let gu = g.indexed_matmul(moe_in, w_gu, expert_ids, n_expert as u32, false);
+        g.geglu_concat(gu)
+    } else {
+        let w_gate = expert_projection(
+            g,
+            model,
+            &format!("{prefix}.ffn_gate_exps.weight"),
+            hidden,
+            n_ff_exp,
+            n_expert,
+        )?;
+        let w_up = expert_projection(
+            g,
+            model,
+            &format!("{prefix}.ffn_up_exps.weight"),
+            hidden,
+            n_ff_exp,
+            n_expert,
+        )?;
+        let gate = g.indexed_matmul(moe_in, w_gate, expert_ids, n_expert as u32, false);
+        let up = g.indexed_matmul(moe_in, w_up, expert_ids, n_expert as u32, false);
+        g.geglu(gate, up)
+    };
+    let w_down = expert_projection(
+        g,
+        model,
+        &format!("{prefix}.ffn_down_exps.weight"),
+        n_ff_exp,
+        hidden,
+        n_expert,
+    )?;
+    let expert_out = g.indexed_matmul(act, w_down, expert_ids, n_expert as u32, true);
+    let w_3d = g.reshape(expert_weights, &[block_size, 1, n_used]);
+    let out_3d = g.reshape(expert_out, &[block_size, n_used, hidden]);
+    let cur_moe = g.batch_matmul(w_3d, out_3d);
+    let mut cur_moe = g.reshape(cur_moe, &[block_size, hidden]);
+    cur_moe = norm(
+        g,
+        model,
+        config,
+        &format!("{prefix}.post_ffw_norm_2"),
+        cur_moe,
+        eps,
+    )?;
+
+    // 4. Combine shared + MoE branches and apply block post-FFW norm.
+    let combined = g.add(cur_mlp, cur_moe);
+    norm(
+        g,
+        model,
+        config,
+        &format!("{prefix}.post_ffw_norm"),
+        combined,
+        eps,
+    )
 }
 
 /// Whichever normalization the architecture uses, under `name.weight`
@@ -1107,7 +1310,7 @@ pub fn parameter_names(config: &ModelConfig) -> Vec<String> {
     if arch.uses_rope_factors() && config.rope_dim > 0 {
         names.push("rope_freqs.weight".to_string());
     }
-    if arch.uses_per_layer_embeddings() {
+    if config.has_per_layer_embeddings() {
         names.push(PER_LAYER_PROJ.to_string());
         names.push("per_layer_proj_norm.weight".to_string());
     }
@@ -1152,7 +1355,7 @@ pub fn parameter_names(config: &ModelConfig) -> Vec<String> {
         }
         names.push(format!("{p}.ffn_up.weight"));
         names.push(format!("{p}.ffn_down.weight"));
-        if arch.uses_per_layer_embeddings() {
+        if config.has_per_layer_embeddings() {
             for part in ["inp_gate.weight", "proj.weight", "post_norm.weight"] {
                 names.push(format!("{p}.{part}"));
             }
@@ -1175,6 +1378,22 @@ pub fn optional_parameter_names(config: &ModelConfig) -> Vec<String> {
         }
         names.push(format!("{p}.ffn_up.bias"));
         names.push(format!("{p}.ffn_down.bias"));
+        if config.architecture == Architecture::Gemma4 && config.is_moe() {
+            for part in [
+                "ffn_gate_inp.weight",
+                "ffn_gate_inp.scale",
+                "pre_ffw_norm_2.weight",
+                "post_ffw_norm_1.weight",
+                "post_ffw_norm_2.weight",
+                "ffn_gate_up_exps.weight",
+                "ffn_gate_exps.weight",
+                "ffn_up_exps.weight",
+                "ffn_down_exps.weight",
+                "ffn_down_exps.scale",
+            ] {
+                names.push(format!("{p}.{part}"));
+            }
+        }
     }
     names
 }
