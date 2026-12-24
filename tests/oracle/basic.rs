@@ -698,6 +698,39 @@ fn cache_writes_and_prefix_selection() {
             f.set_u32("valid", &[6]);
         },
     );
+    case(
+        "moe_routing_and_indexed_matmul",
+        |g| {
+            let (t, e, k_act, h, f_exp) = (4usize, 16usize, 4usize, 32usize, 16usize);
+            let x = g.input("x", &[t, h]);
+            let logits = g.input("logits", &[t, e]);
+            let w_gu = g.parameter("w_gu", &[e * 2 * f_exp, h]);
+            let w_down = g.parameter("w_down", &[e * h, f_exp]);
+            let probs = g.softmax(logits);
+            let ids_f32 = g.top_k(probs, k_act as u32);
+            let ids = g.to_u32(ids_f32);
+            let offsets: Vec<f32> = (0..t)
+                .flat_map(|row| std::iter::repeat_n((row * e) as f32, k_act))
+                .collect();
+            let row_offsets = g.constant(offsets, &[t, k_act]);
+            let flat_f32 = g.add(ids_f32, row_offsets);
+            let flat_u32 = g.to_u32(flat_f32);
+            let flat_ids = g.reshape(flat_u32, &[t * k_act]);
+            let flat_probs = g.reshape(probs, &[t * e, 1]);
+            let gathered = g.embedding(flat_ids, flat_probs);
+            let gathered = g.reshape(gathered, &[t, k_act]);
+            let weights = g.normalize_inner_sum(gathered, 1.0 / 16384.0);
+            let gu = g.indexed_matmul(x, w_gu, ids, e as u32, false);
+            let act = g.geglu_concat(gu);
+            let down = g.indexed_matmul(act, w_down, ids, e as u32, true);
+            let w_3d = g.reshape(weights, &[t, 1, k_act]);
+            let down_3d = g.reshape(down, &[t, k_act, h]);
+            let combined = g.batch_matmul(w_3d, down_3d);
+            let combined = g.reshape(combined, &[t, h]);
+            vec![combined, weights]
+        },
+        |_| {},
+    );
 }
 
 #[test]

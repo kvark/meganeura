@@ -214,6 +214,11 @@ pub enum MatMulBatch {
     /// `[K, G*M]ᵀ × [K, G*N] → [G, M, N]` (`A`), or
     /// `[M, G*K] × [G, N, K]ᵀ → [M, G*N]` (`B`).
     Blocked { groups: usize },
+    /// Indirect batch lookup on `B` via a 3rd `U32` index operand
+    /// `ids: [T, S]`: each `(t, s)` multiplies `A` (`[T, K]` when
+    /// `!per_slot_a`, or `[T * S, K]` when `per_slot_a`) against slice
+    /// `ids[t, s]` of `B` (`slices` slices), producing `[T * S, N]`.
+    Indexed { slices: u32, per_slot_a: bool },
 }
 
 /// Orientation and fused-addend flag of a 2-D dense matrix product
@@ -314,9 +319,12 @@ pub enum Op {
     SumInner,
     /// Row-wise maximum over the inner axis: `[M, N]` → `[M, 1]`.
     MaxInner,
-    /// Column of the first maximum of each row, as an exact F32 index:
-    /// `[M, N]` → `[M, 1]`. A selection, so it has no gradient.
-    ArgMaxInner,
+    /// Columns of the `k` largest values of each row, as exact F32 indices:
+    /// `[M, N]` → `[M, k]` (descending, lower-index tie-break). `k == 1` is
+    /// `argmax_inner`. A selection has no gradient.
+    TopK {
+        k: u32,
+    },
     /// Backward helper for [`Op::SumInner`]: repeat each `[M, 1]` row across
     /// the inner axis, `[M, 1]` → `[M, N]`.
     BroadcastInner {
@@ -2094,32 +2102,57 @@ impl Graph {
     /// derivative. Columns must be exact in F32 (`N <= 2^24`).
     #[track_caller]
     pub fn argmax_inner(&mut self, x: NodeId) -> NodeId {
+        self.top_k(x, 1)
+    }
+
+    /// Columns of the `k` largest values of each nonempty F32 row, as exact
+    /// F32 indices: `x: [M, N] → [M, k]`, descending with lowest-column
+    /// tie-break. `k == 1` is [`Self::argmax_inner`]. A selection has no
+    /// derivative.
+    #[track_caller]
+    pub fn top_k(&mut self, x: NodeId, k: u32) -> NodeId {
         let ty = &self.node(x).ty;
-        assert_eq!(ty.dtype, DType::F32, "argmax_inner expects F32 values");
-        assert_eq!(ty.rank(), 2, "argmax_inner expects [rows, columns]");
+        assert_eq!(ty.dtype, DType::F32, "top_k expects F32 values");
+        assert_eq!(ty.rank(), 2, "top_k expects [rows, columns]");
         let (rows, columns) = (ty.shape[0], ty.shape[1]);
         assert!(
             (1..=1 << 24).contains(&columns),
-            "argmax_inner needs 1..=2^24 columns, got {columns}"
+            "top_k needs 1..=2^24 columns, got {columns}"
+        );
+        assert!(
+            k > 0 && (k as usize) <= columns,
+            "top_k requires 1 <= k <= columns, got k={k} columns={columns}"
         );
         assert!(
             rows > 0
                 && rows
                     .checked_mul(columns)
                     .is_some_and(|len| len <= u32::MAX as usize),
-            "argmax_inner needs 1..=u32::MAX elements"
+            "top_k needs 1..=u32::MAX elements"
         );
-        // Lowering packs narrow rows into one workgroup, one row otherwise.
-        let packed_rows = if columns <= 32 {
-            256 / columns.next_power_of_two()
+        if k == 1 {
+            // Lowering packs narrow rows into one workgroup, one row otherwise.
+            let packed_rows = if columns <= 32 {
+                256 / columns.next_power_of_two()
+            } else {
+                1
+            };
+            assert!(
+                rows.div_ceil(packed_rows) <= 65535,
+                "argmax_inner rows exceed one portable dispatch"
+            );
         } else {
-            1
-        };
-        assert!(
-            rows.div_ceil(packed_rows) <= 65535,
-            "argmax_inner rows exceed one portable dispatch"
-        );
-        self.add_node(Op::ArgMaxInner, vec![x], TensorType::f32(vec![rows, 1]))
+            assert!(k <= 32, "top_k currently supports k <= 32, got k={k}");
+            assert!(
+                rows <= 65535,
+                "top_k rows ({rows}) exceed one portable dispatch"
+            );
+        }
+        self.add_node(
+            Op::TopK { k },
+            vec![x],
+            TensorType::f32(vec![rows, k as usize]),
+        )
     }
 
     /// One-hot rows of integer F32 `indices`: `[M]` or `[M, 1]` →
@@ -3790,6 +3823,65 @@ impl Graph {
             Op::PrefixLast,
             vec![input, valid_len],
             TensorType::f32(vec![1, input_shape[1]]),
+        )
+    }
+
+    /// Indexed matrix multiply (`mul_mat_id`), lowered as [`Op::MatMul`] with
+    /// [`MatMulBatch::Indexed`].
+    ///
+    /// `w` holds `slices` stacked matrices as `[slices * N, K]` (F32/F16) or
+    /// `[K, slices * N]` (block-quantized), `ids` has shape `[T, S]` u32, and
+    /// `x` has shape `[T, K]` when `!per_slot_a` or `[T * S, K]` when
+    /// `per_slot_a`. Produces `[T * S, N]` f32.
+    #[track_caller]
+    pub fn indexed_matmul(
+        &mut self,
+        x: NodeId,
+        w: NodeId,
+        ids: NodeId,
+        slices: u32,
+        per_slot_a: bool,
+    ) -> NodeId {
+        assert_eq!(self.node(x).ty.dtype, DType::F32);
+        assert_eq!(self.node(ids).ty.dtype, DType::U32);
+        assert!(slices > 0, "indexed_matmul needs slices > 0");
+        let x_shape = &self.node(x).ty.shape;
+        let w_ty = &self.node(w).ty;
+        let w_shape = &w_ty.shape;
+        let i_shape = &self.node(ids).ty.shape;
+        assert_eq!(x_shape.len(), 2, "x must be 2D");
+        assert_eq!(w_shape.len(), 2, "w must be 2D");
+        assert_eq!(i_shape.len(), 2, "ids must be 2D [T, S]");
+        let t = i_shape[0];
+        let s = i_shape[1];
+        let expected_x_rows = if per_slot_a { t * s } else { t };
+        assert_eq!(x_shape[0], expected_x_rows, "x row count mismatch");
+        let is_packed = w_ty.dtype.block_geometry().is_some();
+        let (n_total, k_dim) = if is_packed {
+            (w_shape[1], w_shape[0])
+        } else {
+            (w_shape[0], w_shape[1])
+        };
+        assert_eq!(x_shape[1], k_dim, "K dimension mismatch");
+        assert!(
+            n_total.is_multiple_of(slices as usize),
+            "w output rows ({n_total}) must be a multiple of slices ({slices})"
+        );
+        let n_slice = n_total / slices as usize;
+        let ty = TensorType::f32(vec![t * s, n_slice]);
+        let transpose = if is_packed {
+            MatMulTranspose::None
+        } else {
+            MatMulTranspose::B
+        };
+        self.add_node(
+            Op::MatMul {
+                transpose,
+                batch: MatMulBatch::Indexed { slices, per_slot_a },
+                addend: false,
+            },
+            vec![x, w, ids],
+            ty,
         )
     }
 

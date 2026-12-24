@@ -81,6 +81,17 @@ params!(CachedBlockAttentionParams {
     _pad: u32,
 });
 
+params!(IndexedMatMulParams {
+    m: u32,
+    n: u32,
+    k: u32,
+    n_expert: u32,
+    num_active: u32,
+    per_slot_input: u32,
+    _pad1: u32,
+    _pad2: u32,
+});
+
 params!(WinogradInputParams {
     batch: u32,
     in_channels: u32,
@@ -162,6 +173,16 @@ mod tests {
             max_seq: 6,
             splits: 7,
             _pad: 0,
+        });
+        check_encoding(IndexedMatMulParams {
+            m: 8,
+            n: 1024,
+            k: 64,
+            n_expert: 128,
+            num_active: 8,
+            per_slot_input: 1,
+            _pad1: 0,
+            _pad2: 0,
         });
     }
 }

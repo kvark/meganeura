@@ -9,6 +9,9 @@ use std::{io, path::Path};
 
 /// Increment whenever the serialized execution plan or build pipeline changes
 /// in a way that can make an older plan unsafe to reuse.
+// Version 58 generalizes ArgMaxInner into TopK, adds MatMulBatch::Indexed
+// (ShaderEntry::TopK and ShaderEntry::IndexedMatMul), and adds Gemma 4 MoE
+// graph lowering.
 // Version 57 adds fused-addend BlockMatMul*Add and BatchMatMul*Add dispatches
 // and bidirectional egglog fusion rules for batched and blocked MatMul + Add.
 // Version 56 extends that grouped shape to wide K-quant integer-dot GEMVs.
@@ -86,7 +89,7 @@ use std::{io, path::Path};
 // Version 13 reduces loss partials into a scalar, lowers LayerNorm to the
 // two-pass kernel, carries RoPE's static offset into the dynamic kernels, and
 // changes which dispatches fusion may merge.
-const CACHE_FORMAT_VERSION: u32 = 57;
+const CACHE_FORMAT_VERSION: u32 = 58;
 
 /// Cached execution plan with a graph fingerprint for invalidation.
 #[derive(Serialize, Deserialize)]

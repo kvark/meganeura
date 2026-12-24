@@ -36,6 +36,7 @@ const TABLE: &[(&str, Coverage)] = &[
             "Op::fused_matmul_add(MatMulTranspose::B)",
             "batch_matmul_add_",
             "block_matmul_add_",
+            ".indexed_matmul(",
         ]),
     ),
     ("Add", Covered(".add(")),
@@ -65,7 +66,7 @@ const TABLE: &[(&str, Coverage)] = &[
     ("SumRows", Covered(".sum_rows(")),
     ("SumInner", Covered(".sum_inner(")),
     ("MaxInner", Covered(".max_inner(")),
-    ("ArgMaxInner", Covered(".argmax_inner(")),
+    ("TopK", CoveredAll(&[".argmax_inner(", ".top_k("])),
     ("BroadcastInner", Covered(".broadcast_inner(")),
     ("NormalizeInnerSum", Covered(".normalize_inner_sum(")),
     (

@@ -73,7 +73,7 @@ impl Op {
             | Op::BroadcastInner { .. }
             | Op::SumInner
             | Op::MaxInner
-            | Op::ArgMaxInner
+            | Op::TopK { .. }
             | Op::SumAll
             | Op::ExclusiveCumsum { .. }
             | Op::Transpose

@@ -443,6 +443,34 @@ pub(super) fn eval(node: &Node, ins: &[&Tensor]) -> Result<Vec<f64>, Error> {
                     block_matmul_at(node, arg(0)?, arg(1)?, groups)?
                 }
                 (MatMulBatch::Batched, _) => batch_matmul(node, transpose, arg(0)?, arg(1)?)?,
+                (MatMulBatch::Indexed { slices, per_slot_a }, _) => {
+                    let (x, w, ids) = (arg(0)?, arg(1)?, arg(2)?);
+                    let (t, s) = rows_cols(ids);
+                    let k = x.shape[1];
+                    let (w_r, w_c) = rows_cols(w);
+                    let n_total = if w_c == k { w_r } else { w_c };
+                    let e_count = slices as usize;
+                    let n_expert = n_total / e_count;
+                    let mut out = vec![0.0; t * s * n_expert];
+                    for ts in 0..t * s {
+                        let a_row = if per_slot_a { ts } else { ts / s };
+                        let e = ids.index(ts);
+                        if e >= e_count {
+                            return Err(invalid(
+                                node,
+                                format!("slice id {e} out of range {e_count}"),
+                            ));
+                        }
+                        let a_slice = &x.data[a_row * k..(a_row + 1) * k];
+                        for col in 0..n_expert {
+                            let b_row = e * n_expert + col;
+                            let b_slice = &w.data[b_row * k..(b_row + 1) * k];
+                            let dot: f64 = a_slice.iter().zip(b_slice).map(|(a, b)| a * b).sum();
+                            out[ts * n_expert + col] = dot;
+                        }
+                    }
+                    out
+                }
             };
             if addend {
                 let d = arg(2)?;
@@ -535,7 +563,7 @@ pub(super) fn eval(node: &Node, ins: &[&Tensor]) -> Result<Vec<f64>, Error> {
                 })
                 .collect()
         }
-        Op::ArgMaxInner => {
+        Op::TopK { k: 1 } => {
             let x = arg(0)?;
             let (_, cols) = rows_cols(x);
             x.data
@@ -553,6 +581,24 @@ pub(super) fn eval(node: &Node, ins: &[&Tensor]) -> Result<Vec<f64>, Error> {
                     winner as f64
                 })
                 .collect()
+        }
+        Op::TopK { k } => {
+            let scores = arg(0)?;
+            let (rows, cols) = rows_cols(scores);
+            let k = k as usize;
+            let mut out = Vec::with_capacity(rows * k);
+            for r in 0..rows {
+                let mut order: Vec<usize> = (0..cols).collect();
+                order.sort_by(|&a, &b| {
+                    let va = scores.data[r * cols + a];
+                    let vb = scores.data[r * cols + b];
+                    vb.total_cmp(&va).then_with(|| a.cmp(&b))
+                });
+                for &idx in order.iter().take(k) {
+                    out.push(idx as f64);
+                }
+            }
+            out
         }
         Op::BroadcastInner { inner } => {
             let x = arg(0)?;

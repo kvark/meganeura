@@ -1,5 +1,11 @@
 # Unreleased
 
+- `Op::ArgMaxInner` is generalized into `Op::TopK { k }` (`Graph::top_k`, with
+  `Graph::argmax_inner` forwarding to `k = 1`), `MatMulBatch::Indexed` adds
+  runtime-indexed matrix multiplication (`Graph::indexed_matmul`) across all
+  dense and block-quantized weight formats, and the GGUF loader supports
+  Gemma 4 MoE (`26B-A4B`) models.
+
 - The twelve matrix-multiply `Op` variants (`MatMul`, `MatMulAT`, `MatMulBT`,
   `BlockMatMul`, `BlockMatMulAT`, `BlockMatMulBT`, `BatchMatMul`,
   `BatchMatMulAT`, `BatchMatMulBT`, `FusedMatMulAdd`, `FusedMatMulATAdd`,
