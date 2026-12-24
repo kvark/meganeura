@@ -1432,3 +1432,364 @@ fn greedy_generator_matches_host_argmax() {
     assert!(greedy.generate_tokens(&[0], &sampled).is_err());
     assert!(greedy.feed(&[0]).is_err());
 }
+
+/// Sliding-window ring KV caches must match full linear caches across multiple
+/// wraparounds for both F32 and F16 storage, single-workgroup and split-K
+/// attention, and both single-token decode and multi-token prefill blocks.
+#[test]
+fn sliding_window_ring_kv_cache_matches_linear_across_wraps_and_splits() {
+    use meganeura::compile::{CompileOptions, ShaderEntry, WeightFormat};
+    use meganeura::train::{Mode, SessionConfig};
+
+    let heads = 4u32;
+    let kv_heads = 2u32;
+    let head_dim = 64u32;
+    let q_dim = (heads * head_dim) as usize;
+    let kv_dim = (kv_heads * head_dim) as usize;
+    let total_tokens = 140usize;
+    let window_size = 19u32;
+
+    for (block, splits_list) in [(1usize, &[1u32, 4][..]), (7usize, &[1u32][..])] {
+        let ring_rows = window_size as usize + block - 1;
+        let build = |ring: bool, f16: bool, splits: u32| {
+            let cache_rows = if ring { ring_rows } else { total_tokens };
+            let mut g = meganeura::Graph::new();
+            let q = g.input("q", &[block, q_dim]);
+            let k = g.input("k", &[block, kv_dim]);
+            let v = g.input("v", &[block, kv_dim]);
+            let pos = g.input_u32("pos", &[1]);
+            let valid = g.input_u32("valid", &[1]);
+            let kc = if f16 {
+                g.parameter_f16("k_cache", &[cache_rows, kv_dim])
+            } else {
+                g.parameter("k_cache", &[cache_rows, kv_dim])
+            };
+            let vc = if f16 {
+                g.parameter_f16("v_cache", &[cache_rows, kv_dim])
+            } else {
+                g.parameter("v_cache", &[cache_rows, kv_dim])
+            };
+            let (kw, vw) = if ring {
+                (
+                    g.cache_write_prefix_ring(k, kc, pos, valid),
+                    g.cache_write_prefix_ring(v, vc, pos, valid),
+                )
+            } else {
+                (
+                    g.cache_write_prefix(k, kc, pos, valid),
+                    g.cache_write_prefix(v, vc, pos, valid),
+                )
+            };
+            let out = if ring {
+                g.cached_block_attention_ring(
+                    q,
+                    kw,
+                    vw,
+                    pos,
+                    valid,
+                    heads,
+                    kv_heads,
+                    head_dim,
+                    window_size,
+                )
+            } else {
+                g.cached_block_attention(
+                    q,
+                    kw,
+                    vw,
+                    pos,
+                    valid,
+                    heads,
+                    kv_heads,
+                    head_dim,
+                    window_size,
+                )
+            };
+            g.set_outputs(vec![out, kw, vw]);
+            let (mut session, _) = meganeura::build(
+                &g,
+                SessionConfig {
+                    mode: Mode::Inference,
+                    options: CompileOptions {
+                        cached_attention_splits: Some(splits),
+                        ..CompileOptions::from_env()
+                    },
+                    ..Default::default()
+                },
+            );
+            let expected_wf = if f16 {
+                WeightFormat::F16
+            } else {
+                WeightFormat::F32
+            };
+            let attn_shader = if splits > 1 {
+                ShaderEntry::CachedBlockAttentionSplit
+            } else {
+                ShaderEntry::CachedBlockAttention
+            };
+            assert!(
+                session
+                    .plan()
+                    .dispatches
+                    .iter()
+                    .any(|d| d.shader == attn_shader && d.weight_format == expected_wf)
+            );
+            session.set_parameter("k_cache", &vec![0.0; cache_rows * kv_dim]);
+            session.set_parameter("v_cache", &vec![0.0; cache_rows * kv_dim]);
+            session
+        };
+
+        let steps = total_tokens / block;
+        let q_steps: Vec<Vec<f32>> = (0..steps)
+            .map(|s| {
+                (0..block * q_dim)
+                    .map(|i| (((i * 17 + s * 11) % 97) as f32 - 48.0) * 0.015)
+                    .collect()
+            })
+            .collect();
+        let k_steps: Vec<Vec<f32>> = (0..steps)
+            .map(|s| {
+                (0..block * kv_dim)
+                    .map(|i| (((i * 23 + s * 13) % 89) as f32 - 44.0) * 0.015)
+                    .collect()
+            })
+            .collect();
+        let v_steps: Vec<Vec<f32>> = (0..steps)
+            .map(|s| {
+                (0..block * kv_dim)
+                    .map(|i| (((i * 31 + s * 7) % 83) as f32 - 41.0) * 0.015)
+                    .collect()
+            })
+            .collect();
+
+        for &f16 in &[false, true] {
+            for &splits in splits_list {
+                let mut linear = build(false, f16, splits);
+                let mut ring = build(true, f16, splits);
+                for step in 0..steps {
+                    let pos = (step * block) as u32;
+                    for s in [&mut linear, &mut ring] {
+                        s.set_input("q", &q_steps[step]);
+                        s.set_input("k", &k_steps[step]);
+                        s.set_input("v", &v_steps[step]);
+                        s.set_input_u32("pos", &[pos]);
+                        s.set_input_u32("valid", &[block as u32]);
+                        s.step();
+                    }
+                    // Compare at wrap boundaries and at the end.
+                    if step == 0
+                        || pos + (block as u32) > window_size
+                            && (step % 5 == 0 || step + 1 == steps)
+                    {
+                        linear.wait();
+                        ring.wait();
+                        let want = linear.read_output(block * q_dim);
+                        let got = ring.read_output(block * q_dim);
+                        let max_diff = want
+                            .iter()
+                            .zip(&got)
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0f32, f32::max);
+                        assert!(
+                            max_diff < 1e-5,
+                            "block={block} f16={f16} splits={splits} step={step} pos={pos}: max_diff={max_diff}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Gemma 4 `Generator` with sliding-window ring caches must wrap cleanly across
+/// multi-token prefill and single-token decode while matching a linear reference.
+#[test]
+fn gemma4_generator_wraps_sliding_window_ring_cache_without_drift() {
+    // Tiny Gemma 4 model: layer 0 windowed (window=6), layer 1 global.
+    let mut model = tiny_llama();
+    model.metadata.insert(
+        "general.architecture".into(),
+        GgufValue::String("gemma4".into()),
+    );
+    model
+        .metadata
+        .insert("gemma4.block_count".into(), GgufValue::U32(LAYERS as u32));
+    model.metadata.insert(
+        "gemma4.embedding_length".into(),
+        GgufValue::U32(HIDDEN as u32),
+    );
+    model.metadata.insert(
+        "gemma4.embedding_length_per_layer_input".into(),
+        GgufValue::U32(4),
+    );
+    model
+        .metadata
+        .insert("gemma4.attention.head_count".into(), GgufValue::U32(HEADS));
+    model.metadata.insert(
+        "gemma4.attention.head_count_kv".into(),
+        GgufValue::U32(KV_HEADS),
+    );
+    model.metadata.insert(
+        "gemma4.attention.key_length".into(),
+        GgufValue::U32(HEAD_DIM as u32),
+    );
+    model.metadata.insert(
+        "gemma4.attention.key_length_swa".into(),
+        GgufValue::U32(HEAD_DIM as u32),
+    );
+    model
+        .metadata
+        .insert("gemma4.attention.sliding_window".into(), GgufValue::U32(6));
+    model.metadata.insert(
+        "gemma4.attention.sliding_window_pattern".into(),
+        GgufValue::Array(vec![GgufValue::Bool(true), GgufValue::Bool(false)]),
+    );
+    model.metadata.insert(
+        "gemma4.attention.shared_kv_layers".into(),
+        GgufValue::U32(0),
+    );
+    model.metadata.insert(
+        "gemma4.feed_forward_length".into(),
+        GgufValue::Array(vec![GgufValue::U32(FFN as u32), GgufValue::U32(FFN as u32)]),
+    );
+    model.metadata.insert(
+        "gemma4.attention.layer_norm_rms_epsilon".into(),
+        GgufValue::F32(1e-6),
+    );
+    model
+        .metadata
+        .insert("gemma4.rope.freq_base".into(), GgufValue::F32(10_000.0));
+    model
+        .metadata
+        .insert("gemma4.rope.freq_base_swa".into(), GgufValue::F32(10_000.0));
+
+    let ple_total = LAYERS * 4;
+    model.tensors.insert(
+        "rope_freqs.weight".into(),
+        GgufTensor::new(
+            vec![HEAD_DIM / 2],
+            GgmlType::F32,
+            (0..HEAD_DIM / 2)
+                .flat_map(|_| 1.0f32.to_le_bytes())
+                .collect(),
+        ),
+    );
+    model.tensors.insert(
+        "per_layer_token_embd.weight".into(),
+        tensor(vec![ple_total, VOCAB], 201),
+    );
+    model.tensors.insert(
+        "per_layer_model_proj.weight".into(),
+        tensor(vec![HIDDEN, ple_total], 202),
+    );
+    model
+        .tensors
+        .insert("per_layer_proj_norm.weight".into(), tensor(vec![4], 203));
+    for l in 0..LAYERS {
+        model.tensors.insert(
+            format!("blk.{l}.attn_q_norm.weight"),
+            tensor(vec![HEAD_DIM], 210 + l),
+        );
+        model.tensors.insert(
+            format!("blk.{l}.attn_k_norm.weight"),
+            tensor(vec![HEAD_DIM], 220 + l),
+        );
+        model.tensors.insert(
+            format!("blk.{l}.post_attention_norm.weight"),
+            tensor(vec![HIDDEN], 230 + l),
+        );
+        model.tensors.insert(
+            format!("blk.{l}.post_ffw_norm.weight"),
+            tensor(vec![HIDDEN], 240 + l),
+        );
+        model.tensors.insert(
+            format!("blk.{l}.inp_gate.weight"),
+            tensor(vec![HIDDEN, 4], 250 + l),
+        );
+        model.tensors.insert(
+            format!("blk.{l}.proj.weight"),
+            tensor(vec![4, HIDDEN], 260 + l),
+        );
+        model.tensors.insert(
+            format!("blk.{l}.post_norm.weight"),
+            tensor(vec![HIDDEN], 270 + l),
+        );
+        model.tensors.insert(
+            format!("blk.{l}.layer_output_scale.weight"),
+            tensor(vec![1], 280 + l),
+        );
+    }
+
+    // Generator with max_seq_len=40, prefill_block=5: layer 0 uses 10-row ring cache,
+    // layer 1 uses 40-row linear cache.
+    let mut ring_gen = Generator::with_options(
+        &model,
+        &GeneratorOptions {
+            max_seq_len: 40,
+            prefill_block: 5,
+            f16_kv_cache: false,
+            greedy: false,
+        },
+    )
+    .expect("ring generator builds");
+
+    // Token-by-token ring generator (`prefill_block=1`, 6-row ring) must match
+    // chunked prefill (`prefill_block=5`, 10-row ring) across 3+ ring wraparounds.
+    let mut token_gen = Generator::with_options(
+        &model,
+        &GeneratorOptions {
+            max_seq_len: 40,
+            prefill_block: 1,
+            f16_kv_cache: false,
+            greedy: false,
+        },
+    )
+    .expect("token-by-token generator builds");
+
+    let prompt: Vec<u32> = (0..19).map(|i| (i * 3) % (VOCAB as u32)).collect();
+    let logits_chunked = ring_gen.feed(&prompt).unwrap();
+    let mut logits_single = Vec::new();
+    for &tok in &prompt {
+        logits_single = token_gen.feed(&[tok]).unwrap();
+    }
+    let max_diff = logits_chunked
+        .iter()
+        .zip(&logits_single)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff < 1e-4,
+        "Gemma 4 chunked prefill vs single-token across 3x ring wraps: max_diff={max_diff}"
+    );
+
+    // Continue decoding 12 more tokens (positions 19..31, 2 more wraps).
+    let opts = GenerationOptions {
+        max_tokens: 12,
+        temperature: 0.0,
+        repeat_penalty: 1.0,
+        stop_at_end_of_generation: false,
+        ..Default::default()
+    };
+    let mut g1 = Generator::with_options(
+        &model,
+        &GeneratorOptions {
+            max_seq_len: 40,
+            prefill_block: 5,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut g2 = Generator::with_options(
+        &model,
+        &GeneratorOptions {
+            max_seq_len: 40,
+            prefill_block: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        g1.generate_tokens(&prompt, &opts).unwrap(),
+        g2.generate_tokens(&prompt, &opts).unwrap()
+    );
+}

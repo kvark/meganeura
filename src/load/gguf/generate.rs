@@ -188,6 +188,7 @@ impl Generator {
         let build_opts = graph::BuildOptions {
             f16_kv_cache: options.f16_kv_cache,
             greedy: options.greedy,
+            shared_block_size: prefill_block,
         };
         let mut decode_graph = crate::Graph::new();
         let built = graph::build_with_options(

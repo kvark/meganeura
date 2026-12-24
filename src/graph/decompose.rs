@@ -447,6 +447,7 @@ impl Graph {
                 num_kv_heads,
                 head_dim,
                 window_size,
+                ring: false,
             } => {
                 // Row `i` sees key `j` when `j - i <= kv_pos`, and with a
                 // window `W` also `j - i > kv_pos - W`. Rows from
@@ -1429,6 +1430,7 @@ fn accepts(op: &Op, ins: &[&TensorType], out: &TensorType) -> bool {
             num_heads,
             num_kv_heads,
             head_dim,
+            ring: false,
             ..
         } => {
             arity(5)
@@ -2304,6 +2306,7 @@ fn attention_guess(g: &Graph, product: NodeId, keep: Option<NodeId>) -> Vec<(Op,
                                 num_kv_heads: heads_attrs.1,
                                 head_dim: heads_attrs.2,
                                 window_size: window,
+                                ring: false,
                             },
                             vec![q, k, v, kv_pos, valid],
                         ));

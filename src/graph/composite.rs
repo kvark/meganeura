@@ -102,7 +102,7 @@ impl Op {
             Op::Embedding
             | Op::ScatterAdd { .. }
             | Op::CacheWrite
-            | Op::CacheWritePrefix
+            | Op::CacheWritePrefix { .. }
             | Op::PrefixLast => Primitive,
             // Convolution and `reduce_window`.
             Op::Conv2d { .. } | Op::Conv2dDw { .. } | Op::MaxPool2d { .. } => Primitive,

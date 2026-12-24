@@ -118,6 +118,10 @@ pub struct BuildOptions {
     /// greedy decoder then reads 4 bytes back per step, not the whole
     /// vocabulary. Defaults to `false`.
     pub greedy: bool,
+    /// Largest write block size sharing this graph's sliding-window ring KV
+    /// caches (e.g., `prefill_block` when prefill and decode alias one cache).
+    /// `0` uses `block_size`.
+    pub shared_block_size: usize,
 }
 
 /// Build the decoder `config` describes into `g`.
@@ -391,22 +395,42 @@ pub fn build_with_options(
                 }
                 None => g.rope_dynamic_offset(k, layer_theta, position, head_dim),
             };
-            let k_cache = if f16_kv_cache {
-                g.parameter_f16(&ModelGraph::k_cache_name(layer), &[max_seq_len, kv_dim])
+            let write_block = options.shared_block_size.max(block_size);
+            let owner_all_windowed = config.layer_is_windowed(source)
+                && config.sliding_window.is_some_and(|w| w > 0)
+                && (0..config.num_layers)
+                    .all(|l| config.kv_source(l) != source || config.layer_is_windowed(l));
+            let cache_rows = if owner_all_windowed {
+                (config.sliding_window.unwrap() + write_block - 1).min(max_seq_len)
             } else {
-                g.parameter(&ModelGraph::k_cache_name(layer), &[max_seq_len, kv_dim])
+                max_seq_len
+            };
+            let use_ring = owner_all_windowed && cache_rows < max_seq_len;
+            let k_cache = if f16_kv_cache {
+                g.parameter_f16(&ModelGraph::k_cache_name(layer), &[cache_rows, kv_dim])
+            } else {
+                g.parameter(&ModelGraph::k_cache_name(layer), &[cache_rows, kv_dim])
             };
             let v_cache = if f16_kv_cache {
-                g.parameter_f16(&ModelGraph::v_cache_name(layer), &[max_seq_len, kv_dim])
+                g.parameter_f16(&ModelGraph::v_cache_name(layer), &[cache_rows, kv_dim])
             } else {
-                g.parameter(&ModelGraph::v_cache_name(layer), &[max_seq_len, kv_dim])
+                g.parameter(&ModelGraph::v_cache_name(layer), &[cache_rows, kv_dim])
             };
             // Only the valid rows enter the cache, and attention must read
             // the *written* caches: with no data dependency the scheduler
             // may order this block's write after the attention that should
             // see it.
-            let k_written = g.cache_write_prefix(k, k_cache, position, valid);
-            let v_cache_w = g.cache_write_prefix(v, v_cache, position, valid);
+            let (k_written, v_cache_w) = if use_ring {
+                (
+                    g.cache_write_prefix_ring(k, k_cache, position, valid),
+                    g.cache_write_prefix_ring(v, v_cache, position, valid),
+                )
+            } else {
+                (
+                    g.cache_write_prefix(k, k_cache, position, valid),
+                    g.cache_write_prefix(v, v_cache, position, valid),
+                )
+            };
             (k_written, Some(v_cache_w))
         } else {
             (
@@ -427,17 +451,32 @@ pub fn build_with_options(
         } else {
             0
         };
-        let attn = g.cached_block_attention(
-            q,
-            k_written,
-            v_written,
-            position,
-            valid,
-            config.num_heads,
-            config.num_kv_heads_at(layer),
-            head_dim,
-            window,
-        );
+        let is_ring = g.node(k_written).ty.shape[0] < max_seq_len;
+        let attn = if is_ring {
+            g.cached_block_attention_ring(
+                q,
+                k_written,
+                v_written,
+                position,
+                valid,
+                config.num_heads,
+                config.num_kv_heads_at(layer),
+                head_dim,
+                window,
+            )
+        } else {
+            g.cached_block_attention(
+                q,
+                k_written,
+                v_written,
+                position,
+                valid,
+                config.num_heads,
+                config.num_kv_heads_at(layer),
+                head_dim,
+                window,
+            )
+        };
 
         k_updated[layer] = Some(k_written);
         v_updated[layer] = Some(v_written);
@@ -1922,5 +1961,45 @@ mod tests {
         let mut g = Graph::new();
         assert!(build(&mut g, &model, &config, 0, 16).is_err());
         assert!(build(&mut g, &model, &config, 4, 0).is_err());
+    }
+
+    #[test]
+    fn gemma4_windowed_layers_use_ring_kv_cache_and_global_stays_linear() {
+        let model = fixture::model("gemma4");
+        let config = ModelConfig::from_gguf(&model).unwrap();
+        // Fixture has layer 0 windowed (sliding_window=8) and layer 1 global.
+        let window = config.sliding_window.expect("gemma4 fixture has window");
+        assert!(config.layer_is_windowed(0));
+        assert!(!config.layer_is_windowed(1));
+
+        let mut g_prefill = Graph::new();
+        let opts = BuildOptions {
+            shared_block_size: 5,
+            ..Default::default()
+        };
+        let built_prefill = build_with_options(&mut g_prefill, &model, &config, 5, 256, opts)
+            .expect("prefill graph builds");
+        let mut g_decode = Graph::new();
+        let built_decode = build_with_options(&mut g_decode, &model, &config, 1, 256, opts)
+            .expect("decode graph builds");
+
+        for (g, built) in [(&g_prefill, &built_prefill), (&g_decode, &built_decode)] {
+            // Windowed layer 0 allocates only window + shared_block_size - 1 rows.
+            assert_eq!(g.node(built.k_caches[0]).ty.shape[0], window + 4);
+            assert_eq!(g.node(built.v_caches[0]).ty.shape[0], window + 4);
+            // Global layer 1 keeps full max_seq_len rows.
+            assert_eq!(g.node(built.k_caches[1]).ty.shape[0], 256);
+            assert_eq!(g.node(built.v_caches[1]).ty.shape[0], 256);
+
+            let rings: Vec<bool> = g
+                .nodes()
+                .iter()
+                .filter_map(|n| match n.op {
+                    crate::graph::Op::CachedBlockAttention { ring, .. } => Some(ring),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(rings, vec![true, false]);
+        }
     }
 }

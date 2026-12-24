@@ -287,7 +287,7 @@ pub(crate) fn candidates(
         || graph.nodes().iter().any(|node| {
             matches!(
                 node.op,
-                Op::CacheWrite | Op::CacheWritePrefix | Op::ScatterAdd { .. }
+                Op::CacheWrite | Op::CacheWritePrefix { .. } | Op::ScatterAdd { .. }
             )
         })
     {
@@ -398,7 +398,7 @@ fn segment_candidates(
             Op::Input { .. } | Op::Parameter { .. } | Op::Constant { .. } | Op::Fill { .. } => {
                 continue;
             }
-            Op::CacheWrite | Op::CacheWritePrefix | Op::ScatterAdd { .. } => {
+            Op::CacheWrite | Op::CacheWritePrefix { .. } | Op::ScatterAdd { .. } => {
                 return Err("stateful regions need an explicit mutation contract".into());
             }
             _ => {}
