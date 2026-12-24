@@ -218,6 +218,11 @@ impl KernelMemo {
         static NEXT_SAVE: AtomicU64 = AtomicU64::new(0);
 
         let path = path.as_ref();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
         let file = MemoFile {
             scope: self.scope.clone(),
             progress: self
@@ -1044,7 +1049,10 @@ impl Session {
         }
     }
 
-    pub(crate) fn tune_with_memo(
+    /// [`Self::tune_with`] backed by a reusable [`KernelMemo`]: recorded
+    /// winners replay immediately without re-probing, and newly decided
+    /// classes are appended to `memo` for persistence via [`KernelMemo::save`].
+    pub fn tune_with_memo(
         &mut self,
         options: TuneOptions,
         mut memo: Option<&mut KernelMemo>,
