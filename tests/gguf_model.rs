@@ -1432,3 +1432,159 @@ fn greedy_generator_matches_host_argmax() {
     assert!(greedy.generate_tokens(&[0], &sampled).is_err());
     assert!(greedy.feed(&[0]).is_err());
 }
+
+/// `GeneratorOptions::cache_dir` persists weight-stripped prefill and decode
+/// plans plus `kernel_memo.json` on cold start, reuses both without rewriting
+/// on a warm build, replays recorded kernel classes with zero new probes, and
+/// separates / invalidates plans when options or model dimensions change.
+#[test]
+fn generator_cache_dir_persists_plans_and_kernel_memo_across_runs() {
+    use std::io::Write as _;
+
+    let model = tiny_llama();
+    let dir = std::env::temp_dir().join(format!(
+        "meganeura_gen_cache_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let opts = GeneratorOptions {
+        max_seq_len: 32,
+        prefill_block: 4,
+        cache_dir: Some(dir.clone()),
+        tune: true,
+        ..Default::default()
+    };
+    let prompt = [0u32, 1, 2, 3, 4, 5];
+    let gen_opts = GenerationOptions {
+        max_tokens: 8,
+        temperature: 0.0,
+        repeat_penalty: 1.0,
+        stop_at_end_of_generation: false,
+        ..Default::default()
+    };
+
+    // Cold build: compiles, tunes, and populates cache_dir.
+    let mut cold = Generator::with_options(&model, &opts).expect("cold build");
+    let prefill_cache = dir.join("prefill_b4_ctx32.ron");
+    let decode_cache = dir.join("decode_ctx32.ron");
+    let memo_cache = dir.join("kernel_memo.json");
+    assert!(prefill_cache.is_file(), "prefill plan cache missing");
+    assert!(decode_cache.is_file(), "decode plan cache missing");
+    // Under heavy CPU contention the default 2-second race budget may decide
+    // zero classes and legitimately skip writing an empty memo; when written it
+    // must load cleanly.
+    if memo_cache.is_file() {
+        let cold_memo = meganeura::runtime::KernelMemo::load(&memo_cache).expect("load cold memo");
+        assert!(
+            !cold_memo.is_empty(),
+            "persisted kernel memo should only be written when dirty"
+        );
+    }
+    let cold_tokens = cold.generate_tokens(&prompt, &gen_opts).unwrap();
+    drop(cold);
+
+    // Append harmless trailing RON comments to both plan caches: a cache hit
+    // leaves the files untouched, whereas a miss overwrites them.
+    for path in [&prefill_cache, &decode_cache] {
+        let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        f.write_all(b"\n// warm-sentinel\n").unwrap();
+    }
+
+    // Warm build: loads both cached plans without rewriting them and produces
+    // identical tokens.
+    let mut warm = Generator::with_options(&model, &opts).expect("warm build");
+    assert!(
+        std::fs::read_to_string(&prefill_cache)
+            .unwrap()
+            .ends_with("// warm-sentinel\n"),
+        "warm build rewrote prefill plan cache instead of reusing it"
+    );
+    assert!(
+        std::fs::read_to_string(&decode_cache)
+            .unwrap()
+            .ends_with("// warm-sentinel\n"),
+        "warm build rewrote decode plan cache instead of reusing it"
+    );
+    let warm_tokens = warm.generate_tokens(&prompt, &gen_opts).unwrap();
+    assert_eq!(cold_tokens, warm_tokens);
+    drop(warm);
+
+    // Deterministic replay + clean-save check on a single-class session using
+    // Sequential (every qualified challenger is decided regardless of runner load).
+    let single_memo = dir.join("single_class_memo.json");
+    let tune_opts = meganeura::tune::TuneOptions {
+        strategy: meganeura::tune::TuneStrategy::Sequential,
+        max_time: std::time::Duration::from_secs(30),
+        sample_pairs: 4,
+        warmup_runs: 1,
+        ..Default::default()
+    };
+    let mut g = meganeura::Graph::new();
+    let x = g.input("x", &[1, 64]);
+    let w = g.parameter("w", &[64, 64]);
+    let y = g.matmul(x, w);
+    g.set_outputs(vec![y]);
+    let mut s1 = meganeura::build_inference_session(&g);
+    let r1 = s1
+        .tune_with_memo_file(tune_opts.clone(), &single_memo)
+        .expect("cold tune_with_memo_file");
+    assert!(
+        !r1.outcomes.is_empty() && single_memo.is_file(),
+        "cold tune should probe and persist kernel memo"
+    );
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&single_memo)
+            .unwrap();
+        f.write_all(b"  \n").unwrap();
+    }
+    let mut s2 = meganeura::build_inference_session(&g);
+    let r2 = s2
+        .tune_with_memo_file(tune_opts, &single_memo)
+        .expect("warm tune_with_memo_file");
+    assert!(
+        !r2.reused_classes.is_empty() && r2.outcomes.is_empty(),
+        "warm tune should replay cached classes with zero probes: reused={}, outcomes={}",
+        r2.reused_classes.len(),
+        r2.outcomes.len()
+    );
+    assert!(
+        std::fs::read_to_string(&single_memo)
+            .unwrap()
+            .ends_with("  \n"),
+        "clean warm tune rewrote kernel memo despite recording no new decisions"
+    );
+
+    // Changing an option (`f16_kv_cache`) writes its own tagged plan files and
+    // leaves the F32 plans intact.
+    let f16_opts = GeneratorOptions {
+        f16_kv_cache: true,
+        ..opts.clone()
+    };
+    let _f16 = Generator::with_options(&model, &f16_opts).expect("f16 kv build");
+    assert!(dir.join("prefill_b4_ctx32_f16kv.ron").is_file());
+    assert!(dir.join("decode_ctx32_f16kv.ron").is_file());
+    assert!(
+        std::fs::read_to_string(&decode_cache)
+            .unwrap()
+            .ends_with("// warm-sentinel\n"),
+        "f16_kv_cache build should not clobber F32 plan cache"
+    );
+
+    // A different model using the same plan filenames misses on fingerprint
+    // and overwrites the sentinel cleanly.
+    let bigger = llama_sized(HIDDEN, FFN + 32);
+    let _bigger = Generator::with_options(&bigger, &opts).expect("different model build");
+    assert!(
+        !std::fs::read_to_string(&decode_cache)
+            .unwrap()
+            .ends_with("// warm-sentinel\n"),
+        "changed model graph should invalidate and rewrite decode plan cache"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
