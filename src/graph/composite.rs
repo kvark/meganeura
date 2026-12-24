@@ -103,7 +103,11 @@ impl Op {
             | Op::ScatterAdd { .. }
             | Op::CacheWrite
             | Op::CacheWritePrefix
-            | Op::PrefixLast => Primitive,
+            | Op::PrefixLast
+            | Op::TopKIndices { .. }
+            | Op::MoeGatherWeights { .. }
+            | Op::IndexedMatMul { .. }
+            | Op::MoeCombine { .. } => Primitive,
             // Convolution and `reduce_window`.
             Op::Conv2d { .. } | Op::Conv2dDw { .. } | Op::MaxPool2d { .. } => Primitive,
 

@@ -543,7 +543,14 @@ impl GgufTensor {
     /// need the destination — an inventory listing, a shape check — should
     /// ask here instead.
     pub fn packed_dtype(&self) -> Result<DType, GgufError> {
-        let (k, _n) = self.matrix_dims()?;
+        let k = match self.dims.len() {
+            1..=3 => self.dims[0],
+            n => {
+                return Err(GgufError::BadShape(format!(
+                    "{n}-dimensional tensors have no Meganeura parameter form"
+                )));
+            }
+        };
         match self.ggml_type {
             // GGML's Q4_0 is read natively; Q4_1 keeps the repack, because
             // Meganeura's own Q4 is the Q4_1 shape and the conversion is

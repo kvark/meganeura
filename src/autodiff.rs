@@ -1218,6 +1218,10 @@ fn differentiate_impl(forward: &Graph, bf16_gradients: bool) -> Graph {
             | Op::BiasedAttention { .. }
             | Op::BiasedCachedAttention { .. }
             | Op::PrefixLast
+            | Op::TopKIndices { .. }
+            | Op::MoeGatherWeights { .. }
+            | Op::IndexedMatMul { .. }
+            | Op::MoeCombine { .. }
             | Op::RoPEPositions { .. }
             | Op::AxialRoPE { .. }
             | Op::BlockCausalAttention { .. }

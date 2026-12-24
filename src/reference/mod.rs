@@ -343,6 +343,10 @@ pub fn eval_node(
         | Op::CacheWrite
         | Op::CacheWritePrefix
         | Op::PrefixLast
+        | Op::TopKIndices { .. }
+        | Op::MoeGatherWeights { .. }
+        | Op::IndexedMatMul { .. }
+        | Op::MoeCombine { .. }
         | Op::MulPerChannel { .. }
         | Op::AddPerChannel { .. }
         | Op::GlobalAvgPool { .. }

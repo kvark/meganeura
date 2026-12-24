@@ -3396,6 +3396,100 @@ impl<'a> Compiler<'a> {
                 });
             }
 
+            Op::TopKIndices { k } => {
+                let scores = self.get_buffer(node.inputs[0]);
+                let shape = &self.graph.node(node.inputs[0]).ty.shape;
+                let rows = shape[0] as u32;
+                let cols = shape[1] as u32;
+                self.plan.dispatches.push(Dispatch {
+                    shader: ShaderEntry::TopKIndices,
+                    workgroups: [rows, 1, 1],
+                    input_buffers: vec![scores],
+                    output_buffer: out_buf,
+                    extra_outputs: vec![],
+                    params: vec![rows, cols, k, 0],
+                    ..Default::default()
+                });
+            }
+
+            Op::MoeGatherWeights { normalize } => {
+                let probs = self.get_buffer(node.inputs[0]);
+                let ids = self.get_buffer(node.inputs[1]);
+                let p_shape = &self.graph.node(node.inputs[0]).ty.shape;
+                let i_shape = &self.graph.node(node.inputs[1]).ty.shape;
+                let rows = p_shape[0] as u32;
+                let num_experts = p_shape[1] as u32;
+                let k = i_shape[1] as u32;
+                self.plan.dispatches.push(Dispatch {
+                    shader: ShaderEntry::MoeGatherWeights,
+                    workgroups: [rows.div_ceil(64), 1, 1],
+                    input_buffers: vec![probs, ids],
+                    output_buffer: out_buf,
+                    extra_outputs: vec![],
+                    params: vec![rows, num_experts, k, u32::from(normalize)],
+                    ..Default::default()
+                });
+            }
+
+            Op::IndexedMatMul {
+                num_experts,
+                per_slot_input,
+            } => {
+                let x = self.get_buffer(node.inputs[0]);
+                let w = self.get_buffer(node.inputs[1]);
+                let ids = self.get_buffer(node.inputs[2]);
+                let w_ty = &self.graph.node(node.inputs[1]).ty;
+                let i_shape = &self.graph.node(node.inputs[2]).ty.shape;
+                let t = i_shape[0] as u32;
+                let num_active = i_shape[1] as u32;
+                let m = t * num_active;
+                let (n_total, k) = if w_ty.dtype.block_geometry().is_some() {
+                    (w_ty.shape[1] as u32, w_ty.shape[0] as u32)
+                } else {
+                    (w_ty.shape[0] as u32, w_ty.shape[1] as u32)
+                };
+                let n_expert = n_total / num_experts;
+                let wf = WeightFormat::from_dtype(w_ty.dtype);
+                let params = crate::compile::IndexedMatMulParams {
+                    m,
+                    n: n_total,
+                    k,
+                    n_expert,
+                    num_active,
+                    per_slot_input: u32::from(per_slot_input),
+                    _pad1: 0,
+                    _pad2: 0,
+                };
+                self.plan.dispatches.push(Dispatch {
+                    shader: ShaderEntry::IndexedMatMul,
+                    workgroups: [n_expert.div_ceil(4), m, 1],
+                    input_buffers: vec![x, w, ids],
+                    output_buffer: out_buf,
+                    extra_outputs: vec![],
+                    params: params.to_words(),
+                    weight_format: wf,
+                    ..Default::default()
+                });
+            }
+
+            Op::MoeCombine { num_active } => {
+                let expert_out = self.get_buffer(node.inputs[0]);
+                let weights = self.get_buffer(node.inputs[1]);
+                let w_shape = &self.graph.node(node.inputs[1]).ty.shape;
+                let e_shape = &self.graph.node(node.inputs[0]).ty.shape;
+                let t = w_shape[0] as u32;
+                let h = e_shape[1] as u32;
+                self.plan.dispatches.push(Dispatch {
+                    shader: ShaderEntry::MoeCombine,
+                    workgroups: [(t * h).div_ceil(256), 1, 1],
+                    input_buffers: vec![expert_out, weights],
+                    output_buffer: out_buf,
+                    extra_outputs: vec![],
+                    params: vec![t, h, num_active, 0],
+                    ..Default::default()
+                });
+            }
+
             Op::MaxPool2d {
                 channels,
                 in_h,

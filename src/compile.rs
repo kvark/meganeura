@@ -13,8 +13,8 @@ pub use lower::CoopPolicy;
 pub(crate) use split_k::plan_k_split;
 pub(crate) mod stages;
 pub(crate) use params::{
-    AttentionParams, CachedBlockAttentionParams, DispatchParams, RoPEParams, WinogradInputParams,
-    WinogradOutputParams, WinogradWeightParams,
+    AttentionParams, CachedBlockAttentionParams, DispatchParams, IndexedMatMulParams, RoPEParams,
+    WinogradInputParams, WinogradOutputParams, WinogradWeightParams,
 };
 
 /// Weight storage format for matmul B operands.
@@ -478,6 +478,10 @@ pub enum ShaderEntry {
     CachedBlockAttentionCombine,
     ChunkedRelativeAttention,
     PrefixLast,
+    TopKIndices,
+    MoeGatherWeights,
+    IndexedMatMul,
+    MoeCombine,
     RoPEDynamic,
     RoPEDynamicFactors,
     RoPEPositions,
@@ -621,7 +625,12 @@ impl ShaderEntry {
             | ShaderEntry::Permute
             | ShaderEntry::CacheWrite
             | ShaderEntry::CacheWritePrefix
-            | ShaderEntry::PrefixLast => "data_movement",
+            | ShaderEntry::PrefixLast
+            | ShaderEntry::MoeGatherWeights
+            | ShaderEntry::MoeCombine => "data_movement",
+
+            ShaderEntry::TopKIndices => "reduction",
+            ShaderEntry::IndexedMatMul => "matmul",
 
             ShaderEntry::RoPE
             | ShaderEntry::RoPEGrad
@@ -784,6 +793,10 @@ impl ShaderEntry {
             ShaderEntry::CachedBlockAttentionCombine => ShaderGroup::CachedBlockAttentionCombine,
             ShaderEntry::ChunkedRelativeAttention => ShaderGroup::ChunkedRelativeAttention,
             ShaderEntry::PrefixLast => ShaderGroup::PrefixLast,
+            ShaderEntry::TopKIndices => ShaderGroup::TopKIndices,
+            ShaderEntry::MoeGatherWeights => ShaderGroup::MoeGatherWeights,
+            ShaderEntry::IndexedMatMul => ShaderGroup::IndexedMatMul,
+            ShaderEntry::MoeCombine => ShaderGroup::MoeCombine,
             ShaderEntry::RoPEDynamic | ShaderEntry::RoPEDynamicFactors => ShaderGroup::RoPEDynamic,
             ShaderEntry::RoPEPositions | ShaderEntry::AxialRoPE => ShaderGroup::RoPEDynamic,
             ShaderEntry::MaxPool2d => ShaderGroup::MaxPool2d,
@@ -900,6 +913,10 @@ impl ShaderEntry {
             ShaderEntry::CachedBlockAttentionCombine => "main",
             ShaderEntry::ChunkedRelativeAttention => "main",
             ShaderEntry::PrefixLast => "main",
+            ShaderEntry::TopKIndices
+            | ShaderEntry::MoeGatherWeights
+            | ShaderEntry::IndexedMatMul
+            | ShaderEntry::MoeCombine => "main",
             ShaderEntry::RoPEDynamic => "main",
             ShaderEntry::RoPEDynamicFactors => "with_factors",
             ShaderEntry::RoPEPositions => "with_positions",
