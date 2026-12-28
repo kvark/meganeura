@@ -93,15 +93,7 @@ fn differentiate_impl(forward: &Graph, bf16_gradients: bool) -> Graph {
         // incoming gradient is shared by the two derivative products; bias
         // gradients still use the original F32 value.
         let matrix_bf16 = bf16_gradients
-            && matches!(
-                node.op,
-                Op::MatMul
-                    | Op::MatMulAT
-                    | Op::MatMulBT
-                    | Op::FusedMatMulAdd
-                    | Op::FusedMatMulATAdd
-                    | Op::FusedMatMulBTAdd
-            )
+            && node.op.dense_matmul().is_some()
             && node.inputs[..2]
                 .iter()
                 .all(|&id| graph.node(id).ty.dtype == DType::BF16);
@@ -121,100 +113,87 @@ fn differentiate_impl(forward: &Graph, bf16_gradients: bool) -> Graph {
         // Every local derivative must multiply by grad_output, including scalar
         // reductions and losses used inside a larger expression.
         match node.op {
-            Op::MatMul => {
-                // C = A @ B
-                // dL/dA = dL/dC @ B^T  →  MatMulBT(dL/dC, B)
-                // dL/dB = A^T @ dL/dC  →  MatMulAT(A, dL/dC)
+            Op::MatMul {
+                transpose,
+                batch: crate::graph::MatMulBatch::Plain,
+            }
+            | Op::FusedMatMulAdd { transpose } => {
                 let a = node.inputs[0];
                 let b = node.inputs[1];
                 let wide_a = matrix_operand(&mut graph, &mut widened, a);
                 let wide_b = matrix_operand(&mut graph, &mut widened, b);
-                let grad_a = graph.matmul_bt(matrix_grad, wide_b);
-                let grad_b = graph.matmul_at(wide_a, matrix_grad);
+                let (grad_a, grad_b) = match transpose {
+                    // C = A @ B: dA = dC @ B^T, dB = A^T @ dC
+                    crate::graph::MatMulTranspose::None => (
+                        graph.matmul_bt(matrix_grad, wide_b),
+                        graph.matmul_at(wide_a, matrix_grad),
+                    ),
+                    // C = A^T @ B: dA = B @ dC^T, dB = A @ dC
+                    crate::graph::MatMulTranspose::A => (
+                        graph.matmul_bt(wide_b, matrix_grad),
+                        graph.add_raw_node(
+                            Op::matmul(),
+                            vec![wide_a, matrix_grad],
+                            TensorType::f32(forward.nodes()[b as usize].ty.shape.clone()),
+                        ),
+                    ),
+                    // C = A @ B^T: dA = dC @ B, dB = dC^T @ A
+                    crate::graph::MatMulTranspose::B => (
+                        graph.add_raw_node(
+                            Op::matmul(),
+                            vec![matrix_grad, wide_b],
+                            TensorType::f32(forward.nodes()[a as usize].ty.shape.clone()),
+                        ),
+                        graph.matmul_at(matrix_grad, wide_a),
+                    ),
+                };
                 accumulate_grad(&mut graph, &mut grads, a, grad_a);
                 accumulate_grad(&mut graph, &mut grads, b, grad_b);
+                if let Some(&d) = node.inputs.get(2) {
+                    accumulate_grad(&mut graph, &mut grads, d, grad_output);
+                }
             }
-            Op::MatMulAT => {
-                // C = A^T @ B  (A=[K,M], B=[K,N], C=[M,N])
-                // dA[k,m] = sum_n B[k,n]*dC[m,n] = B @ dC^T → MatMulBT(B, dC)
-                // dB[k,n] = sum_m A[k,m]*dC[m,n] = A @ dC   → MatMul(A, dC)
-                let a = node.inputs[0];
-                let b = node.inputs[1];
-                let wide_a = matrix_operand(&mut graph, &mut widened, a);
-                let wide_b = matrix_operand(&mut graph, &mut widened, b);
-                let grad_a = graph.matmul_bt(wide_b, matrix_grad);
-                let grad_b = graph.add_raw_node(
-                    Op::MatMul,
-                    vec![wide_a, matrix_grad],
-                    TensorType::f32(forward.nodes()[b as usize].ty.shape.clone()),
-                );
-                accumulate_grad(&mut graph, &mut grads, a, grad_a);
-                accumulate_grad(&mut graph, &mut grads, b, grad_b);
-            }
-            Op::MatMulBT => {
-                // C = A @ B^T  (A=[M,K], B=[N,K], C=[M,N])
-                // dA[m,k] = sum_n dC[m,n]*B[n,k] = dC @ B → MatMul(dC, B)
-                // dB[n,k] = sum_m dC[m,n]*A[m,k] = dC^T @ A → MatMulAT(dC, A)
-                let a = node.inputs[0];
-                let b = node.inputs[1];
-                let wide_a = matrix_operand(&mut graph, &mut widened, a);
-                let wide_b = matrix_operand(&mut graph, &mut widened, b);
-                let grad_a = graph.add_raw_node(
-                    Op::MatMul,
-                    vec![matrix_grad, wide_b],
-                    TensorType::f32(forward.nodes()[a as usize].ty.shape.clone()),
-                );
-                let grad_b = graph.matmul_at(matrix_grad, wide_a);
-                accumulate_grad(&mut graph, &mut grads, a, grad_a);
-                accumulate_grad(&mut graph, &mut grads, b, grad_b);
-            }
-            Op::BlockMatMul => {
-                let a = node.inputs[0];
-                let b = node.inputs[1];
-                let groups = graph.node(b).ty.shape[0];
-                let grad_a = graph.block_matmul_bt(grad_output, b);
-                let grad_b = graph.block_matmul_at(a, grad_output, groups);
-                accumulate_grad(&mut graph, &mut grads, a, grad_a);
-                accumulate_grad(&mut graph, &mut grads, b, grad_b);
-            }
-            Op::BlockMatMulAT { groups: _ } => {
-                let a = node.inputs[0];
-                let b = node.inputs[1];
-                let grad_a = graph.block_matmul_bt(b, grad_output);
-                let grad_b = graph.block_matmul(a, grad_output);
-                accumulate_grad(&mut graph, &mut grads, a, grad_a);
-                accumulate_grad(&mut graph, &mut grads, b, grad_b);
-            }
-            Op::BlockMatMulBT => {
-                let a = node.inputs[0];
-                let b = node.inputs[1];
-                let groups = graph.node(b).ty.shape[0];
-                let grad_a = graph.block_matmul(grad_output, b);
-                let grad_b = graph.block_matmul_at(grad_output, a, groups);
-                accumulate_grad(&mut graph, &mut grads, a, grad_a);
-                accumulate_grad(&mut graph, &mut grads, b, grad_b);
-            }
-            // C = A·B: dA = dC·Bᵀ, dB = Aᵀ·dC, per batch.
-            Op::BatchMatMul => {
+            Op::MatMul {
+                transpose,
+                batch: crate::graph::MatMulBatch::Blocked { groups },
+            } => {
                 let (a, b) = (node.inputs[0], node.inputs[1]);
-                let grad_a = graph.batch_matmul_bt(grad_output, b);
-                let grad_b = graph.batch_matmul_at(a, grad_output);
+                let (grad_a, grad_b) = match transpose {
+                    crate::graph::MatMulTranspose::None => (
+                        graph.block_matmul_bt(grad_output, b),
+                        graph.block_matmul_at(a, grad_output, groups),
+                    ),
+                    crate::graph::MatMulTranspose::A => (
+                        graph.block_matmul_bt(b, grad_output),
+                        graph.block_matmul(a, grad_output),
+                    ),
+                    crate::graph::MatMulTranspose::B => (
+                        graph.block_matmul(grad_output, b),
+                        graph.block_matmul_at(grad_output, a, groups),
+                    ),
+                };
                 accumulate_grad(&mut graph, &mut grads, a, grad_a);
                 accumulate_grad(&mut graph, &mut grads, b, grad_b);
             }
-            // C = Aᵀ·B: dA = B·dCᵀ, dB = A·dC.
-            Op::BatchMatMulAT => {
+            Op::MatMul {
+                transpose,
+                batch: crate::graph::MatMulBatch::Batched,
+            } => {
                 let (a, b) = (node.inputs[0], node.inputs[1]);
-                let grad_a = graph.batch_matmul_bt(b, grad_output);
-                let grad_b = graph.batch_matmul(a, grad_output);
-                accumulate_grad(&mut graph, &mut grads, a, grad_a);
-                accumulate_grad(&mut graph, &mut grads, b, grad_b);
-            }
-            // C = A·Bᵀ: dA = dC·B, dB = dCᵀ·A.
-            Op::BatchMatMulBT => {
-                let (a, b) = (node.inputs[0], node.inputs[1]);
-                let grad_a = graph.batch_matmul(grad_output, b);
-                let grad_b = graph.batch_matmul_at(grad_output, a);
+                let (grad_a, grad_b) = match transpose {
+                    crate::graph::MatMulTranspose::None => (
+                        graph.batch_matmul_bt(grad_output, b),
+                        graph.batch_matmul_at(a, grad_output),
+                    ),
+                    crate::graph::MatMulTranspose::A => (
+                        graph.batch_matmul_bt(b, grad_output),
+                        graph.batch_matmul(a, grad_output),
+                    ),
+                    crate::graph::MatMulTranspose::B => (
+                        graph.batch_matmul(grad_output, b),
+                        graph.batch_matmul_at(grad_output, a),
+                    ),
+                };
                 accumulate_grad(&mut graph, &mut grads, a, grad_a);
                 accumulate_grad(&mut graph, &mut grads, b, grad_b);
             }
@@ -755,69 +734,6 @@ fn differentiate_impl(forward: &Graph, bf16_gradients: bool) -> Graph {
                     rope_theta,
                 );
             }
-            // FusedMatMul*Add(a, b, d) = MatMul*(a, b) + d
-            // Backward: same as MatMul backward + Add backward (passthrough to d)
-            Op::FusedMatMulAdd => {
-                let (a, b, d) = (node.inputs[0], node.inputs[1], node.inputs[2]);
-                let wide_a = matrix_operand(&mut graph, &mut widened, a);
-                let wide_b = matrix_operand(&mut graph, &mut widened, b);
-                let grad_a = graph.matmul_bt(matrix_grad, wide_b);
-                let grad_b = graph.matmul_at(wide_a, matrix_grad);
-                accumulate_grad(&mut graph, &mut grads, a, grad_a);
-                accumulate_grad(&mut graph, &mut grads, b, grad_b);
-                accumulate_grad(&mut graph, &mut grads, d, grad_output);
-            }
-            Op::FusedMatMulATAdd => {
-                // C = A^T @ B + D  (A=[K,M], B=[K,N], D=[M,N])
-                // dA = B @ dC^T → MatMul(B, Transpose(dC))... actually:
-                // dA = dC @ B^T... no. For A^T @ B:
-                // dA_original = B @ grad^T, but A is [K,M] stored transposed.
-                // Simpler: treat as MatMulAT(a, b) + d
-                // d/da_col_j = sum_i(b[i,:] * grad[j,:]) = MatMul(grad_output^T, b)...
-                // Actually: for C = A^T @ B, dA = B @ C_grad^T and dB = A @ C_grad
-                // But A is the transposed operand. In our IR:
-                // MatMulAT has inputs [A, B] where A is [K, M] and B is [K, N]
-                // dL/dA = B @ (dL/dC)^T but in our convention...
-                // Just use the same pattern as MatMul backward for AT:
-                // C = A^T @ B: dA = MatMulBT(B, dC), dB = MatMul(A, dC)...
-                // Wait, need to think carefully.
-                // C[m,n] = sum_k A[k,m] * B[k,n]
-                // dA[k,m] = sum_n dC[m,n] * B[k,n] = (dC @ B^T)^T[k,m] = (B @ dC^T)[k,m]
-                //         = MatMulBT(B, Transpose(dC))? No...
-                // Actually: dA[k,m] = sum_n B[k,n] * dC[m,n] = B @ dC^T evaluated at [k,m]
-                //         = MatMul(B, dC^T) but that gives [K, M].
-                // Hmm, we have MatMulBT(X, Y) = X @ Y^T. So:
-                // dA = MatMulBT(B, dC) gives B[K,N] @ dC[M,N]^T = [K, M] ✓
-                // dB = MatMul(A, dC) gives A[K,M] @ dC[M,N] = [K, N] ✓
-                let (a, b, d) = (node.inputs[0], node.inputs[1], node.inputs[2]);
-                let wide_a = matrix_operand(&mut graph, &mut widened, a);
-                let wide_b = matrix_operand(&mut graph, &mut widened, b);
-                let grad_a = graph.matmul_bt(wide_b, matrix_grad);
-                let grad_b = graph.add_raw_node(
-                    Op::MatMul,
-                    vec![wide_a, matrix_grad],
-                    TensorType::f32(forward.nodes()[b as usize].ty.shape.clone()),
-                );
-                accumulate_grad(&mut graph, &mut grads, a, grad_a);
-                accumulate_grad(&mut graph, &mut grads, b, grad_b);
-                accumulate_grad(&mut graph, &mut grads, d, grad_output);
-            }
-            Op::FusedMatMulBTAdd => {
-                // C = A @ B^T + D  (A=[M,K], B=[N,K], D=[M,N])
-                // Same as MatMulBT backward + passthrough to D
-                let (a, b, d) = (node.inputs[0], node.inputs[1], node.inputs[2]);
-                let wide_a = matrix_operand(&mut graph, &mut widened, a);
-                let wide_b = matrix_operand(&mut graph, &mut widened, b);
-                let grad_a = graph.add_raw_node(
-                    Op::MatMul,
-                    vec![matrix_grad, wide_b],
-                    TensorType::f32(forward.nodes()[a as usize].ty.shape.clone()),
-                );
-                let grad_b = graph.matmul_at(matrix_grad, wide_a);
-                accumulate_grad(&mut graph, &mut grads, a, grad_a);
-                accumulate_grad(&mut graph, &mut grads, b, grad_b);
-                accumulate_grad(&mut graph, &mut grads, d, grad_output);
-            }
             // Leaf nodes
             Op::Input { .. }
             | Op::Parameter { .. }
@@ -1275,7 +1191,13 @@ fn differentiate_impl(forward: &Graph, bf16_gradients: bool) -> Graph {
         // ordinary unscheduled graphs and their kernel probes are unchanged.
         if let Some(spec) = node.matmul_impl {
             for gradient in &mut graph.nodes_mut()[gradient_start..] {
-                if matches!(gradient.op, Op::MatMul | Op::MatMulAT | Op::MatMulBT) {
+                if matches!(
+                    gradient.op,
+                    Op::MatMul {
+                        batch: crate::graph::MatMulBatch::Plain,
+                        ..
+                    }
+                ) {
                     gradient.matmul_impl = Some(spec);
                 }
             }
@@ -1517,7 +1439,16 @@ mod tests {
         let products: Vec<_> = diff
             .nodes()
             .iter()
-            .filter(|n| n.is_derivative && matches!(n.op, Op::MatMul | Op::MatMulAT | Op::MatMulBT))
+            .filter(|n| {
+                n.is_derivative
+                    && matches!(
+                        n.op,
+                        Op::MatMul {
+                            batch: crate::graph::MatMulBatch::Plain,
+                            ..
+                        }
+                    )
+            })
             .collect();
         assert!(products.len() >= 3);
         assert!(products.iter().all(|n| n.requires_full_precision));
@@ -1543,7 +1474,14 @@ mod tests {
             .nodes()
             .iter()
             .filter(|node| {
-                node.is_derivative && matches!(node.op, Op::MatMul | Op::MatMulAT | Op::MatMulBT)
+                node.is_derivative
+                    && matches!(
+                        node.op,
+                        Op::MatMul {
+                            batch: crate::graph::MatMulBatch::Plain,
+                            ..
+                        }
+                    )
             })
             .collect();
         assert!(!products.is_empty(), "extraction lost derivative origins");

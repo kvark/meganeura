@@ -1570,28 +1570,28 @@ mod tests {
         ];
 
         fn graph(layout: Layout, extents: [u32; 3]) -> crate::Graph {
-            use crate::graph::Op;
+            use crate::graph::{MatMulTranspose, Op};
             let [m, n, k] = extents.map(|extent| extent as usize);
             let mut g = crate::Graph::new();
             let addend = layout.has_addend().then(|| g.parameter("d", &[m, n]));
-            let (product, fused) = match layout {
+            let (product, transpose) = match layout {
                 Layout::Plain | Layout::PlainAdd => {
                     let (a, b) = (g.parameter("a", &[m, k]), g.parameter("b", &[k, n]));
-                    (g.matmul(a, b), Op::FusedMatMulAdd)
+                    (g.matmul(a, b), MatMulTranspose::None)
                 }
                 Layout::TransposedA | Layout::TransposedAAdd => {
                     let (a, b) = (g.parameter("a", &[k, m]), g.parameter("b", &[k, n]));
-                    (g.matmul_at(a, b), Op::FusedMatMulATAdd)
+                    (g.matmul_at(a, b), MatMulTranspose::A)
                 }
                 Layout::TransposedB | Layout::TransposedBAdd => {
                     let (a, b) = (g.parameter("a", &[m, k]), g.parameter("b", &[n, k]));
-                    (g.matmul_bt(a, b), Op::FusedMatMulBTAdd)
+                    (g.matmul_bt(a, b), MatMulTranspose::B)
                 }
             };
             if let Some(addend) = addend {
                 // The fused forms have no builder: the optimizer makes them.
                 let node = &mut g.nodes_mut()[product as usize];
-                node.op = fused;
+                node.op = Op::FusedMatMulAdd { transpose };
                 node.inputs.push(addend);
             }
             g.set_outputs(vec![product]);

@@ -492,7 +492,11 @@ fn pack_glu_matmul(
     );
     let m = graph.node(h).ty.shape[0];
     Some(graph.add_raw_node_with_flags(
-        if transposed { Op::MatMulBT } else { Op::MatMul },
+        if transposed {
+            Op::matmul_bt()
+        } else {
+            Op::matmul()
+        },
         vec![h, concat_w],
         TensorType::f32(vec![m, 2 * out_features]),
         requires_full_precision,
@@ -730,12 +734,27 @@ fn rule_graph(pack_swiglu: bool, tiles: bool) -> egglog::EGraph {
 /// match on, or `None` for generically-encoded ops.
 fn named_constructor(op: &Op) -> Option<&'static str> {
     Some(match *op {
-        Op::MatMul => "MatMul",
-        Op::MatMulAT => "MatMulAT",
-        Op::MatMulBT => "MatMulBT",
-        Op::FusedMatMulAdd => "FusedMatMulAdd",
-        Op::FusedMatMulATAdd => "FusedMatMulATAdd",
-        Op::FusedMatMulBTAdd => "FusedMatMulBTAdd",
+        Op::MatMul {
+            transpose: crate::graph::MatMulTranspose::None,
+            batch: crate::graph::MatMulBatch::Plain,
+        } => "MatMul",
+        Op::MatMul {
+            transpose: crate::graph::MatMulTranspose::A,
+            batch: crate::graph::MatMulBatch::Plain,
+        } => "MatMulAT",
+        Op::MatMul {
+            transpose: crate::graph::MatMulTranspose::B,
+            batch: crate::graph::MatMulBatch::Plain,
+        } => "MatMulBT",
+        Op::FusedMatMulAdd {
+            transpose: crate::graph::MatMulTranspose::None,
+        } => "FusedMatMulAdd",
+        Op::FusedMatMulAdd {
+            transpose: crate::graph::MatMulTranspose::A,
+        } => "FusedMatMulATAdd",
+        Op::FusedMatMulAdd {
+            transpose: crate::graph::MatMulTranspose::B,
+        } => "FusedMatMulBTAdd",
         Op::Add => "Add",
         Op::Mul => "Mul",
         Op::Relu => "Relu",
@@ -898,9 +917,15 @@ fn eclass_sizes(
             sizes.insert(value, node.ty.size_bytes() as u64);
         }
         let product = match node.op {
-            Op::FusedMatMulAdd => "MatMul",
-            Op::FusedMatMulATAdd => "MatMulAT",
-            Op::FusedMatMulBTAdd => "MatMulBT",
+            Op::FusedMatMulAdd {
+                transpose: crate::graph::MatMulTranspose::None,
+            } => "MatMul",
+            Op::FusedMatMulAdd {
+                transpose: crate::graph::MatMulTranspose::A,
+            } => "MatMulAT",
+            Op::FusedMatMulAdd {
+                transpose: crate::graph::MatMulTranspose::B,
+            } => "MatMulBT",
             _ => continue,
         };
         let inputs = node.inputs[..2]
@@ -1294,29 +1319,35 @@ impl Stamper<'_> {
         let (op, ty, label) = match matrix_family(name).unwrap_or(name) {
             "MatMul" => {
                 let (a, b) = (rank2(inputs[0])?, rank2(inputs[1])?);
-                (Op::MatMul, TensorType::f32(vec![a[0], b[1]]), None)
+                (Op::matmul(), TensorType::f32(vec![a[0], b[1]]), None)
             }
             "MatMulAT" => {
                 let (a, b) = (rank2(inputs[0])?, rank2(inputs[1])?);
-                (Op::MatMulAT, TensorType::f32(vec![a[1], b[1]]), None)
+                (Op::matmul_at(), TensorType::f32(vec![a[1], b[1]]), None)
             }
             "MatMulBT" => {
                 let (a, b) = (rank2(inputs[0])?, rank2(inputs[1])?);
-                (Op::MatMulBT, TensorType::f32(vec![a[0], b[0]]), None)
+                (Op::matmul_bt(), TensorType::f32(vec![a[0], b[0]]), None)
             }
             // The addend has the result shape by Add's own typing.
             "FusedMatMulAdd" => (
-                Op::FusedMatMulAdd,
+                Op::FusedMatMulAdd {
+                    transpose: crate::graph::MatMulTranspose::None,
+                },
                 ty_of(inputs[2]),
                 Some("MatMul+Add→FusedMatMulAdd"),
             ),
             "FusedMatMulATAdd" => (
-                Op::FusedMatMulATAdd,
+                Op::FusedMatMulAdd {
+                    transpose: crate::graph::MatMulTranspose::A,
+                },
                 ty_of(inputs[2]),
                 Some("MatMulAT+Add→FusedMatMulATAdd"),
             ),
             "FusedMatMulBTAdd" => (
-                Op::FusedMatMulBTAdd,
+                Op::FusedMatMulAdd {
+                    transpose: crate::graph::MatMulTranspose::B,
+                },
                 ty_of(inputs[2]),
                 Some("MatMulBT+Add→FusedMatMulBTAdd"),
             ),
@@ -1987,7 +2018,13 @@ mod tests {
             let opt = optimize(&g);
             let mut node = opt.node(opt.outputs()[0]);
             let mut links = 0;
-            while matches!(node.op, Op::MatMul) {
+            while matches!(
+                node.op,
+                Op::MatMul {
+                    transpose: crate::graph::MatMulTranspose::None,
+                    batch: crate::graph::MatMulBatch::Plain,
+                }
+            ) {
                 assert_eq!(node.inputs[1], w, "depth {depth}");
                 node = opt.node(node.inputs[0]);
                 links += 1;
@@ -2076,12 +2113,12 @@ mod tests {
         let _cel = g.cross_entropy_loss(mm, mm);
         // Backward ops are encoded too, not skipped.
         let at = g.add_raw_node(
-            Op::MatMulAT,
+            Op::matmul_at(),
             vec![x, x],
             crate::graph::TensorType::f32(vec![8, 8]),
         );
         let bt = g.add_raw_node(
-            Op::MatMulBT,
+            Op::matmul_bt(),
             vec![x, w],
             crate::graph::TensorType::f32(vec![4, 8]),
         );
@@ -2111,25 +2148,22 @@ mod tests {
             let w = g.parameter("w", &if orientation == 2 { [4, 8] } else { [8, 4] });
             let b = g.input("bias", &[4, 4]);
             let (mm, expected) = match orientation {
-                0 => (g.matmul(x, w), Op::FusedMatMulAdd),
-                1 => (g.matmul_at(x, w), Op::FusedMatMulATAdd),
-                _ => (g.matmul_bt(x, w), Op::FusedMatMulBTAdd),
+                0 => (g.matmul(x, w), crate::graph::MatMulTranspose::None),
+                1 => (g.matmul_at(x, w), crate::graph::MatMulTranspose::A),
+                _ => (g.matmul_bt(x, w), crate::graph::MatMulTranspose::B),
             };
             let out = g.add(mm, b);
             g.set_outputs(vec![out]);
 
             let (mut opt, report) = optimize_with_report(&g);
             let output_node = opt.node(opt.outputs()[0]);
-            assert_eq!(
-                std::mem::discriminant(&output_node.op),
-                std::mem::discriminant(&expected)
-            );
+            assert_eq!(output_node.op.dense_matmul(), Some((expected, true)));
             assert!(!report.fusions_applied.is_empty());
             for _ in 0..2 {
                 opt = optimize_with_report(&opt).0;
                 assert_eq!(
-                    std::mem::discriminant(&opt.node(opt.outputs()[0]).op),
-                    std::mem::discriminant(&expected)
+                    opt.node(opt.outputs()[0]).op.dense_matmul(),
+                    Some((expected, true))
                 );
             }
         }
@@ -2173,7 +2207,9 @@ mod tests {
                 assert!(
                     matches!(
                         optimized.node(optimized.outputs()[0]).op,
-                        Op::FusedMatMulAdd
+                        Op::FusedMatMulAdd {
+                            transpose: crate::graph::MatMulTranspose::None
+                        }
                     ),
                     "{mode:?}/{extraction_cost:?} did not select the fusion"
                 );
@@ -2243,8 +2279,9 @@ mod tests {
                         ));
                         let mm = opt.node(output.inputs[0]);
                         assert!(matches!(
-                            (&mm.op, transposed),
-                            (Op::MatMul, false) | (Op::MatMulBT, true)
+                            (mm.op.dense_matmul(), transposed),
+                            (Some((crate::graph::MatMulTranspose::None, false)), false)
+                                | (Some((crate::graph::MatMulTranspose::B, false)), true)
                         ));
                         assert_eq!(mm.ty.shape, [3, 14]);
                         let weight = opt.node(mm.inputs[1]);
@@ -2275,7 +2312,7 @@ mod tests {
         let w = g.parameter("w", &[4, 8]);
         let previous = g.input("previous", &[4, 4]);
         let bt = g.add_raw_node(
-            Op::MatMulBT,
+            Op::matmul_bt(),
             vec![grad, w],
             crate::graph::TensorType::f32(vec![4, 4]),
         );
@@ -2295,7 +2332,12 @@ mod tests {
         let output = opt.node(opt.outputs()[0]);
         assert!(matches!(output.op, Op::MeanAll));
         let fused = opt.node(output.inputs[0]);
-        assert!(matches!(fused.op, Op::FusedMatMulBTAdd));
+        assert!(matches!(
+            fused.op,
+            Op::FusedMatMulAdd {
+                transpose: crate::graph::MatMulTranspose::B
+            }
+        ));
         assert!(
             fused.id < output.id,
             "interior fusion {} must precede consumer {}",
@@ -2357,11 +2399,22 @@ mod tests {
 
         let opt = optimize(&g);
         let out0 = opt.node(opt.outputs()[0]);
-        assert!(matches!(out0.op, Op::FusedMatMulAdd));
+        assert!(matches!(
+            out0.op,
+            Op::FusedMatMulAdd {
+                transpose: crate::graph::MatMulTranspose::None
+            }
+        ));
         let out1 = opt.node(opt.outputs()[1]);
         assert!(matches!(out1.op, Op::Relu));
         // The shared MatMul must still be live for the Relu path.
-        assert!(matches!(opt.node(out1.inputs[0]).op, Op::MatMul));
+        assert!(matches!(
+            opt.node(out1.inputs[0]).op,
+            Op::MatMul {
+                transpose: crate::graph::MatMulTranspose::None,
+                batch: crate::graph::MatMulBatch::Plain,
+            }
+        ));
     }
 
     fn live_ops(g: &Graph) -> Vec<&Op> {

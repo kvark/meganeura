@@ -139,12 +139,13 @@ pub fn layout_graph(
     };
     if let Some(bias) = bias {
         let node = &mut g.nodes_mut()[y as usize];
-        node.op = [
-            Op::FusedMatMulAdd,
-            Op::FusedMatMulATAdd,
-            Op::FusedMatMulBTAdd,
-        ][layout]
-            .clone();
+        node.op = Op::FusedMatMulAdd {
+            transpose: [
+                meganeura::graph::MatMulTranspose::None,
+                meganeura::graph::MatMulTranspose::A,
+                meganeura::graph::MatMulTranspose::B,
+            ][layout],
+        };
         node.inputs.push(bias);
     }
     let y = if round {

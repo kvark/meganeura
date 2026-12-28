@@ -263,18 +263,8 @@ pub fn eval_node(
         Op::Constant { ref data } => data.iter().map(|&v| f64::from(v)).collect(),
         Op::Fill { value } => vec![f64::from(value); node.ty.num_elements()],
 
-        Op::MatMul
-        | Op::MatMulAT
-        | Op::MatMulBT
-        | Op::FusedMatMulAdd
-        | Op::FusedMatMulATAdd
-        | Op::FusedMatMulBTAdd
-        | Op::BlockMatMul
-        | Op::BlockMatMulAT { .. }
-        | Op::BlockMatMulBT
-        | Op::BatchMatMul
-        | Op::BatchMatMulAT
-        | Op::BatchMatMulBT
+        Op::MatMul { .. }
+        | Op::FusedMatMulAdd { .. }
         | Op::Add
         | Op::Mul
         | Op::Greater
@@ -552,18 +542,8 @@ fn custom_magnitude(
 fn is_multilinear(op: &Op) -> bool {
     matches!(
         *op,
-        Op::MatMul
-            | Op::MatMulAT
-            | Op::MatMulBT
-            | Op::FusedMatMulAdd
-            | Op::FusedMatMulATAdd
-            | Op::FusedMatMulBTAdd
-            | Op::BlockMatMul
-            | Op::BlockMatMulAT { .. }
-            | Op::BlockMatMulBT
-            | Op::BatchMatMul
-            | Op::BatchMatMulAT
-            | Op::BatchMatMulBT
+        Op::MatMul { .. }
+            | Op::FusedMatMulAdd { .. }
             | Op::Add
             | Op::SumAll
             | Op::MeanAll

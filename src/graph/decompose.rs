@@ -1612,7 +1612,13 @@ fn guesses(g: &Graph, root: NodeId) -> Vec<(Op, Vec<NodeId>)> {
                 if let Some(perm) = Some(unview(g, a))
                     && matches!(g.node(perm).op, Op::Permute { .. })
                     && let Some(product) = input(g, perm, 0).map(|p| unview(g, p))
-                    && matches!(g.node(product).op, Op::BatchMatMul)
+                    && matches!(
+                        g.node(product).op,
+                        Op::MatMul {
+                            transpose: super::MatMulTranspose::None,
+                            batch: super::MatMulBatch::Batched,
+                        }
+                    )
                 {
                     out.extend(attention_guess(g, product, Some(b)));
                 }
@@ -1781,7 +1787,10 @@ fn guesses(g: &Graph, root: NodeId) -> Vec<(Op, Vec<NodeId>)> {
                 let inner = unview(g, inner);
                 match g.node(inner).op {
                     Op::Concat { .. } => out.extend(rope_guess(g, inner)),
-                    Op::BatchMatMul => out.extend(attention_guess(g, inner, None)),
+                    Op::MatMul {
+                        transpose: super::MatMulTranspose::None,
+                        batch: super::MatMulBatch::Batched,
+                    } => out.extend(attention_guess(g, inner, None)),
                     _ => {}
                 }
             }

@@ -11,17 +11,7 @@ impl Graph {
     /// is currently a training policy: inference would re-round F32 parameters
     /// on every run until persistent BF16 parameter storage is implemented.
     pub fn into_bf16_matmuls(self) -> Self {
-        self.into_bf16_selected(|op| {
-            matches!(
-                op,
-                Op::MatMul
-                    | Op::MatMulAT
-                    | Op::MatMulBT
-                    | Op::FusedMatMulAdd
-                    | Op::FusedMatMulATAdd
-                    | Op::FusedMatMulBTAdd
-            )
-        })
+        self.into_bf16_selected(|op| op.dense_matmul().is_some())
     }
 
     /// Explicit BF16 convolution operands and stored results, with F32
@@ -194,7 +184,7 @@ mod tests {
         let matrices: Vec<_> = cast
             .nodes
             .iter()
-            .filter(|n| matches!(n.op, Op::MatMul))
+            .filter(|n| n.op.dense_matmul().is_some())
             .collect();
         assert_eq!(matrices.len(), 3);
         for matrix in &matrices[..2] {

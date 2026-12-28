@@ -191,6 +191,29 @@ pub enum PairwiseGradKind {
     RejectionDirections,
 }
 
+/// Which operand of a matrix product is transposed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum MatMulTranspose {
+    /// `A · B`.
+    None,
+    /// `Aᵀ · B`.
+    A,
+    /// `A · Bᵀ`.
+    B,
+}
+
+/// How outer dimensions map across an [`Op::MatMul`] product.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum MatMulBatch {
+    /// Single 2-D matrix product: `[M, K] × [K, N] → [M, N]`.
+    Plain,
+    /// Batch-major 3-D product: `[B, M, K] × [B, K, N] → [B, M, N]`.
+    Batched,
+    /// Interleaved column-block product with `groups` independent blocks:
+    /// `[M, G*K] × [G, K, N] → [M, G*N]` (or `[K, G*M]ᵀ × [K, G*N] → [G, M, N]`).
+    Blocked { groups: usize },
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Op {
     // Leaf nodes
@@ -210,25 +233,13 @@ pub enum Op {
     },
 
     // Binary
-    MatMul,
-    // MatMulAT: C = A^T @ B  (A stored as [K,M], B stored as [K,N], C is [M,N])
-    MatMulAT,
-    // MatMulBT: C = A @ B^T  (A stored as [M,K], B stored as [N,K], C is [M,N])
-    MatMulBT,
-    /// Independent column-block products: `[M, G*K] × [G, K, N] → [M, G*N]`.
-    BlockMatMul,
-    /// `[K, G*M]ᵀ × [K, G*N] → [G, M, N]`, independently per block.
-    BlockMatMulAT {
-        groups: usize,
+    /// General matrix product (`dot_general`): 2-D (`Plain`), batch-major
+    /// (`Batched`), or interleaved column-block (`Blocked`), with optional
+    /// transpose on one operand.
+    MatMul {
+        transpose: MatMulTranspose,
+        batch: MatMulBatch,
     },
-    /// `[M, G*K] × [G, N, K]ᵀ → [M, G*N]`, independently per block.
-    BlockMatMulBT,
-    /// Batch-major product: `[B, M, K] × [B, K, N] → [B, M, N]`.
-    BatchMatMul,
-    /// `[B, K, M]ᵀ × [B, K, N] → [B, M, N]`, per batch.
-    BatchMatMulAT,
-    /// `[B, M, K] × [B, N, K]ᵀ → [B, M, N]`, per batch.
-    BatchMatMulBT,
     Add,
     Mul,
 
@@ -367,12 +378,10 @@ pub enum Op {
     // Broadcast multiply: [M,N] * [N]
     BiasMul,
 
-    // Fused MatMul + Add: C = A × B + D (inputs: [a, b, d])
-    FusedMatMulAdd,
-    // Fused MatMulAT + Add: C = A^T × B + D (inputs: [a, b, d])
-    FusedMatMulATAdd,
-    // Fused MatMulBT + Add: C = A × B^T + D (inputs: [a, b, d])
-    FusedMatMulBTAdd,
+    /// Fused 2-D `MatMul + Add`: `C = op(A) × op(B) + D` (inputs: `[a, b, d]`).
+    FusedMatMulAdd {
+        transpose: MatMulTranspose,
+    },
 
     // Dead node (consumed by fusion, skip during compilation)
     Nop,
@@ -906,6 +915,43 @@ pub enum Op {
 }
 
 impl Op {
+    /// Plain 2-D `A · B`.
+    pub const fn matmul() -> Self {
+        Self::MatMul {
+            transpose: MatMulTranspose::None,
+            batch: MatMulBatch::Plain,
+        }
+    }
+
+    /// Plain 2-D `Aᵀ · B`.
+    pub const fn matmul_at() -> Self {
+        Self::MatMul {
+            transpose: MatMulTranspose::A,
+            batch: MatMulBatch::Plain,
+        }
+    }
+
+    /// Plain 2-D `A · Bᵀ`.
+    pub const fn matmul_bt() -> Self {
+        Self::MatMul {
+            transpose: MatMulTranspose::B,
+            batch: MatMulBatch::Plain,
+        }
+    }
+
+    /// Transpose and fused-add flag if this op is a 2-D dense matrix product
+    /// (`MatMulBatch::Plain` or `FusedMatMulAdd`).
+    pub const fn dense_matmul(&self) -> Option<(MatMulTranspose, bool)> {
+        match *self {
+            Self::MatMul {
+                transpose,
+                batch: MatMulBatch::Plain,
+            } => Some((transpose, false)),
+            Self::FusedMatMulAdd { transpose } => Some((transpose, true)),
+            _ => None,
+        }
+    }
+
     /// Remap any non-dataflow `NodeId` references stored directly inside an op
     /// payload (currently `MultiHeadAttnGrad{Q,K,V}::fwd_node`). Every pass
     /// that renumbers graph nodes must invoke this alongside remapping
@@ -1494,7 +1540,7 @@ impl Graph {
         assert_eq!(b_shape.len(), 2, "matmul requires 2D tensors");
         assert_eq!(a_shape[1], b_shape[0], "matmul inner dimensions must match");
         let ty = TensorType::f32(vec![a_shape[0], b_shape[1]]);
-        self.add_node(Op::MatMul, vec![a, b], ty)
+        self.add_node(Op::matmul(), vec![a, b], ty)
     }
 
     /// C = A^T @ B  (A is [K, M], B is [K, N], C is [M, N])
@@ -1506,7 +1552,7 @@ impl Graph {
         assert_eq!(b_shape.len(), 2);
         assert_eq!(a_shape[0], b_shape[0], "MatMulAT: K dimensions must match");
         let ty = TensorType::f32(vec![a_shape[1], b_shape[1]]);
-        self.add_node(Op::MatMulAT, vec![a, b], ty)
+        self.add_node(Op::matmul_at(), vec![a, b], ty)
     }
 
     /// C = A @ B^T  (A is [M, K], B is [N, K], C is [M, N])
@@ -1518,7 +1564,7 @@ impl Graph {
         assert_eq!(b_shape.len(), 2);
         assert_eq!(a_shape[1], b_shape[1], "MatMulBT: K dimensions must match");
         let ty = TensorType::f32(vec![a_shape[0], b_shape[0]]);
-        self.add_node(Op::MatMulBT, vec![a, b], ty)
+        self.add_node(Op::matmul_bt(), vec![a, b], ty)
     }
 
     /// Multiply independent column blocks without slicing or transposing storage.
@@ -1544,7 +1590,14 @@ impl Graph {
         assert_eq!(a_ty.shape[1] % groups, 0, "incomplete A blocks");
         assert_eq!(b_ty.shape[1] % groups, 0, "incomplete B blocks");
         let ty = TensorType::f32(vec![groups, a_ty.shape[1] / groups, b_ty.shape[1] / groups]);
-        self.add_node(Op::BlockMatMulAT { groups }, vec![a, b], ty)
+        self.add_node(
+            Op::MatMul {
+                transpose: MatMulTranspose::A,
+                batch: MatMulBatch::Blocked { groups },
+            },
+            vec![a, b],
+            ty,
+        )
     }
 
     /// Per-block weight-transposed product, used for block-input gradients.
@@ -1557,23 +1610,23 @@ impl Graph {
     /// One matrix product per batch: `[B, M, K] × [B, K, N] → [B, M, N]`.
     #[track_caller]
     pub fn batch_matmul(&mut self, a: NodeId, b: NodeId) -> NodeId {
-        self.batch_matmul_impl(a, b, Op::BatchMatMul)
+        self.batch_matmul_impl(a, b, MatMulTranspose::None)
     }
 
     /// `[B, K, M]ᵀ × [B, K, N] → [B, M, N]`, per batch.
     #[track_caller]
     pub fn batch_matmul_at(&mut self, a: NodeId, b: NodeId) -> NodeId {
-        self.batch_matmul_impl(a, b, Op::BatchMatMulAT)
+        self.batch_matmul_impl(a, b, MatMulTranspose::A)
     }
 
     /// `[B, M, K] × [B, N, K]ᵀ → [B, M, N]`, per batch.
     #[track_caller]
     pub fn batch_matmul_bt(&mut self, a: NodeId, b: NodeId) -> NodeId {
-        self.batch_matmul_impl(a, b, Op::BatchMatMulBT)
+        self.batch_matmul_impl(a, b, MatMulTranspose::B)
     }
 
     #[track_caller]
-    fn batch_matmul_impl(&mut self, a: NodeId, b: NodeId, op: Op) -> NodeId {
+    fn batch_matmul_impl(&mut self, a: NodeId, b: NodeId, transpose: MatMulTranspose) -> NodeId {
         let a_ty = &self.node(a).ty;
         let b_ty = &self.node(b).ty;
         assert_eq!(a_ty.dtype, DType::F32, "batch matmul requires F32");
@@ -1586,14 +1639,20 @@ impl Graph {
             );
         };
         assert_eq!(batch, b_batch, "batch matmul batch sizes differ");
-        let (m, k, n, b_k) = match op {
-            Op::BatchMatMul => (a0, a1, b1, b0),
-            Op::BatchMatMulAT => (a1, a0, b1, b0),
-            Op::BatchMatMulBT => (a0, a1, b0, b1),
-            _ => unreachable!(),
+        let (m, k, n, b_k) = match transpose {
+            MatMulTranspose::None => (a0, a1, b1, b0),
+            MatMulTranspose::A => (a1, a0, b1, b0),
+            MatMulTranspose::B => (a0, a1, b0, b1),
         };
         assert_eq!(k, b_k, "batch matmul inner dimensions differ");
-        self.add_node(op, vec![a, b], TensorType::f32(vec![batch, m, n]))
+        self.add_node(
+            Op::MatMul {
+                transpose,
+                batch: MatMulBatch::Batched,
+            },
+            vec![a, b],
+            TensorType::f32(vec![batch, m, n]),
+        )
     }
 
     #[track_caller]
@@ -1614,12 +1673,19 @@ impl Graph {
             "block widths differ"
         );
         let ty = TensorType::f32(vec![a_ty.shape[0], groups.checked_mul(columns).unwrap()]);
-        let op = if transpose_b {
-            Op::BlockMatMulBT
+        let transpose = if transpose_b {
+            MatMulTranspose::B
         } else {
-            Op::BlockMatMul
+            MatMulTranspose::None
         };
-        self.add_node(op, vec![a, b], ty)
+        self.add_node(
+            Op::MatMul {
+                transpose,
+                batch: MatMulBatch::Blocked { groups },
+            },
+            vec![a, b],
+            ty,
+        )
     }
 
     #[track_caller]
@@ -2533,11 +2599,12 @@ impl Graph {
                 let weight_operand = position == 1
                     && matches!(
                         node.op,
-                        Op::MatMul
-                            | Op::MatMulBT
-                            | Op::FusedMatMulAdd
-                            | Op::FusedMatMulBTAdd
-                            | Op::Embedding
+                        Op::MatMul {
+                            transpose: MatMulTranspose::None | MatMulTranspose::B,
+                            batch: MatMulBatch::Plain,
+                        } | Op::FusedMatMulAdd {
+                            transpose: MatMulTranspose::None | MatMulTranspose::B,
+                        } | Op::Embedding
                     );
                 if !weight_operand {
                     eligible[input as usize] = false;
@@ -3938,8 +4005,18 @@ mod tests {
             graph.matmul(x, already_half),
         ];
         for (name, op) in [
-            ("fused", super::Op::FusedMatMulAdd),
-            ("fused_bt", super::Op::FusedMatMulBTAdd),
+            (
+                "fused",
+                super::Op::FusedMatMulAdd {
+                    transpose: super::MatMulTranspose::None,
+                },
+            ),
+            (
+                "fused_bt",
+                super::Op::FusedMatMulAdd {
+                    transpose: super::MatMulTranspose::B,
+                },
+            ),
         ] {
             let weight = graph.parameter(name, &[8, 8]);
             outputs.push(graph.add_raw_node(

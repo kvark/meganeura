@@ -69,7 +69,12 @@ fn outlined_regions_get_egglog_saturation() {
 
         let count = |pred: fn(&Op) -> bool| opt.nodes().iter().filter(|n| pred(&n.op)).count();
         assert_eq!(
-            count(|op| matches!(op, Op::FusedMatMulAdd)),
+            count(|op| matches!(
+                op,
+                Op::FusedMatMulAdd {
+                    transpose: meganeura::graph::MatMulTranspose::None
+                }
+            )),
             layers,
             "one FusedMatMulAdd per layer"
         );
