@@ -46,15 +46,7 @@ impl Op {
                 Primitive
             }
             // `dot_general`, in each operand layout.
-            Op::MatMul
-            | Op::MatMulAT
-            | Op::MatMulBT
-            | Op::BlockMatMul
-            | Op::BlockMatMulAT { .. }
-            | Op::BlockMatMulBT
-            | Op::BatchMatMul
-            | Op::BatchMatMulAT
-            | Op::BatchMatMulBT => Primitive,
+            Op::MatMul { .. } => Primitive,
             // Elementwise math and comparison.
             Op::Add
             | Op::Mul
@@ -149,9 +141,7 @@ impl Op {
             | Op::NormalizeInnerSumGrad { .. }
             | Op::PairwiseGrad { .. }
             | Op::CrossEntropyLogitsGrad
-            | Op::FusedMatMulAdd
-            | Op::FusedMatMulATAdd
-            | Op::FusedMatMulBTAdd
+            | Op::FusedMatMulAdd { .. }
             | Op::Nop
             | Op::SwiGLUConcat
             | Op::SwiGLUConcatGrad

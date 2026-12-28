@@ -17,14 +17,6 @@ const TABLE: &[(&str, Coverage)] = &[
     ("Constant", Covered(".constant(")),
     ("Fill", Covered(".fill(")),
     ("MatMul", Covered(".matmul(")),
-    ("MatMulAT", Covered(".matmul_at(")),
-    ("MatMulBT", Covered(".matmul_bt(")),
-    ("BlockMatMul", Covered(".block_matmul(")),
-    ("BlockMatMulAT", Covered(".block_matmul_at(")),
-    ("BlockMatMulBT", Covered(".block_matmul_bt(")),
-    ("BatchMatMul", Covered(".batch_matmul(")),
-    ("BatchMatMulAT", Covered(".batch_matmul_at(")),
-    ("BatchMatMulBT", Covered(".batch_matmul_bt(")),
     ("Add", Covered(".add(")),
     ("Mul", Covered(".mul(")),
     ("Relu", Covered(".relu(")),
@@ -84,8 +76,6 @@ const TABLE: &[(&str, Coverage)] = &[
     ("BiasAdd", Covered(".bias_add(")),
     ("BiasMul", Covered(".bias_mul(")),
     ("FusedMatMulAdd", Covered("Op::FusedMatMulAdd")),
-    ("FusedMatMulATAdd", Covered("Op::FusedMatMulATAdd")),
-    ("FusedMatMulBTAdd", Covered("Op::FusedMatMulBTAdd")),
     ("Identity", Covered(".reshape(")),
     ("Materialize", Covered(".materialize(")),
     ("StopGradient", Covered(".stop_gradient(")),
@@ -214,7 +204,7 @@ fn op_variants() -> Vec<String> {
 fn every_op_is_covered() {
     let variants = op_variants();
     assert!(
-        variants.len() > 100,
+        variants.len() > 80,
         "parsed only {} variants",
         variants.len()
     );

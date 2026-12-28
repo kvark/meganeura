@@ -835,7 +835,12 @@ mod tests {
 
     fn has_fused_schedule(candidate: &super::Candidate, scheduled: bool) -> bool {
         candidate.graph.nodes().iter().any(|node| {
-            matches!(node.op, Op::FusedMatMulAdd) && node.matmul_impl.is_some() == scheduled
+            matches!(
+                node.op,
+                Op::FusedMatMulAdd {
+                    transpose: crate::graph::MatMulTranspose::None
+                }
+            ) && node.matmul_impl.is_some() == scheduled
         })
     }
 
@@ -844,7 +849,13 @@ mod tests {
             matches!(node.op, Op::Add)
                 && node.inputs.iter().any(|&id| {
                     let child = candidate.graph.node(id);
-                    matches!(child.op, Op::MatMul) && child.matmul_impl.is_some() == scheduled
+                    matches!(
+                        child.op,
+                        Op::MatMul {
+                            transpose: crate::graph::MatMulTranspose::None,
+                            batch: crate::graph::MatMulBatch::Plain,
+                        }
+                    ) && child.matmul_impl.is_some() == scheduled
                 })
         })
     }
@@ -998,7 +1009,7 @@ mod tests {
             let expected = graph
                 .nodes()
                 .iter()
-                .find(|n| matches!(n.op, Op::MatMul))
+                .find(|n| matches!(n.op, Op::MatMul { .. }))
                 .unwrap()
                 .matmul_impl;
             let loss = graph.mean_all(graph.outputs()[0]);
@@ -1008,7 +1019,13 @@ mod tests {
                 differentiated
                     .nodes()
                     .iter()
-                    .filter(|n| { matches!(n.op, Op::MatMul | Op::MatMulAT | Op::MatMulBT) })
+                    .filter(|n| matches!(
+                        n.op,
+                        Op::MatMul {
+                            batch: crate::graph::MatMulBatch::Plain,
+                            ..
+                        }
+                    ))
                     .all(|n| n.matmul_impl == expected),
                 "a scheduled contraction lost its derivative schedule"
             );
@@ -1049,15 +1066,28 @@ mod tests {
                     let products: Vec<_> = first
                         .nodes()
                         .iter()
-                        .filter(|n| matches!(n.op, Op::MatMul | Op::MatMulBT))
+                        .filter(|n| {
+                            matches!(
+                                n.op,
+                                Op::MatMul {
+                                    transpose: crate::graph::MatMulTranspose::None
+                                        | crate::graph::MatMulTranspose::B,
+                                    batch: crate::graph::MatMulBatch::Plain,
+                                }
+                            )
+                        })
                         .collect();
                     assert_eq!(products.len(), if packed { 1 } else { 2 });
                     assert!(products.iter().all(|n| n.matmul_impl.is_some()));
-                    assert!(
-                        products
-                            .iter()
-                            .all(|n| matches!(n.op, Op::MatMulBT) == transposed)
-                    );
+                    assert!(products.iter().all(|n| {
+                        matches!(
+                            n.op,
+                            Op::MatMul {
+                                transpose: crate::graph::MatMulTranspose::B,
+                                ..
+                            }
+                        ) == transposed
+                    }));
                 }
             }
         }
@@ -1079,11 +1109,12 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c.graph.node(c.graph.outputs()[0]).op, Op::Add))
         );
-        assert!(
-            choices
-                .iter()
-                .any(|c| matches!(c.graph.node(c.graph.outputs()[0]).op, Op::FusedMatMulAdd))
-        );
+        assert!(choices.iter().any(|c| matches!(
+            c.graph.node(c.graph.outputs()[0]).op,
+            Op::FusedMatMulAdd {
+                transpose: crate::graph::MatMulTranspose::None
+            }
+        )));
         assert!(
             choices
                 .iter()
@@ -1222,8 +1253,13 @@ mod tests {
                 .unwrap()
                 .id;
             candidate.graph.nodes().iter().any(|node| {
-                matches!(node.op, Op::MatMul)
-                    && node.matmul_impl.is_none()
+                matches!(
+                    node.op,
+                    Op::MatMul {
+                        transpose: crate::graph::MatMulTranspose::None,
+                        batch: crate::graph::MatMulBatch::Plain,
+                    }
+                ) && node.matmul_impl.is_none()
                     && node.inputs.contains(&untouched)
             })
         }));
@@ -1248,7 +1284,14 @@ mod tests {
                 .graph
                 .nodes()
                 .iter()
-                .filter(|node| matches!(node.op, Op::FusedMatMulAdd) && node.matmul_impl.is_some())
+                .filter(|node| {
+                    matches!(
+                        node.op,
+                        Op::FusedMatMulAdd {
+                            transpose: crate::graph::MatMulTranspose::None
+                        }
+                    ) && node.matmul_impl.is_some()
+                })
                 .count()
                 == region.count
         }));
@@ -1276,7 +1319,7 @@ mod tests {
             scheduled
                 .nodes()
                 .iter()
-                .filter(|node| matches!(node.op, Op::MatMul | Op::FusedMatMulAdd))
+                .filter(|node| node.op.dense_matmul().is_some())
                 .all(|node| node.matmul_impl.is_some())
         );
         // A precision split leaves no verified region for the caller to pass.

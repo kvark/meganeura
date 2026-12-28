@@ -20,17 +20,7 @@ const ARGMAX_CHUNK: u32 = 2048;
 /// typed cooperative kernel: any BF16 operand, or two F16 operands. `None`
 /// for ordinary products and other operations.
 fn typed_product_storage(graph: &Graph, node: &Node) -> Option<DType> {
-    if !matches!(
-        node.op,
-        Op::MatMul
-            | Op::MatMulAT
-            | Op::MatMulBT
-            | Op::FusedMatMulAdd
-            | Op::FusedMatMulATAdd
-            | Op::FusedMatMulBTAdd
-    ) {
-        return None;
-    }
+    node.op.dense_matmul()?;
     let [a, b] = [0, 1].map(|i| graph.node(node.inputs[i]).ty.dtype);
     if a == DType::BF16 || b == DType::BF16 {
         Some(DType::BF16)
@@ -68,33 +58,15 @@ impl<'a> Compiler<'a> {
                 assert!(
                     matches!(
                         node.op,
-                        Op::FromBF16
-                            | Op::Identity
-                            | Op::StopGradient
-                            | Op::MatMul
-                            | Op::MatMulAT
-                            | Op::MatMulBT
-                            | Op::FusedMatMulAdd
-                            | Op::FusedMatMulATAdd
-                            | Op::FusedMatMulBTAdd
-                            | Op::Conv2d { .. }
-                    ),
+                        Op::FromBF16 | Op::Identity | Op::StopGradient | Op::Conv2d { .. }
+                    ) || node.op.dense_matmul().is_some(),
                     "BF16 input to unsupported operation {:?}",
                     node.op
                 );
             }
             // Ordinary dense kernels honor reduced storage only in B, through
             // its `WeightFormat`. They would read any other operand as F32.
-            if matches!(
-                node.op,
-                Op::MatMul
-                    | Op::MatMulAT
-                    | Op::MatMulBT
-                    | Op::FusedMatMulAdd
-                    | Op::FusedMatMulATAdd
-                    | Op::FusedMatMulBTAdd
-            ) && typed_product_storage(graph, node).is_none()
-            {
+            if node.op.dense_matmul().is_some() && typed_product_storage(graph, node).is_none() {
                 let left = graph.node(node.inputs[0]).ty.dtype;
                 assert_eq!(
                     left,
@@ -961,14 +933,14 @@ impl<'a> Compiler<'a> {
     /// layout admits.
     fn emit_dense_matmul(&mut self, node: &Node, out_buf: BufferRef) {
         use crate::kernels::matmul::Layout;
-        let layout = match node.op {
-            Op::MatMul => Layout::Plain,
-            Op::FusedMatMulAdd => Layout::PlainAdd,
-            Op::MatMulAT => Layout::TransposedA,
-            Op::FusedMatMulATAdd => Layout::TransposedAAdd,
-            Op::MatMulBT => Layout::TransposedB,
-            Op::FusedMatMulBTAdd => Layout::TransposedBAdd,
-            _ => unreachable!("{:?} is not a dense product", node.op),
+        let layout = match node.op.dense_matmul() {
+            Some((crate::graph::MatMulTranspose::None, false)) => Layout::Plain,
+            Some((crate::graph::MatMulTranspose::None, true)) => Layout::PlainAdd,
+            Some((crate::graph::MatMulTranspose::A, false)) => Layout::TransposedA,
+            Some((crate::graph::MatMulTranspose::A, true)) => Layout::TransposedAAdd,
+            Some((crate::graph::MatMulTranspose::B, false)) => Layout::TransposedB,
+            Some((crate::graph::MatMulTranspose::B, true)) => Layout::TransposedBAdd,
+            None => unreachable!("{:?} is not a dense product", node.op),
         };
         let a = self.get_buffer(node.inputs[0]);
         let mut input_buffers = vec![a, self.get_buffer(node.inputs[1])];
@@ -1090,9 +1062,9 @@ impl<'a> Compiler<'a> {
             );
             let a = &self.graph.node(node.inputs[0]).ty.shape;
             let b = &self.graph.node(node.inputs[1]).ty.shape;
-            let transpose_a = matches!(node.op, Op::MatMulAT | Op::FusedMatMulATAdd);
-            let transpose_b = matches!(node.op, Op::MatMulBT | Op::FusedMatMulBTAdd);
-            let addend = node.inputs.len() == 3;
+            let (transpose, addend) = node.op.dense_matmul().expect("dense product");
+            let transpose_a = transpose == crate::graph::MatMulTranspose::A;
+            let transpose_b = transpose == crate::graph::MatMulTranspose::B;
             if addend {
                 assert_eq!(self.graph.node(node.inputs[2]).ty.dtype, DType::F32);
             }
@@ -1115,14 +1087,25 @@ impl<'a> Compiler<'a> {
             } else {
                 crate::kernels::matmul::matrix_splits(m, n, k)
             };
-            let layout = match node.op {
-                Op::MatMul => crate::kernels::matmul::Layout::Plain,
-                Op::MatMulAT => crate::kernels::matmul::Layout::TransposedA,
-                Op::MatMulBT => crate::kernels::matmul::Layout::TransposedB,
-                Op::FusedMatMulAdd => crate::kernels::matmul::Layout::PlainAdd,
-                Op::FusedMatMulATAdd => crate::kernels::matmul::Layout::TransposedAAdd,
-                Op::FusedMatMulBTAdd => crate::kernels::matmul::Layout::TransposedBAdd,
-                _ => unreachable!(),
+            let layout = match (transpose, addend) {
+                (crate::graph::MatMulTranspose::None, false) => {
+                    crate::kernels::matmul::Layout::Plain
+                }
+                (crate::graph::MatMulTranspose::A, false) => {
+                    crate::kernels::matmul::Layout::TransposedA
+                }
+                (crate::graph::MatMulTranspose::B, false) => {
+                    crate::kernels::matmul::Layout::TransposedB
+                }
+                (crate::graph::MatMulTranspose::None, true) => {
+                    crate::kernels::matmul::Layout::PlainAdd
+                }
+                (crate::graph::MatMulTranspose::A, true) => {
+                    crate::kernels::matmul::Layout::TransposedAAdd
+                }
+                (crate::graph::MatMulTranspose::B, true) => {
+                    crate::kernels::matmul::Layout::TransposedBAdd
+                }
             };
             let types = crate::codegen::MatrixTypes::reduced(storage);
             let product = crate::kernels::matmul::Product {
@@ -1203,19 +1186,18 @@ impl<'a> Compiler<'a> {
                 });
             }
 
-            Op::MatMul
-            | Op::MatMulAT
-            | Op::MatMulBT
-            | Op::FusedMatMulAdd
-            | Op::FusedMatMulATAdd
-            | Op::FusedMatMulBTAdd => self.emit_dense_matmul(node, out_buf),
+            Op::MatMul {
+                batch: crate::graph::MatMulBatch::Plain,
+                ..
+            }
+            | Op::FusedMatMulAdd { .. } => self.emit_dense_matmul(node, out_buf),
 
-            Op::BlockMatMul
-            | Op::BlockMatMulAT { .. }
-            | Op::BlockMatMulBT
-            | Op::BatchMatMul
-            | Op::BatchMatMulAT
-            | Op::BatchMatMulBT => {
+            Op::MatMul {
+                transpose,
+                batch:
+                    batch @ (crate::graph::MatMulBatch::Blocked { .. }
+                    | crate::graph::MatMulBatch::Batched),
+            } => {
                 let a = self.get_buffer(node.inputs[0]);
                 let b = self.get_buffer(node.inputs[1]);
                 let a_ty = &self.graph.node(node.inputs[0]).ty;
@@ -1233,52 +1215,61 @@ impl<'a> Compiler<'a> {
                         "block tensor exceeds shader index range"
                     );
                 }
-                let (shader, groups, m, n, k) = match node.op {
-                    Op::BlockMatMul => (
+                let (shader, groups, m, n, k) = match (batch, transpose) {
+                    (
+                        crate::graph::MatMulBatch::Blocked { groups },
+                        crate::graph::MatMulTranspose::None,
+                    ) => (
                         ShaderEntry::BlockMatMul,
-                        b_ty.shape[0],
+                        groups,
                         a_ty.shape[0],
                         b_ty.shape[2],
                         b_ty.shape[1],
                     ),
-                    Op::BlockMatMulAT { groups } => (
+                    (
+                        crate::graph::MatMulBatch::Blocked { groups },
+                        crate::graph::MatMulTranspose::A,
+                    ) => (
                         ShaderEntry::BlockMatMulAT,
                         groups,
                         a_ty.shape[1] / groups,
                         b_ty.shape[1] / groups,
                         a_ty.shape[0],
                     ),
-                    Op::BlockMatMulBT => (
+                    (
+                        crate::graph::MatMulBatch::Blocked { groups },
+                        crate::graph::MatMulTranspose::B,
+                    ) => (
                         ShaderEntry::BlockMatMulBT,
-                        b_ty.shape[0],
+                        groups,
                         a_ty.shape[0],
                         b_ty.shape[1],
                         b_ty.shape[2],
                     ),
                     // The output is `[B, M, N]` and the reduction runs along
                     // the side of `a` that does not land in the output.
-                    Op::BatchMatMul => (
+                    (crate::graph::MatMulBatch::Batched, crate::graph::MatMulTranspose::None) => (
                         ShaderEntry::BatchMatMul,
                         node.ty.shape[0],
                         node.ty.shape[1],
                         node.ty.shape[2],
                         a_ty.shape[2],
                     ),
-                    Op::BatchMatMulAT => (
+                    (crate::graph::MatMulBatch::Batched, crate::graph::MatMulTranspose::A) => (
                         ShaderEntry::BatchMatMulAT,
                         node.ty.shape[0],
                         node.ty.shape[1],
                         node.ty.shape[2],
                         a_ty.shape[1],
                     ),
-                    Op::BatchMatMulBT => (
+                    (crate::graph::MatMulBatch::Batched, crate::graph::MatMulTranspose::B) => (
                         ShaderEntry::BatchMatMulBT,
                         node.ty.shape[0],
                         node.ty.shape[1],
                         node.ty.shape[2],
                         a_ty.shape[2],
                     ),
-                    _ => unreachable!(),
+                    (crate::graph::MatMulBatch::Plain, _) => unreachable!(),
                 };
                 let [m, n, k, groups] = [m, n, k, groups].map(|d| u32::try_from(d).unwrap());
                 assert!(

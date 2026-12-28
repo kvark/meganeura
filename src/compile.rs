@@ -4766,7 +4766,9 @@ mod tests {
             if add {
                 let bias = graph.input("bias", &[1, n]);
                 let node = &mut graph.nodes_mut()[y as usize];
-                node.op = Op::FusedMatMulAdd;
+                node.op = Op::FusedMatMulAdd {
+                    transpose: crate::graph::MatMulTranspose::None,
+                };
                 node.inputs.push(bias);
             }
             graph.set_outputs(vec![y]);
@@ -4822,7 +4824,9 @@ mod tests {
                     if add {
                         let bias = graph.input(&format!("bias_{b}"), &[1, 36]);
                         let node = &mut graph.nodes_mut()[y as usize];
-                        node.op = Op::FusedMatMulAdd;
+                        node.op = Op::FusedMatMulAdd {
+                            transpose: crate::graph::MatMulTranspose::None,
+                        };
                         node.inputs.push(bias);
                     }
                     y
@@ -6002,7 +6006,9 @@ mod tests {
         let bias = graph.parameter_f16("bias", &[4, 4]);
         let y = graph.matmul(a, b);
         let node = &mut graph.nodes_mut()[y as usize];
-        node.op = Op::FusedMatMulAdd;
+        node.op = Op::FusedMatMulAdd {
+            transpose: crate::graph::MatMulTranspose::None,
+        };
         node.inputs.push(bias);
         graph.set_outputs(vec![y]);
         compile(&graph);
