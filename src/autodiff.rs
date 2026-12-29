@@ -1,4 +1,6 @@
-use crate::graph::{DType, Graph, NodeId, Op, PairwiseGradKind, TensorType};
+use crate::graph::{
+    DType, Graph, MatMulBatch, MatMulTranspose, NodeId, Op, PairwiseGradKind, TensorType,
+};
 use std::collections::HashMap;
 
 fn gradient_operand(
@@ -115,7 +117,7 @@ fn differentiate_impl(forward: &Graph, bf16_gradients: bool) -> Graph {
         match node.op {
             Op::MatMul {
                 transpose,
-                batch: crate::graph::MatMulBatch::Plain,
+                batch: MatMulBatch::Plain,
             }
             | Op::FusedMatMulAdd { transpose } => {
                 let a = node.inputs[0];
@@ -124,12 +126,12 @@ fn differentiate_impl(forward: &Graph, bf16_gradients: bool) -> Graph {
                 let wide_b = matrix_operand(&mut graph, &mut widened, b);
                 let (grad_a, grad_b) = match transpose {
                     // C = A @ B: dA = dC @ B^T, dB = A^T @ dC
-                    crate::graph::MatMulTranspose::None => (
+                    MatMulTranspose::None => (
                         graph.matmul_bt(matrix_grad, wide_b),
                         graph.matmul_at(wide_a, matrix_grad),
                     ),
                     // C = A^T @ B: dA = B @ dC^T, dB = A @ dC
-                    crate::graph::MatMulTranspose::A => (
+                    MatMulTranspose::A => (
                         graph.matmul_bt(wide_b, matrix_grad),
                         graph.add_raw_node(
                             Op::matmul(),
@@ -138,7 +140,7 @@ fn differentiate_impl(forward: &Graph, bf16_gradients: bool) -> Graph {
                         ),
                     ),
                     // C = A @ B^T: dA = dC @ B, dB = dC^T @ A
-                    crate::graph::MatMulTranspose::B => (
+                    MatMulTranspose::B => (
                         graph.add_raw_node(
                             Op::matmul(),
                             vec![matrix_grad, wide_b],
@@ -155,19 +157,19 @@ fn differentiate_impl(forward: &Graph, bf16_gradients: bool) -> Graph {
             }
             Op::MatMul {
                 transpose,
-                batch: crate::graph::MatMulBatch::Blocked { groups },
+                batch: MatMulBatch::Blocked { groups },
             } => {
                 let (a, b) = (node.inputs[0], node.inputs[1]);
                 let (grad_a, grad_b) = match transpose {
-                    crate::graph::MatMulTranspose::None => (
+                    MatMulTranspose::None => (
                         graph.block_matmul_bt(grad_output, b),
                         graph.block_matmul_at(a, grad_output, groups),
                     ),
-                    crate::graph::MatMulTranspose::A => (
+                    MatMulTranspose::A => (
                         graph.block_matmul_bt(b, grad_output),
                         graph.block_matmul(a, grad_output),
                     ),
-                    crate::graph::MatMulTranspose::B => (
+                    MatMulTranspose::B => (
                         graph.block_matmul(grad_output, b),
                         graph.block_matmul_at(grad_output, a, groups),
                     ),
@@ -177,19 +179,19 @@ fn differentiate_impl(forward: &Graph, bf16_gradients: bool) -> Graph {
             }
             Op::MatMul {
                 transpose,
-                batch: crate::graph::MatMulBatch::Batched,
+                batch: MatMulBatch::Batched,
             } => {
                 let (a, b) = (node.inputs[0], node.inputs[1]);
                 let (grad_a, grad_b) = match transpose {
-                    crate::graph::MatMulTranspose::None => (
+                    MatMulTranspose::None => (
                         graph.batch_matmul_bt(grad_output, b),
                         graph.batch_matmul_at(a, grad_output),
                     ),
-                    crate::graph::MatMulTranspose::A => (
+                    MatMulTranspose::A => (
                         graph.batch_matmul_bt(b, grad_output),
                         graph.batch_matmul(a, grad_output),
                     ),
-                    crate::graph::MatMulTranspose::B => (
+                    MatMulTranspose::B => (
                         graph.batch_matmul(grad_output, b),
                         graph.batch_matmul_at(grad_output, a),
                     ),
@@ -1194,7 +1196,7 @@ fn differentiate_impl(forward: &Graph, bf16_gradients: bool) -> Graph {
                 if matches!(
                     gradient.op,
                     Op::MatMul {
-                        batch: crate::graph::MatMulBatch::Plain,
+                        batch: MatMulBatch::Plain,
                         ..
                     }
                 ) {
@@ -1444,7 +1446,7 @@ mod tests {
                     && matches!(
                         n.op,
                         Op::MatMul {
-                            batch: crate::graph::MatMulBatch::Plain,
+                            batch: MatMulBatch::Plain,
                             ..
                         }
                     )
@@ -1478,7 +1480,7 @@ mod tests {
                     && matches!(
                         node.op,
                         Op::MatMul {
-                            batch: crate::graph::MatMulBatch::Plain,
+                            batch: MatMulBatch::Plain,
                             ..
                         }
                     )

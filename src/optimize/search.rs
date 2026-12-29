@@ -619,7 +619,10 @@ fn segment_candidates(
 #[cfg(test)]
 mod tests {
     use super::candidates;
-    use crate::{Graph, graph::Op};
+    use crate::{
+        Graph,
+        graph::{DenseProduct, MatMulBatch, MatMulTranspose, Op},
+    };
 
     #[test]
     fn native_attention_equalities_preserve_defaults_and_independent_gradients() {
@@ -833,14 +836,18 @@ mod tests {
         }
     }
 
+    const PLAIN: DenseProduct = DenseProduct {
+        transpose: MatMulTranspose::None,
+        addend: false,
+    };
+    const PLAIN_ADD: DenseProduct = DenseProduct {
+        transpose: MatMulTranspose::None,
+        addend: true,
+    };
+
     fn has_fused_schedule(candidate: &super::Candidate, scheduled: bool) -> bool {
         candidate.graph.nodes().iter().any(|node| {
-            matches!(
-                node.op,
-                Op::FusedMatMulAdd {
-                    transpose: crate::graph::MatMulTranspose::None
-                }
-            ) && node.matmul_impl.is_some() == scheduled
+            node.op.dense_matmul() == Some(PLAIN_ADD) && node.matmul_impl.is_some() == scheduled
         })
     }
 
@@ -849,13 +856,8 @@ mod tests {
             matches!(node.op, Op::Add)
                 && node.inputs.iter().any(|&id| {
                     let child = candidate.graph.node(id);
-                    matches!(
-                        child.op,
-                        Op::MatMul {
-                            transpose: crate::graph::MatMulTranspose::None,
-                            batch: crate::graph::MatMulBatch::Plain,
-                        }
-                    ) && child.matmul_impl.is_some() == scheduled
+                    child.op.dense_matmul() == Some(PLAIN)
+                        && child.matmul_impl.is_some() == scheduled
                 })
         })
     }
@@ -1022,7 +1024,7 @@ mod tests {
                     .filter(|n| matches!(
                         n.op,
                         Op::MatMul {
-                            batch: crate::graph::MatMulBatch::Plain,
+                            batch: MatMulBatch::Plain,
                             ..
                         }
                     ))
@@ -1070,24 +1072,23 @@ mod tests {
                             matches!(
                                 n.op,
                                 Op::MatMul {
-                                    transpose: crate::graph::MatMulTranspose::None
-                                        | crate::graph::MatMulTranspose::B,
-                                    batch: crate::graph::MatMulBatch::Plain,
+                                    batch: MatMulBatch::Plain,
+                                    ..
                                 }
                             )
                         })
                         .collect();
                     assert_eq!(products.len(), if packed { 1 } else { 2 });
                     assert!(products.iter().all(|n| n.matmul_impl.is_some()));
-                    assert!(products.iter().all(|n| {
-                        matches!(
-                            n.op,
-                            Op::MatMul {
-                                transpose: crate::graph::MatMulTranspose::B,
-                                ..
-                            }
-                        ) == transposed
-                    }));
+                    let want = DenseProduct {
+                        transpose: if transposed {
+                            MatMulTranspose::B
+                        } else {
+                            MatMulTranspose::None
+                        },
+                        addend: false,
+                    };
+                    assert!(products.iter().all(|n| n.op.dense_matmul() == Some(want)));
                 }
             }
         }
@@ -1109,12 +1110,11 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c.graph.node(c.graph.outputs()[0]).op, Op::Add))
         );
-        assert!(choices.iter().any(|c| matches!(
-            c.graph.node(c.graph.outputs()[0]).op,
-            Op::FusedMatMulAdd {
-                transpose: crate::graph::MatMulTranspose::None
-            }
-        )));
+        assert!(
+            choices
+                .iter()
+                .any(|c| c.graph.node(c.graph.outputs()[0]).op.dense_matmul() == Some(PLAIN_ADD))
+        );
         assert!(
             choices
                 .iter()
@@ -1253,13 +1253,8 @@ mod tests {
                 .unwrap()
                 .id;
             candidate.graph.nodes().iter().any(|node| {
-                matches!(
-                    node.op,
-                    Op::MatMul {
-                        transpose: crate::graph::MatMulTranspose::None,
-                        batch: crate::graph::MatMulBatch::Plain,
-                    }
-                ) && node.matmul_impl.is_none()
+                node.op.dense_matmul() == Some(PLAIN)
+                    && node.matmul_impl.is_none()
                     && node.inputs.contains(&untouched)
             })
         }));
@@ -1285,12 +1280,7 @@ mod tests {
                 .nodes()
                 .iter()
                 .filter(|node| {
-                    matches!(
-                        node.op,
-                        Op::FusedMatMulAdd {
-                            transpose: crate::graph::MatMulTranspose::None
-                        }
-                    ) && node.matmul_impl.is_some()
+                    node.op.dense_matmul() == Some(PLAIN_ADD) && node.matmul_impl.is_some()
                 })
                 .count()
                 == region.count

@@ -1,7 +1,7 @@
 //! Elementwise, contraction, reduction, loss, gather and layout ops.
 
 use super::{Error, Tensor};
-use crate::graph::{Node, Op};
+use crate::graph::{MatMulBatch, MatMulTranspose, Node, Op};
 use std::borrow;
 
 fn invalid(node: &Node, reason: impl Into<String>) -> Error {
@@ -150,7 +150,7 @@ fn contract(
 
 fn matmul_kind(
     node: &Node,
-    transpose: crate::graph::MatMulTranspose,
+    transpose: MatMulTranspose,
     a: &Tensor,
     b: &Tensor,
 ) -> Result<Vec<f64>, Error> {
@@ -160,7 +160,7 @@ fn matmul_kind(
     let (a0, a1) = (a.shape[0], a.shape[1]);
     let (b0, b1) = (b.shape[0], b.shape[1]);
     let out = match transpose {
-        crate::graph::MatMulTranspose::None => {
+        MatMulTranspose::None => {
             if a1 != b0 {
                 return Err(invalid(node, "inner dimensions differ"));
             }
@@ -172,7 +172,7 @@ fn matmul_kind(
                 |p, j| b.data[p * b1 + j],
             )
         }
-        crate::graph::MatMulTranspose::A => {
+        MatMulTranspose::A => {
             if a0 != b0 {
                 return Err(invalid(node, "inner dimensions differ"));
             }
@@ -184,7 +184,7 @@ fn matmul_kind(
                 |p, j| b.data[p * b1 + j],
             )
         }
-        crate::graph::MatMulTranspose::B => {
+        MatMulTranspose::B => {
             if a1 != b1 {
                 return Err(invalid(node, "inner dimensions differ"));
             }
@@ -200,12 +200,20 @@ fn matmul_kind(
     Ok(out)
 }
 
-fn block_matmul(node: &Node, a: &Tensor, b: &Tensor, transpose_b: bool) -> Result<Vec<f64>, Error> {
+fn block_matmul(
+    node: &Node,
+    a: &Tensor,
+    b: &Tensor,
+    groups: usize,
+    transpose_b: bool,
+) -> Result<Vec<f64>, Error> {
     if a.shape.len() != 2 || b.shape.len() != 3 {
         return Err(invalid(node, "block matmul needs 2D A and 3D B"));
     }
     let m = a.shape[0];
-    let groups = b.shape[0];
+    if groups != b.shape[0] {
+        return Err(invalid(node, "block matmul groups differ from B.shape[0]"));
+    }
     let (k, n) = if transpose_b {
         (b.shape[2], b.shape[1])
     } else {
@@ -237,7 +245,7 @@ fn block_matmul(node: &Node, a: &Tensor, b: &Tensor, transpose_b: bool) -> Resul
 /// One `matmul_kind` per batch, with the batch op's transposition.
 fn batch_matmul(
     node: &Node,
-    transpose: crate::graph::MatMulTranspose,
+    transpose: MatMulTranspose,
     a: &Tensor,
     b: &Tensor,
 ) -> Result<Vec<f64>, Error> {
@@ -420,7 +428,7 @@ pub(super) fn eval(node: &Node, ins: &[&Tensor]) -> Result<Vec<f64>, Error> {
     let out = match node.op {
         Op::MatMul {
             transpose,
-            batch: crate::graph::MatMulBatch::Plain,
+            batch: MatMulBatch::Plain,
         } => matmul_kind(node, transpose, arg(0)?, arg(1)?)?,
         Op::FusedMatMulAdd { transpose } => {
             let product = matmul_kind(node, transpose, arg(0)?, arg(1)?)?;
@@ -442,20 +450,20 @@ pub(super) fn eval(node: &Node, ins: &[&Tensor]) -> Result<Vec<f64>, Error> {
             }
         }
         Op::MatMul {
-            transpose: crate::graph::MatMulTranspose::None,
-            batch: crate::graph::MatMulBatch::Blocked { .. },
-        } => block_matmul(node, arg(0)?, arg(1)?, false)?,
+            transpose: MatMulTranspose::None,
+            batch: MatMulBatch::Blocked { groups },
+        } => block_matmul(node, arg(0)?, arg(1)?, groups, false)?,
         Op::MatMul {
-            transpose: crate::graph::MatMulTranspose::B,
-            batch: crate::graph::MatMulBatch::Blocked { .. },
-        } => block_matmul(node, arg(0)?, arg(1)?, true)?,
+            transpose: MatMulTranspose::B,
+            batch: MatMulBatch::Blocked { groups },
+        } => block_matmul(node, arg(0)?, arg(1)?, groups, true)?,
         Op::MatMul {
-            transpose: crate::graph::MatMulTranspose::A,
-            batch: crate::graph::MatMulBatch::Blocked { groups },
+            transpose: MatMulTranspose::A,
+            batch: MatMulBatch::Blocked { groups },
         } => block_matmul_at(node, arg(0)?, arg(1)?, groups)?,
         Op::MatMul {
             transpose,
-            batch: crate::graph::MatMulBatch::Batched,
+            batch: MatMulBatch::Batched,
         } => batch_matmul(node, transpose, arg(0)?, arg(1)?)?,
 
         Op::Add => zip(node, arg(0)?, arg(1)?, |a, b| a + b)?,

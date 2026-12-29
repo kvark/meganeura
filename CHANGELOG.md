@@ -1,5 +1,13 @@
 # Unreleased
 
+- The twelve matrix-multiply `Op` variants (`MatMul`, `MatMulAT`, `MatMulBT`,
+  `BlockMatMul`, `BlockMatMulAT`, `BlockMatMulBT`, `BatchMatMul`,
+  `BatchMatMulAT`, `BatchMatMulBT`, `FusedMatMulAdd`, `FusedMatMulATAdd`,
+  `FusedMatMulBTAdd`) are unified into `Op::MatMul { transpose, batch }` and
+  `Op::FusedMatMulAdd { transpose }`, using `MatMulTranspose` and
+  `MatMulBatch`. Existing `Graph` builders (`matmul*`, `block_matmul*`,
+  `batch_matmul*`) are unchanged.
+
 - A GGUF model whose `token_embd.weight` is Q6_K (Qwen3 Q4_0 and Q4_K_M,
   Gemma 4) keeps the table packed instead of widening it to f16.
   `Graph::embedding_q6k` gathers from it, and a tied output head multiplies

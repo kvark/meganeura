@@ -69,25 +69,11 @@ fn contractions() {
         },
         |_| {},
     );
+    use meganeura::graph::MatMulTranspose;
     for (op, ty) in [
-        (
-            Op::FusedMatMulAdd {
-                transpose: meganeura::graph::MatMulTranspose::None,
-            },
-            [3, 4, 4, 5],
-        ),
-        (
-            Op::FusedMatMulAdd {
-                transpose: meganeura::graph::MatMulTranspose::A,
-            },
-            [4, 3, 4, 5],
-        ),
-        (
-            Op::FusedMatMulAdd {
-                transpose: meganeura::graph::MatMulTranspose::B,
-            },
-            [3, 4, 5, 4],
-        ),
+        (Op::fused_matmul_add(MatMulTranspose::None), [3, 4, 4, 5]),
+        (Op::fused_matmul_add(MatMulTranspose::A), [4, 3, 4, 5]),
+        (Op::fused_matmul_add(MatMulTranspose::B), [3, 4, 5, 4]),
     ] {
         let name = format!("{op:?}");
         grad_case(

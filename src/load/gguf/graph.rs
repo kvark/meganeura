@@ -1628,8 +1628,14 @@ mod tests {
             assert_eq!(table.ty.shape, shape, "{ggml:?}");
             let head = g.node(built.logits);
             let tied = match head.op.dense_matmul() {
-                Some((crate::graph::MatMulTranspose::None, false)) => dtype == DType::Q8_0,
-                Some((crate::graph::MatMulTranspose::B, false)) => dtype == DType::F16,
+                Some(crate::graph::DenseProduct {
+                    transpose: crate::graph::MatMulTranspose::None,
+                    addend: false,
+                }) => dtype == DType::Q8_0,
+                Some(crate::graph::DenseProduct {
+                    transpose: crate::graph::MatMulTranspose::B,
+                    addend: false,
+                }) => dtype == DType::F16,
                 _ => false,
             };
             assert!(

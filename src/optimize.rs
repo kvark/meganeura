@@ -15,7 +15,7 @@
 //! the egglog encoding; graph builders and autodiff maintain this, and
 //! `Graph::toposort` restores it after passes that append nodes.
 
-use crate::graph::{Graph, Node, NodeId, Op, TensorType};
+use crate::graph::{Graph, MatMulTranspose, Node, NodeId, Op, TensorType};
 pub(crate) mod search;
 use egglog::{Term, TermDag, TermId, ast::Literal, extract::Extractor};
 use std::collections::{HashMap, HashSet};
@@ -733,28 +733,17 @@ fn rule_graph(pack_swiglu: bool, tiles: bool) -> egglog::EGraph {
 /// Returns the named egglog constructor for ops that rewrite rules
 /// match on, or `None` for generically-encoded ops.
 fn named_constructor(op: &Op) -> Option<&'static str> {
+    if let Some(p) = op.dense_matmul() {
+        return Some(match (p.transpose, p.addend) {
+            (MatMulTranspose::None, false) => "MatMul",
+            (MatMulTranspose::A, false) => "MatMulAT",
+            (MatMulTranspose::B, false) => "MatMulBT",
+            (MatMulTranspose::None, true) => "FusedMatMulAdd",
+            (MatMulTranspose::A, true) => "FusedMatMulATAdd",
+            (MatMulTranspose::B, true) => "FusedMatMulBTAdd",
+        });
+    }
     Some(match *op {
-        Op::MatMul {
-            transpose: crate::graph::MatMulTranspose::None,
-            batch: crate::graph::MatMulBatch::Plain,
-        } => "MatMul",
-        Op::MatMul {
-            transpose: crate::graph::MatMulTranspose::A,
-            batch: crate::graph::MatMulBatch::Plain,
-        } => "MatMulAT",
-        Op::MatMul {
-            transpose: crate::graph::MatMulTranspose::B,
-            batch: crate::graph::MatMulBatch::Plain,
-        } => "MatMulBT",
-        Op::FusedMatMulAdd {
-            transpose: crate::graph::MatMulTranspose::None,
-        } => "FusedMatMulAdd",
-        Op::FusedMatMulAdd {
-            transpose: crate::graph::MatMulTranspose::A,
-        } => "FusedMatMulATAdd",
-        Op::FusedMatMulAdd {
-            transpose: crate::graph::MatMulTranspose::B,
-        } => "FusedMatMulBTAdd",
         Op::Add => "Add",
         Op::Mul => "Mul",
         Op::Relu => "Relu",
@@ -917,15 +906,11 @@ fn eclass_sizes(
             sizes.insert(value, node.ty.size_bytes() as u64);
         }
         let product = match node.op {
-            Op::FusedMatMulAdd {
-                transpose: crate::graph::MatMulTranspose::None,
-            } => "MatMul",
-            Op::FusedMatMulAdd {
-                transpose: crate::graph::MatMulTranspose::A,
-            } => "MatMulAT",
-            Op::FusedMatMulAdd {
-                transpose: crate::graph::MatMulTranspose::B,
-            } => "MatMulBT",
+            Op::FusedMatMulAdd { transpose } => match transpose {
+                MatMulTranspose::None => "MatMul",
+                MatMulTranspose::A => "MatMulAT",
+                MatMulTranspose::B => "MatMulBT",
+            },
             _ => continue,
         };
         let inputs = node.inputs[..2]
@@ -1332,21 +1317,21 @@ impl Stamper<'_> {
             // The addend has the result shape by Add's own typing.
             "FusedMatMulAdd" => (
                 Op::FusedMatMulAdd {
-                    transpose: crate::graph::MatMulTranspose::None,
+                    transpose: MatMulTranspose::None,
                 },
                 ty_of(inputs[2]),
                 Some("MatMul+Add→FusedMatMulAdd"),
             ),
             "FusedMatMulATAdd" => (
                 Op::FusedMatMulAdd {
-                    transpose: crate::graph::MatMulTranspose::A,
+                    transpose: MatMulTranspose::A,
                 },
                 ty_of(inputs[2]),
                 Some("MatMulAT+Add→FusedMatMulATAdd"),
             ),
             "FusedMatMulBTAdd" => (
                 Op::FusedMatMulAdd {
-                    transpose: crate::graph::MatMulTranspose::B,
+                    transpose: MatMulTranspose::B,
                 },
                 ty_of(inputs[2]),
                 Some("MatMulBT+Add→FusedMatMulBTAdd"),
@@ -1901,6 +1886,7 @@ pub fn apply_winograd_conv_fusions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::graph::DenseProduct;
 
     #[test]
     fn tensor_traffic_does_not_charge_integer_node_ids() {
@@ -2018,13 +2004,12 @@ mod tests {
             let opt = optimize(&g);
             let mut node = opt.node(opt.outputs()[0]);
             let mut links = 0;
-            while matches!(
-                node.op,
-                Op::MatMul {
-                    transpose: crate::graph::MatMulTranspose::None,
-                    batch: crate::graph::MatMulBatch::Plain,
-                }
-            ) {
+            while node.op.dense_matmul()
+                == Some(DenseProduct {
+                    transpose: MatMulTranspose::None,
+                    addend: false,
+                })
+            {
                 assert_eq!(node.inputs[1], w, "depth {depth}");
                 node = opt.node(node.inputs[0]);
                 links += 1;
@@ -2148,23 +2133,23 @@ mod tests {
             let w = g.parameter("w", &if orientation == 2 { [4, 8] } else { [8, 4] });
             let b = g.input("bias", &[4, 4]);
             let (mm, expected) = match orientation {
-                0 => (g.matmul(x, w), crate::graph::MatMulTranspose::None),
-                1 => (g.matmul_at(x, w), crate::graph::MatMulTranspose::A),
-                _ => (g.matmul_bt(x, w), crate::graph::MatMulTranspose::B),
+                0 => (g.matmul(x, w), MatMulTranspose::None),
+                1 => (g.matmul_at(x, w), MatMulTranspose::A),
+                _ => (g.matmul_bt(x, w), MatMulTranspose::B),
             };
             let out = g.add(mm, b);
             g.set_outputs(vec![out]);
 
+            let want = Some(DenseProduct {
+                transpose: expected,
+                addend: true,
+            });
             let (mut opt, report) = optimize_with_report(&g);
-            let output_node = opt.node(opt.outputs()[0]);
-            assert_eq!(output_node.op.dense_matmul(), Some((expected, true)));
+            assert_eq!(opt.node(opt.outputs()[0]).op.dense_matmul(), want);
             assert!(!report.fusions_applied.is_empty());
             for _ in 0..2 {
                 opt = optimize_with_report(&opt).0;
-                assert_eq!(
-                    opt.node(opt.outputs()[0]).op.dense_matmul(),
-                    Some((expected, true))
-                );
+                assert_eq!(opt.node(opt.outputs()[0]).op.dense_matmul(), want);
             }
         }
     }
@@ -2204,13 +2189,12 @@ mod tests {
                         ..OptimizeConfig::default()
                     },
                 );
-                assert!(
-                    matches!(
-                        optimized.node(optimized.outputs()[0]).op,
-                        Op::FusedMatMulAdd {
-                            transpose: crate::graph::MatMulTranspose::None
-                        }
-                    ),
+                assert_eq!(
+                    optimized.node(optimized.outputs()[0]).op.dense_matmul(),
+                    Some(DenseProduct {
+                        transpose: MatMulTranspose::None,
+                        addend: true,
+                    }),
                     "{mode:?}/{extraction_cost:?} did not select the fusion"
                 );
                 assert_eq!(report.mode, mode);
@@ -2278,11 +2262,17 @@ mod tests {
                             (Op::SwiGLUConcat, false) | (Op::GeGLUConcat, true)
                         ));
                         let mm = opt.node(output.inputs[0]);
-                        assert!(matches!(
-                            (mm.op.dense_matmul(), transposed),
-                            (Some((crate::graph::MatMulTranspose::None, false)), false)
-                                | (Some((crate::graph::MatMulTranspose::B, false)), true)
-                        ));
+                        assert_eq!(
+                            mm.op.dense_matmul(),
+                            Some(DenseProduct {
+                                transpose: if transposed {
+                                    MatMulTranspose::B
+                                } else {
+                                    MatMulTranspose::None
+                                },
+                                addend: false,
+                            })
+                        );
                         assert_eq!(mm.ty.shape, [3, 14]);
                         let weight = opt.node(mm.inputs[1]);
                         assert_eq!(weight.ty.dtype, dtype);
@@ -2332,12 +2322,13 @@ mod tests {
         let output = opt.node(opt.outputs()[0]);
         assert!(matches!(output.op, Op::MeanAll));
         let fused = opt.node(output.inputs[0]);
-        assert!(matches!(
-            fused.op,
-            Op::FusedMatMulAdd {
-                transpose: crate::graph::MatMulTranspose::B
-            }
-        ));
+        assert_eq!(
+            fused.op.dense_matmul(),
+            Some(DenseProduct {
+                transpose: MatMulTranspose::B,
+                addend: true,
+            })
+        );
         assert!(
             fused.id < output.id,
             "interior fusion {} must precede consumer {}",
@@ -2399,22 +2390,23 @@ mod tests {
 
         let opt = optimize(&g);
         let out0 = opt.node(opt.outputs()[0]);
-        assert!(matches!(
-            out0.op,
-            Op::FusedMatMulAdd {
-                transpose: crate::graph::MatMulTranspose::None
-            }
-        ));
+        assert_eq!(
+            out0.op.dense_matmul(),
+            Some(DenseProduct {
+                transpose: MatMulTranspose::None,
+                addend: true,
+            })
+        );
         let out1 = opt.node(opt.outputs()[1]);
         assert!(matches!(out1.op, Op::Relu));
         // The shared MatMul must still be live for the Relu path.
-        assert!(matches!(
-            opt.node(out1.inputs[0]).op,
-            Op::MatMul {
-                transpose: crate::graph::MatMulTranspose::None,
-                batch: crate::graph::MatMulBatch::Plain,
-            }
-        ));
+        assert_eq!(
+            opt.node(out1.inputs[0]).op.dense_matmul(),
+            Some(DenseProduct {
+                transpose: MatMulTranspose::None,
+                addend: false,
+            })
+        );
     }
 
     fn live_ops(g: &Graph) -> Vec<&Op> {

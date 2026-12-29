@@ -68,6 +68,20 @@ pub(crate) enum Layout {
     TransposedBAdd,
 }
 
+impl From<crate::graph::DenseProduct> for Layout {
+    fn from(product: crate::graph::DenseProduct) -> Self {
+        use crate::graph::MatMulTranspose;
+        match (product.transpose, product.addend) {
+            (MatMulTranspose::None, false) => Self::Plain,
+            (MatMulTranspose::None, true) => Self::PlainAdd,
+            (MatMulTranspose::A, false) => Self::TransposedA,
+            (MatMulTranspose::A, true) => Self::TransposedAAdd,
+            (MatMulTranspose::B, false) => Self::TransposedB,
+            (MatMulTranspose::B, true) => Self::TransposedBAdd,
+        }
+    }
+}
+
 impl Layout {
     pub(crate) fn from_entry(entry: &ShaderEntry) -> Option<Self> {
         Some(match *entry {
