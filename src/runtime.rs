@@ -3081,6 +3081,12 @@ pub fn shader_data_layout(entry: &ShaderEntry) -> blade_graphics::ShaderDataLayo
         ShaderEntry::FusedMatMulAdd
         | ShaderEntry::FusedMatMulATAdd
         | ShaderEntry::FusedMatMulBTAdd
+        | ShaderEntry::BlockMatMulAdd
+        | ShaderEntry::BlockMatMulATAdd
+        | ShaderEntry::BlockMatMulBTAdd
+        | ShaderEntry::BatchMatMulAdd
+        | ShaderEntry::BatchMatMulATAdd
+        | ShaderEntry::BatchMatMulBTAdd
         | ShaderEntry::MatMulGemvBTAdd
         | ShaderEntry::MatMulGemvAdd => FusedMatMulAddData::layout(),
         ShaderEntry::PairwiseGrad => TernaryData::layout(),

@@ -709,9 +709,15 @@ pub enum ShaderGroup {
     BlockMatMul,
     BlockMatMulAT,
     BlockMatMulBT,
+    BlockMatMulAdd,
+    BlockMatMulATAdd,
+    BlockMatMulBTAdd,
     BatchMatMul,
     BatchMatMulAT,
     BatchMatMulBT,
+    BatchMatMulAdd,
+    BatchMatMulATAdd,
+    BatchMatMulBTAdd,
     MatMulATAdd,
     MatMulBTAdd,
     /// M=1 matmul (GEMV): `C[1,N] = A[1,K] × B[K,N]`. One thread per
@@ -878,9 +884,15 @@ pub fn generate_module(group: ShaderGroup, knobs: MatmulKnobs) -> ShaderModule {
         ShaderGroup::BlockMatMul
         | ShaderGroup::BlockMatMulAT
         | ShaderGroup::BlockMatMulBT
+        | ShaderGroup::BlockMatMulAdd
+        | ShaderGroup::BlockMatMulATAdd
+        | ShaderGroup::BlockMatMulBTAdd
         | ShaderGroup::BatchMatMul
         | ShaderGroup::BatchMatMulAT
-        | ShaderGroup::BatchMatMulBT => gen_block_matmul(group, MatMulOptions::default()),
+        | ShaderGroup::BatchMatMulBT
+        | ShaderGroup::BatchMatMulAdd
+        | ShaderGroup::BatchMatMulATAdd
+        | ShaderGroup::BatchMatMulBTAdd => gen_block_matmul(group, MatMulOptions::default()),
         ShaderGroup::MatMulGemv
         | ShaderGroup::MatMulGemvAdd
         | ShaderGroup::MatMulGemvBT
@@ -2688,9 +2700,15 @@ pub fn generate_module_small(group: ShaderGroup, knobs: MatmulKnobs) -> ShaderMo
         ShaderGroup::BlockMatMul
         | ShaderGroup::BlockMatMulAT
         | ShaderGroup::BlockMatMulBT
+        | ShaderGroup::BlockMatMulAdd
+        | ShaderGroup::BlockMatMulATAdd
+        | ShaderGroup::BlockMatMulBTAdd
         | ShaderGroup::BatchMatMul
         | ShaderGroup::BatchMatMulAT
-        | ShaderGroup::BatchMatMulBT => gen_block_matmul(
+        | ShaderGroup::BatchMatMulBT
+        | ShaderGroup::BatchMatMulAdd
+        | ShaderGroup::BatchMatMulATAdd
+        | ShaderGroup::BatchMatMulBTAdd => gen_block_matmul(
             group,
             MatMulOptions {
                 tile: MatMulTile::Small,
@@ -2714,45 +2732,61 @@ pub fn generate_module_small(group: ShaderGroup, knobs: MatmulKnobs) -> ShaderMo
 }
 
 pub(crate) fn gen_block_matmul(group: ShaderGroup, options: MatMulOptions) -> ShaderModule {
+    let addend = matches!(
+        group,
+        ShaderGroup::BlockMatMulAdd
+            | ShaderGroup::BlockMatMulATAdd
+            | ShaderGroup::BlockMatMulBTAdd
+            | ShaderGroup::BatchMatMulAdd
+            | ShaderGroup::BatchMatMulATAdd
+            | ShaderGroup::BatchMatMulBTAdd
+    );
     let (ordinary, a_idx, b_idx, c_idx) = match group {
-        ShaderGroup::BlockMatMul => (
+        ShaderGroup::BlockMatMul | ShaderGroup::BlockMatMulAdd => (
             ShaderGroup::MatMul,
             "(a_row * params._pad + wgid.z) * params.k + a_col",
             "(wgid.z * params.k + b_row) * params.n + b_col",
             "(row * params._pad + wgid.z) * params.n + col",
         ),
-        ShaderGroup::BlockMatMulAT => (
+        ShaderGroup::BlockMatMulAT | ShaderGroup::BlockMatMulATAdd => (
             ShaderGroup::MatMulAT,
             "(a_col * params._pad + wgid.z) * params.m + a_row",
             "(b_row * params._pad + wgid.z) * params.n + b_col",
             "(wgid.z * params.m + row) * params.n + col",
         ),
-        ShaderGroup::BlockMatMulBT => (
+        ShaderGroup::BlockMatMulBT | ShaderGroup::BlockMatMulBTAdd => (
             ShaderGroup::MatMulBT,
             "(a_row * params._pad + wgid.z) * params.k + a_col",
             "(wgid.z * params.n + b_col) * params.k + b_row",
             "(row * params._pad + wgid.z) * params.n + col",
         ),
         // Batch-major: one whole matrix per `wgid.z`.
-        ShaderGroup::BatchMatMul | ShaderGroup::WinogradBatchedMatMul => (
+        ShaderGroup::BatchMatMul
+        | ShaderGroup::BatchMatMulAdd
+        | ShaderGroup::WinogradBatchedMatMul => (
             ShaderGroup::MatMul,
             "(wgid.z * params.m + a_row) * params.k + a_col",
             "(wgid.z * params.k + b_row) * params.n + b_col",
             "(wgid.z * params.m + row) * params.n + col",
         ),
-        ShaderGroup::BatchMatMulAT => (
+        ShaderGroup::BatchMatMulAT | ShaderGroup::BatchMatMulATAdd => (
             ShaderGroup::MatMulAT,
             "(wgid.z * params.k + a_col) * params.m + a_row",
             "(wgid.z * params.k + b_row) * params.n + b_col",
             "(wgid.z * params.m + row) * params.n + col",
         ),
-        ShaderGroup::BatchMatMulBT => (
+        ShaderGroup::BatchMatMulBT | ShaderGroup::BatchMatMulBTAdd => (
             ShaderGroup::MatMulBT,
             "(wgid.z * params.m + a_row) * params.k + a_col",
             "(wgid.z * params.n + b_col) * params.k + b_row",
             "(wgid.z * params.m + row) * params.n + col",
         ),
         _ => unreachable!(),
+    };
+    let (fused_decl, fused_expr) = if addend {
+        ("var<storage> src: array<f32>;", " + src[idx]")
+    } else {
+        ("", "")
     };
     let (a_row, a_col, b_row, b_col) = matmul_stage_maps(ordinary);
     matmul_vars_tiled(
@@ -2766,8 +2800,8 @@ pub(crate) fn gen_block_matmul(group: ShaderGroup, options: MatMulOptions) -> Sh
             tile_row: "wgid.y",
             c_idx,
         },
-        "",
-        "",
+        fused_decl,
+        fused_expr,
         "",
         "",
         options,
@@ -3866,6 +3900,18 @@ mod tests {
                 ShaderGroup::BlockMatMulBT,
                 naga::valid::Capabilities::empty(),
             ),
+            (
+                ShaderGroup::BlockMatMulAdd,
+                naga::valid::Capabilities::empty(),
+            ),
+            (
+                ShaderGroup::BlockMatMulATAdd,
+                naga::valid::Capabilities::empty(),
+            ),
+            (
+                ShaderGroup::BlockMatMulBTAdd,
+                naga::valid::Capabilities::empty(),
+            ),
             (ShaderGroup::BatchMatMul, naga::valid::Capabilities::empty()),
             (
                 ShaderGroup::BatchMatMulAT,
@@ -3873,6 +3919,18 @@ mod tests {
             ),
             (
                 ShaderGroup::BatchMatMulBT,
+                naga::valid::Capabilities::empty(),
+            ),
+            (
+                ShaderGroup::BatchMatMulAdd,
+                naga::valid::Capabilities::empty(),
+            ),
+            (
+                ShaderGroup::BatchMatMulATAdd,
+                naga::valid::Capabilities::empty(),
+            ),
+            (
+                ShaderGroup::BatchMatMulBTAdd,
                 naga::valid::Capabilities::empty(),
             ),
             (ShaderGroup::MatMulATAdd, naga::valid::Capabilities::empty()),
@@ -4694,9 +4752,15 @@ mod tests {
             (ShaderGroup::BlockMatMul, empty),
             (ShaderGroup::BlockMatMulAT, empty),
             (ShaderGroup::BlockMatMulBT, empty),
+            (ShaderGroup::BlockMatMulAdd, empty),
+            (ShaderGroup::BlockMatMulATAdd, empty),
+            (ShaderGroup::BlockMatMulBTAdd, empty),
             (ShaderGroup::BatchMatMul, empty),
             (ShaderGroup::BatchMatMulAT, empty),
             (ShaderGroup::BatchMatMulBT, empty),
+            (ShaderGroup::BatchMatMulAdd, empty),
+            (ShaderGroup::BatchMatMulATAdd, empty),
+            (ShaderGroup::BatchMatMulBTAdd, empty),
             (ShaderGroup::MatMulATAdd, empty),
             (ShaderGroup::MatMulBTAdd, empty),
             (ShaderGroup::Reduce, empty),
@@ -4889,6 +4953,14 @@ mod tests {
                 | ShaderEntry::BatchMatMul
                 | ShaderEntry::BatchMatMulAT
                 | ShaderEntry::BatchMatMulBT => vec!["matrix_a", "matrix_b", "matrix_c", "params"],
+                ShaderEntry::BlockMatMulAdd
+                | ShaderEntry::BlockMatMulATAdd
+                | ShaderEntry::BlockMatMulBTAdd
+                | ShaderEntry::BatchMatMulAdd
+                | ShaderEntry::BatchMatMulATAdd
+                | ShaderEntry::BatchMatMulBTAdd => {
+                    vec!["matrix_a", "matrix_b", "matrix_c", "src", "params"]
+                }
                 ShaderEntry::MatMul
                 | ShaderEntry::MatMulAT
                 | ShaderEntry::MatMulBT
@@ -5069,9 +5141,15 @@ mod tests {
             ShaderEntry::BlockMatMul,
             ShaderEntry::BlockMatMulAT,
             ShaderEntry::BlockMatMulBT,
+            ShaderEntry::BlockMatMulAdd,
+            ShaderEntry::BlockMatMulATAdd,
+            ShaderEntry::BlockMatMulBTAdd,
             ShaderEntry::BatchMatMul,
             ShaderEntry::BatchMatMulAT,
             ShaderEntry::BatchMatMulBT,
+            ShaderEntry::BatchMatMulAdd,
+            ShaderEntry::BatchMatMulATAdd,
+            ShaderEntry::BatchMatMulBTAdd,
             ShaderEntry::MatMul,
             ShaderEntry::MatMulAT,
             ShaderEntry::MatMulBT,

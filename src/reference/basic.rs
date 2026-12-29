@@ -428,43 +428,43 @@ pub(super) fn eval(node: &Node, ins: &[&Tensor]) -> Result<Vec<f64>, Error> {
     let out = match node.op {
         Op::MatMul {
             transpose,
-            batch: MatMulBatch::Plain,
-        } => matmul_kind(node, transpose, arg(0)?, arg(1)?)?,
-        Op::FusedMatMulAdd { transpose } => {
-            let product = matmul_kind(node, transpose, arg(0)?, arg(1)?)?;
-            let d = arg(2)?;
-            let n = node.ty.shape.last().copied().unwrap_or(1);
-            if d.len() == product.len() {
-                product.iter().zip(&d.data).map(|(p, d)| p + d).collect()
-            } else if d.len() == n {
-                product
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| p + d.data[i % n])
-                    .collect()
+            batch,
+            addend,
+        } => {
+            let product = match (batch, transpose) {
+                (MatMulBatch::Plain, _) => matmul_kind(node, transpose, arg(0)?, arg(1)?)?,
+                (MatMulBatch::Blocked { groups }, MatMulTranspose::None) => {
+                    block_matmul(node, arg(0)?, arg(1)?, groups, false)?
+                }
+                (MatMulBatch::Blocked { groups }, MatMulTranspose::B) => {
+                    block_matmul(node, arg(0)?, arg(1)?, groups, true)?
+                }
+                (MatMulBatch::Blocked { groups }, MatMulTranspose::A) => {
+                    block_matmul_at(node, arg(0)?, arg(1)?, groups)?
+                }
+                (MatMulBatch::Batched, _) => batch_matmul(node, transpose, arg(0)?, arg(1)?)?,
+            };
+            if addend {
+                let d = arg(2)?;
+                let n = node.ty.shape.last().copied().unwrap_or(1);
+                if d.len() == product.len() {
+                    product.iter().zip(&d.data).map(|(p, d)| p + d).collect()
+                } else if matches!(batch, MatMulBatch::Plain) && d.len() == n {
+                    product
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| p + d.data[i % n])
+                        .collect()
+                } else {
+                    return Err(invalid(
+                        node,
+                        "addend matches neither the product nor a row",
+                    ));
+                }
             } else {
-                return Err(invalid(
-                    node,
-                    "addend matches neither the product nor a row",
-                ));
+                product
             }
         }
-        Op::MatMul {
-            transpose: MatMulTranspose::None,
-            batch: MatMulBatch::Blocked { groups },
-        } => block_matmul(node, arg(0)?, arg(1)?, groups, false)?,
-        Op::MatMul {
-            transpose: MatMulTranspose::B,
-            batch: MatMulBatch::Blocked { groups },
-        } => block_matmul(node, arg(0)?, arg(1)?, groups, true)?,
-        Op::MatMul {
-            transpose: MatMulTranspose::A,
-            batch: MatMulBatch::Blocked { groups },
-        } => block_matmul_at(node, arg(0)?, arg(1)?, groups)?,
-        Op::MatMul {
-            transpose,
-            batch: MatMulBatch::Batched,
-        } => batch_matmul(node, transpose, arg(0)?, arg(1)?)?,
 
         Op::Add => zip(node, arg(0)?, arg(1)?, |a, b| a + b)?,
         Op::Mul => zip(node, arg(0)?, arg(1)?, |a, b| a * b)?,

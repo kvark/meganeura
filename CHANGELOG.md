@@ -3,10 +3,11 @@
 - The twelve matrix-multiply `Op` variants (`MatMul`, `MatMulAT`, `MatMulBT`,
   `BlockMatMul`, `BlockMatMulAT`, `BlockMatMulBT`, `BatchMatMul`,
   `BatchMatMulAT`, `BatchMatMulBT`, `FusedMatMulAdd`, `FusedMatMulATAdd`,
-  `FusedMatMulBTAdd`) are unified into `Op::MatMul { transpose, batch }` and
-  `Op::FusedMatMulAdd { transpose }`, using `MatMulTranspose` and
-  `MatMulBatch`. Existing `Graph` builders (`matmul*`, `block_matmul*`,
-  `batch_matmul*`) are unchanged.
+  `FusedMatMulBTAdd`) are unified into `Op::MatMul { transpose, batch, addend }`,
+  using `MatMulTranspose` and `MatMulBatch`. Fused `+ D` addends now support
+  batched and blocked products too, with bidirectional egglog fusion rules
+  discoverable by both optimization and candidate search. Existing `Graph`
+  builders (`matmul*`, `block_matmul*`, `batch_matmul*`) are unchanged.
 
 - A GGUF model whose `token_embd.weight` is Q6_K (Qwen3 Q4_0 and Q4_K_M,
   Gemma 4) keeps the table packed instead of widening it to f16.

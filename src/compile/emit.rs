@@ -1167,15 +1167,21 @@ impl<'a> Compiler<'a> {
             Op::MatMul {
                 batch: MatMulBatch::Plain,
                 ..
-            }
-            | Op::FusedMatMulAdd { .. } => self.emit_dense_matmul(node, out_buf),
+            } => self.emit_dense_matmul(node, out_buf),
 
             Op::MatMul {
                 transpose,
                 batch: batch @ (MatMulBatch::Blocked { .. } | MatMulBatch::Batched),
+                addend,
             } => {
                 let a = self.get_buffer(node.inputs[0]);
                 let b = self.get_buffer(node.inputs[1]);
+                let mut input_buffers = vec![a, b];
+                if addend {
+                    let d_ty = &self.graph.node(node.inputs[2]).ty;
+                    assert_eq!(d_ty.dtype, DType::F32, "matrix addends are F32");
+                    input_buffers.push(self.get_buffer(node.inputs[2]));
+                }
                 let a_ty = &self.graph.node(node.inputs[0]).ty;
                 let b_ty = &self.graph.node(node.inputs[1]).ty;
                 assert_eq!(a_ty.dtype, DType::F32);
@@ -1191,36 +1197,48 @@ impl<'a> Compiler<'a> {
                         "block tensor exceeds shader index range"
                     );
                 }
-                let (shader, groups, m, n, k) = match (batch, transpose) {
-                    (MatMulBatch::Blocked { groups }, MatMulTranspose::None) => {
+                let (shader, groups, m, n, k) = match (batch, transpose, addend) {
+                    (MatMulBatch::Blocked { groups }, MatMulTranspose::None, add) => {
                         assert_eq!(
                             groups, b_ty.shape[0],
                             "block matmul groups ({groups}) must match B.shape[0] ({})",
                             b_ty.shape[0]
                         );
                         (
-                            ShaderEntry::BlockMatMul,
+                            if add {
+                                ShaderEntry::BlockMatMulAdd
+                            } else {
+                                ShaderEntry::BlockMatMul
+                            },
                             groups,
                             a_ty.shape[0],
                             b_ty.shape[2],
                             b_ty.shape[1],
                         )
                     }
-                    (MatMulBatch::Blocked { groups }, MatMulTranspose::A) => (
-                        ShaderEntry::BlockMatMulAT,
+                    (MatMulBatch::Blocked { groups }, MatMulTranspose::A, add) => (
+                        if add {
+                            ShaderEntry::BlockMatMulATAdd
+                        } else {
+                            ShaderEntry::BlockMatMulAT
+                        },
                         groups,
                         a_ty.shape[1] / groups,
                         b_ty.shape[1] / groups,
                         a_ty.shape[0],
                     ),
-                    (MatMulBatch::Blocked { groups }, MatMulTranspose::B) => {
+                    (MatMulBatch::Blocked { groups }, MatMulTranspose::B, add) => {
                         assert_eq!(
                             groups, b_ty.shape[0],
                             "block matmul groups ({groups}) must match B.shape[0] ({})",
                             b_ty.shape[0]
                         );
                         (
-                            ShaderEntry::BlockMatMulBT,
+                            if add {
+                                ShaderEntry::BlockMatMulBTAdd
+                            } else {
+                                ShaderEntry::BlockMatMulBT
+                            },
                             groups,
                             a_ty.shape[0],
                             b_ty.shape[1],
@@ -1229,28 +1247,40 @@ impl<'a> Compiler<'a> {
                     }
                     // The output is `[B, M, N]` and the reduction runs along
                     // the side of `a` that does not land in the output.
-                    (MatMulBatch::Batched, MatMulTranspose::None) => (
-                        ShaderEntry::BatchMatMul,
+                    (MatMulBatch::Batched, MatMulTranspose::None, add) => (
+                        if add {
+                            ShaderEntry::BatchMatMulAdd
+                        } else {
+                            ShaderEntry::BatchMatMul
+                        },
                         node.ty.shape[0],
                         node.ty.shape[1],
                         node.ty.shape[2],
                         a_ty.shape[2],
                     ),
-                    (MatMulBatch::Batched, MatMulTranspose::A) => (
-                        ShaderEntry::BatchMatMulAT,
+                    (MatMulBatch::Batched, MatMulTranspose::A, add) => (
+                        if add {
+                            ShaderEntry::BatchMatMulATAdd
+                        } else {
+                            ShaderEntry::BatchMatMulAT
+                        },
                         node.ty.shape[0],
                         node.ty.shape[1],
                         node.ty.shape[2],
                         a_ty.shape[1],
                     ),
-                    (MatMulBatch::Batched, MatMulTranspose::B) => (
-                        ShaderEntry::BatchMatMulBT,
+                    (MatMulBatch::Batched, MatMulTranspose::B, add) => (
+                        if add {
+                            ShaderEntry::BatchMatMulBTAdd
+                        } else {
+                            ShaderEntry::BatchMatMulBT
+                        },
                         node.ty.shape[0],
                         node.ty.shape[1],
                         node.ty.shape[2],
                         a_ty.shape[2],
                     ),
-                    (MatMulBatch::Plain, _) => unreachable!(),
+                    (MatMulBatch::Plain, _, _) => unreachable!(),
                 };
                 let [m, n, k, groups] = [m, n, k, groups].map(|d| u32::try_from(d).unwrap());
                 assert!(
@@ -1266,7 +1296,7 @@ impl<'a> Compiler<'a> {
                 self.plan.dispatches.push(Dispatch {
                     shader,
                     workgroups,
-                    input_buffers: vec![a, b],
+                    input_buffers,
                     output_buffer: out_buf,
                     params: vec![m, n, k, groups],
                     kernel: if small {

@@ -69,7 +69,7 @@ fn contractions() {
         },
         |_| {},
     );
-    use meganeura::graph::MatMulTranspose;
+    use meganeura::graph::{MatMulBatch, MatMulTranspose};
     for (op, ty) in [
         (Op::fused_matmul_add(MatMulTranspose::None), [3, 4, 4, 5]),
         (Op::fused_matmul_add(MatMulTranspose::A), [4, 3, 4, 5]),
@@ -83,6 +83,66 @@ fn contractions() {
                 let b = g.parameter("b", &ty[2..]);
                 let d = g.parameter("d", &[3, 5]);
                 g.add_raw_node(op, vec![a, b, d], TensorType::f32(vec![3, 5]))
+            },
+            |_| {},
+        );
+    }
+    // Batched and blocked fused addends across all three orientations.
+    for (transpose, a_shape, b_shape) in [
+        (MatMulTranspose::None, [2, 3, 4], [2, 4, 5]),
+        (MatMulTranspose::A, [2, 4, 3], [2, 4, 5]),
+        (MatMulTranspose::B, [2, 3, 4], [2, 5, 4]),
+    ] {
+        let op = Op::MatMul {
+            transpose,
+            batch: MatMulBatch::Batched,
+            addend: true,
+        };
+        let name = format!("batch_matmul_add_{transpose:?}");
+        grad_case(
+            &name,
+            |g| {
+                let a = g.parameter("a", &a_shape);
+                let b = g.parameter("b", &b_shape);
+                let d = g.parameter("d", &[2, 3, 5]);
+                g.add_raw_node(op, vec![a, b, d], TensorType::f32(vec![2, 3, 5]))
+            },
+            |_| {},
+        );
+    }
+    for (transpose, a_shape, b_shape, out_shape) in [
+        (
+            MatMulTranspose::None,
+            vec![3, 2 * 4],
+            vec![2, 4, 5],
+            vec![3, 2 * 5],
+        ),
+        (
+            MatMulTranspose::A,
+            vec![4, 2 * 3],
+            vec![4, 2 * 5],
+            vec![2, 3, 5],
+        ),
+        (
+            MatMulTranspose::B,
+            vec![3, 2 * 4],
+            vec![2, 5, 4],
+            vec![3, 2 * 5],
+        ),
+    ] {
+        let op = Op::MatMul {
+            transpose,
+            batch: MatMulBatch::Blocked { groups: 2 },
+            addend: true,
+        };
+        let name = format!("block_matmul_add_{transpose:?}");
+        grad_case(
+            &name,
+            |g| {
+                let a = g.parameter("a", &a_shape);
+                let b = g.parameter("b", &b_shape);
+                let d = g.parameter("d", &out_shape);
+                g.add_raw_node(op, vec![a, b, d], TensorType::f32(out_shape.clone()))
             },
             |_| {},
         );

@@ -15,13 +15,13 @@
 //! the egglog encoding; graph builders and autodiff maintain this, and
 //! `Graph::toposort` restores it after passes that append nodes.
 
-use crate::graph::{Graph, MatMulTranspose, Node, NodeId, Op, TensorType};
+use crate::graph::{Graph, MatMulBatch, MatMulTranspose, Node, NodeId, Op, TensorType};
 pub(crate) mod search;
 use egglog::{Term, TermDag, TermId, ast::Literal, extract::Extractor};
 use std::collections::{HashMap, HashSet};
 use std::{fmt, time::Instant};
 
-type StructuralIndex = HashMap<(&'static str, Vec<NodeId>, (bool, bool)), NodeId>;
+type StructuralIndex = HashMap<(&'static str, usize, Vec<NodeId>, (bool, bool)), NodeId>;
 
 /// Node-count ceiling for a single egglog saturation. Above this, the
 /// graph is segmented (see module docs). Shared-parameter graphs create
@@ -170,8 +170,10 @@ impl egglog::extract::CostModel<u64> for FusionCostModel {
         }
         // Unbound outputs use a structural fallback, with fused ops preferred.
         match matrix_family(name).unwrap_or(name) {
-            "FusedMatMulAdd" | "FusedMatMulATAdd" | "FusedMatMulBTAdd" | "SwiGLUPacked"
-            | "GeGLUPacked" | "SwiGLUPackedBT" | "GeGLUPackedBT" => 9,
+            "FusedMatMulAdd" | "FusedMatMulATAdd" | "FusedMatMulBTAdd" | "BatchMatMulAdd"
+            | "BatchMatMulATAdd" | "BatchMatMulBTAdd" | "BlockMatMulAdd" | "BlockMatMulATAdd"
+            | "BlockMatMulBTAdd" | "SwiGLUPacked" | "GeGLUPacked" | "SwiGLUPackedBT"
+            | "GeGLUPackedBT" => 9,
             _ => 10,
         }
     }
@@ -628,6 +630,18 @@ fn egglog_prelude(prog: &mut String, pack_swiglu: bool) {
   (FusedMatMulAdd Op Op Op)
   (FusedMatMulATAdd Op Op Op)
   (FusedMatMulBTAdd Op Op Op)
+  (BatchMatMul Op Op)
+  (BatchMatMulAT Op Op)
+  (BatchMatMulBT Op Op)
+  (BatchMatMulAdd Op Op Op)
+  (BatchMatMulATAdd Op Op Op)
+  (BatchMatMulBTAdd Op Op Op)
+  (BlockMatMul i64 Op Op)
+  (BlockMatMulAT i64 Op Op)
+  (BlockMatMulBT i64 Op Op)
+  (BlockMatMulAdd i64 Op Op Op)
+  (BlockMatMulATAdd i64 Op Op Op)
+  (BlockMatMulBTAdd i64 Op Op Op)
   (Add Op Op)
   (Mul Op Op)
   (Relu Op)
@@ -672,6 +686,24 @@ fn egglog_prelude(prog: &mut String, pack_swiglu: bool) {
 (rewrite (FusedMatMulAdd ?a ?b ?d) (Add (MatMul ?a ?b) ?d))
 (rewrite (FusedMatMulATAdd ?a ?b ?d) (Add (MatMulAT ?a ?b) ?d))
 (rewrite (FusedMatMulBTAdd ?a ?b ?d) (Add (MatMulBT ?a ?b) ?d))
+(rewrite (Add (BatchMatMul ?a ?b) ?d)       (BatchMatMulAdd ?a ?b ?d))
+(rewrite (Add ?d (BatchMatMul ?a ?b))       (BatchMatMulAdd ?a ?b ?d))
+(rewrite (Add (BatchMatMulAT ?a ?b) ?d)     (BatchMatMulATAdd ?a ?b ?d))
+(rewrite (Add ?d (BatchMatMulAT ?a ?b))     (BatchMatMulATAdd ?a ?b ?d))
+(rewrite (Add (BatchMatMulBT ?a ?b) ?d)     (BatchMatMulBTAdd ?a ?b ?d))
+(rewrite (Add ?d (BatchMatMulBT ?a ?b))     (BatchMatMulBTAdd ?a ?b ?d))
+(rewrite (BatchMatMulAdd ?a ?b ?d)          (Add (BatchMatMul ?a ?b) ?d))
+(rewrite (BatchMatMulATAdd ?a ?b ?d)        (Add (BatchMatMulAT ?a ?b) ?d))
+(rewrite (BatchMatMulBTAdd ?a ?b ?d)        (Add (BatchMatMulBT ?a ?b) ?d))
+(rewrite (Add (BlockMatMul ?g ?a ?b) ?d)    (BlockMatMulAdd ?g ?a ?b ?d))
+(rewrite (Add ?d (BlockMatMul ?g ?a ?b))    (BlockMatMulAdd ?g ?a ?b ?d))
+(rewrite (Add (BlockMatMulAT ?g ?a ?b) ?d)  (BlockMatMulATAdd ?g ?a ?b ?d))
+(rewrite (Add ?d (BlockMatMulAT ?g ?a ?b))  (BlockMatMulATAdd ?g ?a ?b ?d))
+(rewrite (Add (BlockMatMulBT ?g ?a ?b) ?d)  (BlockMatMulBTAdd ?g ?a ?b ?d))
+(rewrite (Add ?d (BlockMatMulBT ?g ?a ?b))  (BlockMatMulBTAdd ?g ?a ?b ?d))
+(rewrite (BlockMatMulAdd ?g ?a ?b ?d)       (Add (BlockMatMul ?g ?a ?b) ?d))
+(rewrite (BlockMatMulATAdd ?g ?a ?b ?d)     (Add (BlockMatMulAT ?g ?a ?b) ?d))
+(rewrite (BlockMatMulBTAdd ?g ?a ?b ?d)     (Add (BlockMatMulBT ?g ?a ?b) ?d))
 
 ; --- ONNX decomposed op recognition ---
 ; PyTorch decomposes compound ops when exporting to ONNX. These rules
@@ -733,17 +765,31 @@ fn rule_graph(pack_swiglu: bool, tiles: bool) -> egglog::EGraph {
 /// Returns the named egglog constructor for ops that rewrite rules
 /// match on, or `None` for generically-encoded ops.
 fn named_constructor(op: &Op) -> Option<&'static str> {
-    if let Some(p) = op.dense_matmul() {
-        return Some(match (p.transpose, p.addend) {
-            (MatMulTranspose::None, false) => "MatMul",
-            (MatMulTranspose::A, false) => "MatMulAT",
-            (MatMulTranspose::B, false) => "MatMulBT",
-            (MatMulTranspose::None, true) => "FusedMatMulAdd",
-            (MatMulTranspose::A, true) => "FusedMatMulATAdd",
-            (MatMulTranspose::B, true) => "FusedMatMulBTAdd",
-        });
-    }
     Some(match *op {
+        Op::MatMul {
+            transpose,
+            batch,
+            addend,
+        } => match (batch, transpose, addend) {
+            (MatMulBatch::Plain, MatMulTranspose::None, false) => "MatMul",
+            (MatMulBatch::Plain, MatMulTranspose::A, false) => "MatMulAT",
+            (MatMulBatch::Plain, MatMulTranspose::B, false) => "MatMulBT",
+            (MatMulBatch::Plain, MatMulTranspose::None, true) => "FusedMatMulAdd",
+            (MatMulBatch::Plain, MatMulTranspose::A, true) => "FusedMatMulATAdd",
+            (MatMulBatch::Plain, MatMulTranspose::B, true) => "FusedMatMulBTAdd",
+            (MatMulBatch::Batched, MatMulTranspose::None, false) => "BatchMatMul",
+            (MatMulBatch::Batched, MatMulTranspose::A, false) => "BatchMatMulAT",
+            (MatMulBatch::Batched, MatMulTranspose::B, false) => "BatchMatMulBT",
+            (MatMulBatch::Batched, MatMulTranspose::None, true) => "BatchMatMulAdd",
+            (MatMulBatch::Batched, MatMulTranspose::A, true) => "BatchMatMulATAdd",
+            (MatMulBatch::Batched, MatMulTranspose::B, true) => "BatchMatMulBTAdd",
+            (MatMulBatch::Blocked { .. }, MatMulTranspose::None, false) => "BlockMatMul",
+            (MatMulBatch::Blocked { .. }, MatMulTranspose::A, false) => "BlockMatMulAT",
+            (MatMulBatch::Blocked { .. }, MatMulTranspose::B, false) => "BlockMatMulBT",
+            (MatMulBatch::Blocked { .. }, MatMulTranspose::None, true) => "BlockMatMulAdd",
+            (MatMulBatch::Blocked { .. }, MatMulTranspose::A, true) => "BlockMatMulATAdd",
+            (MatMulBatch::Blocked { .. }, MatMulTranspose::B, true) => "BlockMatMulBTAdd",
+        },
         Op::Add => "Add",
         Op::Mul => "Mul",
         Op::Relu => "Relu",
@@ -784,6 +830,13 @@ fn node_to_egglog_expr(node: &Node) -> String {
             let args: Vec<String> = node.inputs.iter().map(binding).collect();
             if let Some(name) = attention_constructor(op) {
                 format!("({name} {} {})", node.id, args.join(" "))
+            } else if let Op::MatMul {
+                batch: MatMulBatch::Blocked { groups },
+                ..
+            } = *op
+            {
+                let name = named_constructor(op).expect("blocked matmul constructor");
+                format!("({name} {groups} {})", args.join(" "))
             } else if let Some(name) = named_constructor(op) {
                 format!("({} {})", name, args.join(" "))
             } else {
@@ -905,25 +958,63 @@ fn eclass_sizes(
         if let Some(value) = lookup_value(egraph, &var, &[]) {
             sizes.insert(value, node.ty.size_bytes() as u64);
         }
-        let product = match node.op {
-            Op::FusedMatMulAdd { transpose } => match transpose {
-                MatMulTranspose::None => "MatMul",
-                MatMulTranspose::A => "MatMulAT",
-                MatMulTranspose::B => "MatMulBT",
-            },
+        let (product, groups_arg) = match node.op {
+            Op::MatMul {
+                transpose,
+                batch: MatMulBatch::Plain,
+                addend: true,
+            } => (
+                match transpose {
+                    MatMulTranspose::None => "MatMul",
+                    MatMulTranspose::A => "MatMulAT",
+                    MatMulTranspose::B => "MatMulBT",
+                },
+                None,
+            ),
+            Op::MatMul {
+                transpose,
+                batch: MatMulBatch::Batched,
+                addend: true,
+            } => (
+                match transpose {
+                    MatMulTranspose::None => "BatchMatMul",
+                    MatMulTranspose::A => "BatchMatMulAT",
+                    MatMulTranspose::B => "BatchMatMulBT",
+                },
+                None,
+            ),
+            Op::MatMul {
+                transpose,
+                batch: MatMulBatch::Blocked { groups },
+                addend: true,
+            } => (
+                match transpose {
+                    MatMulTranspose::None => "BlockMatMul",
+                    MatMulTranspose::A => "BlockMatMulAT",
+                    MatMulTranspose::B => "BlockMatMulBT",
+                },
+                Some(groups as i64),
+            ),
             _ => continue,
         };
-        let inputs = node.inputs[..2]
+        let mut inputs = Vec::with_capacity(3);
+        if let Some(g) = groups_arg {
+            use egglog::Core as _;
+            inputs.push(egraph.read(|state| state.base_to_value(g)));
+        }
+        let Some(op_inputs) = node.inputs[..2]
             .iter()
             .map(|id| {
                 let name = binding(id);
                 egraph.get_function(&name)?;
                 lookup_value(egraph, &name, &[])
             })
-            .collect::<Option<Vec<_>>>();
-        if let Some(inputs) = inputs
-            && let Some(value) = lookup_value(egraph, product, &inputs)
-        {
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        inputs.extend(op_inputs);
+        if let Some(value) = lookup_value(egraph, product, &inputs) {
             sizes.insert(value, node.ty.size_bytes() as u64);
         }
     }
@@ -1164,14 +1255,30 @@ impl Stamper<'_> {
     fn stamp_root(&mut self, root: usize, dag: &TermDag, term_id: TermId) -> Result<(), String> {
         match *dag.get(term_id) {
             Term::App(ref name, ref children) if static_constructor(name).is_ok() => {
-                let inputs = self.resolve_children(dag, children)?;
+                let (groups, inputs) = if is_block_matmul_constructor(name) {
+                    (
+                        lit_node_id(dag, children[0])?,
+                        self.resolve_children(dag, &children[1..])?,
+                    )
+                } else {
+                    (0, self.resolve_children(dag, children)?)
+                };
+                let existing = self.g.node(root as u32);
+                let existing_groups = match existing.op {
+                    Op::MatMul {
+                        batch: MatMulBatch::Blocked { groups },
+                        ..
+                    } => groups,
+                    _ => 0,
+                };
                 // Unchanged term → nothing to do.
-                if named_constructor(&self.g.node(root as u32).op) == Some(name.as_str())
-                    && self.g.node(root as u32).inputs == inputs
+                if named_constructor(&existing.op) == Some(name.as_str())
+                    && existing_groups == groups
+                    && existing.inputs == inputs
                 {
                     return Ok(());
                 }
-                self.build_named(name, inputs, Some(root as u32))?;
+                self.build_named(name, groups, inputs, Some(root as u32))?;
                 Ok(())
             }
             _ => {
@@ -1237,14 +1344,22 @@ impl Stamper<'_> {
                 orig
             }
             Term::App(ref name, ref children) => {
-                let inputs = self.resolve_children(dag, children)?;
+                let (groups, inputs) = if is_block_matmul_constructor(name) {
+                    (
+                        lit_node_id(dag, children[0])?,
+                        self.resolve_children(dag, &children[1..])?,
+                    )
+                } else {
+                    (0, self.resolve_children(dag, children)?)
+                };
                 match self.index.get(&(
                     static_constructor(name)?,
+                    groups,
                     inputs.clone(),
                     (self.requires_full_precision, self.is_derivative),
                 )) {
                     Some(&hit) => hit,
-                    None => self.build_named(name, inputs, None)?,
+                    None => self.build_named(name, groups, inputs, None)?,
                 }
             }
             ref other => return Err(format!("unexpected term {:?}", other)),
@@ -1269,6 +1384,7 @@ impl Stamper<'_> {
     fn build_named(
         &mut self,
         name: &str,
+        groups: usize,
         inputs: Vec<NodeId>,
         target: Option<NodeId>,
     ) -> Result<NodeId, String> {
@@ -1301,6 +1417,14 @@ impl Stamper<'_> {
                 Err(format!("{} needs rank-2 operands, got {:?}", name, s))
             }
         };
+        let rank3 = |id: NodeId| {
+            let s = shape(id);
+            if s.len() == 3 {
+                Ok(s)
+            } else {
+                Err(format!("{} needs rank-3 operands, got {:?}", name, s))
+            }
+        };
         let (op, ty, label) = match matrix_family(name).unwrap_or(name) {
             "MatMul" => {
                 let (a, b) = (rank2(inputs[0])?, rank2(inputs[1])?);
@@ -1316,25 +1440,145 @@ impl Stamper<'_> {
             }
             // The addend has the result shape by Add's own typing.
             "FusedMatMulAdd" => (
-                Op::FusedMatMulAdd {
-                    transpose: MatMulTranspose::None,
-                },
+                Op::fused_matmul_add(MatMulTranspose::None),
                 ty_of(inputs[2]),
                 Some("MatMul+Add→FusedMatMulAdd"),
             ),
             "FusedMatMulATAdd" => (
-                Op::FusedMatMulAdd {
-                    transpose: MatMulTranspose::A,
-                },
+                Op::fused_matmul_add(MatMulTranspose::A),
                 ty_of(inputs[2]),
                 Some("MatMulAT+Add→FusedMatMulATAdd"),
             ),
             "FusedMatMulBTAdd" => (
-                Op::FusedMatMulAdd {
-                    transpose: MatMulTranspose::B,
-                },
+                Op::fused_matmul_add(MatMulTranspose::B),
                 ty_of(inputs[2]),
                 Some("MatMulBT+Add→FusedMatMulBTAdd"),
+            ),
+            "BatchMatMul" => {
+                let (a, b) = (rank3(inputs[0])?, rank3(inputs[1])?);
+                (
+                    Op::MatMul {
+                        transpose: MatMulTranspose::None,
+                        batch: MatMulBatch::Batched,
+                        addend: false,
+                    },
+                    TensorType::f32(vec![a[0], a[1], b[2]]),
+                    None,
+                )
+            }
+            "BatchMatMulAT" => {
+                let (a, b) = (rank3(inputs[0])?, rank3(inputs[1])?);
+                (
+                    Op::MatMul {
+                        transpose: MatMulTranspose::A,
+                        batch: MatMulBatch::Batched,
+                        addend: false,
+                    },
+                    TensorType::f32(vec![a[0], a[2], b[2]]),
+                    None,
+                )
+            }
+            "BatchMatMulBT" => {
+                let (a, b) = (rank3(inputs[0])?, rank3(inputs[1])?);
+                (
+                    Op::MatMul {
+                        transpose: MatMulTranspose::B,
+                        batch: MatMulBatch::Batched,
+                        addend: false,
+                    },
+                    TensorType::f32(vec![a[0], a[1], b[1]]),
+                    None,
+                )
+            }
+            "BatchMatMulAdd" => (
+                Op::MatMul {
+                    transpose: MatMulTranspose::None,
+                    batch: MatMulBatch::Batched,
+                    addend: true,
+                },
+                ty_of(inputs[2]),
+                Some("BatchMatMul+Add→BatchMatMulAdd"),
+            ),
+            "BatchMatMulATAdd" => (
+                Op::MatMul {
+                    transpose: MatMulTranspose::A,
+                    batch: MatMulBatch::Batched,
+                    addend: true,
+                },
+                ty_of(inputs[2]),
+                Some("BatchMatMulAT+Add→BatchMatMulATAdd"),
+            ),
+            "BatchMatMulBTAdd" => (
+                Op::MatMul {
+                    transpose: MatMulTranspose::B,
+                    batch: MatMulBatch::Batched,
+                    addend: true,
+                },
+                ty_of(inputs[2]),
+                Some("BatchMatMulBT+Add→BatchMatMulBTAdd"),
+            ),
+            "BlockMatMul" => {
+                let (a, b) = (rank2(inputs[0])?, rank3(inputs[1])?);
+                (
+                    Op::MatMul {
+                        transpose: MatMulTranspose::None,
+                        batch: MatMulBatch::Blocked { groups },
+                        addend: false,
+                    },
+                    TensorType::f32(vec![a[0], groups * b[2]]),
+                    None,
+                )
+            }
+            "BlockMatMulAT" => {
+                let (a, b) = (rank2(inputs[0])?, rank2(inputs[1])?);
+                (
+                    Op::MatMul {
+                        transpose: MatMulTranspose::A,
+                        batch: MatMulBatch::Blocked { groups },
+                        addend: false,
+                    },
+                    TensorType::f32(vec![groups, a[1] / groups, b[1] / groups]),
+                    None,
+                )
+            }
+            "BlockMatMulBT" => {
+                let (a, b) = (rank2(inputs[0])?, rank3(inputs[1])?);
+                (
+                    Op::MatMul {
+                        transpose: MatMulTranspose::B,
+                        batch: MatMulBatch::Blocked { groups },
+                        addend: false,
+                    },
+                    TensorType::f32(vec![a[0], groups * b[1]]),
+                    None,
+                )
+            }
+            "BlockMatMulAdd" => (
+                Op::MatMul {
+                    transpose: MatMulTranspose::None,
+                    batch: MatMulBatch::Blocked { groups },
+                    addend: true,
+                },
+                ty_of(inputs[2]),
+                Some("BlockMatMul+Add→BlockMatMulAdd"),
+            ),
+            "BlockMatMulATAdd" => (
+                Op::MatMul {
+                    transpose: MatMulTranspose::A,
+                    batch: MatMulBatch::Blocked { groups },
+                    addend: true,
+                },
+                ty_of(inputs[2]),
+                Some("BlockMatMulAT+Add→BlockMatMulATAdd"),
+            ),
+            "BlockMatMulBTAdd" => (
+                Op::MatMul {
+                    transpose: MatMulTranspose::B,
+                    batch: MatMulBatch::Blocked { groups },
+                    addend: true,
+                },
+                ty_of(inputs[2]),
+                Some("BlockMatMulBT+Add→BlockMatMulBTAdd"),
             ),
             "Add" => (Op::Add, ty_of(inputs[0]), None),
             "Mul" => (Op::Mul, ty_of(inputs[0]), None),
@@ -1358,6 +1602,7 @@ impl Stamper<'_> {
         self.index.insert(
             (
                 static_constructor(name)?,
+                groups,
                 inputs,
                 (self.requires_full_precision, self.is_derivative),
             ),
@@ -1404,7 +1649,7 @@ impl Stamper<'_> {
         ) else {
             let gate = self.lookup_or_build(&scheduled, vec![h, wg])?;
             let up = self.lookup_or_build(&scheduled, vec![h, wu])?;
-            return self.build_named(unpacked, vec![gate, up], target);
+            return self.build_named(unpacked, 0, vec![gate, up], target);
         };
         self.g.nodes_mut()[wide_mm as usize].matmul_impl = scheduled_matmul(packed_key);
         let shape = &self.g.node(wide_mm).ty.shape;
@@ -1418,6 +1663,7 @@ impl Stamper<'_> {
         self.index.insert(
             (
                 packed_key,
+                0,
                 inputs.to_vec(),
                 (self.requires_full_precision, self.is_derivative),
             ),
@@ -1433,11 +1679,12 @@ impl Stamper<'_> {
     fn lookup_or_build(&mut self, name: &str, inputs: Vec<NodeId>) -> Result<NodeId, String> {
         match self.index.get(&(
             static_constructor(name)?,
+            0,
             inputs.clone(),
             (self.requires_full_precision, self.is_derivative),
         )) {
             Some(&hit) => Ok(hit),
-            None => self.build_named(name, inputs, None),
+            None => self.build_named(name, 0, inputs, None),
         }
     }
 
@@ -1660,6 +1907,18 @@ fn tile_equality_rules() -> String {
     program
 }
 
+fn is_block_matmul_constructor(name: &str) -> bool {
+    matches!(
+        name,
+        "BlockMatMul"
+            | "BlockMatMulAT"
+            | "BlockMatMulBT"
+            | "BlockMatMulAdd"
+            | "BlockMatMulATAdd"
+            | "BlockMatMulBTAdd"
+    )
+}
+
 /// Interns a constructor name to the `'static` string used as the
 /// structural-index key.
 fn static_constructor(name: &str) -> Result<&'static str, String> {
@@ -1668,7 +1927,19 @@ fn static_constructor(name: &str) -> Result<&'static str, String> {
     {
         return Ok(entry.0.as_str());
     }
-    const OTHERS: [&str; 10] = [
+    const OTHERS: [&str; 22] = [
+        "BatchMatMul",
+        "BatchMatMulAT",
+        "BatchMatMulBT",
+        "BatchMatMulAdd",
+        "BatchMatMulATAdd",
+        "BatchMatMulBTAdd",
+        "BlockMatMul",
+        "BlockMatMulAT",
+        "BlockMatMulBT",
+        "BlockMatMulAdd",
+        "BlockMatMulATAdd",
+        "BlockMatMulBTAdd",
         "Add",
         "Mul",
         "Relu",
@@ -1701,7 +1972,17 @@ fn build_structural_index(g: &Graph) -> StructuralIndex {
     let mut index = HashMap::new();
     for node in g.nodes() {
         if let Some(name) = named_constructor(&node.op) {
-            index.insert((name, node.inputs.clone(), node.precision_key()), node.id);
+            let groups = match node.op {
+                Op::MatMul {
+                    batch: MatMulBatch::Blocked { groups },
+                    ..
+                } => groups,
+                _ => 0,
+            };
+            index.insert(
+                (name, groups, node.inputs.clone(), node.precision_key()),
+                node.id,
+            );
         }
     }
     index
@@ -2151,6 +2432,111 @@ mod tests {
                 opt = optimize_with_report(&opt).0;
                 assert_eq!(opt.node(opt.outputs()[0]).op.dense_matmul(), want);
             }
+        }
+    }
+
+    /// E-graph discovers Add(BatchMatMul*, d) and Add(BlockMatMul*, d) fusions
+    /// across all three transpose orientations, and optimization is idempotent.
+    #[test]
+    fn test_egglog_discovers_batched_and_blocked_matmul_add_fusion() {
+        for transpose in [
+            MatMulTranspose::None,
+            MatMulTranspose::A,
+            MatMulTranspose::B,
+        ] {
+            // BatchMatMul* + Add
+            let mut g = Graph::new();
+            let (a, b, mm) = match transpose {
+                MatMulTranspose::None => {
+                    let a = g.input("a", &[2, 3, 4]);
+                    let b = g.parameter("b", &[2, 4, 5]);
+                    (a, b, g.batch_matmul(a, b))
+                }
+                MatMulTranspose::A => {
+                    let a = g.input("a", &[2, 4, 3]);
+                    let b = g.parameter("b", &[2, 4, 5]);
+                    (a, b, g.batch_matmul_at(a, b))
+                }
+                MatMulTranspose::B => {
+                    let a = g.input("a", &[2, 3, 4]);
+                    let b = g.parameter("b", &[2, 5, 4]);
+                    (a, b, g.batch_matmul_bt(a, b))
+                }
+            };
+            let _ = (a, b);
+            let d = g.input("d", &[2, 3, 5]);
+            let out = g.add(mm, d);
+            g.set_outputs(vec![out]);
+            let (mut opt, report) = optimize_with_report(&g);
+            assert!(
+                matches!(
+                    opt.node(opt.outputs()[0]).op,
+                    Op::MatMul {
+                        transpose: t,
+                        batch: MatMulBatch::Batched,
+                        addend: true,
+                    } if t == transpose
+                ),
+                "Batched {transpose:?}: {:?}",
+                opt.node(opt.outputs()[0]).op
+            );
+            assert!(!report.fusions_applied.is_empty());
+            opt = optimize_with_report(&opt).0;
+            assert!(matches!(
+                opt.node(opt.outputs()[0]).op,
+                Op::MatMul {
+                    transpose: t,
+                    batch: MatMulBatch::Batched,
+                    addend: true,
+                } if t == transpose
+            ));
+
+            // BlockMatMul* + Add
+            let mut g = Graph::new();
+            let groups = 2usize;
+            let (mm, d_shape) = match transpose {
+                MatMulTranspose::None => {
+                    let a = g.input("a", &[3, groups * 4]);
+                    let b = g.parameter("b", &[groups, 4, 5]);
+                    (g.block_matmul(a, b), vec![3, groups * 5])
+                }
+                MatMulTranspose::A => {
+                    let a = g.input("a", &[4, groups * 3]);
+                    let b = g.parameter("b", &[4, groups * 5]);
+                    (g.block_matmul_at(a, b, groups), vec![groups, 3, 5])
+                }
+                MatMulTranspose::B => {
+                    let a = g.input("a", &[3, groups * 4]);
+                    let b = g.parameter("b", &[groups, 5, 4]);
+                    (g.block_matmul_bt(a, b), vec![3, groups * 5])
+                }
+            };
+            let d = g.input("d", &d_shape);
+            let out = g.add(mm, d);
+            g.set_outputs(vec![out]);
+            let (mut opt, report) = optimize_with_report(&g);
+            assert!(
+                matches!(
+                    opt.node(opt.outputs()[0]).op,
+                    Op::MatMul {
+                        transpose: t,
+                        batch: MatMulBatch::Blocked { groups: g_out },
+                        addend: true,
+                    } if t == transpose && g_out == groups
+                ),
+                "Blocked {transpose:?}: {:?}",
+                opt.node(opt.outputs()[0]).op
+            );
+            assert!(!report.fusions_applied.is_empty());
+            opt = optimize_with_report(&opt).0;
+            assert!(matches!(
+                opt.node(opt.outputs()[0]).op,
+                Op::MatMul {
+                    transpose: t,
+                    batch: MatMulBatch::Blocked { groups: g_out },
+                    addend: true,
+                } if t == transpose && g_out == groups
+            ));
         }
     }
 

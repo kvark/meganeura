@@ -230,6 +230,29 @@ impl Session {
                     },
                 );
             }
+            ShaderEntry::BlockMatMulAdd
+            | ShaderEntry::BlockMatMulATAdd
+            | ShaderEntry::BlockMatMulBTAdd
+            | ShaderEntry::BatchMatMulAdd
+            | ShaderEntry::BatchMatMulATAdd
+            | ShaderEntry::BatchMatMulBTAdd => {
+                let (m, n, k) = mnk();
+                pc.bind(
+                    0,
+                    &FusedMatMulAddData {
+                        matrix_a: buf(dispatch.input_buffers[0]),
+                        matrix_b: buf(dispatch.input_buffers[1]),
+                        matrix_c: buf(dispatch.output_buffer),
+                        src: buf(dispatch.input_buffers[2]),
+                        params: MatMulParams {
+                            m,
+                            n,
+                            k,
+                            _pad: dispatch.params[3],
+                        },
+                    },
+                );
+            }
             ShaderEntry::MatMul
             | ShaderEntry::MatMulGemv
             | ShaderEntry::MatMulAT

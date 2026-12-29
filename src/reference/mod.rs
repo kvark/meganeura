@@ -264,7 +264,6 @@ pub fn eval_node(
         Op::Fill { value } => vec![f64::from(value); node.ty.num_elements()],
 
         Op::MatMul { .. }
-        | Op::FusedMatMulAdd { .. }
         | Op::Add
         | Op::Mul
         | Op::Greater
@@ -543,7 +542,6 @@ fn is_multilinear(op: &Op) -> bool {
     matches!(
         *op,
         Op::MatMul { .. }
-            | Op::FusedMatMulAdd { .. }
             | Op::Add
             | Op::SumAll
             | Op::MeanAll

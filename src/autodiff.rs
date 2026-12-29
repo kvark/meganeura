@@ -118,8 +118,8 @@ fn differentiate_impl(forward: &Graph, bf16_gradients: bool) -> Graph {
             Op::MatMul {
                 transpose,
                 batch: MatMulBatch::Plain,
-            }
-            | Op::FusedMatMulAdd { transpose } => {
+                addend,
+            } => {
                 let a = node.inputs[0];
                 let b = node.inputs[1];
                 let wide_a = matrix_operand(&mut graph, &mut widened, a);
@@ -151,13 +151,14 @@ fn differentiate_impl(forward: &Graph, bf16_gradients: bool) -> Graph {
                 };
                 accumulate_grad(&mut graph, &mut grads, a, grad_a);
                 accumulate_grad(&mut graph, &mut grads, b, grad_b);
-                if let Some(&d) = node.inputs.get(2) {
-                    accumulate_grad(&mut graph, &mut grads, d, grad_output);
+                if addend {
+                    accumulate_grad(&mut graph, &mut grads, node.inputs[2], grad_output);
                 }
             }
             Op::MatMul {
                 transpose,
                 batch: MatMulBatch::Blocked { groups },
+                addend,
             } => {
                 let (a, b) = (node.inputs[0], node.inputs[1]);
                 let (grad_a, grad_b) = match transpose {
@@ -176,10 +177,14 @@ fn differentiate_impl(forward: &Graph, bf16_gradients: bool) -> Graph {
                 };
                 accumulate_grad(&mut graph, &mut grads, a, grad_a);
                 accumulate_grad(&mut graph, &mut grads, b, grad_b);
+                if addend {
+                    accumulate_grad(&mut graph, &mut grads, node.inputs[2], grad_output);
+                }
             }
             Op::MatMul {
                 transpose,
                 batch: MatMulBatch::Batched,
+                addend,
             } => {
                 let (a, b) = (node.inputs[0], node.inputs[1]);
                 let (grad_a, grad_b) = match transpose {
@@ -198,6 +203,9 @@ fn differentiate_impl(forward: &Graph, bf16_gradients: bool) -> Graph {
                 };
                 accumulate_grad(&mut graph, &mut grads, a, grad_a);
                 accumulate_grad(&mut graph, &mut grads, b, grad_b);
+                if addend {
+                    accumulate_grad(&mut graph, &mut grads, node.inputs[2], grad_output);
+                }
             }
             Op::Add => {
                 let a = node.inputs[0];

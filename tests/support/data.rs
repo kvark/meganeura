@@ -140,13 +140,13 @@ pub fn layout_graph(
     if let Some(bias) = bias {
         use meganeura::graph::MatMulTranspose;
         let node = &mut g.nodes_mut()[y as usize];
-        node.op = Op::FusedMatMulAdd {
-            transpose: [
+        node.op = Op::fused_matmul_add(
+            [
                 MatMulTranspose::None,
                 MatMulTranspose::A,
                 MatMulTranspose::B,
             ][layout],
-        };
+        );
         node.inputs.push(bias);
     }
     let y = if round {

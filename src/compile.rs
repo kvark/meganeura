@@ -346,10 +346,16 @@ pub enum ShaderEntry {
     BlockMatMul,
     BlockMatMulAT,
     BlockMatMulBT,
+    BlockMatMulAdd,
+    BlockMatMulATAdd,
+    BlockMatMulBTAdd,
     /// Batch-major products: `[B, M, K] × [B, K, N] → [B, M, N]`.
     BatchMatMul,
     BatchMatMulAT,
     BatchMatMulBT,
+    BatchMatMulAdd,
+    BatchMatMulATAdd,
+    BatchMatMulBTAdd,
     /// M=1 GEMV specialization of MatMul. Selected when `C = A × B` has
     /// a single row on the output side (LM decode path).
     MatMulGemv,
@@ -527,9 +533,15 @@ impl ShaderEntry {
             | ShaderEntry::BlockMatMul
             | ShaderEntry::BlockMatMulAT
             | ShaderEntry::BlockMatMulBT
+            | ShaderEntry::BlockMatMulAdd
+            | ShaderEntry::BlockMatMulATAdd
+            | ShaderEntry::BlockMatMulBTAdd
             | ShaderEntry::BatchMatMul
             | ShaderEntry::BatchMatMulAT
             | ShaderEntry::BatchMatMulBT
+            | ShaderEntry::BatchMatMulAdd
+            | ShaderEntry::BatchMatMulATAdd
+            | ShaderEntry::BatchMatMulBTAdd
             | ShaderEntry::MatMulGemv
             | ShaderEntry::MatMulGemvAdd
             | ShaderEntry::MatMulGemvBT
@@ -686,9 +698,15 @@ impl ShaderEntry {
             ShaderEntry::BlockMatMul => ShaderGroup::BlockMatMul,
             ShaderEntry::BlockMatMulAT => ShaderGroup::BlockMatMulAT,
             ShaderEntry::BlockMatMulBT => ShaderGroup::BlockMatMulBT,
+            ShaderEntry::BlockMatMulAdd => ShaderGroup::BlockMatMulAdd,
+            ShaderEntry::BlockMatMulATAdd => ShaderGroup::BlockMatMulATAdd,
+            ShaderEntry::BlockMatMulBTAdd => ShaderGroup::BlockMatMulBTAdd,
             ShaderEntry::BatchMatMul => ShaderGroup::BatchMatMul,
             ShaderEntry::BatchMatMulAT => ShaderGroup::BatchMatMulAT,
             ShaderEntry::BatchMatMulBT => ShaderGroup::BatchMatMulBT,
+            ShaderEntry::BatchMatMulAdd => ShaderGroup::BatchMatMulAdd,
+            ShaderEntry::BatchMatMulATAdd => ShaderGroup::BatchMatMulATAdd,
+            ShaderEntry::BatchMatMulBTAdd => ShaderGroup::BatchMatMulBTAdd,
             ShaderEntry::MatMulGemv => ShaderGroup::MatMulGemv,
             ShaderEntry::MatMulGemvAdd => ShaderGroup::MatMulGemvAdd,
             ShaderEntry::MatMulGemvBT => ShaderGroup::MatMulGemvBT,
@@ -812,9 +830,15 @@ impl ShaderEntry {
             ShaderEntry::BlockMatMul
             | ShaderEntry::BlockMatMulAT
             | ShaderEntry::BlockMatMulBT
+            | ShaderEntry::BlockMatMulAdd
+            | ShaderEntry::BlockMatMulATAdd
+            | ShaderEntry::BlockMatMulBTAdd
             | ShaderEntry::BatchMatMul
             | ShaderEntry::BatchMatMulAT
-            | ShaderEntry::BatchMatMulBT => "main",
+            | ShaderEntry::BatchMatMulBT
+            | ShaderEntry::BatchMatMulAdd
+            | ShaderEntry::BatchMatMulATAdd
+            | ShaderEntry::BatchMatMulBTAdd => "main",
             ShaderEntry::MatMul
             | ShaderEntry::MatMulAT
             | ShaderEntry::MatMulBT
@@ -1457,9 +1481,15 @@ impl Dispatch {
             | ShaderEntry::BlockMatMul
             | ShaderEntry::BlockMatMulAT
             | ShaderEntry::BlockMatMulBT
+            | ShaderEntry::BlockMatMulAdd
+            | ShaderEntry::BlockMatMulATAdd
+            | ShaderEntry::BlockMatMulBTAdd
             | ShaderEntry::BatchMatMul
             | ShaderEntry::BatchMatMulAT
-            | ShaderEntry::BatchMatMulBT => Some((a, b, c)),
+            | ShaderEntry::BatchMatMulBT
+            | ShaderEntry::BatchMatMulAdd
+            | ShaderEntry::BatchMatMulATAdd
+            | ShaderEntry::BatchMatMulBTAdd => Some((a, b, c)),
             _ => None,
         }
     }
@@ -4768,9 +4798,7 @@ mod tests {
             if add {
                 let bias = graph.input("bias", &[1, n]);
                 let node = &mut graph.nodes_mut()[y as usize];
-                node.op = Op::FusedMatMulAdd {
-                    transpose: MatMulTranspose::None,
-                };
+                node.op = Op::fused_matmul_add(MatMulTranspose::None);
                 node.inputs.push(bias);
             }
             graph.set_outputs(vec![y]);
@@ -4826,9 +4854,7 @@ mod tests {
                     if add {
                         let bias = graph.input(&format!("bias_{b}"), &[1, 36]);
                         let node = &mut graph.nodes_mut()[y as usize];
-                        node.op = Op::FusedMatMulAdd {
-                            transpose: MatMulTranspose::None,
-                        };
+                        node.op = Op::fused_matmul_add(MatMulTranspose::None);
                         node.inputs.push(bias);
                     }
                     y
@@ -6008,9 +6034,7 @@ mod tests {
         let bias = graph.parameter_f16("bias", &[4, 4]);
         let y = graph.matmul(a, b);
         let node = &mut graph.nodes_mut()[y as usize];
-        node.op = Op::FusedMatMulAdd {
-            transpose: MatMulTranspose::None,
-        };
+        node.op = Op::fused_matmul_add(MatMulTranspose::None);
         node.inputs.push(bias);
         graph.set_outputs(vec![y]);
         compile(&graph);
