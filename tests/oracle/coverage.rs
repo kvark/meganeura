@@ -2,11 +2,14 @@
 //! `every_op_is_covered` until it is listed here with the code that builds
 //! it in a test, or with the reason it cannot be tested.
 
-use Coverage::{Covered, Exempt};
+use Coverage::{Covered, CoveredAll, Exempt};
 
 enum Coverage {
     /// Text that appears in a test which builds the op.
     Covered(&'static str),
+    /// Every listed text must appear in a test (for parameterized ops whose
+    /// modes each need dedicated coverage).
+    CoveredAll(&'static [&'static str]),
     /// Why no test builds the op.
     Exempt(&'static str),
 }
@@ -16,7 +19,20 @@ const TABLE: &[(&str, Coverage)] = &[
     ("Input", Covered(".input(")),
     ("Constant", Covered(".constant(")),
     ("Fill", Covered(".fill(")),
-    ("MatMul", Covered(".matmul(")),
+    (
+        "MatMul",
+        CoveredAll(&[
+            ".matmul(",
+            ".matmul_at(",
+            ".matmul_bt(",
+            ".block_matmul(",
+            ".block_matmul_at(",
+            ".block_matmul_bt(",
+            ".batch_matmul(",
+            ".batch_matmul_at(",
+            ".batch_matmul_bt(",
+        ]),
+    ),
     ("Add", Covered(".add(")),
     ("Mul", Covered(".mul(")),
     ("Relu", Covered(".relu(")),
@@ -75,7 +91,14 @@ const TABLE: &[(&str, Coverage)] = &[
     ("BroadcastTo", Covered(".broadcast_to(")),
     ("BiasAdd", Covered(".bias_add(")),
     ("BiasMul", Covered(".bias_mul(")),
-    ("FusedMatMulAdd", Covered("Op::FusedMatMulAdd")),
+    (
+        "FusedMatMulAdd",
+        CoveredAll(&[
+            "Op::fused_matmul_add(MatMulTranspose::None)",
+            "Op::fused_matmul_add(MatMulTranspose::A)",
+            "Op::fused_matmul_add(MatMulTranspose::B)",
+        ]),
+    ),
     ("Identity", Covered(".reshape(")),
     ("Materialize", Covered(".materialize(")),
     ("StopGradient", Covered(".stop_gradient(")),
@@ -215,6 +238,13 @@ fn every_op_is_covered() {
             Some(&(_, Covered(needle))) => {
                 if !SUITE.iter().any(|source| source.contains(needle)) {
                     problems.push(format!("{variant}: no test contains {needle:?}"));
+                }
+            }
+            Some(&(_, CoveredAll(needles))) => {
+                for needle in needles {
+                    if !SUITE.iter().any(|source| source.contains(needle)) {
+                        problems.push(format!("{variant}: no test contains {needle:?}"));
+                    }
                 }
             }
             Some(&(_, Exempt(reason))) => {

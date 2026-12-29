@@ -1,5 +1,7 @@
 use crate::codegen::ShaderGroup;
-use crate::graph::{DType, Graph, Node, NodeId, Op, PairwiseGradKind};
+use crate::graph::{
+    DType, Graph, MatMulBatch, MatMulTranspose, Node, NodeId, Op, PairwiseGradKind,
+};
 use crate::schedule::{PointwiseDAG, Pw, ReductionEpilogue, ReductionKernel};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -4767,7 +4769,7 @@ mod tests {
                 let bias = graph.input("bias", &[1, n]);
                 let node = &mut graph.nodes_mut()[y as usize];
                 node.op = Op::FusedMatMulAdd {
-                    transpose: crate::graph::MatMulTranspose::None,
+                    transpose: MatMulTranspose::None,
                 };
                 node.inputs.push(bias);
             }
@@ -4825,7 +4827,7 @@ mod tests {
                         let bias = graph.input(&format!("bias_{b}"), &[1, 36]);
                         let node = &mut graph.nodes_mut()[y as usize];
                         node.op = Op::FusedMatMulAdd {
-                            transpose: crate::graph::MatMulTranspose::None,
+                            transpose: MatMulTranspose::None,
                         };
                         node.inputs.push(bias);
                     }
@@ -6007,7 +6009,7 @@ mod tests {
         let y = graph.matmul(a, b);
         let node = &mut graph.nodes_mut()[y as usize];
         node.op = Op::FusedMatMulAdd {
-            transpose: crate::graph::MatMulTranspose::None,
+            transpose: MatMulTranspose::None,
         };
         node.inputs.push(bias);
         graph.set_outputs(vec![y]);

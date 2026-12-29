@@ -210,8 +210,18 @@ pub enum MatMulBatch {
     /// Batch-major 3-D product: `[B, M, K] × [B, K, N] → [B, M, N]`.
     Batched,
     /// Interleaved column-block product with `groups` independent blocks:
-    /// `[M, G*K] × [G, K, N] → [M, G*N]` (or `[K, G*M]ᵀ × [K, G*N] → [G, M, N]`).
+    /// `[M, G*K] × [G, K, N] → [M, G*N]` (`None`),
+    /// `[K, G*M]ᵀ × [K, G*N] → [G, M, N]` (`A`), or
+    /// `[M, G*K] × [G, N, K]ᵀ → [M, G*N]` (`B`).
     Blocked { groups: usize },
+}
+
+/// Orientation and fused-addend flag of a 2-D dense matrix product
+/// (`Op::MatMul` with [`MatMulBatch::Plain`] or `Op::FusedMatMulAdd`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DenseProduct {
+    pub transpose: MatMulTranspose,
+    pub addend: bool,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -939,15 +949,26 @@ impl Op {
         }
     }
 
-    /// Transpose and fused-add flag if this op is a 2-D dense matrix product
-    /// (`MatMulBatch::Plain` or `FusedMatMulAdd`).
-    pub const fn dense_matmul(&self) -> Option<(MatMulTranspose, bool)> {
+    /// Fused 2-D `op(A) · op(B) + D`.
+    pub const fn fused_matmul_add(transpose: MatMulTranspose) -> Self {
+        Self::FusedMatMulAdd { transpose }
+    }
+
+    /// Orientation and fused-addend flag if this op is a 2-D dense matrix
+    /// product ([`MatMulBatch::Plain`] or [`Op::FusedMatMulAdd`]).
+    pub const fn dense_matmul(&self) -> Option<DenseProduct> {
         match *self {
             Self::MatMul {
                 transpose,
                 batch: MatMulBatch::Plain,
-            } => Some((transpose, false)),
-            Self::FusedMatMulAdd { transpose } => Some((transpose, true)),
+            } => Some(DenseProduct {
+                transpose,
+                addend: false,
+            }),
+            Self::FusedMatMulAdd { transpose } => Some(DenseProduct {
+                transpose,
+                addend: true,
+            }),
             _ => None,
         }
     }
