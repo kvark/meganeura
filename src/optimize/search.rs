@@ -1139,6 +1139,54 @@ mod tests {
         );
         graph.nodes_mut()[out as usize].requires_full_precision = true;
         assert!(candidates(&graph, Default::default(), 8, Default::default()).is_err());
+
+        // Search enumerates both fused and unfused forms for Batched and
+        // Blocked matmul + add as well.
+        let mut batched = Graph::new();
+        let a = batched.input("a", &[2, 3, 4]);
+        let b = batched.parameter("b", &[2, 4, 5]);
+        let d = batched.input("d", &[2, 3, 5]);
+        let p = batched.batch_matmul(a, b);
+        let y = batched.add(p, d);
+        batched.set_outputs(vec![y]);
+        let bspace = candidates(&batched, Default::default(), 8, Default::default()).unwrap();
+        assert!(
+            bspace
+                .candidates
+                .iter()
+                .any(|c| matches!(c.graph.node(c.graph.outputs()[0]).op, Op::Add))
+        );
+        assert!(bspace.candidates.iter().any(|c| matches!(
+            c.graph.node(c.graph.outputs()[0]).op,
+            Op::MatMul {
+                transpose: MatMulTranspose::None,
+                batch: MatMulBatch::Batched,
+                addend: true,
+            }
+        )));
+
+        let mut blocked = Graph::new();
+        let a = blocked.input("a", &[3, 2 * 4]);
+        let b = blocked.parameter("b", &[2, 4, 5]);
+        let d = blocked.input("d", &[3, 2 * 5]);
+        let p = blocked.block_matmul(a, b);
+        let y = blocked.add(p, d);
+        blocked.set_outputs(vec![y]);
+        let kspace = candidates(&blocked, Default::default(), 8, Default::default()).unwrap();
+        assert!(
+            kspace
+                .candidates
+                .iter()
+                .any(|c| matches!(c.graph.node(c.graph.outputs()[0]).op, Op::Add))
+        );
+        assert!(kspace.candidates.iter().any(|c| matches!(
+            c.graph.node(c.graph.outputs()[0]).op,
+            Op::MatMul {
+                transpose: MatMulTranspose::None,
+                batch: MatMulBatch::Blocked { groups: 2 },
+                addend: true,
+            }
+        )));
     }
 
     #[test]

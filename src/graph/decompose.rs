@@ -1617,6 +1617,7 @@ fn guesses(g: &Graph, root: NodeId) -> Vec<(Op, Vec<NodeId>)> {
                         Op::MatMul {
                             transpose: super::MatMulTranspose::None,
                             batch: super::MatMulBatch::Batched,
+                            addend: false,
                         }
                     )
                 {
@@ -1790,6 +1791,7 @@ fn guesses(g: &Graph, root: NodeId) -> Vec<(Op, Vec<NodeId>)> {
                     Op::MatMul {
                         transpose: super::MatMulTranspose::None,
                         batch: super::MatMulBatch::Batched,
+                        addend: false,
                     } => out.extend(attention_guess(g, inner, None)),
                     _ => {}
                 }

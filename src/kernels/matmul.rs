@@ -1605,7 +1605,7 @@ mod tests {
             if let Some(addend) = addend {
                 // The fused forms have no builder: the optimizer makes them.
                 let node = &mut g.nodes_mut()[product as usize];
-                node.op = Op::FusedMatMulAdd { transpose };
+                node.op = Op::fused_matmul_add(transpose);
                 node.inputs.push(addend);
             }
             g.set_outputs(vec![product]);

@@ -217,7 +217,7 @@ pub enum MatMulBatch {
 }
 
 /// Orientation and fused-addend flag of a 2-D dense matrix product
-/// (`Op::MatMul` with [`MatMulBatch::Plain`] or `Op::FusedMatMulAdd`).
+/// ([`Op::MatMul`] with [`MatMulBatch::Plain`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DenseProduct {
     pub transpose: MatMulTranspose,
@@ -245,10 +245,12 @@ pub enum Op {
     // Binary
     /// General matrix product (`dot_general`): 2-D (`Plain`), batch-major
     /// (`Batched`), or interleaved column-block (`Blocked`), with optional
-    /// transpose on one operand.
+    /// transpose on one operand and optional fused elementwise addend (`+ D`
+    /// at input 2 when `addend` is true).
     MatMul {
         transpose: MatMulTranspose,
         batch: MatMulBatch,
+        addend: bool,
     },
     Add,
     Mul,
@@ -387,11 +389,6 @@ pub enum Op {
     BiasAdd,
     // Broadcast multiply: [M,N] * [N]
     BiasMul,
-
-    /// Fused 2-D `MatMul + Add`: `C = op(A) × op(B) + D` (inputs: `[a, b, d]`).
-    FusedMatMulAdd {
-        transpose: MatMulTranspose,
-    },
 
     // Dead node (consumed by fusion, skip during compilation)
     Nop,
@@ -930,6 +927,7 @@ impl Op {
         Self::MatMul {
             transpose: MatMulTranspose::None,
             batch: MatMulBatch::Plain,
+            addend: false,
         }
     }
 
@@ -938,6 +936,7 @@ impl Op {
         Self::MatMul {
             transpose: MatMulTranspose::A,
             batch: MatMulBatch::Plain,
+            addend: false,
         }
     }
 
@@ -946,29 +945,28 @@ impl Op {
         Self::MatMul {
             transpose: MatMulTranspose::B,
             batch: MatMulBatch::Plain,
+            addend: false,
         }
     }
 
     /// Fused 2-D `op(A) · op(B) + D`.
     pub const fn fused_matmul_add(transpose: MatMulTranspose) -> Self {
-        Self::FusedMatMulAdd { transpose }
+        Self::MatMul {
+            transpose,
+            batch: MatMulBatch::Plain,
+            addend: true,
+        }
     }
 
     /// Orientation and fused-addend flag if this op is a 2-D dense matrix
-    /// product ([`MatMulBatch::Plain`] or [`Op::FusedMatMulAdd`]).
+    /// product ([`MatMulBatch::Plain`]).
     pub const fn dense_matmul(&self) -> Option<DenseProduct> {
         match *self {
             Self::MatMul {
                 transpose,
                 batch: MatMulBatch::Plain,
-            } => Some(DenseProduct {
-                transpose,
-                addend: false,
-            }),
-            Self::FusedMatMulAdd { transpose } => Some(DenseProduct {
-                transpose,
-                addend: true,
-            }),
+                addend,
+            } => Some(DenseProduct { transpose, addend }),
             _ => None,
         }
     }
@@ -1615,6 +1613,7 @@ impl Graph {
             Op::MatMul {
                 transpose: MatMulTranspose::A,
                 batch: MatMulBatch::Blocked { groups },
+                addend: false,
             },
             vec![a, b],
             ty,
@@ -1670,6 +1669,7 @@ impl Graph {
             Op::MatMul {
                 transpose,
                 batch: MatMulBatch::Batched,
+                addend: false,
             },
             vec![a, b],
             TensorType::f32(vec![batch, m, n]),
@@ -1703,6 +1703,7 @@ impl Graph {
             Op::MatMul {
                 transpose,
                 batch: MatMulBatch::Blocked { groups },
+                addend: false,
             },
             vec![a, b],
             ty,
@@ -2623,8 +2624,7 @@ impl Graph {
                         Op::MatMul {
                             transpose: MatMulTranspose::None | MatMulTranspose::B,
                             batch: MatMulBatch::Plain,
-                        } | Op::FusedMatMulAdd {
-                            transpose: MatMulTranspose::None | MatMulTranspose::B,
+                            ..
                         } | Op::Embedding
                     );
                 if !weight_operand {
@@ -4028,15 +4028,11 @@ mod tests {
         for (name, op) in [
             (
                 "fused",
-                super::Op::FusedMatMulAdd {
-                    transpose: super::MatMulTranspose::None,
-                },
+                super::Op::fused_matmul_add(super::MatMulTranspose::None),
             ),
             (
                 "fused_bt",
-                super::Op::FusedMatMulAdd {
-                    transpose: super::MatMulTranspose::B,
-                },
+                super::Op::fused_matmul_add(super::MatMulTranspose::B),
             ),
         ] {
             let weight = graph.parameter(name, &[8, 8]);

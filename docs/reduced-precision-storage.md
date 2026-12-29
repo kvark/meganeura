@@ -310,8 +310,8 @@ PR #242, branch `experiment/f16-weight-storage-2026-10-10`, based on `09fd74f`.
 ## In this branch
 
 1. `Graph::store_weights_f16()` converts every f32 parameter whose only uses
-   are the weight operand of a plain or transposed-B 2-D `MatMul` /
-   `FusedMatMulAdd` or an embedding table. Inferena's runner applies it to
+   are the weight operand of a plain or transposed-B 2-D `MatMul` (with or
+   without a fused addend) or an embedding table. Inferena's runner applies it to
    inference sessions under `INFERENA_F16_WEIGHTS=1` (accelerated contract
    only). Training is untouched.
 2. f16-input cooperative tiles read f16 weights directly: the plain and
