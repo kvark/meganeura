@@ -1720,15 +1720,9 @@ pub(crate) fn generate_register_matmul(
 ) -> ShaderModule {
     use crate::kernels::matmul::Layout;
     use std::fmt::Write;
-    assert!(
-        matches!(
-            layout,
-            Layout::Plain | Layout::TransposedA | Layout::TransposedB
-        ),
-        "register matmul supports Plain, TransposedA, and TransposedB only, got {layout:?}"
-    );
-    let transposed_a = layout == Layout::TransposedA;
-    let transposed_b = layout == Layout::TransposedB;
+    let transposed_a = matches!(layout, Layout::TransposedA | Layout::TransposedAAdd);
+    let transposed_b = matches!(layout, Layout::TransposedB | Layout::TransposedBAdd);
+    let addend = layout.has_addend();
     let crate::kernels::matmul::RegisterTile { rows, threads } = tile;
     let (n4, k4) = (n / 4, k / 4);
     let (a, b, c, a_stride) = match bindings {
@@ -1747,6 +1741,11 @@ pub(crate) fn generate_register_matmul(
     } else {
         "array<vec4<f32>>"
     };
+    let add_decl = if addend {
+        "var<storage> src: array<vec4<f32>>;\n"
+    } else {
+        ""
+    };
     let bbase_expr = if transposed_b {
         format!("wid.z * {}u + col * {}u", n * k4, 4 * k4)
     } else {
@@ -1757,7 +1756,8 @@ pub(crate) fn generate_register_matmul(
         s,
         "var<storage> {a}: {a_storage};\n\
          var<storage> {b}: array<vec4<f32>>;\n\
-         var<storage, read_write> {c}: array<vec4<f32>>;\n\n\
+         var<storage, read_write> {c}: array<vec4<f32>>;\n\
+         {add_decl}\n\
          @compute @workgroup_size({threads})\n\
          fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n    \
              let g = wid.x * {threads}u + lid.x;\n    \
@@ -1828,10 +1828,17 @@ pub(crate) fn generate_register_matmul(
     }
     s.push_str("    }\n");
     for i in 0..rows {
-        let _ = writeln!(
-            s,
-            "    if r0 + {i}u < {m}u {{ {c}[cbase + (r0 + {i}u) * {n4}u] = acc{i}; }}"
-        );
+        if addend {
+            let _ = writeln!(
+                s,
+                "    if r0 + {i}u < {m}u {{ let idx = cbase + (r0 + {i}u) * {n4}u; {c}[idx] = acc{i} + src[idx]; }}"
+            );
+        } else {
+            let _ = writeln!(
+                s,
+                "    if r0 + {i}u < {m}u {{ {c}[cbase + (r0 + {i}u) * {n4}u] = acc{i}; }}"
+            );
+        }
     }
     s.push_str("}\n");
     ShaderModule::new(&s)

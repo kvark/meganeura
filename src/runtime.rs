@@ -2290,14 +2290,33 @@ impl Pipelines {
                 crate::codegen::generate_register_conv(params, block)
             }
             Variant::RegisterMatmul(ref entry, mnk, tile) => {
-                let layout = crate::kernels::matmul::Layout::from_entry(entry)
-                    .unwrap_or(crate::kernels::matmul::Layout::Plain);
+                let layout =
+                    crate::kernels::matmul::Layout::from_entry(entry).unwrap_or(match *entry {
+                        ShaderEntry::BatchMatMulAdd => crate::kernels::matmul::Layout::PlainAdd,
+                        ShaderEntry::BatchMatMulAT => crate::kernels::matmul::Layout::TransposedA,
+                        ShaderEntry::BatchMatMulATAdd => {
+                            crate::kernels::matmul::Layout::TransposedAAdd
+                        }
+                        ShaderEntry::BatchMatMulBT => crate::kernels::matmul::Layout::TransposedB,
+                        ShaderEntry::BatchMatMulBTAdd => {
+                            crate::kernels::matmul::Layout::TransposedBAdd
+                        }
+                        _ => crate::kernels::matmul::Layout::Plain,
+                    });
                 let bindings = if matches!(
                     entry.shader_group(),
                     crate::codegen::ShaderGroup::MatMul
+                        | crate::codegen::ShaderGroup::MatMulAdd
                         | crate::codegen::ShaderGroup::MatMulAT
+                        | crate::codegen::ShaderGroup::MatMulATAdd
                         | crate::codegen::ShaderGroup::MatMulBT
+                        | crate::codegen::ShaderGroup::MatMulBTAdd
                         | crate::codegen::ShaderGroup::BatchMatMul
+                        | crate::codegen::ShaderGroup::BatchMatMulAdd
+                        | crate::codegen::ShaderGroup::BatchMatMulAT
+                        | crate::codegen::ShaderGroup::BatchMatMulATAdd
+                        | crate::codegen::ShaderGroup::BatchMatMulBT
+                        | crate::codegen::ShaderGroup::BatchMatMulBTAdd
                 ) {
                     crate::codegen::ProductBindings::Matmul
                 } else {

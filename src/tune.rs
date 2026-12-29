@@ -795,7 +795,12 @@ impl MatmulTile {
         if let Self::Register(tile) = self
             && (!(matches!(
                 class.shader,
-                ShaderEntry::MatMul | ShaderEntry::MatMulAT | ShaderEntry::MatMulBT
+                ShaderEntry::MatMul
+                    | ShaderEntry::MatMulAT
+                    | ShaderEntry::MatMulBT
+                    | ShaderEntry::FusedMatMulAdd
+                    | ShaderEntry::FusedMatMulATAdd
+                    | ShaderEntry::FusedMatMulBTAdd
             ) && class.conv2d.is_none()
                 || class.conv_product())
                 || class.weight_format != crate::compile::WeightFormat::F32

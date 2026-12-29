@@ -1204,12 +1204,7 @@ pub(crate) fn register_product_tile(
 }
 
 fn register_admits(problem: &Problem, target: &Target) -> Result<(), Rejection> {
-    if !matches!(
-        problem.layout,
-        Layout::Plain | Layout::TransposedA | Layout::TransposedB
-    ) {
-        Err("the register kernel does not take a fused addend binding")
-    } else if problem.k >= LONG_SCALAR_K {
+    if problem.k >= LONG_SCALAR_K {
         Err("long scalar reductions need partial sums")
     } else if problem.pinned || problem.locked {
         Err("the kernel is fixed by a schedule or storage policy")
@@ -1365,6 +1360,16 @@ mod tests {
             prefer: Some(Path::SmallTile),
             ..bare
         };
+        for layout in [
+            Layout::PlainAdd,
+            Layout::TransposedAAdd,
+            Layout::TransposedBAdd,
+        ] {
+            assert_eq!(
+                select(&Problem::plain(layout, [300, 128, 512], false), &bare),
+                Path::Register
+            );
+        }
         for (problem, target, reason) in [
             (
                 plain,
@@ -1372,11 +1377,6 @@ mod tests {
                 "register tiles need measurement or an explicit preference on matrix hardware",
             ),
             (plain, preferred, "another path is preferred"),
-            (
-                Problem::plain(Layout::PlainAdd, [300, 128, 512], false),
-                bare,
-                "the register kernel does not take a fused addend binding",
-            ),
             (
                 Problem::plain(Layout::Plain, [300, 130, 512], false),
                 bare,

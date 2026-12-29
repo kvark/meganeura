@@ -93,12 +93,30 @@ fn register_matmul_lowerings() {
         let y = g.matmul(a, b);
         graphs.push((format!("register matmul {m}x{k}x{n}"), g, y));
     }
+    {
+        let mut g = Graph::new();
+        let a = g.input("a", &[301, 128]);
+        let b = g.parameter("b", &[128, 128]);
+        let d = g.input("d", &[301, 128]);
+        let p = g.matmul(a, b);
+        let y = g.add(p, d);
+        graphs.push(("register fused matmul add 301x128x128".into(), g, y));
+    }
     for (batch, m, k, n) in [(6, 49, 8, 16), (8, 30, 300, 16), (2, 7, 16, 300)] {
         let mut g = Graph::new();
         let a = g.input("a", &[batch, m, k]);
         let b = g.input("b", &[batch, k, n]);
         let y = g.batch_matmul(a, b);
         graphs.push((format!("register batch matmul {batch}x{m}x{k}x{n}"), g, y));
+    }
+    {
+        let mut g = Graph::new();
+        let a = g.input("a", &[6, 49, 8]);
+        let b = g.input("b", &[6, 8, 16]);
+        let d = g.input("d", &[6, 49, 16]);
+        let p = g.batch_matmul(a, b);
+        let y = g.add(p, d);
+        graphs.push(("register batch matmul add 6x49x8x16".into(), g, y));
     }
     for (what, mut g, y) in graphs {
         g.set_outputs(vec![y]);
@@ -122,6 +140,29 @@ fn register_matmul_lowerings() {
             report.assert_passed(&format!("{what} ({lowering})"));
         }
     }
+    // 64x64-tile batched and blocked fused adds (m.div_ceil(64) * n.div_ceil(64) >= 16).
+    case(
+        "batch_matmul_add_64x64_tile",
+        |g| {
+            let a = g.input("a", &[2, 256, 32]);
+            let b = g.input("b", &[2, 32, 256]);
+            let d = g.input("d", &[2, 256, 256]);
+            let p = g.batch_matmul(a, b);
+            vec![g.add(p, d)]
+        },
+        |_| {},
+    );
+    case(
+        "block_matmul_add_64x64_tile",
+        |g| {
+            let a = g.input("a", &[256, 2 * 32]);
+            let b = g.input("b", &[2, 32, 256]);
+            let d = g.input("d", &[256, 2 * 256]);
+            let p = g.block_matmul(a, b);
+            vec![g.add(p, d)]
+        },
+        |_| {},
+    );
 }
 
 #[test]
