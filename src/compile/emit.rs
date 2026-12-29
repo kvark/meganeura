@@ -1579,9 +1579,10 @@ impl<'a> Compiler<'a> {
                     _pad1: 0,
                     _pad2: 0,
                 };
+                let cols_per_wg = crate::codegen::indexed_matmul_cols_per_wg(wf);
                 self.plan.dispatches.push(Dispatch {
                     shader: ShaderEntry::IndexedMatMul,
-                    workgroups: [n_expert.div_ceil(4), m, 1],
+                    workgroups: [n_expert.div_ceil(cols_per_wg), m, 1],
                     input_buffers: vec![x, w, ids],
                     output_buffer: out_buf,
                     extra_outputs: vec![],

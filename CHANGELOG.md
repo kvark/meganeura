@@ -3,8 +3,13 @@
 - `Op::ArgMaxInner` is generalized into `Op::TopK { k }` (`Graph::top_k`, with
   `Graph::argmax_inner` forwarding to `k = 1`), `MatMulBatch::Indexed` adds
   runtime-indexed matrix multiplication (`Graph::indexed_matmul`) across all
-  dense and block-quantized weight formats, and the GGUF loader supports
-  Gemma 4 MoE (`26B-A4B`) models.
+  dense and block-quantized weight formats (with a grouped Q8_1 integer-dot
+  kernel for `Q4_0`, `Q8_0`, and K-quants: 43/23 µs vs 113/60 µs for Q4_0
+  `2816→1408`/`704→2816` 8-expert layers on an RTX 5070, and 85/48 µs vs
+  330/177 µs on an Arc B570), and the GGUF loader supports Gemma 4 MoE
+  (`26B-A4B`) models (including global-layer `k_eq_v` without `attn_v.weight`;
+  `Q4_0`/`Q8_0`/`F16`/`F32` files are supported, while mixed K-quant files that
+  store `K=704` `ffn_down_exps` as `Q5_1` require a follow-up `Q5_1` decoder).
 
 - The twelve matrix-multiply `Op` variants (`MatMul`, `MatMulAT`, `MatMulBT`,
   `BlockMatMul`, `BlockMatMulAT`, `BlockMatMulBT`, `BatchMatMul`,
