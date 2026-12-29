@@ -15,8 +15,8 @@ pub use lower::CoopPolicy;
 pub(crate) use split_k::plan_k_split;
 pub(crate) mod stages;
 pub(crate) use params::{
-    AttentionParams, CachedBlockAttentionParams, DispatchParams, IndexedMatMulParams, RoPEParams,
-    WinogradInputParams, WinogradOutputParams, WinogradWeightParams,
+    AttentionParams, CachedBlockAttentionParams, DispatchParams, RoPEParams, WinogradInputParams,
+    WinogradOutputParams, WinogradWeightParams,
 };
 
 /// Weight storage format for matmul B operands.
@@ -61,6 +61,11 @@ impl WeightFormat {
             Self::F16 => Some(DType::F16),
             Self::Q4 | Self::Q8 => None,
         }
+    }
+
+    /// Whether a Q8_1-activation, integer-dot block product exists.
+    pub(crate) fn has_int_dot(self) -> bool {
+        self.is_quantized() && self != Self::Q4
     }
 
     pub fn is_quantized(self) -> bool {
@@ -320,15 +325,7 @@ impl CompileOptions {
             shape,
             integer_dot: self.quantized_activations
                 && matches!(group, ShaderGroup::MatMulGemv | ShaderGroup::MatMulGemvAdd)
-                && matches!(
-                    format,
-                    WeightFormat::Q40
-                        | WeightFormat::Q8
-                        | WeightFormat::Q4K
-                        | WeightFormat::Q5K
-                        | WeightFormat::Q6K
-                        | WeightFormat::Q3K
-                ),
+                && format.has_int_dot(),
         }
     }
 }

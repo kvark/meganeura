@@ -4,6 +4,8 @@
 // first lane group packs one tile of blocks into workgroup memory, and each
 // column's lanes then take one block each. All groups reach the barriers,
 // including inactive output/K tails; each group reduces its own F32 dot sum.
+// The row bases place the product: at the origin for a GEMV, or at one slot's
+// selected slice of B for `MatMulBatch::Indexed`.
 struct Params {
     m: u32,
     n: u32,
@@ -40,6 +42,7 @@ fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) li
     let n_v4 = params.n / 4u;
     let k = params.k;
 $NORM_PROLOGUE
+$ROW_BASES
     let blocks = k / 32u;
     var acc = vec4<f32>(0.0);
     var tile = 0u;
@@ -48,7 +51,7 @@ $NORM_PROLOGUE
         let blk = tile + lane;
         if column_group == 0u && blk < blocks {
             // Preserve the inline Q8_1 quantizer's scale, reciprocal and RNE.
-            let abase = blk * 32u;
+            let abase = a_base + blk * 32u;
             var amax = 0.0;
             for (var i = 0u; i < 32u; i++) {
                 amax = max(amax, abs(a_val(abase + i)));
@@ -80,7 +83,7 @@ $NORM_PROLOGUE
             }
             let col = col4 * 4u;
             for (var c = 0u; c < 4u; c++) {
-                acc[c] += $BLOCK_DOT(col + c, blk, &u, d8, s8);
+                acc[c] += $BLOCK_DOT(col + c + b_base, blk, &u, d8, s8);
             }
         }
         // All readers finish before the packing group overwrites the tile.
@@ -89,6 +92,6 @@ $NORM_PROLOGUE
     }
 $REDUCTION
     if lane == 0u && col4 < n_v4 {
-        matrix_c[col4] = $TOTAL$ADDEND;
+        matrix_c[c_base + col4] = $TOTAL$ADDEND;
     }
 }

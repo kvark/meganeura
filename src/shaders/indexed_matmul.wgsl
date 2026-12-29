@@ -1,17 +1,14 @@
 // Indexed expert matmul (`mul_mat_id`): for each active (token, slot) `ts`
 // in `0..m`, selects expert `e = ids[ts]` and multiplies `matrix_a[a_row]`
-// against `matrix_b[e * n_expert .. (e + 1) * n_expert]` (rows of width `k`).
+// against `matrix_b[e * n .. (e + 1) * n]` (rows of width `k`).
 // Supports F32, F16, and every GGML/Meganeura block-quantized weight format.
 
 struct Params {
-    m: u32,
+    // Columns of the whole stack, which the Q4 decoder strides by.
     n: u32,
+    slice_n: u32,
     k: u32,
-    n_expert: u32,
-    num_active: u32,
-    per_slot_input: u32,
-    _pad1: u32,
-    _pad2: u32,
+    slots_per_row: u32,
 }
 
 var<storage> matrix_a: array<f32>;
@@ -25,17 +22,16 @@ $WEIGHT_HELPERS
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let ts = wgid.y;
-    if ts >= params.m { return; }
 
     let sub = lid.x / 16u;
     let lane = lid.x % 16u;
     let col = wgid.x * 4u + sub;
-    let a_row = select(ts / params.num_active, ts, params.per_slot_input != 0u);
+    let a_row = ts / params.slots_per_row;
     let expert = ids[ts];
-    let b_row = expert * params.n_expert + col;
+    let b_row = expert * params.slice_n + col;
 
     var acc = 0.0;
-    if col < params.n_expert {
+    if col < params.slice_n {
         let a_base = a_row * params.k;
         for (var kk = lane; kk < params.k; kk += 16u) {
             let a = matrix_a[a_base + kk];
@@ -52,7 +48,7 @@ fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) li
     workgroupBarrier();
     if lane < 2u { wg_sum[lid.x] += wg_sum[lid.x + 2u]; }
     workgroupBarrier();
-    if lane == 0u && col < params.n_expert {
-        matrix_c[ts * params.n_expert + col] = wg_sum[lid.x] + wg_sum[lid.x + 1u];
+    if lane == 0u && col < params.slice_n {
+        matrix_c[ts * params.slice_n + col] = wg_sum[lid.x] + wg_sum[lid.x + 1u];
     }
 }

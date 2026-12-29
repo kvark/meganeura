@@ -542,7 +542,7 @@ pub(super) fn tile_module(
         // route to the same one, so a shape candidate has to stay inside it.
         // Generating the ordinary GEMV here would quietly swap the
         // activation back to f32 and change what the plan computes.
-        let group = crate::tune::gemv_group(entry).expect("GEMV candidate on a GEMV entry");
+        let group = entry.shader_group();
         if dispatch.gemv_int_dot() {
             return crate::codegen::generate_module_gemv_int_dot(
                 group,

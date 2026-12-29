@@ -189,13 +189,110 @@ fn bias_width(name: &str, config: &ModelConfig) -> usize {
 
 /// An f32 tensor of `dims`, filled with a bounded deterministic ramp.
 pub fn f32_tensor(dims: Vec<usize>) -> GgufTensor {
+    salted_f32_tensor(dims, 0)
+}
+
+/// An f32 tensor of `dims` filled with a bounded deterministic ramp keyed by
+/// `salt`, so distinct weights do not accidentally share values.
+pub fn salted_f32_tensor(dims: Vec<usize>, salt: usize) -> GgufTensor {
     let count: usize = dims.iter().product();
-    let mut bytes = Vec::with_capacity(count * 4);
-    for i in 0..count {
-        // Bounded and sign-alternating, so a wrong transpose shows up as a
-        // different value rather than a different magnitude.
-        let v = ((i % 17) as f32 - 8.0) / 32.0;
-        bytes.extend_from_slice(&v.to_le_bytes());
+    let vals: Vec<f32> = (0..count)
+        .map(|i| (((i * 37 + salt * 101) % 211) as f32 / 211.0 - 0.5) * 0.5)
+        .collect();
+    f32_values_tensor(dims, vals)
+}
+
+/// A Gemma 4 MoE (`26B-A4B`-shaped) fixture built on [`model`] with PLE
+/// disabled, `k_eq_v` on the global layer (no `blk.1.attn_v.weight`), and
+/// either fused `ffn_gate_up_exps` or separate `ffn_gate_exps` + `ffn_up_exps`
+/// carrying the exact same canonical weights.
+pub fn gemma4_moe(fused_gate_up: bool) -> GgufModel {
+    let mut m = model("gemma4");
+    set_arch_key(
+        &mut m,
+        "embedding_length_per_layer_input",
+        GgufValue::U32(0),
+    );
+    m.tensors.retain(|k, _| {
+        !k.starts_with("per_layer_")
+            && !k.ends_with(".inp_gate.weight")
+            && !k.ends_with(".proj.weight")
+            && !k.ends_with(".post_norm.weight")
+    });
+    let (n_expert, n_used, ffn_exp) = (8usize, 2usize, 32usize);
+    set_arch_key(&mut m, "expert_count", GgufValue::U32(n_expert as u32));
+    set_arch_key(&mut m, "expert_used_count", GgufValue::U32(n_used as u32));
+    set_arch_key(
+        &mut m,
+        "expert_feed_forward_length",
+        GgufValue::Array(vec![
+            GgufValue::U32(ffn_exp as u32),
+            GgufValue::U32(ffn_exp as u32),
+        ]),
+    );
+    let h = ModelConfig::from_gguf(&m).unwrap().hidden_size;
+    for l in 0..2 {
+        let p = format!("blk.{l}");
+        m.tensors.insert(
+            format!("{p}.pre_ffw_norm_2.weight"),
+            salted_f32_tensor(vec![h], 10 + l),
+        );
+        m.tensors.insert(
+            format!("{p}.post_ffw_norm_1.weight"),
+            salted_f32_tensor(vec![h], 20 + l),
+        );
+        m.tensors.insert(
+            format!("{p}.post_ffw_norm_2.weight"),
+            salted_f32_tensor(vec![h], 30 + l),
+        );
+        m.tensors.insert(
+            format!("{p}.ffn_gate_inp.weight"),
+            salted_f32_tensor(vec![h, n_expert], 40 + l),
+        );
+        // Stronger router scale so `1/sqrt(H)` moves router softmax noticeably.
+        let r_scale: Vec<f32> = (0..h)
+            .map(|i| 2.0 + (((i * 19 + l * 7) % 13) as f32) * 0.25)
+            .collect();
+        m.tensors.insert(
+            format!("{p}.ffn_gate_inp.scale"),
+            f32_values_tensor(vec![h], r_scale),
+        );
+        let d_scale: Vec<f32> = (0..n_expert)
+            .map(|e| 0.6 + (e as f32) * 0.15 + (l as f32) * 0.05)
+            .collect();
+        m.tensors.insert(
+            format!("{p}.ffn_down_exps.scale"),
+            f32_values_tensor(vec![n_expert], d_scale),
+        );
+        let gu_vals: Vec<f32> = (0..h * 2 * ffn_exp * n_expert)
+            .map(|i| (((i * 37 + (50 + l) * 101) % 211) as f32 / 211.0 - 0.5) * 0.5)
+            .collect();
+        if fused_gate_up {
+            m.tensors.insert(
+                format!("{p}.ffn_gate_up_exps.weight"),
+                f32_values_tensor(vec![h, 2 * ffn_exp, n_expert], gu_vals),
+            );
+        } else {
+            let (stride, half) = (h * 2 * ffn_exp, h * ffn_exp);
+            let mut gate = Vec::with_capacity(half * n_expert);
+            let mut up = Vec::with_capacity(half * n_expert);
+            for e in 0..n_expert {
+                gate.extend_from_slice(&gu_vals[e * stride..e * stride + half]);
+                up.extend_from_slice(&gu_vals[e * stride + half..(e + 1) * stride]);
+            }
+            m.tensors.insert(
+                format!("{p}.ffn_gate_exps.weight"),
+                f32_values_tensor(vec![h, ffn_exp, n_expert], gate),
+            );
+            m.tensors.insert(
+                format!("{p}.ffn_up_exps.weight"),
+                f32_values_tensor(vec![h, ffn_exp, n_expert], up),
+            );
+        }
+        m.tensors.insert(
+            format!("{p}.ffn_down_exps.weight"),
+            salted_f32_tensor(vec![ffn_exp, h, n_expert], 60 + l),
+        );
     }
-    GgufTensor::new(dims, GgmlType::F32, bytes)
+    m
 }
