@@ -1055,7 +1055,7 @@ pub fn generate_module(group: ShaderGroup, knobs: MatmulKnobs) -> ShaderModule {
         }
         ShaderGroup::PrefixLast => ShaderModule::new(include_str!("shaders/prefix_last.wgsl")),
         ShaderGroup::TopK => ShaderModule::new(include_str!("shaders/top_k.wgsl")),
-        ShaderGroup::IndexedMatMul => generate_module_indexed_matmul(WeightFormat::F32),
+        ShaderGroup::IndexedMatMul => generate_module_indexed_matmul(WeightFormat::F32, false),
         ShaderGroup::RoPEDynamic => ShaderModule::new(
             &include_str!("shaders/rope_dynamic.wgsl").replace("$PARAMS", ROPE_PARAMS_WGSL),
         ),
@@ -2858,7 +2858,7 @@ pub fn generate_module_weighted(
         ShaderGroup::CacheWritePrefix if format == WeightFormat::F16 => {
             ShaderModule::new(include_str!("shaders/cache_write_prefix_f16.wgsl"))
         }
-        ShaderGroup::IndexedMatMul => generate_module_indexed_matmul(format),
+        ShaderGroup::IndexedMatMul => generate_module_indexed_matmul(format, knobs.integer_dot),
         // Every block-packed format takes the same K-split GEMV with its
         // own decoder substituted, so the format picks the helper rather
         // than the arm.
@@ -2931,8 +2931,79 @@ fn specialize_gemv(source: &str, shape: GemvShape, lane_stride: u32) -> String {
     )
 }
 
+/// Column count computed per workgroup by [`generate_module_indexed_matmul`].
+///
+/// Block-quantized formats with integer-dot decoders (`Q40`, `Q8`, and K-quants)
+/// use the grouped Q8_1 integer-dot kernel (`INDEXED_INT_DOT_GROUPS` groups of
+/// 4 columns); F32, F16, and legacy Q4 use the 4-column scalar kernel.
+const INDEXED_INT_DOT_GROUPS: u32 = 8;
+
+pub(crate) fn indexed_matmul_cols_per_wg(format: WeightFormat) -> u32 {
+    if indexed_matmul_uses_int_dot(format) {
+        INDEXED_INT_DOT_GROUPS * 4
+    } else {
+        4
+    }
+}
+
+fn indexed_matmul_uses_int_dot(format: WeightFormat) -> bool {
+    matches!(
+        format,
+        WeightFormat::Q40
+            | WeightFormat::Q8
+            | WeightFormat::Q4K
+            | WeightFormat::Q5K
+            | WeightFormat::Q6K
+            | WeightFormat::Q3K
+    )
+}
+
 /// Generate an indexed expert matmul (`mul_mat_id`) shader specialized to `format`.
-fn generate_module_indexed_matmul(format: WeightFormat) -> ShaderModule {
+fn generate_module_indexed_matmul(format: WeightFormat, packed_dot: bool) -> ShaderModule {
+    if indexed_matmul_uses_int_dot(format) {
+        let dot_helpers = if packed_dot {
+            include_str!("shaders/matmul_gemv_int_dot_packed.wgsl")
+        } else {
+            include_str!("shaders/matmul_gemv_int_dot_scalar.wgsl")
+        };
+        let qk_helpers = include_str!("shaders/matmul_gemv_qk_helpers.wgsl");
+        let (weight_helpers, block_dot, reads_sum) = match format {
+            WeightFormat::Q40 => (
+                include_str!("shaders/matmul_gemv_q40_helpers.wgsl"),
+                "q40_block_dot",
+                true,
+            ),
+            WeightFormat::Q8 => (
+                include_str!("shaders/matmul_gemv_q8_helpers.wgsl"),
+                "q8_block_dot",
+                false,
+            ),
+            WeightFormat::Q4K => (qk_helpers, "q4k_block_dot", true),
+            WeightFormat::Q5K => (qk_helpers, "q5k_block_dot", true),
+            WeightFormat::Q6K => (qk_helpers, "q6k_block_dot", false),
+            WeightFormat::Q3K => (qk_helpers, "q3k_block_dot", false),
+            _ => unreachable!(),
+        };
+        let shape = GemvShape {
+            threads: 32,
+            reduction: GemvReduction::Tree,
+            bt_rows: 1,
+            column_groups: INDEXED_INT_DOT_GROUPS,
+        };
+        let source = preprocess(
+            include_str!("shaders/indexed_matmul_int_dot.wgsl"),
+            &[
+                ("$PACKED_DOT_HELPER", dot_helpers),
+                ("$WEIGHT_HELPERS", weight_helpers),
+                ("$F16_DECODE_FN", F16_DECODE_FN),
+                ("$K_SCALE_MIN_FN", K_SCALE_MIN_FN),
+                ("$READS_SUM", if reads_sum { "true" } else { "false" }),
+                ("$BLOCK_DOT", block_dot),
+            ],
+        );
+        return ShaderModule::new(&specialize_gemv(&source, shape, 1));
+    }
+
     let (b_storage, helpers, b_load) = if format == WeightFormat::F32 {
         (
             "array<f32>",
@@ -4917,7 +4988,7 @@ mod tests {
         }
     }
 
-    fn assert_params_layout<P: crate::compile::DispatchParams>(module: &naga::Module) {
+    pub(super) fn assert_params_layout<P: crate::compile::DispatchParams>(module: &naga::Module) {
         let params = module
             .global_variables
             .iter()
@@ -5332,7 +5403,7 @@ mod tests {
                     assert_params_layout::<CachedBlockAttentionParams>(&sm.module);
                 }
                 ShaderEntry::IndexedMatMul => {
-                    assert_params_layout::<crate::compile::IndexedMatMulParams>(&sm.module);
+                    tests::assert_params_layout::<crate::compile::IndexedMatMulParams>(&sm.module);
                 }
                 ShaderEntry::WinogradInputTransform => {
                     assert_params_layout::<WinogradInputParams>(&sm.module)
@@ -6282,13 +6353,20 @@ mod moe_tests {
             WeightFormat::Q5K,
             WeightFormat::Q3K,
         ] {
-            let mut sm = generate_module_indexed_matmul(format);
-            validate_shader_for_test(
-                &mut sm.module,
-                naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
-                (1, 1),
-            )
-            .unwrap_or_else(|e| panic!("IndexedMatMul {format:?} validation failed: {e}"));
+            for packed_dot in [false, true] {
+                let mut sm = generate_module_indexed_matmul(format, packed_dot);
+                tests::assert_params_layout::<crate::compile::IndexedMatMulParams>(&sm.module);
+                validate_shader_for_test(
+                    &mut sm.module,
+                    naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+                    (1, 1),
+                )
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "IndexedMatMul {format:?} packed_dot={packed_dot} validation failed: {e}"
+                    )
+                });
+            }
         }
     }
 }

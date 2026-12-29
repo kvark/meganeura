@@ -251,6 +251,14 @@ pub fn build_with_options(
         let ple_in = g.input("ple", &[ple_rows, ple_size]);
         let layered = g.add(layered, ple_in);
         Some(g.scale(layered, 1.0 / 2.0f32.sqrt()))
+    } else if model.tensors.contains_key("per_layer_token_embd.weight")
+        || model.tensors.contains_key(PER_LAYER_PROJ)
+        || model.tensors.contains_key("per_layer_proj_norm.weight")
+    {
+        return Err(GgufError::BadMetadata(
+            "the file carries per-layer embedding tensors but embedding_length_per_layer_input is absent or zero"
+                .to_string(),
+        ));
     } else {
         None
     };
@@ -344,15 +352,20 @@ pub fn build_with_options(
                 &format!("{p}.attn_k.weight"),
                 &[hidden, kv_dim],
             )?;
-            let w_v = projection(
-                g,
-                model,
-                config,
-                &format!("{p}.attn_v.weight"),
-                &[hidden, kv_dim],
-            )?;
             let mut k = project(g, attn_in, w_k);
-            let mut v = project(g, attn_in, w_v);
+            // Gemma 4 global (non-windowed) layers can omit `attn_v.weight`
+            // and share the pre-norm K projection output as V (`k_eq_v`),
+            // while still applying Gemma 4's unit-weight RMSNorm to V below.
+            let v_name = format!("{p}.attn_v.weight");
+            let mut v = if arch == Architecture::Gemma4
+                && !config.layer_is_windowed(layer)
+                && !model.tensors.contains_key(&v_name)
+            {
+                k
+            } else {
+                let w_v = projection(g, model, config, &v_name, &[hidden, kv_dim])?;
+                project(g, attn_in, w_v)
+            };
             if arch.qk_norm() {
                 k = per_head_norm(
                     g,
@@ -711,10 +724,31 @@ fn check_expressible(model: &GgufModel, config: &ModelConfig) -> Result<(), Gguf
                 config.expert_used_count, config.expert_count
             )));
         }
-        if config.expert_ffn_size_at(0) == 0 {
-            return Err(GgufError::BadMetadata(
-                "Gemma4 MoE requires expert_feed_forward_length > 0".into(),
+        let mut any_moe_layer = false;
+        for layer in 0..config.num_layers {
+            if model
+                .tensors
+                .contains_key(&format!("blk.{layer}.ffn_gate_inp.weight"))
+            {
+                any_moe_layer = true;
+                if config.expert_ffn_size_at(layer) == 0 {
+                    return Err(GgufError::BadMetadata(format!(
+                        "Gemma4 MoE layer {layer} requires expert_feed_forward_length > 0"
+                    )));
+                }
+            }
+        }
+        if !any_moe_layer {
+            return Err(GgufError::MissingTensor(
+                "Gemma4 MoE metadata declares experts but no layer carries `ffn_gate_inp.weight`"
+                    .into(),
             ));
+        }
+        if let Some(name) = unsupported_gemma4_moe_tensor(model, config) {
+            return Err(GgufError::UnsupportedArchitecture(format!(
+                "{}: expert tensor `{name}` has no graph path",
+                config.architecture
+            )));
         }
     } else {
         for key in ["expert_count", "expert_used_count"] {
@@ -731,12 +765,7 @@ fn check_expressible(model: &GgufModel, config: &ModelConfig) -> Result<(), Gguf
             }
         }
         if let Some(name) = model.tensors.keys().find(|name| {
-            name.contains(".experts.")
-                || name.contains("ffn_gate_inp")
-                || name.contains("ffn_gate_exps")
-                || name.contains("ffn_up_exps")
-                || name.contains("ffn_down_exps")
-                || name.contains("ffn_gate_up_exps")
+            name.contains(".experts.") || name.contains("ffn_gate_inp") || name.contains("_exps")
         }) {
             return Err(GgufError::UnsupportedArchitecture(format!(
                 "{}: expert tensor `{name}` has no graph path",
@@ -745,6 +774,73 @@ fn check_expressible(model: &GgufModel, config: &ModelConfig) -> Result<(), Gguf
         }
     }
     Ok(())
+}
+
+/// First expert-related tensor in `model` that Gemma 4's MoE graph builder
+/// does not consume (deterministic lexicographic order).
+fn unsupported_gemma4_moe_tensor<'a>(
+    model: &'a GgufModel,
+    config: &ModelConfig,
+) -> Option<&'a str> {
+    let mut bad: Option<&str> = None;
+    let mut record = |name: &'a str| {
+        bad = Some(match bad {
+            Some(prev) if prev <= name => prev,
+            _ => name,
+        });
+    };
+    for name in model.tensors.keys() {
+        let s = name.as_str();
+        if s.contains(".experts.") {
+            record(s);
+            continue;
+        }
+        if !(s.contains("ffn_gate_inp")
+            || s.contains("_exps")
+            || s.ends_with(".pre_ffw_norm_2.weight")
+            || s.ends_with(".post_ffw_norm_1.weight")
+            || s.ends_with(".post_ffw_norm_2.weight"))
+        {
+            continue;
+        }
+        let Some(rest) = s.strip_prefix("blk.") else {
+            record(s);
+            continue;
+        };
+        let Some((layer_str, suffix)) = rest.split_once('.') else {
+            record(s);
+            continue;
+        };
+        let Ok(layer) = layer_str.parse::<usize>() else {
+            record(s);
+            continue;
+        };
+        if layer >= config.num_layers
+            || !model
+                .tensors
+                .contains_key(&format!("blk.{layer}.ffn_gate_inp.weight"))
+        {
+            record(s);
+            continue;
+        }
+        let known = matches!(
+            suffix,
+            "ffn_gate_inp.weight"
+                | "ffn_gate_inp.scale"
+                | "ffn_down_exps.scale"
+                | "ffn_gate_up_exps.weight"
+                | "ffn_gate_exps.weight"
+                | "ffn_up_exps.weight"
+                | "ffn_down_exps.weight"
+                | "pre_ffw_norm_2.weight"
+                | "post_ffw_norm_1.weight"
+                | "post_ffw_norm_2.weight"
+        );
+        if !known {
+            record(s);
+        }
+    }
+    bad
 }
 
 /// The name of a RoPE correction tensor, if the file carries one.
@@ -1325,12 +1421,15 @@ pub fn parameter_names(config: &ModelConfig) -> Vec<String> {
         }
         // Layers sharing a KV cache declare no K/V projections of their
         // own: their attention reads the owning layer's cache, which
-        // `weights::load` fills from the owner's tensors.
+        // `weights::load` fills from the owner's tensors. Gemma 4 global
+        // (non-windowed) layers may also omit `attn_v.weight` (`k_eq_v`),
+        // so that tensor lives in `optional_parameter_names`.
         let has_kv = config.kv_source(layer) == layer;
+        let attn_v_optional = arch == Architecture::Gemma4 && !config.layer_is_windowed(layer);
         for (part, needed) in [
             ("attn_q", true),
             ("attn_k", has_kv),
-            ("attn_v", has_kv),
+            ("attn_v", has_kv && !attn_v_optional),
             ("attn_output", true),
         ] {
             if needed {
@@ -1378,6 +1477,12 @@ pub fn optional_parameter_names(config: &ModelConfig) -> Vec<String> {
         }
         names.push(format!("{p}.ffn_up.bias"));
         names.push(format!("{p}.ffn_down.bias"));
+        if config.architecture == Architecture::Gemma4
+            && config.kv_source(layer) == layer
+            && !config.layer_is_windowed(layer)
+        {
+            names.push(format!("{p}.attn_v.weight"));
+        }
         if config.architecture == Architecture::Gemma4 && config.is_moe() {
             for part in [
                 "ffn_gate_inp.weight",
@@ -2147,5 +2252,168 @@ mod tests {
         let mut g = Graph::new();
         assert!(build(&mut g, &model, &config, 0, 16).is_err());
         assert!(build(&mut g, &model, &config, 4, 0).is_err());
+    }
+
+    #[test]
+    fn gemma4_global_layer_handles_optional_attn_v_for_k_eq_v() {
+        // Layer 0 in the gemma4 fixture is windowed; layer 1 is global.
+        let mut model = fixture::model("gemma4");
+        let config = ModelConfig::from_gguf(&model).unwrap();
+        assert!(config.layer_is_windowed(0));
+        assert!(!config.layer_is_windowed(1));
+
+        // Omitting `blk.1.attn_v.weight` (real 26B-A4B layout) builds and
+        // does not declare `blk.1.attn_v.weight` as a parameter.
+        model.tensors.remove("blk.1.attn_v.weight");
+        let mut g_k_eq_v = Graph::new();
+        build(&mut g_k_eq_v, &model, &config, 4, 16).expect("k_eq_v global layer should build");
+        let declared = declared_parameters(&g_k_eq_v);
+        assert!(declared.contains_key("blk.0.attn_v.weight"));
+        assert!(!declared.contains_key("blk.1.attn_v.weight"));
+
+        // Providing `blk.1.attn_v.weight` declares and uses it via
+        // `optional_parameter_names`.
+        model.tensors.insert(
+            "blk.1.attn_v.weight".to_string(),
+            fixture::f32_tensor(vec![config.hidden_size, config.kv_dim_at(1)]),
+        );
+        let mut g_with_v = Graph::new();
+        build(&mut g_with_v, &model, &config, 4, 16).expect("explicit global attn_v should build");
+        assert!(declared_parameters(&g_with_v).contains_key("blk.1.attn_v.weight"));
+        assert!(
+            optional_parameter_names(&config)
+                .iter()
+                .any(|n| n == "blk.1.attn_v.weight")
+        );
+
+        // A windowed layer still requires `attn_v.weight`.
+        model.tensors.remove("blk.0.attn_v.weight");
+        let err = build(&mut Graph::new(), &model, &config, 4, 16).unwrap_err();
+        assert!(
+            matches!(err, GgufError::MissingTensor(ref m) if m.contains("blk.0.attn_v.weight"))
+        );
+    }
+
+    #[test]
+    fn gemma4_refuses_ple_tensors_when_ple_width_is_zero() {
+        let mut model = fixture::model("gemma4");
+        fixture::set_arch_key(
+            &mut model,
+            "embedding_length_per_layer_input",
+            GgufValue::U32(0),
+        );
+        let config = ModelConfig::from_gguf(&model).unwrap();
+        assert!(!config.has_per_layer_embeddings());
+        let err = build(&mut Graph::new(), &model, &config, 4, 16).unwrap_err();
+        assert!(matches!(err, GgufError::BadMetadata(_)), "{err:?}");
+    }
+
+    #[test]
+    fn gemma4_moe_validation_rejects_bad_per_layer_widths_and_extra_expert_tensors() {
+        let make_moe_fixture = || {
+            let mut model = fixture::model("gemma4");
+            // Drop PLE metadata & tensors to resemble 26B-A4B.
+            fixture::set_arch_key(
+                &mut model,
+                "embedding_length_per_layer_input",
+                GgufValue::U32(0),
+            );
+            model.tensors.retain(|k, _| {
+                !k.starts_with("per_layer_")
+                    && !k.ends_with(".inp_gate.weight")
+                    && !k.ends_with(".proj.weight")
+                    && !k.ends_with(".post_norm.weight")
+            });
+            fixture::set_arch_key(&mut model, "expert_count", GgufValue::U32(4));
+            fixture::set_arch_key(&mut model, "expert_used_count", GgufValue::U32(2));
+            fixture::set_arch_key(
+                &mut model,
+                "expert_feed_forward_length",
+                GgufValue::Array(vec![GgufValue::U32(32), GgufValue::U32(32)]),
+            );
+            let h = ModelConfig::from_gguf(&model).unwrap().hidden_size;
+            for l in 0..2 {
+                let p = format!("blk.{l}");
+                model.tensors.insert(
+                    format!("{p}.pre_ffw_norm_2.weight"),
+                    fixture::f32_tensor(vec![h]),
+                );
+                model.tensors.insert(
+                    format!("{p}.post_ffw_norm_1.weight"),
+                    fixture::f32_tensor(vec![h]),
+                );
+                model.tensors.insert(
+                    format!("{p}.post_ffw_norm_2.weight"),
+                    fixture::f32_tensor(vec![h]),
+                );
+                model.tensors.insert(
+                    format!("{p}.ffn_gate_inp.weight"),
+                    fixture::f32_tensor(vec![h, 4]),
+                );
+                model.tensors.insert(
+                    format!("{p}.ffn_gate_inp.scale"),
+                    fixture::f32_tensor(vec![h]),
+                );
+                model.tensors.insert(
+                    format!("{p}.ffn_gate_up_exps.weight"),
+                    fixture::f32_tensor(vec![h, 64, 4]),
+                );
+                model.tensors.insert(
+                    format!("{p}.ffn_down_exps.weight"),
+                    fixture::f32_tensor(vec![32, h, 4]),
+                );
+            }
+            model
+        };
+
+        // Sanity: the baseline MoE fixture builds cleanly.
+        let baseline = make_moe_fixture();
+        let cfg = ModelConfig::from_gguf(&baseline).unwrap();
+        build(&mut Graph::new(), &baseline, &cfg, 4, 16).expect("baseline moe fixture builds");
+
+        // Zero expert width on layer 1 (not layer 0) must be rejected.
+        let mut zero_l1 = make_moe_fixture();
+        fixture::set_arch_key(
+            &mut zero_l1,
+            "expert_feed_forward_length",
+            GgufValue::Array(vec![GgufValue::U32(32), GgufValue::U32(0)]),
+        );
+        let cfg = ModelConfig::from_gguf(&zero_l1).unwrap();
+        let err = build(&mut Graph::new(), &zero_l1, &cfg, 4, 16).unwrap_err();
+        assert!(matches!(err, GgufError::BadMetadata(_)), "{err:?}");
+
+        // Unknown expert bias tensor must be rejected.
+        let mut extra_bias = make_moe_fixture();
+        extra_bias.tensors.insert(
+            "blk.0.ffn_gate_exps.bias".to_string(),
+            fixture::f32_tensor(vec![32, 4]),
+        );
+        let cfg = ModelConfig::from_gguf(&extra_bias).unwrap();
+        let err = build(&mut Graph::new(), &extra_bias, &cfg, 4, 16).unwrap_err();
+        assert!(
+            matches!(err, GgufError::UnsupportedArchitecture(ref m) if m.contains("ffn_gate_exps.bias"))
+        );
+
+        // `.experts.` style tensor must be rejected even on Gemma 4 MoE.
+        let mut dotted = make_moe_fixture();
+        dotted.tensors.insert(
+            "blk.0.experts.0.w1.weight".to_string(),
+            fixture::f32_tensor(vec![64, 32]),
+        );
+        let cfg = ModelConfig::from_gguf(&dotted).unwrap();
+        let err = build(&mut Graph::new(), &dotted, &cfg, 4, 16).unwrap_err();
+        assert!(
+            matches!(err, GgufError::UnsupportedArchitecture(ref m) if m.contains("experts.0"))
+        );
+
+        // Expert tensors on a layer missing `ffn_gate_inp.weight` must be rejected.
+        let mut orphan = make_moe_fixture();
+        orphan.tensors.remove("blk.1.ffn_gate_inp.weight");
+        let cfg = ModelConfig::from_gguf(&orphan).unwrap();
+        let err = build(&mut Graph::new(), &orphan, &cfg, 4, 16).unwrap_err();
+        assert!(
+            matches!(err, GgufError::UnsupportedArchitecture(_)),
+            "{err:?}"
+        );
     }
 }
