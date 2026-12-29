@@ -835,9 +835,15 @@ impl<'a> Compiler<'a> {
                 ShaderEntry::BlockMatMul
                 | ShaderEntry::BlockMatMulAT
                 | ShaderEntry::BlockMatMulBT
+                | ShaderEntry::BlockMatMulAdd
+                | ShaderEntry::BlockMatMulATAdd
+                | ShaderEntry::BlockMatMulBTAdd
                 | ShaderEntry::BatchMatMul
                 | ShaderEntry::BatchMatMulAT
-                | ShaderEntry::BatchMatMulBT => {
+                | ShaderEntry::BatchMatMulBT
+                | ShaderEntry::BatchMatMulAdd
+                | ShaderEntry::BatchMatMulATAdd
+                | ShaderEntry::BatchMatMulBTAdd => {
                     format!(
                         "{:?}[g={},{}x{}x{}]",
                         d.shader, d.params[3], d.params[0], d.params[1], d.params[2]
@@ -1180,6 +1186,11 @@ impl<'a> Compiler<'a> {
                 if addend {
                     let d_ty = &self.graph.node(node.inputs[2]).ty;
                     assert_eq!(d_ty.dtype, DType::F32, "matrix addends are F32");
+                    assert_eq!(
+                        d_ty.shape, node.ty.shape,
+                        "batched/blocked matrix addend shape {:?} must match output {:?}",
+                        d_ty.shape, node.ty.shape
+                    );
                     input_buffers.push(self.get_buffer(node.inputs[2]));
                 }
                 let a_ty = &self.graph.node(node.inputs[0]).ty;

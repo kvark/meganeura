@@ -618,8 +618,10 @@ fn select_matmul_paths(plan: &mut ExecutionPlan, target: &matmul::Target) {
 /// alone.
 fn select_batch_register_matmuls(plan: &mut ExecutionPlan, target: &matmul::Target) {
     for dispatch in &mut plan.dispatches {
-        if dispatch.shader != ShaderEntry::BatchMatMul
-            || !matches!(dispatch.kernel, Kernel::Default | Kernel::SmallTile)
+        if !matches!(
+            dispatch.shader,
+            ShaderEntry::BatchMatMul | ShaderEntry::BatchMatMulAdd
+        ) || !matches!(dispatch.kernel, Kernel::Default | Kernel::SmallTile)
             || dispatch.schedule_locked
             || dispatch.matmul_epilogue.is_some()
             || dispatch.matmul_prologue.is_some()

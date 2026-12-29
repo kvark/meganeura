@@ -958,49 +958,25 @@ fn eclass_sizes(
         if let Some(value) = lookup_value(egraph, &var, &[]) {
             sizes.insert(value, node.ty.size_bytes() as u64);
         }
-        let (product, groups_arg) = match node.op {
-            Op::MatMul {
-                transpose,
-                batch: MatMulBatch::Plain,
-                addend: true,
-            } => (
-                match transpose {
-                    MatMulTranspose::None => "MatMul",
-                    MatMulTranspose::A => "MatMulAT",
-                    MatMulTranspose::B => "MatMulBT",
-                },
-                None,
-            ),
-            Op::MatMul {
-                transpose,
-                batch: MatMulBatch::Batched,
-                addend: true,
-            } => (
-                match transpose {
-                    MatMulTranspose::None => "BatchMatMul",
-                    MatMulTranspose::A => "BatchMatMulAT",
-                    MatMulTranspose::B => "BatchMatMulBT",
-                },
-                None,
-            ),
-            Op::MatMul {
-                transpose,
-                batch: MatMulBatch::Blocked { groups },
-                addend: true,
-            } => (
-                match transpose {
-                    MatMulTranspose::None => "BlockMatMul",
-                    MatMulTranspose::A => "BlockMatMulAT",
-                    MatMulTranspose::B => "BlockMatMulBT",
-                },
-                Some(groups as i64),
-            ),
-            _ => continue,
+        let Op::MatMul {
+            transpose,
+            batch,
+            addend: true,
+        } = node.op
+        else {
+            continue;
+        };
+        let Some(product) = named_constructor(&Op::MatMul {
+            transpose,
+            batch,
+            addend: false,
+        }) else {
+            continue;
         };
         let mut inputs = Vec::with_capacity(3);
-        if let Some(g) = groups_arg {
+        if let MatMulBatch::Blocked { groups } = batch {
             use egglog::Core as _;
-            inputs.push(egraph.read(|state| state.base_to_value(g)));
+            inputs.push(egraph.read(|state| state.base_to_value(groups as i64)));
         }
         let Some(op_inputs) = node.inputs[..2]
             .iter()
@@ -1425,177 +1401,81 @@ impl Stamper<'_> {
                 Err(format!("{} needs rank-3 operands, got {:?}", name, s))
             }
         };
-        let (op, ty, label) = match matrix_family(name).unwrap_or(name) {
-            "MatMul" => {
-                let (a, b) = (rank2(inputs[0])?, rank2(inputs[1])?);
-                (Op::matmul(), TensorType::f32(vec![a[0], b[1]]), None)
-            }
-            "MatMulAT" => {
-                let (a, b) = (rank2(inputs[0])?, rank2(inputs[1])?);
-                (Op::matmul_at(), TensorType::f32(vec![a[1], b[1]]), None)
-            }
-            "MatMulBT" => {
-                let (a, b) = (rank2(inputs[0])?, rank2(inputs[1])?);
-                (Op::matmul_bt(), TensorType::f32(vec![a[0], b[0]]), None)
-            }
-            // The addend has the result shape by Add's own typing.
-            "FusedMatMulAdd" => (
-                Op::fused_matmul_add(MatMulTranspose::None),
-                ty_of(inputs[2]),
-                Some("MatMul+Add→FusedMatMulAdd"),
-            ),
-            "FusedMatMulATAdd" => (
-                Op::fused_matmul_add(MatMulTranspose::A),
-                ty_of(inputs[2]),
-                Some("MatMulAT+Add→FusedMatMulATAdd"),
-            ),
-            "FusedMatMulBTAdd" => (
-                Op::fused_matmul_add(MatMulTranspose::B),
-                ty_of(inputs[2]),
-                Some("MatMulBT+Add→FusedMatMulBTAdd"),
-            ),
-            "BatchMatMul" => {
-                let (a, b) = (rank3(inputs[0])?, rank3(inputs[1])?);
-                (
-                    Op::MatMul {
-                        transpose: MatMulTranspose::None,
-                        batch: MatMulBatch::Batched,
-                        addend: false,
-                    },
-                    TensorType::f32(vec![a[0], a[1], b[2]]),
-                    None,
-                )
-            }
-            "BatchMatMulAT" => {
-                let (a, b) = (rank3(inputs[0])?, rank3(inputs[1])?);
-                (
-                    Op::MatMul {
-                        transpose: MatMulTranspose::A,
-                        batch: MatMulBatch::Batched,
-                        addend: false,
-                    },
-                    TensorType::f32(vec![a[0], a[2], b[2]]),
-                    None,
-                )
-            }
-            "BatchMatMulBT" => {
-                let (a, b) = (rank3(inputs[0])?, rank3(inputs[1])?);
-                (
-                    Op::MatMul {
-                        transpose: MatMulTranspose::B,
-                        batch: MatMulBatch::Batched,
-                        addend: false,
-                    },
-                    TensorType::f32(vec![a[0], a[1], b[1]]),
-                    None,
-                )
-            }
-            "BatchMatMulAdd" => (
+        let logical = matrix_family(name).unwrap_or(name);
+        let (op, ty, label) = if let Some((transpose, batch, addend, fusion_label)) =
+            parse_matmul_constructor(logical, groups)
+        {
+            let ty = if addend {
+                // The addend has the result shape by Add's own typing.
+                ty_of(inputs[2])
+            } else {
+                match (batch, transpose) {
+                    (MatMulBatch::Plain, MatMulTranspose::None) => {
+                        let (a, b) = (rank2(inputs[0])?, rank2(inputs[1])?);
+                        TensorType::f32(vec![a[0], b[1]])
+                    }
+                    (MatMulBatch::Plain, MatMulTranspose::A) => {
+                        let (a, b) = (rank2(inputs[0])?, rank2(inputs[1])?);
+                        TensorType::f32(vec![a[1], b[1]])
+                    }
+                    (MatMulBatch::Plain, MatMulTranspose::B) => {
+                        let (a, b) = (rank2(inputs[0])?, rank2(inputs[1])?);
+                        TensorType::f32(vec![a[0], b[0]])
+                    }
+                    (MatMulBatch::Batched, MatMulTranspose::None) => {
+                        let (a, b) = (rank3(inputs[0])?, rank3(inputs[1])?);
+                        TensorType::f32(vec![a[0], a[1], b[2]])
+                    }
+                    (MatMulBatch::Batched, MatMulTranspose::A) => {
+                        let (a, b) = (rank3(inputs[0])?, rank3(inputs[1])?);
+                        TensorType::f32(vec![a[0], a[2], b[2]])
+                    }
+                    (MatMulBatch::Batched, MatMulTranspose::B) => {
+                        let (a, b) = (rank3(inputs[0])?, rank3(inputs[1])?);
+                        TensorType::f32(vec![a[0], a[1], b[1]])
+                    }
+                    (MatMulBatch::Blocked { groups }, MatMulTranspose::None) => {
+                        let (a, b) = (rank2(inputs[0])?, rank3(inputs[1])?);
+                        TensorType::f32(vec![a[0], groups * b[2]])
+                    }
+                    (MatMulBatch::Blocked { groups }, MatMulTranspose::A) => {
+                        let (a, b) = (rank2(inputs[0])?, rank2(inputs[1])?);
+                        TensorType::f32(vec![groups, a[1] / groups, b[1] / groups])
+                    }
+                    (MatMulBatch::Blocked { groups }, MatMulTranspose::B) => {
+                        let (a, b) = (rank2(inputs[0])?, rank3(inputs[1])?);
+                        TensorType::f32(vec![a[0], groups * b[1]])
+                    }
+                }
+            };
+            (
                 Op::MatMul {
-                    transpose: MatMulTranspose::None,
-                    batch: MatMulBatch::Batched,
-                    addend: true,
+                    transpose,
+                    batch,
+                    addend,
                 },
-                ty_of(inputs[2]),
-                Some("BatchMatMul+Add→BatchMatMulAdd"),
-            ),
-            "BatchMatMulATAdd" => (
-                Op::MatMul {
-                    transpose: MatMulTranspose::A,
-                    batch: MatMulBatch::Batched,
-                    addend: true,
-                },
-                ty_of(inputs[2]),
-                Some("BatchMatMulAT+Add→BatchMatMulATAdd"),
-            ),
-            "BatchMatMulBTAdd" => (
-                Op::MatMul {
-                    transpose: MatMulTranspose::B,
-                    batch: MatMulBatch::Batched,
-                    addend: true,
-                },
-                ty_of(inputs[2]),
-                Some("BatchMatMulBT+Add→BatchMatMulBTAdd"),
-            ),
-            "BlockMatMul" => {
-                let (a, b) = (rank2(inputs[0])?, rank3(inputs[1])?);
-                (
-                    Op::MatMul {
-                        transpose: MatMulTranspose::None,
-                        batch: MatMulBatch::Blocked { groups },
-                        addend: false,
-                    },
-                    TensorType::f32(vec![a[0], groups * b[2]]),
-                    None,
-                )
+                ty,
+                fusion_label,
+            )
+        } else {
+            match logical {
+                "Add" => (Op::Add, ty_of(inputs[0]), None),
+                "Mul" => (Op::Mul, ty_of(inputs[0]), None),
+                "Relu" => (Op::Relu, ty_of(inputs[0]), None),
+                "Sigmoid" => (Op::Sigmoid, ty_of(inputs[0]), None),
+                "Neg" => (Op::Neg, ty_of(inputs[0]), None),
+                "Transpose" => {
+                    let mut s = shape(inputs[0]);
+                    let rank = s.len();
+                    s.swap(rank - 2, rank - 1);
+                    (Op::Transpose, TensorType::f32(s), None)
+                }
+                "Silu" => (Op::Silu, ty_of(inputs[0]), Some("Mul+Sigmoid→Silu")),
+                "SwiGLU" => (Op::SwiGLU, ty_of(inputs[0]), Some("Silu+Mul→SwiGLU")),
+                "Gelu" => (Op::Gelu, ty_of(inputs[0]), None),
+                "GeGLU" => (Op::GeGLU, ty_of(inputs[0]), Some("Gelu+Mul→GeGLU")),
+                other => return Err(format!("unknown constructor {}", other)),
             }
-            "BlockMatMulAT" => {
-                let (a, b) = (rank2(inputs[0])?, rank2(inputs[1])?);
-                (
-                    Op::MatMul {
-                        transpose: MatMulTranspose::A,
-                        batch: MatMulBatch::Blocked { groups },
-                        addend: false,
-                    },
-                    TensorType::f32(vec![groups, a[1] / groups, b[1] / groups]),
-                    None,
-                )
-            }
-            "BlockMatMulBT" => {
-                let (a, b) = (rank2(inputs[0])?, rank3(inputs[1])?);
-                (
-                    Op::MatMul {
-                        transpose: MatMulTranspose::B,
-                        batch: MatMulBatch::Blocked { groups },
-                        addend: false,
-                    },
-                    TensorType::f32(vec![a[0], groups * b[1]]),
-                    None,
-                )
-            }
-            "BlockMatMulAdd" => (
-                Op::MatMul {
-                    transpose: MatMulTranspose::None,
-                    batch: MatMulBatch::Blocked { groups },
-                    addend: true,
-                },
-                ty_of(inputs[2]),
-                Some("BlockMatMul+Add→BlockMatMulAdd"),
-            ),
-            "BlockMatMulATAdd" => (
-                Op::MatMul {
-                    transpose: MatMulTranspose::A,
-                    batch: MatMulBatch::Blocked { groups },
-                    addend: true,
-                },
-                ty_of(inputs[2]),
-                Some("BlockMatMulAT+Add→BlockMatMulATAdd"),
-            ),
-            "BlockMatMulBTAdd" => (
-                Op::MatMul {
-                    transpose: MatMulTranspose::B,
-                    batch: MatMulBatch::Blocked { groups },
-                    addend: true,
-                },
-                ty_of(inputs[2]),
-                Some("BlockMatMulBT+Add→BlockMatMulBTAdd"),
-            ),
-            "Add" => (Op::Add, ty_of(inputs[0]), None),
-            "Mul" => (Op::Mul, ty_of(inputs[0]), None),
-            "Relu" => (Op::Relu, ty_of(inputs[0]), None),
-            "Sigmoid" => (Op::Sigmoid, ty_of(inputs[0]), None),
-            "Neg" => (Op::Neg, ty_of(inputs[0]), None),
-            "Transpose" => {
-                let mut s = shape(inputs[0]);
-                let rank = s.len();
-                s.swap(rank - 2, rank - 1);
-                (Op::Transpose, TensorType::f32(s), None)
-            }
-            "Silu" => (Op::Silu, ty_of(inputs[0]), Some("Mul+Sigmoid→Silu")),
-            "SwiGLU" => (Op::SwiGLU, ty_of(inputs[0]), Some("Silu+Mul→SwiGLU")),
-            "Gelu" => (Op::Gelu, ty_of(inputs[0]), None),
-            "GeGLU" => (Op::GeGLU, ty_of(inputs[0]), Some("Gelu+Mul→GeGLU")),
-            other => return Err(format!("unknown constructor {}", other)),
         };
         let id = self.place(op, inputs.clone(), ty, target);
         self.g.nodes_mut()[id as usize].matmul_impl = scheduled_matmul(name);
@@ -1905,6 +1785,50 @@ fn tile_equality_rules() -> String {
         );
     }
     program
+}
+
+fn parse_matmul_constructor(
+    name: &str,
+    groups: usize,
+) -> Option<(MatMulTranspose, MatMulBatch, bool, Option<&'static str>)> {
+    use MatMulBatch::{Batched, Blocked, Plain};
+    use MatMulTranspose::{A, B, None as N};
+    Some(match name {
+        "MatMul" => (N, Plain, false, None),
+        "MatMulAT" => (A, Plain, false, None),
+        "MatMulBT" => (B, Plain, false, None),
+        "FusedMatMulAdd" => (N, Plain, true, Some("MatMul+Add→FusedMatMulAdd")),
+        "FusedMatMulATAdd" => (A, Plain, true, Some("MatMulAT+Add→FusedMatMulATAdd")),
+        "FusedMatMulBTAdd" => (B, Plain, true, Some("MatMulBT+Add→FusedMatMulBTAdd")),
+        "BatchMatMul" => (N, Batched, false, None),
+        "BatchMatMulAT" => (A, Batched, false, None),
+        "BatchMatMulBT" => (B, Batched, false, None),
+        "BatchMatMulAdd" => (N, Batched, true, Some("BatchMatMul+Add→BatchMatMulAdd")),
+        "BatchMatMulATAdd" => (A, Batched, true, Some("BatchMatMulAT+Add→BatchMatMulATAdd")),
+        "BatchMatMulBTAdd" => (B, Batched, true, Some("BatchMatMulBT+Add→BatchMatMulBTAdd")),
+        "BlockMatMul" => (N, Blocked { groups }, false, None),
+        "BlockMatMulAT" => (A, Blocked { groups }, false, None),
+        "BlockMatMulBT" => (B, Blocked { groups }, false, None),
+        "BlockMatMulAdd" => (
+            N,
+            Blocked { groups },
+            true,
+            Some("BlockMatMul+Add→BlockMatMulAdd"),
+        ),
+        "BlockMatMulATAdd" => (
+            A,
+            Blocked { groups },
+            true,
+            Some("BlockMatMulAT+Add→BlockMatMulATAdd"),
+        ),
+        "BlockMatMulBTAdd" => (
+            B,
+            Blocked { groups },
+            true,
+            Some("BlockMatMulBT+Add→BlockMatMulBTAdd"),
+        ),
+        _ => return None,
+    })
 }
 
 fn is_block_matmul_constructor(name: &str) -> bool {
