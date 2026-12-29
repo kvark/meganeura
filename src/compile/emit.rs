@@ -1562,32 +1562,41 @@ impl<'a> Compiler<'a> {
                 let t = i_shape[0] as u32;
                 let num_active = i_shape[1] as u32;
                 let m = t * num_active;
-                let (n_total, k) = if w_ty.dtype.block_geometry().is_some() {
-                    (w_ty.shape[1] as u32, w_ty.shape[0] as u32)
-                } else {
-                    (w_ty.shape[0] as u32, w_ty.shape[1] as u32)
-                };
-                let n_expert = n_total / slices;
+                let k = self.graph.node(node.inputs[0]).ty.shape[1] as u32;
+                let n = node.ty.shape[1] as u32;
                 let wf = WeightFormat::from_dtype(w_ty.dtype);
-                let params = crate::compile::IndexedMatMulParams {
-                    m,
-                    n: n_total,
-                    k,
-                    n_expert,
-                    num_active,
-                    per_slot_input: u32::from(per_slot_a),
-                    _pad1: 0,
-                    _pad2: 0,
-                };
-                let cols_per_wg = crate::codegen::indexed_matmul_cols_per_wg(wf);
+                let n_total = n * slices;
+                let shape = crate::codegen::GemvShape::INDEXED;
+                let int_dot =
+                    self.options.quantized_activations && wf.has_int_dot() && n.is_multiple_of(4);
                 self.plan.dispatches.push(Dispatch {
                     shader: ShaderEntry::IndexedMatMul,
-                    workgroups: [n_expert.div_ceil(cols_per_wg), m, 1],
+                    workgroups: [
+                        if int_dot {
+                            gemv_workgroups(n, shape)[0]
+                        } else {
+                            n.div_ceil(4)
+                        },
+                        m,
+                        1,
+                    ],
                     input_buffers: vec![x, w, ids],
                     output_buffer: out_buf,
-                    extra_outputs: vec![],
-                    params: params.to_words(),
+                    params: vec![
+                        if int_dot { m } else { n_total },
+                        n,
+                        k,
+                        if per_slot_a { 1 } else { num_active },
+                    ],
                     weight_format: wf,
+                    kernel: if int_dot {
+                        Kernel::Gemv {
+                            shape,
+                            integer_dot: true,
+                        }
+                    } else {
+                        Kernel::Default
+                    },
                     ..Default::default()
                 });
             }

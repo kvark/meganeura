@@ -817,7 +817,7 @@ struct IndexedMatMulData {
     matrix_b: blade_graphics::BufferPiece,
     ids: blade_graphics::BufferPiece,
     matrix_c: blade_graphics::BufferPiece,
-    params: crate::compile::IndexedMatMulParams,
+    params: MatMulParams, // rows, slice columns, k, rows per A row
 }
 
 // layer_norm: var src, src_b (weight), bias, dst, params

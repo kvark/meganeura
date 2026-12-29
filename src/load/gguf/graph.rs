@@ -59,7 +59,9 @@
 //!   no parameter on the cached attention ops. *Final* logit softcapping is
 //!   supported, being expressible after the head.
 
-use crate::graph::{DType, Graph, NodeId};
+use std::collections::HashSet;
+
+use crate::graph::{DType, Graph, NodeId, Op};
 
 use super::arch::{Architecture, ModelConfig};
 use super::{GgmlType, GgufError, GgufModel};
@@ -557,6 +559,27 @@ pub fn build_with_options(
 
     let x = norm(g, model, config, OUTPUT_NORM, x, eps)?;
 
+    // An expert tensor the graph never read means the file is not the model
+    // built here.
+    let read: HashSet<&str> = g
+        .nodes()
+        .iter()
+        .filter_map(|node| match node.op {
+            Op::Parameter { ref name } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    if let Some(name) = model
+        .tensors
+        .keys()
+        .filter(|name| is_expert_tensor(name) && !read.contains(name.as_str()))
+        .min()
+    {
+        return Err(GgufError::UnsupportedArchitecture(format!(
+            "{arch}: expert tensor `{name}` has no graph path"
+        )));
+    }
+
     // Narrow to the one row that can predict the next token before the
     // output head, the widest matmul in the model, rather than after.
     let last = g.prefix_last(x, valid);
@@ -724,32 +747,6 @@ fn check_expressible(model: &GgufModel, config: &ModelConfig) -> Result<(), Gguf
                 config.expert_used_count, config.expert_count
             )));
         }
-        let mut any_moe_layer = false;
-        for layer in 0..config.num_layers {
-            if model
-                .tensors
-                .contains_key(&format!("blk.{layer}.ffn_gate_inp.weight"))
-            {
-                any_moe_layer = true;
-                if config.expert_ffn_size_at(layer) == 0 {
-                    return Err(GgufError::BadMetadata(format!(
-                        "Gemma4 MoE layer {layer} requires expert_feed_forward_length > 0"
-                    )));
-                }
-            }
-        }
-        if !any_moe_layer {
-            return Err(GgufError::MissingTensor(
-                "Gemma4 MoE metadata declares experts but no layer carries `ffn_gate_inp.weight`"
-                    .into(),
-            ));
-        }
-        if let Some(name) = unsupported_gemma4_moe_tensor(model, config) {
-            return Err(GgufError::UnsupportedArchitecture(format!(
-                "{}: expert tensor `{name}` has no graph path",
-                config.architecture
-            )));
-        }
     } else {
         for key in ["expert_count", "expert_used_count"] {
             if let Some(value) = model.arch_key(key) {
@@ -764,83 +761,13 @@ fn check_expressible(model: &GgufModel, config: &ModelConfig) -> Result<(), Gguf
                 }
             }
         }
-        if let Some(name) = model.tensors.keys().find(|name| {
-            name.contains(".experts.") || name.contains("ffn_gate_inp") || name.contains("_exps")
-        }) {
-            return Err(GgufError::UnsupportedArchitecture(format!(
-                "{}: expert tensor `{name}` has no graph path",
-                config.architecture
-            )));
-        }
     }
     Ok(())
 }
 
-/// First expert-related tensor in `model` that Gemma 4's MoE graph builder
-/// does not consume (deterministic lexicographic order).
-fn unsupported_gemma4_moe_tensor<'a>(
-    model: &'a GgufModel,
-    config: &ModelConfig,
-) -> Option<&'a str> {
-    let mut bad: Option<&str> = None;
-    let mut record = |name: &'a str| {
-        bad = Some(match bad {
-            Some(prev) if prev <= name => prev,
-            _ => name,
-        });
-    };
-    for name in model.tensors.keys() {
-        let s = name.as_str();
-        if s.contains(".experts.") {
-            record(s);
-            continue;
-        }
-        if !(s.contains("ffn_gate_inp")
-            || s.contains("_exps")
-            || s.ends_with(".pre_ffw_norm_2.weight")
-            || s.ends_with(".post_ffw_norm_1.weight")
-            || s.ends_with(".post_ffw_norm_2.weight"))
-        {
-            continue;
-        }
-        let Some(rest) = s.strip_prefix("blk.") else {
-            record(s);
-            continue;
-        };
-        let Some((layer_str, suffix)) = rest.split_once('.') else {
-            record(s);
-            continue;
-        };
-        let Ok(layer) = layer_str.parse::<usize>() else {
-            record(s);
-            continue;
-        };
-        if layer >= config.num_layers
-            || !model
-                .tensors
-                .contains_key(&format!("blk.{layer}.ffn_gate_inp.weight"))
-        {
-            record(s);
-            continue;
-        }
-        let known = matches!(
-            suffix,
-            "ffn_gate_inp.weight"
-                | "ffn_gate_inp.scale"
-                | "ffn_down_exps.scale"
-                | "ffn_gate_up_exps.weight"
-                | "ffn_gate_exps.weight"
-                | "ffn_up_exps.weight"
-                | "ffn_down_exps.weight"
-                | "pre_ffw_norm_2.weight"
-                | "post_ffw_norm_1.weight"
-                | "post_ffw_norm_2.weight"
-        );
-        if !known {
-            record(s);
-        }
-    }
-    bad
+/// Whether `name` is a mixture-of-experts tensor.
+fn is_expert_tensor(name: &str) -> bool {
+    name.contains(".experts.") || name.contains("ffn_gate_inp") || name.contains("_exps")
 }
 
 /// The name of a RoPE correction tensor, if the file carries one.
@@ -992,6 +919,11 @@ fn gemma4_moe_feed_forward(
     let n_expert = config.expert_count;
     let n_used = config.expert_used_count;
     let n_ff_exp = config.expert_ffn_size_at(layer);
+    if n_ff_exp == 0 {
+        return Err(GgufError::BadMetadata(format!(
+            "expert_feed_forward_length is zero on layer {layer}"
+        )));
+    }
 
     // 1. Shared dense MLP branch.
     let mlp_in = norm(g, model, config, &format!("{prefix}.ffn_norm"), x, eps)?;
@@ -2310,69 +2242,13 @@ mod tests {
 
     #[test]
     fn gemma4_moe_validation_rejects_bad_per_layer_widths_and_extra_expert_tensors() {
-        let make_moe_fixture = || {
-            let mut model = fixture::model("gemma4");
-            // Drop PLE metadata & tensors to resemble 26B-A4B.
-            fixture::set_arch_key(
-                &mut model,
-                "embedding_length_per_layer_input",
-                GgufValue::U32(0),
-            );
-            model.tensors.retain(|k, _| {
-                !k.starts_with("per_layer_")
-                    && !k.ends_with(".inp_gate.weight")
-                    && !k.ends_with(".proj.weight")
-                    && !k.ends_with(".post_norm.weight")
-            });
-            fixture::set_arch_key(&mut model, "expert_count", GgufValue::U32(4));
-            fixture::set_arch_key(&mut model, "expert_used_count", GgufValue::U32(2));
-            fixture::set_arch_key(
-                &mut model,
-                "expert_feed_forward_length",
-                GgufValue::Array(vec![GgufValue::U32(32), GgufValue::U32(32)]),
-            );
-            let h = ModelConfig::from_gguf(&model).unwrap().hidden_size;
-            for l in 0..2 {
-                let p = format!("blk.{l}");
-                model.tensors.insert(
-                    format!("{p}.pre_ffw_norm_2.weight"),
-                    fixture::f32_tensor(vec![h]),
-                );
-                model.tensors.insert(
-                    format!("{p}.post_ffw_norm_1.weight"),
-                    fixture::f32_tensor(vec![h]),
-                );
-                model.tensors.insert(
-                    format!("{p}.post_ffw_norm_2.weight"),
-                    fixture::f32_tensor(vec![h]),
-                );
-                model.tensors.insert(
-                    format!("{p}.ffn_gate_inp.weight"),
-                    fixture::f32_tensor(vec![h, 4]),
-                );
-                model.tensors.insert(
-                    format!("{p}.ffn_gate_inp.scale"),
-                    fixture::f32_tensor(vec![h]),
-                );
-                model.tensors.insert(
-                    format!("{p}.ffn_gate_up_exps.weight"),
-                    fixture::f32_tensor(vec![h, 64, 4]),
-                );
-                model.tensors.insert(
-                    format!("{p}.ffn_down_exps.weight"),
-                    fixture::f32_tensor(vec![32, h, 4]),
-                );
-            }
-            model
-        };
-
         // Sanity: the baseline MoE fixture builds cleanly.
-        let baseline = make_moe_fixture();
+        let baseline = fixture::gemma4_moe(true);
         let cfg = ModelConfig::from_gguf(&baseline).unwrap();
         build(&mut Graph::new(), &baseline, &cfg, 4, 16).expect("baseline moe fixture builds");
 
         // Zero expert width on layer 1 (not layer 0) must be rejected.
-        let mut zero_l1 = make_moe_fixture();
+        let mut zero_l1 = fixture::gemma4_moe(true);
         fixture::set_arch_key(
             &mut zero_l1,
             "expert_feed_forward_length",
@@ -2383,10 +2259,10 @@ mod tests {
         assert!(matches!(err, GgufError::BadMetadata(_)), "{err:?}");
 
         // Unknown expert bias tensor must be rejected.
-        let mut extra_bias = make_moe_fixture();
+        let mut extra_bias = fixture::gemma4_moe(true);
         extra_bias.tensors.insert(
             "blk.0.ffn_gate_exps.bias".to_string(),
-            fixture::f32_tensor(vec![32, 4]),
+            fixture::f32_tensor(vec![32, 8]),
         );
         let cfg = ModelConfig::from_gguf(&extra_bias).unwrap();
         let err = build(&mut Graph::new(), &extra_bias, &cfg, 4, 16).unwrap_err();
@@ -2394,8 +2270,20 @@ mod tests {
             matches!(err, GgufError::UnsupportedArchitecture(ref m) if m.contains("ffn_gate_exps.bias"))
         );
 
+        // Carrying both fused and separate expert weights must be rejected.
+        let mut duplicate = fixture::gemma4_moe(true);
+        duplicate.tensors.insert(
+            "blk.0.ffn_gate_exps.weight".to_string(),
+            fixture::f32_tensor(vec![64, 32, 8]),
+        );
+        let cfg = ModelConfig::from_gguf(&duplicate).unwrap();
+        let err = build(&mut Graph::new(), &duplicate, &cfg, 4, 16).unwrap_err();
+        assert!(
+            matches!(err, GgufError::UnsupportedArchitecture(ref m) if m.contains("ffn_gate_exps.weight"))
+        );
+
         // `.experts.` style tensor must be rejected even on Gemma 4 MoE.
-        let mut dotted = make_moe_fixture();
+        let mut dotted = fixture::gemma4_moe(true);
         dotted.tensors.insert(
             "blk.0.experts.0.w1.weight".to_string(),
             fixture::f32_tensor(vec![64, 32]),
@@ -2407,13 +2295,219 @@ mod tests {
         );
 
         // Expert tensors on a layer missing `ffn_gate_inp.weight` must be rejected.
-        let mut orphan = make_moe_fixture();
+        let mut orphan = fixture::gemma4_moe(true);
         orphan.tensors.remove("blk.1.ffn_gate_inp.weight");
         let cfg = ModelConfig::from_gguf(&orphan).unwrap();
         let err = build(&mut Graph::new(), &orphan, &cfg, 4, 16).unwrap_err();
         assert!(
             matches!(err, GgufError::UnsupportedArchitecture(_)),
             "{err:?}"
+        );
+    }
+
+    /// Independent `f64` reference for a single Gemma 4 MoE layer checking both
+    /// the pre-`post_ffw_norm_2` sparse expert sum (`cur_moe`) and the full
+    /// combined layer output (`ffn_out`) with a tight relative tolerance, plus
+    /// exact fused-vs-separate agreement. Checking `cur_moe` before its norm
+    /// makes router `1/sqrt(H)` scaling, `2^-14` renorm, `ffn_down_exps.scale`,
+    /// and gate/up ordering immediately visible.
+    #[test]
+    fn gemma4_moe_layer_matches_f64_reference_and_fused_separate_agree() {
+        let fused_model = fixture::gemma4_moe(true);
+        let sep_model = fixture::gemma4_moe(false);
+        let cfg = ModelConfig::from_gguf(&fused_model).unwrap();
+        let (t, h, ffn_w, n_expert, n_used, ffn_exp) = (
+            3usize,
+            cfg.hidden_size,
+            cfg.layer_ffn_size(0),
+            cfg.expert_count,
+            cfg.expert_used_count,
+            cfg.expert_ffn_size_at(0),
+        );
+        let eps = cfg.norm_eps as f64;
+        let x_in: Vec<f32> = (0..t * h)
+            .map(|i| (((i * 29 + 11) % 199) as f32 / 199.0 - 0.5) * 1.6)
+            .collect();
+
+        // Direct f64 reference for layer 0 from raw GGUF tensors.
+        let mat = |name: &str| -> Vec<f64> {
+            fused_model.tensors[name]
+                .to_f32_rows()
+                .unwrap()
+                .into_iter()
+                .map(f64::from)
+                .collect()
+        };
+        let vec1 = |name: &str| -> Vec<f64> {
+            fused_model.tensors[name]
+                .to_f32()
+                .unwrap()
+                .into_iter()
+                .map(f64::from)
+                .collect()
+        };
+        let rms = |x: &[f64], w: &[f64]| -> Vec<f64> {
+            let inv = 1.0 / (x.iter().map(|&v| v * v).sum::<f64>() / x.len() as f64 + eps).sqrt();
+            x.iter().zip(w).map(|(&v, &s)| v * inv * s).collect()
+        };
+        let mv = |x: &[f64], w: &[f64], rows: usize, cols: usize| -> Vec<f64> {
+            (0..rows)
+                .map(|r| {
+                    w[r * cols..(r + 1) * cols]
+                        .iter()
+                        .zip(x)
+                        .map(|(&a, &b)| a * b)
+                        .sum()
+                })
+                .collect()
+        };
+        let gelu = |v: f64| -> f64 {
+            v / (1.0 + (-2.0 * 0.7978845608028654 * (v + 0.044715 * v * v * v)).exp())
+        };
+
+        let mut ref_cur_moe = Vec::with_capacity(t * h);
+        let mut ref_out = Vec::with_capacity(t * h);
+        let gu_all = mat("blk.0.ffn_gate_up_exps.weight");
+        let down_all = mat("blk.0.ffn_down_exps.weight");
+        let down_scale = vec1("blk.0.ffn_down_exps.scale");
+        for row in 0..t {
+            let x: Vec<f64> = x_in[row * h..(row + 1) * h]
+                .iter()
+                .map(|&v| f64::from(v))
+                .collect();
+            let mlp_in = rms(&x, &vec1("blk.0.ffn_norm.weight"));
+            let g0 = mv(&mlp_in, &mat("blk.0.ffn_gate.weight"), ffn_w, h);
+            let u0 = mv(&mlp_in, &mat("blk.0.ffn_up.weight"), ffn_w, h);
+            let a0: Vec<f64> = g0.iter().zip(&u0).map(|(&g, &u)| gelu(g) * u).collect();
+            let cur_mlp = rms(
+                &mv(&a0, &mat("blk.0.ffn_down.weight"), h, ffn_w),
+                &vec1("blk.0.post_ffw_norm_1.weight"),
+            );
+
+            let r_scaled: Vec<f64> = rms(&x, &vec1("blk.0.ffn_gate_inp.scale"))
+                .into_iter()
+                .map(|v| v / (h as f64).sqrt())
+                .collect();
+            let r_logits = mv(&r_scaled, &mat("blk.0.ffn_gate_inp.weight"), n_expert, h);
+            let r_max = r_logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let exps: Vec<f64> = r_logits.iter().map(|&v| (v - r_max).exp()).collect();
+            let exps_sum: f64 = exps.iter().sum();
+            let probs: Vec<f64> = exps.into_iter().map(|v| v / exps_sum).collect();
+            let mut order: Vec<usize> = (0..n_expert).collect();
+            order.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]).then(a.cmp(&b)));
+            let top = &order[..n_used];
+            let top_sum = top
+                .iter()
+                .map(|&e| probs[e])
+                .sum::<f64>()
+                .max(1.0 / 16384.0);
+
+            let moe_in = rms(&x, &vec1("blk.0.pre_ffw_norm_2.weight"));
+            let mut cur_moe = vec![0.0f64; h];
+            for &e in top {
+                let w = (probs[e] / top_sum) * down_scale[e];
+                let stride = 2 * ffn_exp * h;
+                let half = ffn_exp * h;
+                let eg = mv(&moe_in, &gu_all[e * stride..e * stride + half], ffn_exp, h);
+                let eu = mv(
+                    &moe_in,
+                    &gu_all[e * stride + half..(e + 1) * stride],
+                    ffn_exp,
+                    h,
+                );
+                let ea: Vec<f64> = eg.iter().zip(&eu).map(|(&g, &u)| gelu(g) * u).collect();
+                let eo = mv(
+                    &ea,
+                    &down_all[e * h * ffn_exp..(e + 1) * h * ffn_exp],
+                    h,
+                    ffn_exp,
+                );
+                for d in 0..h {
+                    cur_moe[d] += w * eo[d];
+                }
+            }
+            ref_cur_moe.extend_from_slice(&cur_moe);
+            let moe_normed = rms(&cur_moe, &vec1("blk.0.post_ffw_norm_2.weight"));
+            let combined: Vec<f64> = cur_mlp
+                .iter()
+                .zip(&moe_normed)
+                .map(|(&a, &b)| a + b)
+                .collect();
+            ref_out.extend(rms(&combined, &vec1("blk.0.post_ffw_norm.weight")));
+        }
+
+        let run_layer = |model: &GgufModel| -> (Vec<f32>, Vec<f32>) {
+            let mut g = Graph::new();
+            let x = g.input("x", &[t, h]);
+            let out = gemma4_moe_feed_forward(&mut g, model, &cfg, "blk.0", 0, x, t, cfg.norm_eps)
+                .unwrap();
+            // Locate `cur_moe` directly before `post_ffw_norm_2` so the norm
+            // cannot mask scale/renorm/router-temperature bugs.
+            let post2_param = g
+                .nodes()
+                .iter()
+                .find(|n| matches!(&n.op, Op::Parameter { name } if name == "blk.0.post_ffw_norm_2.weight"))
+                .unwrap()
+                .id;
+            let pre_post2 = g
+                .nodes()
+                .iter()
+                .find(|n| matches!(n.op, Op::RmsNorm { .. }) && n.inputs[1] == post2_param)
+                .unwrap()
+                .inputs[0];
+            g.set_outputs(vec![pre_post2, out]);
+
+            let mut session = crate::build_inference_session(&g);
+            crate::load::gguf::weights::load(&mut session, model, &cfg).unwrap();
+            session.set_input("x", &x_in);
+            session.step();
+            session.wait();
+            let mut moe = vec![0.0f32; t * h];
+            let mut full = vec![0.0f32; t * h];
+            session.read_output_by_index(0, &mut moe);
+            session.read_output_by_index(1, &mut full);
+            (moe, full)
+        };
+
+        let rel_err = |a: &[f32], b: &[f64]| -> f64 {
+            let num: f64 = a
+                .iter()
+                .zip(b)
+                .map(|(&x, &y)| (f64::from(x) - y).abs())
+                .fold(0.0, f64::max);
+            let den: f64 = b.iter().map(|v| v.abs()).fold(0.0, f64::max).max(1e-12);
+            num / den
+        };
+
+        let (fused_moe, fused_out) = run_layer(&fused_model);
+        let (sep_moe, sep_out) = run_layer(&sep_model);
+
+        assert!(
+            rel_err(&fused_moe, &ref_cur_moe) < 1e-4,
+            "fused pre-norm cur_moe rel_err={}",
+            rel_err(&fused_moe, &ref_cur_moe)
+        );
+        assert!(
+            rel_err(&fused_out, &ref_out) < 1e-4,
+            "fused ffn_out rel_err={}",
+            rel_err(&fused_out, &ref_out)
+        );
+        assert!(
+            rel_err(&sep_moe, &ref_cur_moe) < 1e-4,
+            "separate pre-norm cur_moe rel_err={}",
+            rel_err(&sep_moe, &ref_cur_moe)
+        );
+        let sep_vs_fused_moe = rel_err(
+            &sep_moe,
+            &fused_moe.iter().map(|&v| f64::from(v)).collect::<Vec<_>>(),
+        );
+        let sep_vs_fused_out = rel_err(
+            &sep_out,
+            &fused_out.iter().map(|&v| f64::from(v)).collect::<Vec<_>>(),
+        );
+        assert!(
+            sep_vs_fused_moe < 1e-5 && sep_vs_fused_out < 1e-5,
+            "fused vs separate differ: moe={sep_vs_fused_moe}, out={sep_vs_fused_out}"
         );
     }
 }

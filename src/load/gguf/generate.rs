@@ -780,6 +780,86 @@ mod tests {
         assert_eq!(generator.position(), 3);
     }
 
+    /// End-to-end Gemma 4 MoE (`26B-A4B`-shaped) generator test covering
+    /// chunked vs single-token parity (F32 fused, F32 separate, and Q4_0
+    /// experts), fused-vs-separate logit equality, and global-layer `k_eq_v`
+    /// equivalence against an explicit `attn_v = attn_k` copy.
+    #[test]
+    fn gemma4_moe_generator_and_k_eq_v() {
+        let quantize_q40 = |t: &super::super::GgufTensor| -> super::super::GgufTensor {
+            let vals = t.to_f32_rows().unwrap();
+            let mut bytes = Vec::with_capacity((vals.len() / 32) * 18);
+            for block in vals.as_chunks::<32>().0 {
+                let amax = block.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+                let d = if amax == 0.0 { 0.0 } else { amax / 7.0 };
+                let inv = if d == 0.0 { 0.0 } else { 1.0 / d };
+                bytes.extend_from_slice(&half::f16::from_f32(d).to_le_bytes());
+                for j in 0..16 {
+                    let lo = ((block[j] * inv).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
+                    let hi = ((block[j + 16] * inv).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
+                    bytes.push((lo & 0xF) | ((hi & 0xF) << 4));
+                }
+            }
+            super::super::GgufTensor::new(t.dims.clone(), super::super::GgmlType::Q4_0, bytes)
+        };
+
+        let prompt = [0u32, 3, 7, 11, 15, 2, 9];
+        let run = |model: &super::super::GgufModel, block: usize| -> Vec<f32> {
+            let cfg = ModelConfig::from_gguf(model).unwrap();
+            let opts = GeneratorOptions {
+                max_seq_len: 32,
+                prefill_block: block,
+                ..Default::default()
+            };
+            let mut generator = Generator::with_config(model, cfg, &opts).unwrap();
+            if block == 1 {
+                let mut out = Vec::new();
+                for &tok in &prompt {
+                    out = generator.feed(&[tok]).unwrap();
+                }
+                out
+            } else {
+                generator.feed(&prompt).unwrap()
+            }
+        };
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+
+        let fused = fixture::gemma4_moe(true);
+        let separate = fixture::gemma4_moe(false);
+        let mut q40 = fixture::gemma4_moe(true);
+        for l in 0..2 {
+            for suffix in ["ffn_gate_up_exps.weight", "ffn_down_exps.weight"] {
+                let name = format!("blk.{l}.{suffix}");
+                let q = quantize_q40(&q40.tensors[&name]);
+                q40.tensors.insert(name, q);
+            }
+        }
+
+        let fused_chunked = run(&fused, 4);
+        assert!(max_diff(&fused_chunked, &run(&fused, 1)) < 1e-4);
+
+        let sep_chunked = run(&separate, 4);
+        assert!(max_diff(&sep_chunked, &run(&separate, 1)) < 1e-4);
+        assert!(max_diff(&fused_chunked, &sep_chunked) < 1e-5);
+
+        let q40_chunked = run(&q40, 4);
+        assert!(max_diff(&q40_chunked, &run(&q40, 1)) < 1e-4);
+
+        // Omitting `blk.1.attn_v.weight` (`k_eq_v`) must match copying `blk.1.attn_k.weight`.
+        assert!(!fused.tensors.contains_key("blk.1.attn_v.weight"));
+        let mut explicit_v = fixture::gemma4_moe(true);
+        let k_copy = explicit_v.tensors["blk.1.attn_k.weight"].clone();
+        explicit_v
+            .tensors
+            .insert("blk.1.attn_v.weight".to_string(), k_copy);
+        assert!(max_diff(&fused_chunked, &run(&explicit_v, 4)) < 1e-5);
+    }
+
     #[test]
     fn argmax_survives_a_nan() {
         assert_eq!(argmax(&[1.0, f32::NAN, 2.0]), 2);

@@ -1477,3 +1477,106 @@ fn q6k_embedding_gathers_exact_columns() {
         }
     }
 }
+
+/// `indexed_matmul` uses the grouped Q8_1 integer-dot kernel across all six
+/// integer-dot formats when `quantized_activations` is on and `n_expert % 4 == 0`,
+/// and falls back to the F32-activation scalar kernel when `quantized_activations`
+/// is off or `n_expert` is not a multiple of 4.
+#[test]
+fn indexed_matmul_int_dot_and_f32_activations() {
+    let (t, k_act, slices, k) = (3usize, 2usize, 4usize, 256usize);
+    let m = t * k_act;
+    let ids = [3u32, 0, 1, 2, 0, 3];
+    let x_shared: Vec<f32> = (0..t * k)
+        .map(|i| (((i * 29 + 7) % 199) as f32 / 199.0 - 0.5) * 0.8)
+        .collect();
+    let x_slot: Vec<f32> = (0..m * k)
+        .map(|i| (((i * 31 + 13) % 197) as f32 / 197.0 - 0.5) * 0.8)
+        .collect();
+
+    let run = |format: Format, n_expert: usize, per_slot_a: bool, quantized_activations: bool| {
+        let n_total = slices * n_expert;
+        let (packed, reference) = weight(format, k, n_total, 73);
+        let mut g = Graph::new();
+        let x = g.input("x", &[if per_slot_a { m } else { t }, k]);
+        let id_in = g.input_u32("ids", &[t, k_act]);
+        let w = match format {
+            Format::Q40 => g.parameter_q40("w", &[k, n_total]),
+            Format::Q8 => g.parameter_q8("w", &[k, n_total]),
+            Format::Q4K => g.parameter_q4k("w", &[k, n_total]),
+            Format::Q5K => g.parameter_q5k("w", &[k, n_total]),
+            Format::Q6K => g.parameter_q6k("w", &[k, n_total]),
+            Format::Q3K => g.parameter_q3k("w", &[k, n_total]),
+        };
+        let out = g.indexed_matmul(x, w, id_in, slices as u32, per_slot_a);
+        g.set_outputs(vec![out]);
+
+        let mut cfg = crate::support::gpu::inference_config();
+        cfg.options = CompileOptions {
+            quantized_activations,
+            ..cfg.options
+        };
+        let mut session = meganeura::build(&g, cfg).0;
+        let dispatch = session
+            .plan()
+            .dispatches
+            .iter()
+            .find(|d| d.shader == ShaderEntry::IndexedMatMul)
+            .expect("indexed matmul dispatch");
+        let expect_int_dot = quantized_activations && n_expert.is_multiple_of(4);
+        assert_eq!(
+            dispatch.gemv_int_dot(),
+            expect_int_dot,
+            "{format:?} n_expert={n_expert} qa={quantized_activations}"
+        );
+
+        session.set_parameter_packed("w", &packed);
+        let x_vals = if per_slot_a { &x_slot } else { &x_shared };
+        session.set_input("x", x_vals);
+        session.set_input_u32("ids", &ids);
+        session.step();
+        session.wait();
+        let got = session.read_output(m * n_expert);
+
+        let tol = if expect_int_dot { 5e-3 } else { 1e-5 };
+        let mut max_rel = 0.0f64;
+        for ts in 0..m {
+            let a_row = if per_slot_a { ts } else { ts / k_act };
+            let expert = ids[ts] as usize;
+            for col in 0..n_expert {
+                let b_col = expert * n_expert + col;
+                let (mut ref_val, mut scale) = (0.0f64, 0.0f64);
+                for kk in 0..k {
+                    let term = f64::from(x_vals[a_row * k + kk])
+                        * f64::from(reference[kk * n_total + b_col]);
+                    ref_val += term;
+                    scale += term.abs();
+                }
+                let err = (f64::from(got[ts * n_expert + col]) - ref_val).abs() / (1.0 + scale);
+                max_rel = max_rel.max(err);
+            }
+        }
+        assert!(
+            max_rel < tol,
+            "indexed_matmul {format:?} n_expert={n_expert} per_slot_a={per_slot_a} \
+             qa={quantized_activations}: max_rel={max_rel} (tol={tol})"
+        );
+    };
+
+    for format in [
+        Format::Q40,
+        Format::Q8,
+        Format::Q4K,
+        Format::Q5K,
+        Format::Q6K,
+        Format::Q3K,
+    ] {
+        for per_slot_a in [false, true] {
+            run(format, 20, per_slot_a, true);
+        }
+        run(format, 20, false, false);
+    }
+    // Non-multiple-of-4 slice width falls back to the scalar kernel even with
+    // quantized activations enabled.
+    run(Format::Q40, 18, false, true);
+}

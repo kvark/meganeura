@@ -470,37 +470,8 @@ impl ModelConfig {
         // Gemma4 writes one feed-forward width per layer; the file's
         // array is the layers' widths, and a scalar keeps the single
         // width. The blocks use the width of their own entry.
-        let layer_ffn_sizes = match opt_array(model, "feed_forward_length")? {
-            Some(items) => {
-                if items.len() != num_layers {
-                    return Err(GgufError::BadMetadata(format!(
-                        "feed_forward_length holds {} entries, block_count is {num_layers}",
-                        items.len()
-                    )));
-                }
-                let mut widths = Vec::with_capacity(items.len());
-                for (index, item) in items.iter().enumerate() {
-                    let Some(raw) = item.as_u64() else {
-                        return Err(GgufError::BadMetadata(format!(
-                            "feed_forward_length entry {index} is not an unsigned integer: {item:?}"
-                        )));
-                    };
-                    let width = usize::try_from(raw).map_err(|_| {
-                        GgufError::BadMetadata(format!(
-                            "feed_forward_length entry {index} = {raw} does not fit this platform"
-                        ))
-                    })?;
-                    if width == 0 {
-                        return Err(GgufError::BadMetadata(format!(
-                            "feed_forward_length entry {index} must be greater than zero"
-                        )));
-                    }
-                    widths.push(width);
-                }
-                Some(widths)
-            }
-            None => None,
-        };
+        let layer_ffn_sizes =
+            opt_layer_usize_array(model, "feed_forward_length", num_layers, false)?;
         // The model-wide width is the largest of the layers'; the
         // per-layer reads go through `layer_ffn_size`.
         let intermediate_size = match layer_ffn_sizes.as_deref() {
@@ -618,30 +589,11 @@ impl ModelConfig {
             opt_usize(model, "embedding_length_per_layer_input")?.unwrap_or(0);
         let expert_count = opt_usize(model, "expert_count")?.unwrap_or(0);
         let expert_used_count = opt_usize(model, "expert_used_count")?.unwrap_or(0);
-        let (expert_feed_forward_length, layer_expert_ffn_sizes) = if let Some(items) =
-            opt_array(model, "expert_feed_forward_length")?
-        {
-            if items.len() != num_layers {
-                return Err(GgufError::BadMetadata(format!(
-                    "expert_feed_forward_length holds {} entries, block_count is {num_layers}",
-                    items.len()
-                )));
-            }
-            let mut sizes = Vec::with_capacity(items.len());
-            for (index, item) in items.iter().enumerate() {
-                let size = item.as_u64().ok_or_else(|| {
-                        GgufError::BadMetadata(format!(
-                            "expert_feed_forward_length entry {index} is not an unsigned integer: {item:?}"
-                        ))
-                    })? as usize;
-                sizes.push(size);
-            }
-            (sizes.first().copied().unwrap_or(0), Some(sizes))
-        } else {
-            (
-                opt_usize(model, "expert_feed_forward_length")?.unwrap_or(0),
-                None,
-            )
+        let layer_expert_ffn_sizes =
+            opt_layer_usize_array(model, "expert_feed_forward_length", num_layers, true)?;
+        let expert_feed_forward_length = match layer_expert_ffn_sizes.as_deref() {
+            Some(sizes) => sizes.first().copied().unwrap_or(0),
+            None => opt_usize(model, "expert_feed_forward_length")?.unwrap_or(0),
         };
 
         let rope_scaling = RopeScaling::from_gguf(model)?;
@@ -999,6 +951,43 @@ fn opt_array(model: &GgufModel, suffix: &str) -> Result<Option<Vec<GgufValue>>, 
         .arch_key(suffix)
         .and_then(|v| v.as_array())
         .map(|items| items.to_vec()))
+}
+
+fn opt_layer_usize_array(
+    model: &GgufModel,
+    suffix: &str,
+    num_layers: usize,
+    allow_zero: bool,
+) -> Result<Option<Vec<usize>>, GgufError> {
+    let Some(items) = opt_array(model, suffix)? else {
+        return Ok(None);
+    };
+    if items.len() != num_layers {
+        return Err(GgufError::BadMetadata(format!(
+            "{suffix} holds {} entries, block_count is {num_layers}",
+            items.len()
+        )));
+    }
+    let mut values = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let Some(raw) = item.as_u64() else {
+            return Err(GgufError::BadMetadata(format!(
+                "{suffix} entry {index} is not an unsigned integer: {item:?}"
+            )));
+        };
+        let value = usize::try_from(raw).map_err(|_| {
+            GgufError::BadMetadata(format!(
+                "{suffix} entry {index} = {raw} does not fit this platform"
+            ))
+        })?;
+        if !allow_zero && value == 0 {
+            return Err(GgufError::BadMetadata(format!(
+                "{suffix} entry {index} must be greater than zero"
+            )));
+        }
+        values.push(value);
+    }
+    Ok(Some(values))
 }
 
 fn opt_string(model: &GgufModel, suffix: &str) -> Result<Option<String>, GgufError> {

@@ -18,8 +18,8 @@ use super::{
     WinogradOutputAddData, WinogradOutputData, WinogradWeightData, reduction_is_dynamic,
 };
 use crate::compile::{
-    BufferRef, CachedBlockAttentionParams, Dispatch, DispatchParams, IndexedMatMulParams,
-    ShaderEntry, WinogradInputParams, WinogradOutputParams, WinogradWeightParams,
+    BufferRef, CachedBlockAttentionParams, Dispatch, DispatchParams, ShaderEntry,
+    WinogradInputParams, WinogradOutputParams, WinogradWeightParams,
 };
 use crate::kernels::attention_grad::{AttentionGrad, Part as AttentionGradPart};
 
@@ -1134,8 +1134,12 @@ impl Session {
                         matrix_b: buf(dispatch.input_buffers[1]),
                         ids: buf(dispatch.input_buffers[2]),
                         matrix_c: buf(dispatch.output_buffer),
-                        params: IndexedMatMulParams::from_words(&dispatch.params)
-                            .expect("indexed matmul parameter layout"),
+                        params: MatMulParams {
+                            m: dispatch.params[0],
+                            n: dispatch.params[1],
+                            k: dispatch.params[2],
+                            _pad: dispatch.params[3],
+                        },
                     },
                 );
             }
