@@ -1,5 +1,9 @@
 # Unreleased
 
+- `Graph::decompose_where` is public: a copy of a graph with only the
+  composites a predicate picks expanded, for back ends outside the crate
+  that have operations of their own for the others.
+
 - `Op::ArgMaxInner` is generalized into `Op::TopK { k }` (`Graph::top_k`, with
   `Graph::argmax_inner` forwarding to `k = 1`), `MatMulBatch::Indexed` adds
   runtime-indexed matrix multiplication (`Graph::indexed_matmul`) across all
