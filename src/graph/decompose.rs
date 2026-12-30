@@ -46,7 +46,10 @@ impl Graph {
     /// until it picks none. An expansion's own composites are expanded only
     /// if `select` picks them too. Forward attention composites referenced by
     /// a `MultiHeadAttnGrad*`'s `fwd_node` are never expanded.
-    pub(crate) fn decompose_where(&self, select: impl Fn(&Node) -> bool) -> Graph {
+    ///
+    /// For back ends that have operations of their own for some composites
+    /// and take the rest as primitives.
+    pub fn decompose_where(&self, select: impl Fn(&Node) -> bool) -> Graph {
         let mut graph = self.deep_clone();
         while let Some(next) = graph.expand_composites(&select) {
             graph = next;
