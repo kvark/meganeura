@@ -1,5 +1,14 @@
 # Unreleased
 
+- `models::whisper` has the decoder beside the encoder:
+  `build_decode_graph` decodes a token a run over caches, as SmolLM2's
+  does, and attends to keys and values that `build_cross_states` makes of
+  the encoder's states once, in the same graph or, through `cross_inputs`,
+  in another. `log_mel_spectrogram` is the front end, with OpenAI's mel
+  filters, and `Config::whisper_base` the next size. `Config` has three
+  fields more: `n_decoder_layers`, `vocab_size` and
+  `max_target_positions`. The `whisper` example transcribes a WAV file.
+
 - `Graph::decompose_where` is public: a copy of a graph with only the
   composites a predicate picks expanded, for back ends outside the crate
   that have operations of their own for the others.

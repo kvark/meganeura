@@ -156,6 +156,19 @@ fn whisper() {
     assert_parity("whisper encoder", &forward, INFERENCE);
     let training = whisper::build_training_graph(&config, 1, 32);
     assert_parity("whisper training", &training, &[Mode::Training]);
+    // The decoder over what the encoder's graph gave it, and over the
+    // encoder's states themselves.
+    let decode = graph_with(|g| {
+        let cross = whisper::cross_inputs(g, &config, 16);
+        vec![whisper::build_decode_graph(g, &config, &cross).0]
+    });
+    assert_parity("whisper decode", &decode, INFERENCE);
+    let decode = graph_with(|g| {
+        let audio = g.input("audio", &[16, config.d_model]);
+        let cross = whisper::build_cross_states(g, &config, audio);
+        vec![whisper::build_decode_graph(g, &config, &cross).0]
+    });
+    assert_parity("whisper decode of audio", &decode, INFERENCE);
 }
 
 #[test]
