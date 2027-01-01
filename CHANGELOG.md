@@ -1,5 +1,9 @@
 # Unreleased
 
+- `Session::wait_checked` is public: the wait that returns the failure of
+  the device, or of a wait that came back early, where `Session::wait` logs
+  it and goes on. For callers that time a step or hand its outputs on.
+
 - `models::whisper` has the decoder beside the encoder:
   `build_decode_graph` decodes a token a run over caches, as SmolLM2's
   does, and attends to keys and values that `build_cross_states` makes of
