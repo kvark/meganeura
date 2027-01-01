@@ -388,7 +388,7 @@ pub fn reset_caches(session: &mut Session, built: &graph::ModelGraph, config: &M
     let mut zeros_f32: Vec<f32> = Vec::new();
     let mut zeros_f16: Vec<u8> = Vec::new();
     for layer in 0..config.num_layers {
-        let span = built.max_seq_len * config.kv_dim_at(layer);
+        let default_span = built.max_seq_len * config.kv_dim_at(layer);
         for name in [
             graph::ModelGraph::k_cache_name(layer),
             graph::ModelGraph::v_cache_name(layer),
@@ -396,11 +396,9 @@ pub fn reset_caches(session: &mut Session, built: &graph::ModelGraph, config: &M
             let Some(buf) = session.param_buffer(&name) else {
                 continue;
             };
-            let is_f16 = session
-                .plan()
-                .param_types
-                .get(&buf)
-                .is_some_and(|ty| ty.dtype == crate::graph::DType::F16);
+            let ty = session.plan().param_types.get(&buf);
+            let span = ty.map_or(default_span, |ty| ty.num_elements());
+            let is_f16 = ty.is_some_and(|ty| ty.dtype == crate::graph::DType::F16);
             if is_f16 {
                 // IEEE 754 f16 +0.0 is all zero bytes; upload directly to avoid
                 // per-element f32 -> f16 encoding in `set_parameter`.

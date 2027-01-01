@@ -687,6 +687,55 @@ fn cache_writes_and_prefix_selection() {
             f.set_u32("pos", &[2]).set_u32("valid", &[3]);
         },
     );
+    // Ring-buffered write + attention across a wrap boundary (unsplit and split),
+    // exercising both the GPU ring kernels and `reference::{basic,attention}`.
+    case(
+        "cache_write_prefix_and_attention_ring_wrap",
+        |g| {
+            let (block, ring_rows, window, heads, kv_heads, hd) = (3, 8, 6, 4u32, 2u32, 8u32);
+            let q = g.input("q", &[block, heads as usize * hd as usize]);
+            let k_new = g.input("k_new", &[block, kv_heads as usize * hd as usize]);
+            let v_new = g.input("v_new", &[block, kv_heads as usize * hd as usize]);
+            let k_cache = g.input("k_cache", &[ring_rows, kv_heads as usize * hd as usize]);
+            let v_cache = g.input("v_cache", &[ring_rows, kv_heads as usize * hd as usize]);
+            let pos = g.input_u32("pos", &[1]);
+            let valid = g.input_u32("valid", &[1]);
+            let kw = g.cache_write_prefix_ring(k_new, k_cache, pos, valid);
+            let vw = g.cache_write_prefix_ring(v_new, v_cache, pos, valid);
+            let out =
+                g.cached_block_attention_ring(q, kw, vw, pos, valid, heads, kv_heads, hd, window);
+            vec![out, kw, vw]
+        },
+        |f| {
+            // Positions 14, 15, 16 wrap ring slots 6, 7 -> 0, and attention
+            // reads logical 11..=16 across the 7 -> 0 seam.
+            f.set_u32("pos", &[14]).set_u32("valid", &[3]);
+        },
+    );
+    case(
+        "cached_block_attention_ring_split_wrap",
+        |g| {
+            // `ring_rows > 64` at `block = 1` selects `CachedBlockAttentionSplit`.
+            let (ring_rows, window, heads, kv_heads, hd) = (70, 68, 4u32, 2u32, 8u32);
+            let q = g.input("q", &[1, heads as usize * hd as usize]);
+            let k_new = g.input("k_new", &[1, kv_heads as usize * hd as usize]);
+            let v_new = g.input("v_new", &[1, kv_heads as usize * hd as usize]);
+            let k_cache = g.input("k_cache", &[ring_rows, kv_heads as usize * hd as usize]);
+            let v_cache = g.input("v_cache", &[ring_rows, kv_heads as usize * hd as usize]);
+            let pos = g.input_u32("pos", &[1]);
+            let valid = g.input_u32("valid", &[1]);
+            let kw = g.cache_write_prefix_ring(k_new, k_cache, pos, valid);
+            let vw = g.cache_write_prefix_ring(v_new, v_cache, pos, valid);
+            let out =
+                g.cached_block_attention_ring(q, kw, vw, pos, valid, heads, kv_heads, hd, window);
+            vec![out]
+        },
+        |f| {
+            // Position 145 wraps ring slot 5 and attends over logical 78..=145
+            // across the 69 -> 0 seam across multiple splits.
+            f.set_u32("pos", &[145]).set_u32("valid", &[1]);
+        },
+    );
     case(
         "prefix_last",
         |g| {

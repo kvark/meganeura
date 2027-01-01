@@ -123,6 +123,8 @@ struct Problem<'a> {
     /// its absolute terms: RoPE angles computed in `f32` lose accuracy in
     /// proportion to the position (`pos · (ln θ + 2)` roundings).
     rope_ln_theta: Option<f64>,
+    /// When `Some(rows)`, K/V rows wrap modulo `rows` (sliding-window ring buffer).
+    ring_rows: Option<usize>,
 }
 
 /// Softmax weights of one (query row, head) over its key range.
@@ -157,7 +159,8 @@ impl Problem<'_> {
     }
 
     fn kv_base(&self, j: usize, h: usize) -> usize {
-        j * self.kv_width() + self.heads.kv_head(h) * self.heads.dim
+        let row = self.ring_rows.map_or(j, |r| j % r);
+        row * self.kv_width() + self.heads.kv_head(h) * self.heads.dim
     }
 
     /// The logit and the size of its summed terms.
@@ -485,6 +488,7 @@ fn problem<'a>(
 
     let mut logit = Logit::Scaled;
     let mut rope_ln_theta = None;
+    let mut ring_rows = None;
     let (mut q_data, mut k_data) = (Cow::Borrowed(&q.data[..]), Cow::Borrowed(&k.data[..]));
     let keys = match node.op {
         Op::CausalAttention { .. } => {
@@ -537,16 +541,26 @@ fn problem<'a>(
             }
             vec![Some(0..pos + 1); q_rows]
         }
-        Op::CachedBlockAttention { window_size, .. } => {
+        Op::CachedBlockAttention {
+            window_size, ring, ..
+        } => {
             let pos = arg(3)?.index(0);
             let valid = arg(4)?.index(0).min(q_rows);
-            if pos + valid > kv_rows {
+            let window = window_size as usize;
+            if ring {
+                if window == 0 || kv_rows < window + q_rows.saturating_sub(1) {
+                    return Err(invalid(
+                        node,
+                        "ring cache is too small for window and block",
+                    ));
+                }
+                ring_rows = Some(kv_rows);
+            } else if pos + valid > kv_rows {
                 return Err(invalid(
                     node,
                     format!("block at {pos} with {valid} rows runs past the cache"),
                 ));
             }
-            let window = window_size as usize;
             (0..q_rows)
                 .map(|i| {
                     let end = pos + i + 1;
@@ -641,6 +655,7 @@ fn problem<'a>(
             logit,
             keys,
             rope_ln_theta,
+            ring_rows,
         },
         grad,
     ))

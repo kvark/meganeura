@@ -188,6 +188,7 @@ impl Generator {
         let build_opts = graph::BuildOptions {
             f16_kv_cache: options.f16_kv_cache,
             greedy: options.greedy,
+            shared_block_size: Some(prefill_block),
         };
         let mut decode_graph = crate::Graph::new();
         let built = graph::build_with_options(
@@ -858,6 +859,109 @@ mod tests {
             .tensors
             .insert("blk.1.attn_v.weight".to_string(), k_copy);
         assert!(max_diff(&fused_chunked, &run(&explicit_v, 4)) < 1e-5);
+    }
+
+    /// Ring-buffered sliding-window KV caches (at two distinct ring depths:
+    /// `window + 4 = 10` for `prefill_block = 5` and `window = 6` for
+    /// `prefill_block = 1`) agree with a full linear `[max_seq_len, kv_dim]`
+    /// reference session across multiple full wraps of the ring.
+    #[test]
+    fn gemma4_ring_kv_cache_matches_linear_across_wraps() {
+        let mut model = fixture::model("gemma4");
+        fixture::set_arch_key(
+            &mut model,
+            "attention.sliding_window",
+            super::super::GgufValue::U32(6),
+        );
+        let cfg = ModelConfig::from_gguf(&model).unwrap();
+        let max_seq = 32usize;
+        // 19 tokens wraps both ring depths (10 and 6) multiple times.
+        let prompt: Vec<u32> = (0..19).map(|i| (i * 5 + 1) as u32 % 32).collect();
+
+        // Linear reference: `shared_block_size: None` keeps `[max_seq, kv_dim]`
+        // caches with `ring = false` and identical `window_size = 6`.
+        let mut g_lin = crate::Graph::new();
+        let built_lin = graph::build_with_options(
+            &mut g_lin,
+            &model,
+            &cfg,
+            1,
+            max_seq,
+            graph::BuildOptions::default(),
+        )
+        .unwrap();
+        g_lin.set_outputs(built_lin.outputs());
+        assert_eq!(g_lin.node(built_lin.k_caches[0]).ty.shape[0], max_seq);
+        let mut s_lin = crate::build_inference_session(&g_lin);
+        weights::load(&mut s_lin, &model, &cfg).unwrap();
+        let ple_table = &model.tensors["per_layer_token_embd.weight"];
+        for (pos, &tok) in prompt.iter().enumerate() {
+            s_lin.set_input_u32("token_ids", &[tok]);
+            s_lin.set_input_u32("position", &[pos as u32]);
+            s_lin.set_input_u32("valid", &[1]);
+            let ple = weights::gather_per_layer_embeddings(ple_table, &cfg, &[tok]).unwrap();
+            s_lin.set_input("ple", &ple);
+            s_lin.step();
+            s_lin.wait();
+        }
+        let linear_logits = s_lin.read_output(cfg.vocab_size);
+
+        let mut chunked = Generator::with_config(
+            &model,
+            cfg.clone(),
+            &GeneratorOptions {
+                max_seq_len: max_seq,
+                prefill_block: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut single = Generator::with_config(
+            &model,
+            cfg,
+            &GeneratorOptions {
+                max_seq_len: max_seq,
+                prefill_block: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let ring5_logits = chunked.feed(&prompt).unwrap();
+        let mut ring1_logits = Vec::new();
+        for &tok in &prompt {
+            ring1_logits = single.feed(&[tok]).unwrap();
+        }
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+        assert!(
+            max_diff(&ring5_logits, &linear_logits) < 2e-4,
+            "ring(block=5) vs linear: max_diff={}",
+            max_diff(&ring5_logits, &linear_logits)
+        );
+        assert!(
+            max_diff(&ring1_logits, &linear_logits) < 2e-4,
+            "ring(block=1) vs linear: max_diff={}",
+            max_diff(&ring1_logits, &linear_logits)
+        );
+
+        // Reuse the same two generators via `reset()` to verify multi-step
+        // greedy decode agrees across another wrap.
+        chunked.reset();
+        single.reset();
+        let gen_opts = GenerationOptions {
+            max_tokens: 8,
+            stop_at_end_of_generation: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            chunked.generate_tokens(&prompt, &gen_opts).unwrap(),
+            single.generate_tokens(&prompt, &gen_opts).unwrap()
+        );
     }
 
     #[test]

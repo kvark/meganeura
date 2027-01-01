@@ -9,6 +9,8 @@ use std::{io, path::Path};
 
 /// Increment whenever the serialized execution plan or build pipeline changes
 /// in a way that can make an older plan unsafe to reuse.
+// Version 59 adds ring-buffered sliding-window KV caches in CacheWritePrefix
+// and CachedBlockAttention (compile-time ring specialization).
 // Version 58 generalizes ArgMaxInner into TopK, adds MatMulBatch::Indexed
 // (ShaderEntry::TopK and ShaderEntry::IndexedMatMul), and adds Gemma 4 MoE
 // graph lowering.
@@ -89,7 +91,7 @@ use std::{io, path::Path};
 // Version 13 reduces loss partials into a scalar, lowers LayerNorm to the
 // two-pass kernel, carries RoPE's static offset into the dynamic kernels, and
 // changes which dispatches fusion may merge.
-const CACHE_FORMAT_VERSION: u32 = 58;
+const CACHE_FORMAT_VERSION: u32 = 59;
 
 /// Cached execution plan with a graph fingerprint for invalidation.
 #[derive(Serialize, Deserialize)]

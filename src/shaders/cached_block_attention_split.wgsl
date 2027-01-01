@@ -17,7 +17,7 @@ struct Params {
     block_len: u32,
     max_seq: u32,
     splits: u32,
-    _pad: u32,
+    ring: u32,
 }
 
 var<storage> src_a: array<f32>;
@@ -44,7 +44,7 @@ fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) li
     if query_row >= valid_len || head >= params.num_heads { return; }
 
     let query_position = kv_pos_buf[0] + query_row;
-    let kv_len = min(query_position + 1u, params.max_seq);
+    let kv_len = $KV_LEN;
     let first_kv = select(
         0u,
         kv_len - params.window_size,
@@ -97,11 +97,11 @@ fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) li
     let stretch = ($HEAD_DIM + LANES_PER_KEY - 1u) / LANES_PER_KEY;
     let first_d = tid % LANES_PER_KEY;
     var t = split_begin;
-    while t < split_end {
+$SLOT_INIT    while t < split_end {
         let at = t + key;
         var partial = 0.0;
         if at < split_end {
-            let k_base = at * kv_dim + kv_head_off;
+$K_SLOT            let k_base = k_slot * kv_dim + kv_head_off;
             for (var e = 0u; e < stretch; e++) {
                 let d = first_d + e * LANES_PER_KEY;
                 if d < $HEAD_DIM {
@@ -134,7 +134,7 @@ fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) li
             my_out[lane] *= correction;
         }
         for (var i = 0u; i < BKV; i++) {
-            let at = min(t + i, split_end - 1u);
+            let v_off = min(i, split_end - 1u - t);
             let live = t + i < split_end;
             // A masked slot of the last tile re-reads the last live row, so its
             // load stays unconditional and in flight with the others; the value
@@ -142,7 +142,7 @@ fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) li
             // non-finite value into NaN.
             let weight = select(0.0, exp(wg_scores[64u + i] * scale - tile_max), live);
             sum_exp += weight;
-            let v_base = at * kv_dim + kv_head_off;
+$V_SLOT            let v_base = v_slot * kv_dim + kv_head_off;
             for (var lane = 0u; lane < MAX_VALUES_PER_THREAD; lane++) {
                 let d = lane * 64u + tid;
                 if d < $HEAD_DIM {
@@ -153,7 +153,7 @@ fn main(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) li
         max_score = tile_max;
         workgroupBarrier();
         t += BKV;
-    }
+$SLOT_STEP    }
 
     // Unnormalized: the combine rescales by exp(m_i - m).
     for (var lane = 0u; lane < MAX_VALUES_PER_THREAD; lane++) {

@@ -76,7 +76,9 @@ pub struct ModelGraph {
     /// Logits for the last valid row, `[1, vocab_size]`; under
     /// [`BuildOptions::greedy`], the id of their largest entry, `[1, 1]`.
     pub logits: NodeId,
-    /// Per-layer key caches after this block's write, `[max_seq_len, kv_dim]`.
+    /// Per-layer key caches after this block's write: `[max_seq_len, kv_dim]`
+    /// by default, or `[(window + shared_block_size - 1).min(max_seq_len), kv_dim]`
+    /// on windowed layers when [`BuildOptions::shared_block_size`] is `Some`.
     pub k_caches: Vec<NodeId>,
     /// Per-layer value caches after this block's write.
     pub v_caches: Vec<NodeId>,
@@ -120,6 +122,16 @@ pub struct BuildOptions {
     /// greedy decoder then reads 4 bytes back per step, not the whole
     /// vocabulary. Defaults to `false`.
     pub greedy: bool,
+    /// Opt into ring-buffered sliding-window KV caches sized for the largest
+    /// write block sharing this graph's caches (e.g., `Some(prefill_block)`
+    /// when prefill and decode alias one cache).
+    ///
+    /// When `None` (the default), every KV cache keeps the full linear
+    /// `[max_seq_len, kv_dim]` shape so direct callers of [`build`] that share
+    /// caches across arbitrary block sizes remain compatible. When `Some(b)`,
+    /// windowed layers whose caches are read only by windowed layers allocate
+    /// `(window_size + b.max(block_size) - 1).min(max_seq_len)` rows.
+    pub shared_block_size: Option<usize>,
 }
 
 /// Build the decoder `config` describes into `g`.
@@ -400,22 +412,43 @@ pub fn build_with_options(
                 }
                 None => g.rope_dynamic_offset(k, layer_theta, position, head_dim),
             };
+            let owner_all_windowed = config.layer_is_windowed(source)
+                && config.sliding_window.is_some_and(|w| w > 0)
+                && (0..config.num_layers)
+                    .all(|l| config.kv_source(l) != source || config.layer_is_windowed(l));
+            let cache_rows = match options.shared_block_size {
+                Some(shared) if owner_all_windowed => {
+                    let write_block = shared.max(block_size);
+                    (config.sliding_window.unwrap() + write_block - 1).min(max_seq_len)
+                }
+                _ => max_seq_len,
+            };
+            let use_ring = owner_all_windowed && cache_rows < max_seq_len;
             let k_cache = if f16_kv_cache {
-                g.parameter_f16(&ModelGraph::k_cache_name(layer), &[max_seq_len, kv_dim])
+                g.parameter_f16(&ModelGraph::k_cache_name(layer), &[cache_rows, kv_dim])
             } else {
-                g.parameter(&ModelGraph::k_cache_name(layer), &[max_seq_len, kv_dim])
+                g.parameter(&ModelGraph::k_cache_name(layer), &[cache_rows, kv_dim])
             };
             let v_cache = if f16_kv_cache {
-                g.parameter_f16(&ModelGraph::v_cache_name(layer), &[max_seq_len, kv_dim])
+                g.parameter_f16(&ModelGraph::v_cache_name(layer), &[cache_rows, kv_dim])
             } else {
-                g.parameter(&ModelGraph::v_cache_name(layer), &[max_seq_len, kv_dim])
+                g.parameter(&ModelGraph::v_cache_name(layer), &[cache_rows, kv_dim])
             };
             // Only the valid rows enter the cache, and attention must read
             // the *written* caches: with no data dependency the scheduler
             // may order this block's write after the attention that should
             // see it.
-            let k_written = g.cache_write_prefix(k, k_cache, position, valid);
-            let v_cache_w = g.cache_write_prefix(v, v_cache, position, valid);
+            let (k_written, v_cache_w) = if use_ring {
+                (
+                    g.cache_write_prefix_ring(k, k_cache, position, valid),
+                    g.cache_write_prefix_ring(v, v_cache, position, valid),
+                )
+            } else {
+                (
+                    g.cache_write_prefix(k, k_cache, position, valid),
+                    g.cache_write_prefix(v, v_cache, position, valid),
+                )
+            };
             (k_written, Some(v_cache_w))
         } else {
             (
@@ -436,17 +469,32 @@ pub fn build_with_options(
         } else {
             0
         };
-        let attn = g.cached_block_attention(
-            q,
-            k_written,
-            v_written,
-            position,
-            valid,
-            config.num_heads,
-            config.num_kv_heads_at(layer),
-            head_dim,
-            window,
-        );
+        let is_ring = g.node(k_written).ty.shape[0] < max_seq_len;
+        let attn = if is_ring {
+            g.cached_block_attention_ring(
+                q,
+                k_written,
+                v_written,
+                position,
+                valid,
+                config.num_heads,
+                config.num_kv_heads_at(layer),
+                head_dim,
+                window,
+            )
+        } else {
+            g.cached_block_attention(
+                q,
+                k_written,
+                v_written,
+                position,
+                valid,
+                config.num_heads,
+                config.num_kv_heads_at(layer),
+                head_dim,
+                window,
+            )
+        };
 
         k_updated[layer] = Some(k_written);
         v_updated[layer] = Some(v_written);
@@ -2509,5 +2557,74 @@ mod tests {
             sep_vs_fused_moe < 1e-5 && sep_vs_fused_out < 1e-5,
             "fused vs separate differ: moe={sep_vs_fused_moe}, out={sep_vs_fused_out}"
         );
+    }
+
+    #[test]
+    fn gemma4_windowed_layers_use_ring_kv_cache_and_global_stays_linear() {
+        let model = fixture::model("gemma4");
+        let config = ModelConfig::from_gguf(&model).unwrap();
+        // Fixture has layer 0 windowed and layer 1 global.
+        let window = config.sliding_window.expect("gemma4 fixture has window");
+        assert!(config.layer_is_windowed(0));
+        assert!(!config.layer_is_windowed(1));
+
+        // Direct `build` (default `shared_block_size: None`) keeps linear
+        // `[max_seq_len, kv_dim]` caches so arbitrary block sizes share buffers.
+        let mut g_lin_pre = Graph::new();
+        let lin_pre = build(&mut g_lin_pre, &model, &config, 5, 256).unwrap();
+        g_lin_pre.set_outputs(lin_pre.outputs());
+        let mut g_lin_dec = Graph::new();
+        let lin_dec = build(&mut g_lin_dec, &model, &config, 1, 256).unwrap();
+        g_lin_dec.set_outputs(lin_dec.outputs());
+        assert_eq!(g_lin_pre.node(lin_pre.k_caches[0]).ty.shape[0], 256);
+        assert_eq!(g_lin_dec.node(lin_dec.k_caches[0]).ty.shape[0], 256);
+        let mut s_pre = crate::build_inference_session(&g_lin_pre);
+        let mut cfg = crate::SessionConfig::inference_from_env_on(s_pre.context());
+        cfg.share_parameters_from = Some(&mut s_pre);
+        let s_dec = crate::build(&g_lin_dec, cfg).0;
+        for layer in 0..2 {
+            assert!(s_dec.shares_parameter(&s_pre, &ModelGraph::k_cache_name(layer)));
+            assert!(s_dec.shares_parameter(&s_pre, &ModelGraph::v_cache_name(layer)));
+        }
+
+        // Opting in with `shared_block_size: Some(5)` gives layer 0 a ring of
+        // `window + 4` rows while layer 1 stays linear, and both still share.
+        let opts = BuildOptions {
+            shared_block_size: Some(5),
+            ..Default::default()
+        };
+        let mut g_prefill = Graph::new();
+        let built_prefill = build_with_options(&mut g_prefill, &model, &config, 5, 256, opts)
+            .expect("prefill graph builds");
+        g_prefill.set_outputs(built_prefill.outputs());
+        let mut g_decode = Graph::new();
+        let built_decode = build_with_options(&mut g_decode, &model, &config, 1, 256, opts)
+            .expect("decode graph builds");
+        g_decode.set_outputs(built_decode.outputs());
+
+        for (g, built) in [(&g_prefill, &built_prefill), (&g_decode, &built_decode)] {
+            assert_eq!(g.node(built.k_caches[0]).ty.shape[0], window + 4);
+            assert_eq!(g.node(built.v_caches[0]).ty.shape[0], window + 4);
+            assert_eq!(g.node(built.k_caches[1]).ty.shape[0], 256);
+            assert_eq!(g.node(built.v_caches[1]).ty.shape[0], 256);
+
+            let rings: Vec<bool> = g
+                .nodes()
+                .iter()
+                .filter_map(|n| match n.op {
+                    crate::graph::Op::CachedBlockAttention { ring, .. } => Some(ring),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(rings, vec![true, false]);
+        }
+        let mut r_pre = crate::build_inference_session(&g_prefill);
+        let mut r_cfg = crate::SessionConfig::inference_from_env_on(r_pre.context());
+        r_cfg.share_parameters_from = Some(&mut r_pre);
+        let r_dec = crate::build(&g_decode, r_cfg).0;
+        for layer in 0..2 {
+            assert!(r_dec.shares_parameter(&r_pre, &ModelGraph::k_cache_name(layer)));
+            assert!(r_dec.shares_parameter(&r_pre, &ModelGraph::v_cache_name(layer)));
+        }
     }
 }

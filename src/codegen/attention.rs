@@ -158,13 +158,14 @@ pub fn generate_attention_module(head_dim: u32) -> ShaderModule {
 }
 
 pub fn generate_module_block_attention() -> ShaderModule {
-    generate_cached_attention_module(ShaderGroup::CachedBlockAttention, None, false)
+    generate_cached_attention_module(ShaderGroup::CachedBlockAttention, None, false, false)
 }
 
 pub(crate) fn generate_cached_attention_module(
     group: ShaderGroup,
     head_dim: Option<u32>,
     f16_kv: bool,
+    ring: bool,
 ) -> ShaderModule {
     let template = match group {
         ShaderGroup::CachedBlockAttention => include_str!("../shaders/cached_block_attention.wgsl"),
@@ -213,6 +214,25 @@ pub(crate) fn generate_cached_attention_module(
             "my_out[lane] = my_out[lane] + select(0.0, weight * bias[v_base + d], live);",
         )
     };
+    // Specialize ring indexing at codegen time so linear (global) attention
+    // compiles without modulo, `slot_t`, or per-key wrap selects.
+    let (kv_len, slot_init, k_slot, v_slot, slot_step) = if ring {
+        (
+            "query_position + 1u",
+            "    var slot_t = t % params.max_seq;\n",
+            "            let k_raw = slot_t + key;\n            let k_slot = select(k_raw, k_raw - params.max_seq, k_raw >= params.max_seq);\n",
+            "            let v_raw = slot_t + v_off;\n            let v_slot = select(v_raw, v_raw - params.max_seq, v_raw >= params.max_seq);\n",
+            "        slot_t += BKV;\n        if slot_t >= params.max_seq {\n            slot_t -= params.max_seq;\n        }\n",
+        )
+    } else {
+        (
+            "min(query_position + 1u, params.max_seq)",
+            "",
+            "            let k_slot = at;\n",
+            "            let v_slot = t + v_off;\n",
+            "",
+        )
+    };
     ShaderModule::new(&preprocess(
         template,
         &[
@@ -222,6 +242,11 @@ pub(crate) fn generate_cached_attention_module(
             ("$KV_STRIDE_DIM", &kv_stride),
             ("$K_DOT", k_dot),
             ("$V_STEP", v_step),
+            ("$KV_LEN", kv_len),
+            ("$SLOT_INIT", slot_init),
+            ("$K_SLOT", k_slot),
+            ("$V_SLOT", v_slot),
+            ("$SLOT_STEP", slot_step),
         ],
     ))
 }
