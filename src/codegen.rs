@@ -913,7 +913,7 @@ pub fn generate_module(group: ShaderGroup, knobs: MatmulKnobs) -> ShaderModule {
         ShaderGroup::CrossEntropy => ShaderModule::new(include_str!("shaders/cross_entropy.wgsl")),
         ShaderGroup::RmsNormAdd => generate_rms_norm_add_module(),
         ShaderGroup::CachedBlockAttentionSplit | ShaderGroup::CachedBlockAttentionCombine => {
-            generate_cached_attention_module(group, None, false)
+            generate_cached_attention_module(group, None, false, false)
         }
         ShaderGroup::Embedding => ShaderModule::new(include_str!("shaders/embedding.wgsl")),
         ShaderGroup::ToF16 => ShaderModule::new(include_str!("shaders/to_f16.wgsl")),
@@ -5826,11 +5826,14 @@ mod tests {
             ShaderGroup::CachedBlockAttentionSplit,
         ] {
             for hd in [64u32, 96, 128, 256, 512] {
-                let m = generate_cached_attention_module(group, Some(hd), true);
-                naga::valid::Validator::new(flags, caps)
-                    .validate(&m.module)
-                    .unwrap_or_else(|e| panic!("{group:?} hd={hd} f16_kv: {e:#?}"));
-                assert!(m.source.contains("unpack2x16float"));
+                for ring in [false, true] {
+                    let m = generate_cached_attention_module(group, Some(hd), true, ring);
+                    naga::valid::Validator::new(flags, caps)
+                        .validate(&m.module)
+                        .unwrap_or_else(|e| panic!("{group:?} hd={hd} f16_kv ring={ring}: {e:#?}"));
+                    assert!(m.source.contains("unpack2x16float"));
+                    assert_eq!(m.source.contains("slot_t"), ring);
+                }
             }
         }
     }

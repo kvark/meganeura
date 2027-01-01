@@ -963,9 +963,10 @@ enum Variant {
     /// For flash attention, the last flag permits storing Q and K tiles as
     /// f16 (V stays f32: a one-key row reproduces V, and an f16 value misses
     /// the strict bound; causal and unmasked forward share that rule). For
-    /// `CachedBlockAttention` / `CachedBlockAttentionSplit`, the flag selects
-    /// packed-u32 F16 K/V cache reads.
-    Attention(ShaderEntry, u32, Option<u32>, bool),
+    /// `CachedBlockAttention` / `CachedBlockAttentionSplit`, the fourth flag
+    /// selects packed-u32 F16 K/V cache reads and the fifth selects ring-buffer
+    /// indexing.
+    Attention(ShaderEntry, u32, Option<u32>, bool, bool),
     BlockAttention(ShaderEntry, AttentionParams),
     /// GEMV with a RmsNorm folded into its A operand, at a weight format
     /// and measured shape. Packing and width are part of the key so a Q4_0
@@ -1045,7 +1046,7 @@ impl Variant {
             | Variant::WinogradTransform(ref e, _)
             | Variant::WinogradMatmul(ref e, _, _)
             | Variant::BlockAttention(ref e, _)
-            | Variant::Attention(ref e, _, _, _)
+            | Variant::Attention(ref e, _, _, _, _)
             | Variant::CoopConv(ref e, _, _, _, _)
             | Variant::SpecializedConv(ref e, _, _, _)
             | Variant::RegisterConv(ref e, _, _)
@@ -1107,7 +1108,7 @@ impl Variant {
                 format!("generated-pointwise:{hash:016x}{v4}")
             }
             Variant::BlockAttention(ref e, p) => format!("{e:?}:block-{p:?}"),
-            Variant::Attention(ref e, head_dim, ept, f16_flag) => {
+            Variant::Attention(ref e, head_dim, ept, f16_flag, ring) => {
                 let suffix = if f16_flag {
                     if matches!(
                         e,
@@ -1120,7 +1121,8 @@ impl Variant {
                 } else {
                     ""
                 };
-                format!("{e:?}:head-dim-{head_dim}:ept-{ept:?}{suffix}")
+                let ring_suffix = if ring { ":ring" } else { "" };
+                format!("{e:?}:head-dim-{head_dim}:ept-{ept:?}{suffix}{ring_suffix}")
             }
             Variant::GemvRmsNorm(ref e, format, shape) => {
                 format!("{e:?}:rmsnorm-{format:?}-{shape:?}")
@@ -2408,7 +2410,7 @@ impl Pipelines {
                 }
                 crate::codegen::block_attention(entry, p)
             }
-            Variant::Attention(_, hd, ept, f16_tiles) => match group {
+            Variant::Attention(_, hd, ept, f16_tiles, ring) => match group {
                 ShaderGroup::FlashAttention => {
                     // V stays f32. A one-key row, including unmasked attention
                     // with a peaked softmax, reproduces V, and an f16 tile then
@@ -2497,7 +2499,12 @@ impl Pipelines {
                 ShaderGroup::CachedBlockAttention
                 | ShaderGroup::CachedBlockAttentionSplit
                 | ShaderGroup::CachedBlockAttentionCombine => {
-                    crate::codegen::generate_cached_attention_module(group, Some(hd), f16_tiles)
+                    crate::codegen::generate_cached_attention_module(
+                        group,
+                        Some(hd),
+                        f16_tiles,
+                        ring,
+                    )
                 }
                 _ => unreachable!("non-parameterized attention group {group:?}"),
             },
@@ -2780,7 +2787,11 @@ impl Pipelines {
             } else {
                 dispatch.attention_f16_tiles && caps.shader_float16
             };
-            return Variant::Attention(entry, dim, ept, f16_tiles);
+            let ring = matches!(
+                entry,
+                ShaderEntry::CachedBlockAttention | ShaderEntry::CachedBlockAttentionSplit
+            ) && dispatch.params.get(7).copied().unwrap_or(0) != 0;
+            return Variant::Attention(entry, dim, ept, f16_tiles, ring);
         }
         if let Some(shape) = dispatch.gemv_shape() {
             return Variant::Gemv(entry, dispatch.weight_format, shape);

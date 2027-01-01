@@ -406,7 +406,7 @@ impl<'a> Compiler<'a> {
         // Replaced value → the write that replaces it.
         let mut writes = HashMap::new();
         for node in self.graph.nodes() {
-            if matches!(node.op, Op::CacheWrite | Op::CacheWritePrefix) {
+            if matches!(node.op, Op::CacheWrite | Op::CacheWritePrefix { .. }) {
                 let replaced = value(node.inputs[1]);
                 if let Some(other) = writes.insert(replaced, node.id) {
                     panic!(
@@ -731,7 +731,7 @@ impl<'a> Compiler<'a> {
         // First pass: allocate buffers for all nodes
         for node in self.graph.nodes() {
             // Cache outputs must alias before allocating views of the result.
-            if matches!(node.op, Op::CacheWrite | Op::CacheWritePrefix) {
+            if matches!(node.op, Op::CacheWrite | Op::CacheWritePrefix { .. }) {
                 let cache = self.get_buffer(node.inputs[1]);
                 self.node_buffers.insert(node.id, cache);
                 continue;
@@ -3218,7 +3218,7 @@ impl<'a> Compiler<'a> {
                 });
             }
 
-            Op::CacheWritePrefix => {
+            Op::CacheWritePrefix { ring } => {
                 let new_kv = self.get_buffer(node.inputs[0]);
                 let cache = self.get_buffer(node.inputs[1]);
                 let kv_pos_input = self.get_buffer(node.inputs[2]);
@@ -3241,7 +3241,7 @@ impl<'a> Compiler<'a> {
                     input_buffers: vec![new_kv, cache, kv_pos_input, valid_len_input],
                     output_buffer: cache,
                     extra_outputs: vec![],
-                    params: vec![dim, block_len, max_seq, 0],
+                    params: vec![dim, block_len, max_seq, u32::from(ring)],
                     weight_format: wf,
                     ..Default::default()
                 });
@@ -3351,6 +3351,7 @@ impl<'a> Compiler<'a> {
                 num_kv_heads,
                 head_dim,
                 window_size,
+                ring,
             } => {
                 let q = self.get_buffer(node.inputs[0]);
                 let k_cache = self.get_buffer(node.inputs[1]);
@@ -3368,7 +3369,7 @@ impl<'a> Compiler<'a> {
                     block_len,
                     max_seq,
                     splits: 0,
-                    _pad: 0,
+                    ring: u32::from(ring),
                 };
                 let splits = self.options.cached_attention_splits.unwrap_or_else(|| {
                     if block_len == 1 && max_seq > 64 {

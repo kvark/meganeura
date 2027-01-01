@@ -1137,7 +1137,7 @@ fn differentiate_impl(forward: &Graph, bf16_gradients: bool) -> Graph {
             // Inference-only ops: should not appear in training graphs
             Op::CrossAttention { .. }
             | Op::CacheWrite
-            | Op::CacheWritePrefix
+            | Op::CacheWritePrefix { .. }
             | Op::CachedAttention { .. }
             | Op::CachedBlockAttention { .. }
             | Op::ChunkedRelativeAttention { .. }
