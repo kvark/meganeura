@@ -179,7 +179,9 @@ registry! {
         "Placement of unaliased parameter buffers: 1 → device-transient (default), \
          device-buddy → device, 0 → host-visible.";
     SPILL_WEIGHTS: "MEGANEURA_SPILL_WEIGHTS", Bool, Diagnostic,
-        "Automatically spill overflow read-only weights to host-mapped Memory::Shared when device-local VRAM budget is tight, keeping KV caches and activations pinned in VRAM.";
+        "Automatically spill overflow read-only weights to host-RAM Memory::Upload when device-local VRAM budget is tight, keeping KV caches and activations pinned in VRAM.";
+    DEVICE_MEMORY_LIMIT_MB: "MEGANEURA_DEVICE_MEMORY_LIMIT_MB", U32, Diagnostic,
+        "Optional explicit cap (in MiB) on device-local session allocations when MEGANEURA_SPILL_WEIGHTS=1.";
     REUSE_UPLOAD: "MEGANEURA_REUSE_UPLOAD", Bool, Diagnostic,
         "Set to 0 to release the upload staging buffer after every \
          device-local upload instead of keeping one per session.";
@@ -382,7 +384,10 @@ impl SessionOptions {
                 }
             },
             spill_weights_to_host: SPILL_WEIGHTS.bool_or(false),
-            device_memory_limit_bytes: None,
+            device_memory_limit_bytes: DEVICE_MEMORY_LIMIT_MB
+                .u32_value()
+                .map(|mb| u64::from(mb).saturating_mul(1024 * 1024)),
+            device_memory_reserve_bytes: 0,
             wgsl_dump_dir: DUMP_WGSL.text(),
             prepare_outputs: Vec::new(),
         }

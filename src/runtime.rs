@@ -177,16 +177,116 @@ fn ensure_device_memory_budget(gpu: &Gpu, requested: usize, allocation: &str) {
     );
 }
 
+/// Physical allocation size in bytes used consistently across spillover
+/// accounting, preflight checks, and buffer creation (whole vec4s).
+fn aligned_allocation_bytes(size: usize) -> usize {
+    size.max(16).next_multiple_of(16)
+}
+
+/// Probe once per GPU context whether `Memory::Upload` lands outside the
+/// device-local heaps reported by `gpu.memory_stats()`.
+///
+/// Discrete GPUs expose a separate host-RAM heap for `Upload`, so a 32 MiB
+/// probe leaves device-local usage nearly unchanged. Unified-memory GPUs
+/// share one heap, so `Upload` consumes the budgeted heap and we retain
+/// conservative device-heap accounting.
+fn upload_leaves_device_heap(gpu: &Gpu) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    let stats = gpu.memory_stats();
+    if stats.budget == 0 {
+        return false;
+    }
+    let info = gpu.device_information();
+    let key = format!(
+        "{}|{}|{}|{}",
+        info.device_name, info.driver_name, info.driver_info, info.is_software_emulated
+    );
+    static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&cached) = cache.lock().unwrap().get(&key) {
+        return cached;
+    }
+
+    const PROBE_BYTES: u64 = 32 * 1024 * 1024;
+    let before = gpu.memory_stats().usage;
+    let buf = gpu.create_buffer(blade_graphics::BufferDesc {
+        name: "spill_heap_probe",
+        size: PROBE_BYTES,
+        memory: blade_graphics::Memory::Upload,
+    });
+    let after = gpu.memory_stats().usage;
+    gpu.destroy_buffer(buf);
+    let off_heap = after.saturating_sub(before) < PROBE_BYTES / 2;
+    cache.lock().unwrap().insert(key, off_heap);
+    off_heap
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SpillBudgetPlan {
+    spill_target: Option<u64>,
+    explicit_cap: Option<u64>,
+    preflight_device_only: bool,
+}
+
+fn plan_spill_budget(
+    spill_weights_to_host: bool,
+    explicit_limit: Option<u64>,
+    reserve_bytes: u64,
+    hw_usage: u64,
+    hw_budget: u64,
+    off_heap_upload: bool,
+) -> SpillBudgetPlan {
+    if !spill_weights_to_host {
+        return SpillBudgetPlan {
+            spill_target: None,
+            explicit_cap: None,
+            preflight_device_only: false,
+        };
+    }
+    let hw_remaining = if hw_budget == 0 {
+        u64::MAX
+    } else {
+        safe_device_memory_remaining(hw_usage, hw_budget)
+    };
+    // On a unified-memory / single-heap GPU (`hw_budget > 0 && !off_heap_upload`),
+    // `Memory::Upload` still consumes the budgeted heap, so only an explicit
+    // cap triggers spilling while hardware preflight stays conservative.
+    let raw_limit = if hw_budget > 0 && !off_heap_upload {
+        explicit_limit
+    } else {
+        let combined = explicit_limit.map_or(hw_remaining, |cap| cap.min(hw_remaining));
+        (combined < u64::MAX).then_some(combined)
+    };
+    SpillBudgetPlan {
+        spill_target: raw_limit.map(|limit| limit.saturating_sub(reserve_bytes)),
+        explicit_cap: explicit_limit,
+        preflight_device_only: off_heap_upload,
+    }
+}
+
+fn ensure_explicit_device_memory_limit(requested: usize, allocation: &str, cap: u64) {
+    let requested = u64::try_from(requested).expect("GPU allocation request exceeds u64");
+    assert!(
+        requested <= cap,
+        "refusing to exceed explicit device memory limit for {allocation}: requested {:.2} MB exceeds limit {:.2} MB even after spilling eligible weights",
+        requested as f64 / 1e6,
+        cap as f64 / 1e6,
+    );
+}
+
 /// Move eligible immutable read-only parameter allocations from device-local
-/// VRAM to host-mapped `Memory::Shared` until device-local allocations fit
-/// within `vram_limit`.
+/// VRAM to host-RAM `Memory::Upload` until device-local allocations fit within
+/// `vram_limit`.
 ///
 /// Mutable parameters (such as KV caches written by `CacheWrite`/`CacheWritePrefix`),
 /// trained parameters (`param_grad_pairs` and parameter arenas), donated
 /// allocations, and step-local activations remain pinned in VRAM. Among
-/// eligible read-only weights, largest buffers spill first (tie-broken by
-/// later first dispatch use) so hot small weights and early layers stay
-/// resident in VRAM.
+/// eligible read-only weights, buffers read only in part per step spill first
+/// (tier 0: gather-only `Embedding` tables; tier 1: sparse `IndexedMatMul` MoE
+/// expert tables; tier 2: dense full-read weights), then largest first, then
+/// later first dispatch use.
 fn spill_overflow_weights(
     plan: &ExecutionPlan,
     alias: &mut crate::memplan::AliasPlan,
@@ -198,7 +298,7 @@ fn spill_overflow_weights(
     let mut device_bytes = extra_device_bytes as u64;
     for (phys, &size) in alias.sizes.iter().enumerate() {
         if provided_physical[phys].is_none() && alias.device_local[phys] {
-            device_bytes = device_bytes.saturating_add(size.max(4) as u64);
+            device_bytes = device_bytes.saturating_add(aligned_allocation_bytes(size) as u64);
         }
     }
     if device_bytes <= vram_limit {
@@ -220,14 +320,24 @@ fn spill_overflow_weights(
 
     let mut first_use: std::collections::HashMap<BufferRef, usize> =
         std::collections::HashMap::new();
+    // Spill priority tier per buffer: max across all consumers so a tied table
+    // read by both Embedding and MatMulGemv stays in tier 2 (dense full-read).
+    let mut read_tier: std::collections::HashMap<BufferRef, u8> = std::collections::HashMap::new();
     for (di, d) in plan.dispatches.iter().enumerate() {
+        let tier = match d.shader {
+            ShaderEntry::Embedding => 0u8,
+            ShaderEntry::IndexedMatMul => 1u8,
+            _ => 2u8,
+        };
         for &b in &d.input_buffers {
             first_use.entry(b).or_insert(di);
+            let entry = read_tier.entry(b).or_insert(0);
+            *entry = (*entry).max(tier);
         }
     }
 
     let mut seen_phys = std::collections::HashSet::new();
-    let mut candidates: Vec<(usize, usize, usize)> = Vec::new();
+    let mut candidates: Vec<(u8, usize, usize, usize)> = Vec::new();
     for buf in plan
         .param_buffers
         .iter()
@@ -254,26 +364,33 @@ fn spill_overflow_weights(
         if !unaliased {
             continue;
         }
+        let tier = read_tier.get(&buf).copied().unwrap_or(0);
         let use_order = first_use.get(&buf).copied().unwrap_or(usize::MAX);
-        candidates.push((alias.sizes[phys], use_order, phys));
+        candidates.push((
+            tier,
+            aligned_allocation_bytes(alias.sizes[phys]),
+            use_order,
+            phys,
+        ));
     }
 
-    // Spill largest read-only weights first, then later-used layers first.
+    // Spill partial-read buffers first (gather-only, then MoE experts, then
+    // dense weights), largest first, then later-used layers first.
     candidates.sort_by(|a, b| {
-        b.0.cmp(&a.0)
+        a.0.cmp(&b.0)
             .then_with(|| b.1.cmp(&a.1))
             .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| b.3.cmp(&a.3))
     });
 
     let mut spilled_count = 0usize;
     let mut spilled_bytes = 0usize;
-    for (size, _, phys) in candidates {
+    for (_, bytes, _, phys) in candidates {
         if device_bytes <= vram_limit {
             break;
         }
         alias.device_local[phys] = false;
-        parameter_memory[phys] = None;
-        let bytes = size.max(4);
+        parameter_memory[phys] = Some(blade_graphics::Memory::Upload);
         device_bytes = device_bytes.saturating_sub(bytes as u64);
         spilled_count += 1;
         spilled_bytes += bytes;
@@ -3676,16 +3793,21 @@ pub struct SessionOptions {
     /// which the GPU reads over PCIe. Gemma 4 E4B's packed gate/up weights
     /// landed there and took 6x longer per decode token.
     pub device_parameters: Option<blade_graphics::Memory>,
-    /// Automatically spill overflow read-only parameter allocations to
-    /// host-mapped `Memory::Shared` when device-local allocations would exceed
-    /// the VRAM budget (or [`Self::device_memory_limit_bytes`]). KV caches
-    /// (parameters written by dispatches), step-local activations, and
-    /// trained parameters remain pinned in VRAM.
+    /// Automatically spill overflow read-only parameter allocations to host RAM
+    /// (`Memory::Upload`) when device-local allocations would exceed the VRAM
+    /// budget (or [`Self::device_memory_limit_bytes`]). KV caches (parameters
+    /// written by dispatches), step-local activations, and trained parameters
+    /// remain pinned in VRAM. On unified-memory GPUs where `Memory::Upload`
+    /// shares the device-local heap, conservative hardware accounting is kept.
     pub spill_weights_to_host: bool,
     /// Optional explicit cap in bytes on device-local session allocations when
     /// [`Self::spill_weights_to_host`] is enabled; `None` uses the GPU's
     /// reported safe remaining VRAM budget.
     pub device_memory_limit_bytes: Option<u64>,
+    /// Headroom (in bytes) subtracted from the spillover target so sibling
+    /// sessions constructed afterwards (such as `Generator`'s decode session)
+    /// still fit within the remaining VRAM budget.
+    pub device_memory_reserve_bytes: u64,
     /// Directory to write every WGSL shader the session's pipeline layer
     /// compiles into, up front and during tuning. Debug hook: each file
     /// names the shader (or its entry point) and a content hash. Nothing
@@ -4517,6 +4639,7 @@ impl Session {
                 log::info!("MEGANEURA_NO_DEVICE_LOCAL: all buffers host-visible");
             }
             alias.device_local.fill(false);
+            parameter_memory.fill(None);
         }
         // Install compatible donor bindings before budgeting or allocating.
         // A parameter in an arena leaves that arena as an individual piece;
@@ -4556,29 +4679,38 @@ impl Session {
             log::info!("reused {provided_parameters} parameter allocations from donor session");
         }
         let extra_device_bytes = usize::from(!plan.param_grad_pairs.is_empty()) * 4;
-        if opts.spill_weights_to_host {
-            let stats = gpu.memory_stats();
-            let hw_remaining = if stats.budget == 0 {
-                u64::MAX
-            } else {
-                safe_device_memory_remaining(stats.usage, stats.budget)
-            };
-            let vram_limit = opts
-                .device_memory_limit_bytes
-                .map_or(hw_remaining, |cap| cap.min(hw_remaining));
+        let off_heap_upload = if opts.spill_weights_to_host {
+            upload_leaves_device_heap(&gpu)
+        } else {
+            false
+        };
+        let stats = if opts.spill_weights_to_host {
+            gpu.memory_stats()
+        } else {
+            blade_graphics::MemoryStats::default()
+        };
+        let spill_budget = plan_spill_budget(
+            opts.spill_weights_to_host,
+            opts.device_memory_limit_bytes,
+            opts.device_memory_reserve_bytes,
+            stats.usage,
+            stats.budget,
+            off_heap_upload,
+        );
+        if let Some(spill_target) = spill_budget.spill_target {
             let (spilled_count, spilled_bytes) = spill_overflow_weights(
                 &plan,
                 &mut alias,
                 &mut parameter_memory,
                 &provided_physical,
                 extra_device_bytes,
-                vram_limit,
+                spill_target,
             );
             if spilled_count > 0 {
                 log::info!(
-                    "VRAM spillover: moved {spilled_count} read-only weights ({:.1} MB) to host-mapped memory (limit {:.1} MB); KV caches and activations remain pinned in VRAM",
+                    "VRAM spillover: moved {spilled_count} read-only weights ({:.1} MB) to host Memory::Upload (target {:.1} MB, off_heap={off_heap_upload}); KV caches and activations remain pinned in VRAM",
                     spilled_bytes as f64 / 1e6,
-                    vram_limit as f64 / 1e6,
+                    spill_target as f64 / 1e6,
                 );
             }
         }
@@ -4627,7 +4759,11 @@ impl Session {
             .iter()
             .zip(&provided_physical)
             .try_fold(0usize, |sum, (&size, provided)| {
-                sum.checked_add(if provided.is_none() { size.max(4) } else { 0 })
+                sum.checked_add(if provided.is_none() {
+                    aligned_allocation_bytes(size)
+                } else {
+                    0
+                })
             })
             .expect("session allocation size overflow");
         let planned_allocation_bytes = physical_allocation_bytes
@@ -4640,13 +4776,20 @@ impl Session {
             .zip(&provided_physical)
             .try_fold(extra_device_bytes, |sum, ((&size, &device), provided)| {
                 sum.checked_add(if device && provided.is_none() {
-                    size.max(4)
+                    aligned_allocation_bytes(size)
                 } else {
                     0
                 })
             })
             .expect("session device allocation size overflow");
-        if opts.spill_weights_to_host {
+        if let Some(cap) = spill_budget.explicit_cap {
+            ensure_explicit_device_memory_limit(
+                device_allocation_bytes,
+                "session device-local buffers",
+                cap,
+            );
+        }
+        if spill_budget.preflight_device_only {
             ensure_device_memory_budget(
                 &gpu,
                 device_allocation_bytes,
@@ -4681,7 +4824,7 @@ impl Session {
             .zip(&alias.device_local)
             .zip(&provided_physical)
             .filter_map(|((&size, &device), provided)| {
-                (!device && provided.is_none()).then_some(size.max(4))
+                (!device && provided.is_none()).then_some(aligned_allocation_bytes(size))
             })
             .sum::<usize>();
         let device_bytes = physical_allocation_bytes - shared_bytes;
@@ -4709,7 +4852,9 @@ impl Session {
             .iter()
             .zip(&alias.device_local)
             .zip(&zero_on_init)
-            .filter_map(|((&size, &device), &zero)| (!device && zero).then_some(size.max(4)))
+            .filter_map(|((&size, &device), &zero)| {
+                (!device && zero).then_some(aligned_allocation_bytes(size))
+            })
             .sum::<usize>();
         let buffer_alloc_span = tracing::info_span!(
             "buffer_alloc",
@@ -4738,14 +4883,22 @@ impl Session {
                     // Whole vec4s: kernels that read a tensor as
                     // `array<vec4<f32>>` reach its last elements only when
                     // the binding covers the vec4 that holds them.
-                    let size = size.max(16).next_multiple_of(16);
+                    let size = aligned_allocation_bytes(size);
                     let handle = gpu.create_buffer(blade_graphics::BufferDesc {
                         name: &format!("buf_{}", i),
                         size: size as u64,
                         memory: if device_local {
                             parameter_memory[i].unwrap_or(blade_graphics::Memory::DeviceTransient)
                         } else {
-                            blade_graphics::Memory::Shared
+                            let mem = parameter_memory[i].unwrap_or(blade_graphics::Memory::Shared);
+                            debug_assert!(
+                                matches!(
+                                    mem,
+                                    blade_graphics::Memory::Shared | blade_graphics::Memory::Upload
+                                ),
+                                "host-visible buffer must use Shared or Upload memory, got {mem:?}"
+                            );
+                            mem
                         },
                     });
                     slots[i] = Some(Arc::new(PhysicalBuffer {
@@ -6362,6 +6515,98 @@ mod variant_tests {
 }
 
 #[cfg(test)]
+mod spillover_budget_tests {
+    use super::{SpillBudgetPlan, plan_spill_budget, safe_device_memory_remaining};
+
+    #[test]
+    fn disabled_spillover_keeps_full_preflight() {
+        let plan = plan_spill_budget(false, Some(1024), 128, 0, 10_000, true);
+        assert_eq!(
+            plan,
+            SpillBudgetPlan {
+                spill_target: None,
+                explicit_cap: None,
+                preflight_device_only: false,
+            }
+        );
+    }
+
+    #[test]
+    fn discrete_gpu_uses_off_heap_accounting_and_reserves_headroom() {
+        let hw_budget = 8 * 1024 * 1024 * 1024u64;
+        let hw_usage = 2 * 1024 * 1024 * 1024u64;
+        let hw_rem = safe_device_memory_remaining(hw_usage, hw_budget);
+        let reserve = 256 * 1024 * 1024u64;
+
+        let auto = plan_spill_budget(true, None, reserve, hw_usage, hw_budget, true);
+        assert_eq!(
+            auto,
+            SpillBudgetPlan {
+                spill_target: Some(hw_rem - reserve),
+                explicit_cap: None,
+                preflight_device_only: true,
+            }
+        );
+
+        let cap = 3 * 1024 * 1024 * 1024u64;
+        let capped = plan_spill_budget(true, Some(cap), reserve, hw_usage, hw_budget, true);
+        assert_eq!(
+            capped,
+            SpillBudgetPlan {
+                spill_target: Some(cap - reserve),
+                explicit_cap: Some(cap),
+                preflight_device_only: true,
+            }
+        );
+    }
+
+    #[test]
+    fn unified_memory_single_heap_fallback_stays_conservative() {
+        let hw_budget = 16 * 1024 * 1024 * 1024u64;
+        let hw_usage = 12 * 1024 * 1024 * 1024u64;
+
+        // Without an explicit cap, Upload still consumes the single budgeted heap,
+        // so do not spill pointlessly and keep full-allocation preflight.
+        let auto = plan_spill_budget(true, None, 0, hw_usage, hw_budget, false);
+        assert_eq!(
+            auto,
+            SpillBudgetPlan {
+                spill_target: None,
+                explicit_cap: None,
+                preflight_device_only: false,
+            }
+        );
+
+        // With an explicit cap, still honor the explicit device cap while
+        // keeping conservative hardware preflight on the shared heap.
+        let cap = 2 * 1024 * 1024 * 1024u64;
+        let reserve = 128 * 1024 * 1024u64;
+        let capped = plan_spill_budget(true, Some(cap), reserve, hw_usage, hw_budget, false);
+        assert_eq!(
+            capped,
+            SpillBudgetPlan {
+                spill_target: Some(cap - reserve),
+                explicit_cap: Some(cap),
+                preflight_device_only: false,
+            }
+        );
+    }
+
+    #[test]
+    fn zero_budget_backend_enforces_explicit_cap() {
+        let plan = plan_spill_budget(true, Some(100_000), 20_000, 0, 0, false);
+        assert_eq!(
+            plan,
+            SpillBudgetPlan {
+                spill_target: Some(80_000),
+                explicit_cap: Some(100_000),
+                preflight_device_only: false,
+            }
+        );
+    }
+}
+
+#[cfg(test)]
 mod split_k_tests {
     use super::{BufferRef, Dispatch, ShaderEntry};
 
@@ -7708,14 +7953,19 @@ impl Session {
             optimizer_aux_bytes,
             num_buffers: self.plan.buffers.len(),
             largest_buffer_bytes: largest,
-            allocated_buffer_bytes: self.alias.sizes.iter().map(|&size| size.max(4)).sum(),
+            allocated_buffer_bytes: self
+                .alias
+                .sizes
+                .iter()
+                .map(|&size| aligned_allocation_bytes(size))
+                .sum(),
             num_allocations: self.alias.sizes.len(),
             device_local_bytes: self
                 .alias
                 .sizes
                 .iter()
                 .zip(&self.alias.device_local)
-                .filter_map(|(&size, &device)| device.then_some(size.max(4)))
+                .filter_map(|(&size, &device)| device.then_some(aligned_allocation_bytes(size)))
                 .sum::<usize>()
                 + if self.optimizer_device {
                     adam_bytes + grad_accumulator_bytes + clip_bytes

@@ -238,6 +238,23 @@ impl Generator {
             .as_ref()
             .map(|dir| dir.join("kernel_memo.json"));
         let (decode, prefill, report) = if prefill_block > 1 {
+            // Reserve headroom for decode's private non-parameter buffers (and
+            // allocator alignment slack) so spillover on prefill does not leave
+            // zero VRAM budget for the sibling decode session.
+            let decode_private_bytes: u64 = decode_graph
+                .nodes()
+                .iter()
+                .filter(|n| {
+                    !matches!(
+                        n.op,
+                        crate::graph::Op::Parameter { .. }
+                            | crate::graph::Op::CacheWrite
+                            | crate::graph::Op::CacheWritePrefix { .. }
+                    )
+                })
+                .map(|n| n.ty.size_bytes() as u64)
+                .sum();
+            let decode_reserve = decode_private_bytes.saturating_add(16 * 1024 * 1024);
             let (mut prefill, mut report) = Self::build_prefill(
                 model,
                 &config,
@@ -247,12 +264,18 @@ impl Generator {
                 prefill_cache.as_deref(),
                 memo_path.as_deref(),
                 options.tune,
+                decode_reserve,
             )?;
             let mut cfg = crate::SessionConfig::inference_from_env_on(prefill.context());
+            let prefill_device_bytes = prefill.memory_summary().device_local_bytes as u64;
             cfg.share_parameters_from = Some(&mut prefill);
             cfg.cache = decode_cache.as_deref();
             cfg.kernel_memo = memo_path.as_deref();
             cfg.tune |= options.tune;
+            if let Some(cap) = cfg.runtime.device_memory_limit_bytes {
+                cfg.runtime.device_memory_limit_bytes =
+                    Some(cap.saturating_sub(prefill_device_bytes));
+            }
             let mut decode = crate::build(&decode_graph, cfg).0;
             // Every parameter the two have in common must be one buffer: the
             // weights so they are stored once, and the caches so a prompt the
@@ -332,6 +355,7 @@ impl Generator {
         cache: Option<&std::path::Path>,
         kernel_memo: Option<&std::path::Path>,
         tune: bool,
+        decode_reserve_bytes: u64,
     ) -> Result<(Session, weights::LoadReport), GgufError> {
         let mut g = crate::Graph::new();
         let built =
@@ -341,6 +365,9 @@ impl Generator {
         cfg.cache = cache;
         cfg.kernel_memo = kernel_memo;
         cfg.tune |= tune;
+        if cfg.runtime.spill_weights_to_host {
+            cfg.runtime.device_memory_reserve_bytes = decode_reserve_bytes;
+        }
         let mut prefill = crate::build(&g, cfg).0;
         let report = weights::load(&mut prefill, model, config)?;
         weights::reset_caches(&mut prefill, &built, config);
