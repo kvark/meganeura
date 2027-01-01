@@ -6743,9 +6743,12 @@ impl Session {
     }
 
     /// [`Session::wait`] for a caller that must not read a result the device
-    /// did not finish, such as program search and checkpoint saving. Both
-    /// waits are attempted, and the first failure is returned.
-    pub(crate) fn wait_checked(&mut self) -> Result<(), String> {
+    /// did not finish, such as program search, checkpoint saving, and a
+    /// caller that times the step or hands its outputs on. Both waits are
+    /// attempted, and the first failure is returned: the device failed the
+    /// wait, or returned before the work was done. After an error nothing
+    /// the step was to write may be read as its result.
+    pub fn wait_checked(&mut self) -> Result<(), String> {
         let external = match self.external_sync_point.take() {
             Some(sp) => {
                 let _span = tracing::info_span!("wait_external").entered();
